@@ -38,10 +38,13 @@ class EvaluatorError(RuntimeError):
 
 
 def _import_wrapper(checkpoint_dir: Path | str, *, device: str, contract,
-                    trust_checkpoint_code: bool):
+                    trust_checkpoint_code: bool, pad_mask: bool = False):
     """Guard (unless trusted), import and construct a checkpoint's ``Wrapper``.
     Shared by the sample and the quantile-head loaders so both run the exact
-    same ingest guard."""
+    same ingest guard. ``pad_mask`` (``[eval] pad_mask_from_block``, read by
+    the caller at the settlement boundary) wraps it in
+    :func:`cascade.eval.pad_mask.scoring_wrapper`: short histories are masked,
+    not edge-padded; False returns the pinned wrapper itself."""
     d = Path(checkpoint_dir)
     if not trust_checkpoint_code:
         from ..eval.checkpoint_guard import CheckpointTampered, verify_checkpoint
@@ -68,9 +71,19 @@ def _import_wrapper(checkpoint_dir: Path | str, *, device: str, contract,
     if Wrapper is None:
         raise EvaluatorError("wrapper_class_missing (expected `Wrapper`)")
     try:
-        return Wrapper(str(d), device=device)
+        wrapper = Wrapper(str(d), device=device)
     except Exception as e:  # noqa: BLE001
         raise EvaluatorError(f"wrapper_construct_failed: {type(e).__name__}: {e}") from e
+    if not pad_mask:
+        return wrapper
+    from ..eval.pad_mask import scoring_wrapper
+
+    try:
+        return scoring_wrapper(wrapper, pad_mask=True)
+    except TypeError as e:
+        # an attention source the hook does not know: deterministic for the
+        # checkpoint's bytes (the guard pins them to this release's anyway)
+        raise EvaluatorError(f"pad_mask_refused: {e}") from e
 
 
 def quantile_indices(levels, wanted, *, tol: float = 1e-9) -> list[int] | None:
@@ -93,6 +106,7 @@ def load_quantile_forecaster(
     checkpoint_dir: Path | str, *, device: str = "cpu", contract=None,
     trust_checkpoint_code: bool = False,
     quantile_levels=DEFAULT_QUANTILE_LEVELS,
+    pad_mask: bool = False,
 ) -> JointQuantileFn:
     """Import a checkpoint's ``Wrapper`` and return a numpy JOINT QUANTILE
     forecaster ``f(history_2d, horizon) -> (C, H, num_q)`` at ``quantile_levels``
@@ -107,9 +121,10 @@ def load_quantile_forecaster(
     match (nothing interpolated). Runs the same ingest guard as
     :func:`load_forecaster`. A wrapper without a quantile head, or whose head
     lacks a grid level, raises :class:`EvaluatorError` (``quantile_head_
-    unavailable``) — deterministic for the checkpoint's bytes."""
+    unavailable``) — deterministic for the checkpoint's bytes. ``pad_mask``:
+    see :func:`_import_wrapper`."""
     wrapper = _import_wrapper(checkpoint_dir, device=device, contract=contract,
-                              trust_checkpoint_code=trust_checkpoint_code)
+                              trust_checkpoint_code=trust_checkpoint_code, pad_mask=pad_mask)
     batch_fn = getattr(wrapper, "forecast_quantiles_batch", None)
     idx = quantile_indices(getattr(wrapper, "quantile_levels", None), quantile_levels)
     if batch_fn is None or idx is None:
@@ -181,7 +196,7 @@ def quantile_chunks(horizons, channels, batch: int) -> list[list[int]]:
 
 def load_forecaster(
     checkpoint_dir: Path | str, *, device: str = "cpu", contract=None,
-    trust_checkpoint_code: bool = False,
+    trust_checkpoint_code: bool = False, pad_mask: bool = False,
 ) -> JointForecastFn:
     """Import ``forecast_wrapper.Wrapper`` from a trained checkpoint and return
     a numpy JOINT forecaster ``f(history_2d, horizon, num_samples) -> (C, m, H)``.
@@ -199,9 +214,10 @@ def load_forecaster(
     model before a tensor is allocated. ``trust_checkpoint_code=True`` skips
     the guard and is for ARCHIVED, operator-produced checkpoints only (audit
     of pre-guard rounds whose wrapper predates this release).
+    ``pad_mask``: see :func:`_import_wrapper`.
     """
     wrapper = _import_wrapper(checkpoint_dir, device=device, contract=contract,
-                              trust_checkpoint_code=trust_checkpoint_code)
+                              trust_checkpoint_code=trust_checkpoint_code, pad_mask=pad_mask)
 
     def forecast_fn(history: np.ndarray, horizon: int, num_samples: int) -> np.ndarray:
         out = wrapper.forecast(history, horizon, num_samples)
@@ -245,6 +261,7 @@ def evaluate_checkpoint(
     workers: int = 1,
     quantile_head: bool = False,
     quantile_batch: int = 1,
+    pad_mask: bool = False,
 ) -> list[WindowScore]:
     """Load the checkpoint and score it on ``windows``. Convenience wrapper over
     :func:`load_forecaster` + :func:`score_joint_forecaster_on_windows`.
@@ -255,7 +272,12 @@ def evaluate_checkpoint(
     settlement from the switch era on) scores the checkpoint's quantile head
     directly — :func:`load_quantile_forecaster` +
     :func:`score_joint_quantile_forecaster_on_windows`; ``num_samples`` is then
-    unused (no Monte-Carlo step). False is byte-identical to before the knob."""
+    unused (no Monte-Carlo step). False is byte-identical to before the knob.
+
+    ``pad_mask`` (``[eval] pad_mask_from_block`` at the settlement boundary):
+    short histories are masked, not edge-padded (:mod:`cascade.eval.pad_mask`).
+    False is byte-identical to before the knob; True is byte-identical on
+    every window whose history fills the context."""
     if quantile_head:
         levels = DEFAULT_QUANTILE_LEVELS
         if workers > 1 or int(quantile_batch) > 1:
@@ -266,23 +288,26 @@ def evaluate_checkpoint(
                 num_samples=num_samples, device=device, contract=contract,
                 workers=max(1, workers), quantile_batch=int(quantile_batch),
                 trust_checkpoint_code=trust_checkpoint_code, quantile_levels=levels,
+                pad_mask=pad_mask,
                 _transform=lambda i, q: score_joint_quantile_forecaster_on_windows(
                     lambda *_: q, [windows[i]], levels))
             return [score for chunk in scores for score in chunk]
         quantile_fn = load_quantile_forecaster(
             checkpoint_dir, device=device, contract=contract,
-            trust_checkpoint_code=trust_checkpoint_code, quantile_levels=levels)
+            trust_checkpoint_code=trust_checkpoint_code, quantile_levels=levels,
+            pad_mask=pad_mask)
         return score_joint_quantile_forecaster_on_windows(quantile_fn, windows, levels)
     if workers > 1:
         scores = forecast_checkpoint_windows(
             checkpoint_dir, [w.history for w in windows], [w.horizon for w in windows],
             num_samples=num_samples, device=device, contract=contract, workers=workers,
-            trust_checkpoint_code=trust_checkpoint_code,
+            trust_checkpoint_code=trust_checkpoint_code, pad_mask=pad_mask,
             _transform=lambda i, sample: score_joint_forecaster_on_windows(
                 lambda *_: sample, [windows[i]], num_samples))
         return [score for chunk in scores for score in chunk]
     forecast_fn = load_forecaster(checkpoint_dir, device=device, contract=contract,
-                                  trust_checkpoint_code=trust_checkpoint_code)
+                                  trust_checkpoint_code=trust_checkpoint_code,
+                                  pad_mask=pad_mask)
     return score_joint_forecaster_on_windows(forecast_fn, windows, num_samples)
 
 
@@ -290,7 +315,7 @@ def forecast_checkpoint_windows(checkpoint_dir, histories, horizons, *, num_samp
                                 device: str = "cpu", contract=None, workers: int = 1,
                                 trust_checkpoint_code: bool = False,
                                 _transform=None, quantile_levels=None,
-                                quantile_batch: int = 1) -> list:
+                                quantile_batch: int = 1, pad_mask: bool = False) -> list:
     """Parallel independent windows without changing a model's batch or RNG.
 
     Each worker owns a wrapper; no mutable model cache is shared between
@@ -305,6 +330,9 @@ def forecast_checkpoint_windows(checkpoint_dir, histories, horizons, *, num_samp
     are :func:`quantile_chunks` — fixed runs of consecutive univariate windows
     of one horizon, each decoded in ONE forward; the composition never depends
     on the worker count, so ``workers`` only parallelises whole chunks.
+
+    ``pad_mask``: every worker's wrapper is :func:`_import_wrapper`'s
+    pad-masked one (each owns its own hook; nothing is shared).
     """
     import queue
     from concurrent.futures import ThreadPoolExecutor
@@ -322,12 +350,14 @@ def forecast_checkpoint_windows(checkpoint_dir, histories, horizons, *, num_samp
     if quantile_levels is not None:
         forecasters = [load_quantile_forecaster(
             checkpoint_dir, device=devices[i % len(devices)], contract=contract,
-            trust_checkpoint_code=trust_checkpoint_code, quantile_levels=quantile_levels)
+            trust_checkpoint_code=trust_checkpoint_code, quantile_levels=quantile_levels,
+            pad_mask=pad_mask)
             for i in range(count)]
     else:
         forecasters = [load_forecaster(
             checkpoint_dir, device=devices[i % len(devices)], contract=contract,
-            trust_checkpoint_code=trust_checkpoint_code) for i in range(count)]
+            trust_checkpoint_code=trust_checkpoint_code, pad_mask=pad_mask)
+            for i in range(count)]
     pending = queue.Queue()
     batched = quantile_levels is not None and int(quantile_batch) > 1
     if batched:

@@ -24,6 +24,7 @@ from .scoring import (
     _gift_gate_mode,
     _margin_mode,
     check_margin_v2,
+    check_pad_mask,
     check_shared_ladder,
     parse_bench_workers,
 )
@@ -270,6 +271,7 @@ def load_chain_config(path: Path | str | None = None, *, raw: dict | None = None
     _mv2_blocks = int(s.get("margin_warmup_blocks_v2", 0) or 0)
     _mv2_from = int(s.get("margin_v2_from_block", 0) or 0)
     check_margin_v2(_mv2_start, _mv2_end, _mv2_blocks, _mv2_from)
+    check_pad_mask(e.get("pad_mask_from_block", 0))
     check_shared_ladder(int(e.get("shared_ladder_windows", 0) or 0),
                         int(e.get("shared_ladder_from_block", 0) or 0),
                         tuple(e.get("scored_horizons", ()) or ()),
@@ -761,6 +763,7 @@ def load_chain_config(path: Path | str | None = None, *, raw: dict | None = None
             mix_target_windows=int(e.get("mix_target_windows", 0)),
             mix_tier_from_block=int(e.get("mix_tier_from_block", 0)),
             mix_tier_jitter_alpha=float(e.get("mix_tier_jitter_alpha", 75.0)),
+            pad_mask_from_block=int(e.get("pad_mask_from_block", 0)),
         ),
         scoring=ScoringConfig(
             win_margin_start=float(s["win_margin_start"]),

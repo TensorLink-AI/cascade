@@ -20,7 +20,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from .helpers import OBSERVED, REPO, SIDECAR, load_observed, pyramid_contract, series
+from .helpers import REPO, SIDECAR, load_observed, pyramid_contract, series
 
 torch_mark = pytest.mark.torch   # needs torch; CI installs it (uv sync --all-extras)
 
@@ -107,7 +107,11 @@ def test_the_release_model_and_wrapper_files_are_untouched_by_the_rule():
     # base_arch_digest and pinned per checkpoint (checkpoint_guard)
     assert "pad_mask" not in RELEASE_MODEL.read_text()
     assert "pad_mask" not in RELEASE_WRAPPER.read_text()
-    assert "LeadingPadKeys.install(inner.m, inner.model)" in OBSERVED.read_text()
+    # (the mechanics are shared with the scoring paths: cascade/eval/pad_mask.py,
+    # which observed.py loads by path)
+    shared = REPO / "cascade" / "eval" / "pad_mask.py"
+    assert shared.is_file(), "cascade/eval/pad_mask.py (shared pad-mask mechanics) is missing"
+    assert "LeadingPadKeys.install(inner.m, inner.model)" in shared.read_text()
 
 
 # ── torch helpers ────────────────────────────────────────────────────────────
