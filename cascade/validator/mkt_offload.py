@@ -106,6 +106,8 @@ UPLOAD_HEADROOM_BYTES = 1 << 30
 SNAP_PREFIX = "snap-"
 SNAP_KEEP = 2
 SNAP_MARKER = ".cascade_snapshot"
+# the one file a snapshot upload sends (unpacked and removed on the pod)
+SNAP_ARCHIVE = ".cascade_snapshot.tgz"
 # the validator's release package on the pod, one dir per content hash (kept
 # apart from the cache: never pruned as a checkpoint, never placed on the
 # data mount — a few MB)
@@ -276,6 +278,21 @@ def cache_setup_command(cache_root: str, key: str) -> str:
             f"sha256sum -- {files} 2>/dev/null || true; }}; "
             f"{alternative_mounts_command(cache_root)}; "
             f"echo {_FREE_TAG}$(df -PB1 {q(cache_root)} 2>/dev/null | awk 'NR==2{{print $4}}')")
+
+
+def snapshot_archive(src: Path, dest: Path) -> None:
+    """``src``'s files (a snapshot directory) as a gzip level-1 tarball at
+    ``dest``: regular files and directories only, paths relative to
+    ``src``, sorted (deterministic). Unpacking it gives the same files,
+    byte for byte."""
+    import tarfile
+
+    src = Path(src)
+    with tarfile.open(dest, "w:gz", compresslevel=1) as tf:
+        for p in sorted(src.rglob("*")):
+            if p.is_symlink() or not (p.is_file() or p.is_dir()):
+                continue
+            tf.add(p, arcname=str(p.relative_to(src)), recursive=False)
 
 
 class MktSession:
@@ -611,12 +628,33 @@ class MktSession:
             raise MktOffloadError(msg)
         part = f"{root}/{key}.part-{uuid.uuid4().hex[:12]}"
         started = time.monotonic()
-        step(build_scp_argv(self.host, str(local), part), "snapshot upload", UPLOAD_TIMEOUT_S)
-        step(build_ssh_argv(self.host, f"echo {q(digest)} > {q(part + '/' + SNAP_MARKER)} && "
-                            f"rm -rf {q(root + '/' + key)} && mv {q(part)} {q(root + '/' + key)}"),
-             "snapshot publish", 120)
-        log.info("marketcast offload: uploaded snapshot %s (%.0f MB) to %s in %.0fs",
-                 digest[:16], size / 1e6, self.host.name, time.monotonic() - started)
+        # 2026-11-28: the snapshot crosses as ONE gzip-1 tarball (a 454 MB
+        # snapshot of NaN-padded bar banks is ~60 MB: scp -r of the directory
+        # took 354 s); unpacked on the pod into the same files, byte for byte
+        # (the pod re-verifies every file's sha256 on load)
+        with tempfile.TemporaryDirectory(prefix="cascade-mkt-snap-") as td:
+            tgz = Path(td) / SNAP_ARCHIVE
+            snapshot_archive(local, tgz)
+            packed = tgz.stat().st_size
+            need = size + packed + UPLOAD_HEADROOM_BYTES
+            if free is not None and free < need:
+                msg = (f"{self.host.name}: pod disk short for the snapshot upload: "
+                       f"{free / 1e9:.1f} GB free on the MarketCast cache filesystem ({root}) "
+                       f"< {need / 1e9:.1f} GB needed")
+                log.error("marketcast offload: %s", msg)
+                raise MktOffloadError(msg)
+            step(build_ssh_argv(self.host, f"umask 077 && mkdir -p {q(part)}"),
+                 "snapshot part", 120)
+            step(build_scp_argv(self.host, [str(tgz)], part), "snapshot upload",
+                 UPLOAD_TIMEOUT_S)
+        step(build_ssh_argv(self.host, (
+            f"cd {q(part)} && tar -xzf {q(SNAP_ARCHIVE)} && rm -f {q(SNAP_ARCHIVE)} && "
+            f"echo {q(digest)} > {q(SNAP_MARKER)} && cd / && "
+            f"rm -rf {q(root + '/' + key)} && mv {q(part)} {q(root + '/' + key)}")),
+             "snapshot publish", 600)
+        log.info("marketcast offload: uploaded snapshot %s (%.0f MB, %.0f MB packed) to %s "
+                 "in %.0fs", digest[:16], size / 1e6, packed / 1e6, self.host.name,
+                 time.monotonic() - started)
         return key
 
 

@@ -442,11 +442,10 @@ def calendar_rows(times) -> np.ndarray:
     return np.stack([np.sin(tau * hod), np.cos(tau * hod), np.sin(tau * dow), np.cos(tau * dow)])
 
 
-def session_rows(times) -> np.ndarray:
-    """``(3, N)`` known-future session flags at unix ``times`` (block
-    starts), US Eastern time with the US DST rule: weekend (Sat / Sun ET),
-    the FX rollover hour (17:00–18:00 ET), the US cash-equity session
-    (09:30–16:00 ET, Mon–Fri). Exchange holidays are not modelled."""
+def _session_rows_scalar(times) -> np.ndarray:
+    """The reference (per-element) form of :func:`session_rows`, kept for
+    the equivalence test and for a ``times`` outside the vectorised form's
+    range."""
     out = np.zeros((3, len(times)))
     for j, t in enumerate(np.asarray(times, dtype=np.float64)):
         et = float(t) + 3600.0 * _us_eastern_offset_hours(t)
@@ -455,6 +454,57 @@ def session_rows(times) -> np.ndarray:
         out[0, j] = float(dow >= 5)
         out[1, j] = float(17 * 60 <= mins < 18 * 60)
         out[2, j] = float(dow < 5 and 9 * 60 + 30 <= mins < 16 * 60)
+    return out
+
+
+def _edt_spans(lo: float, hi: float) -> np.ndarray:
+    """``[(start, end), ...]`` of every US DST span (the 2007 rule, exactly
+    :func:`_us_eastern_offset_hours`'s bounds) of the UTC years around
+    ``[lo, hi]``. A span lies inside its own year, so ``t`` is in EDT iff it
+    falls in ANY of them."""
+    from datetime import UTC, datetime
+
+    y0 = datetime.fromtimestamp(float(lo), tz=UTC).year - 1
+    y1 = datetime.fromtimestamp(float(hi), tz=UTC).year + 1
+    spans = []
+    for y in range(y0, y1 + 1):
+        def _nth_sunday(month: int, n: int, _y=y) -> float:
+            d1 = datetime(_y, month, 1, tzinfo=UTC)
+            first = (6 - d1.weekday()) % 7
+            return datetime(_y, month, 1 + first + 7 * (n - 1), tzinfo=UTC).timestamp()
+
+        spans.append((_nth_sunday(3, 2) + 7 * 3600, _nth_sunday(11, 1) + 6 * 3600))
+    return np.asarray(spans, dtype=np.float64)
+
+
+def session_rows(times) -> np.ndarray:
+    """``(3, N)`` known-future session flags at unix ``times`` (block
+    starts), US Eastern time with the US DST rule: weekend (Sat / Sun ET),
+    the FX rollover hour (17:00–18:00 ET), the US cash-equity session
+    (09:30–16:00 ET, Mon–Fri). Exchange holidays are not modelled.
+
+    Vectorised (2026-11-28: the per-element form built three ``datetime``
+    objects per block — ~0.2 s per 32k-step window, the MarketCast judge's
+    largest CPU stage); bit-identical to :func:`_session_rows_scalar` (the
+    same IEEE operations per element; the flags are exact 0 / 1)."""
+    t = np.asarray(times, dtype=np.float64)
+    if t.ndim != 1:
+        return _session_rows_scalar(times)
+    out = np.zeros((3, t.size))
+    if not t.size:
+        return out
+    if not np.isfinite(t).all():
+        return _session_rows_scalar(times)
+    spans = _edt_spans(float(t.min()), float(t.max()))
+    k = np.searchsorted(spans[:, 0], t, side="right") - 1
+    kk = np.maximum(k, 0)
+    edt = (k >= 0) & (t >= spans[kk, 0]) & (t < spans[kk, 1])
+    et = t + np.where(edt, 3600.0 * -4, 3600.0 * -5)
+    dow = (np.floor(et / 86400.0) + 3) % 7
+    mins = (et % 86400.0) / 60.0
+    out[0] = (dow >= 5).astype(np.float64)
+    out[1] = ((mins >= 17 * 60) & (mins < 18 * 60)).astype(np.float64)
+    out[2] = ((dow < 5) & (mins >= 9 * 60 + 30) & (mins < 16 * 60)).astype(np.float64)
     return out
 
 
@@ -509,6 +559,28 @@ def build_covariates(names: Sequence[str], *, block_starts, n_context: int,
     ``series`` carries the 2026-11-18 past rows by name (the other cross
     markets, ``open_interest``, ``spread``); ``event_times`` the calendar."""
     want = set(names)
+    past = past_covariate_rows(names, n_context=n_context, volume_series=volume_series,
+                               funding_series=funding_series, cross_series=cross_series,
+                               series=series)
+    known = []
+    if "calendar" in want:
+        known.append(calendar_rows(block_starts))
+    if "session" in want:
+        known.append(session_rows(block_starts))
+    if "events" in want:
+        known.append(event_rows(block_starts, event_times))
+    return (np.stack(past) if past else None,
+            np.concatenate(known) if known else None)
+
+
+def past_covariate_rows(names: Sequence[str], *, n_context: int, volume_series=None,
+                        funding_series=None, cross_series=None,
+                        series: Mapping[str, object] | None = None) -> list[np.ndarray]:
+    """The past rows :func:`build_covariates` stacks (same order, same
+    checks, same exceptions), unstacked: every row is the source itself
+    when it already is float64 (no copy) — the MarketCast judge's
+    validation pass runs this alone, before any forecast."""
+    want = set(names)
     bad = sorted(want - set(PAST_COVARIATES) - set(KNOWN_COVARIATES))
     if bad:
         raise ValueError(f"unknown covariates {bad}")
@@ -523,15 +595,7 @@ def build_covariates(names: Sequence[str], *, block_starts, n_context: int,
             if row.shape != (n_context,):
                 raise ValueError(f"covariate {name} has {row.shape}, expected ({n_context},)")
             past.append(row)
-    known = []
-    if "calendar" in want:
-        known.append(calendar_rows(block_starts))
-    if "session" in want:
-        known.append(session_rows(block_starts))
-    if "events" in want:
-        known.append(event_rows(block_starts, event_times))
-    return (np.stack(past) if past else None,
-            np.concatenate(known) if known else None)
+    return past
 
 
 # ── forward-only windows over a bar bank ─────────────────────────────────────
@@ -1529,7 +1593,8 @@ __all__ = [
     "level_scale", "gift_season", "seasonal_naive_scale",
     "MIN_CONTEXT", "KNOWN_COVARIATES", "MktWindow", "PAST_COVARIATES", "adv", "alpha_price", "basis_bp",
     "build_covariates", "calendar_rows", "corwin_schultz_spread_bp", "cut_windows",
-    "dollar_volume", "funding_bp", "log_depth", "session_rows", "suite_series",
+    "dollar_volume", "funding_bp", "log_depth", "past_covariate_rows", "session_rows",
+    "suite_series",
     "window_geometry", "window_id", "window_coverage_counts", "coverage_from_counts",
     "window_tail_counts", "cell_sums", "clustered_gain_detail",
     "CROSS_SERIES", "event_rows", "BP", "CoverageGate", "CoverageRow", "SuiteVerdict", "clustered_gain", "combine_gates",
