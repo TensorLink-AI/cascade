@@ -109,8 +109,9 @@ def test_the_release_model_and_wrapper_files_are_untouched_by_the_rule():
     assert "pad_mask" not in RELEASE_WRAPPER.read_text()
     # (the mechanics are shared with the scoring paths: cascade/eval/pad_mask.py,
     # which observed.py loads by path)
-    assert "LeadingPadKeys.install(inner.m, inner.model)" in (
-        REPO / "cascade" / "eval" / "pad_mask.py").read_text()
+    shared = REPO / "cascade" / "eval" / "pad_mask.py"
+    assert shared.is_file(), "cascade/eval/pad_mask.py (shared pad-mask mechanics) is missing"
+    assert "LeadingPadKeys.install(inner.m, inner.model)" in shared.read_text()
 
 
 # ── torch helpers ────────────────────────────────────────────────────────────
