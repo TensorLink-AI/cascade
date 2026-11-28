@@ -107,7 +107,8 @@ def window_pick(w: Mapping, block_hash: str | None, max_channels: int) -> Channe
         return None
     h = np.asarray(w["history"], dtype=np.float64)
     empty = empty_channels(h)
-    keep = [c for c in range(h.shape[0]) if c not in set(empty)]
+    gone = set(empty)      # built ONCE: rebuilt per channel it is O(C^2) under the GIL
+    keep = [c for c in range(h.shape[0]) if c not in gone]
     sid = str(w.get("series_id") or w["window_id"])
     return ChannelPick(series_id=sid, n_raw=int(h.shape[0]), empty=empty,
                        channels=pick_channels(block_hash, sid, keep, max_channels))

@@ -162,9 +162,18 @@ def canonical_series(a) -> np.ndarray:
 def values_sha256(a) -> str:
     """sha256 of ``"<C>x<L>:"`` + the little-endian float64 bytes of the
     canonical series (:func:`canonical_series`)."""
-    x = canonical_series(a)
+    return _canonical_sha256(canonical_series(a))
+
+
+def _canonical_sha256(x: np.ndarray) -> str:
+    """:func:`values_sha256` of an array that already IS canonical
+    (:func:`canonical_series`' output), hashed in place: no ``tobytes`` copy
+    of the series (rmisc series run to 69M values, 550 MB each) and the
+    interpreter lock is released for the whole hash, so the reader pool's
+    threads hash side by side."""
     h = hashlib.sha256(f"{x.shape[0]}x{x.shape[1]}:".encode())
-    h.update(x.astype("<f8", copy=False).tobytes())
+    if x.size:             # a memoryview of a zero-length axis cannot be cast
+        h.update(memoryview(x.astype("<f8", copy=False)).cast("B"))
     return h.hexdigest()
 
 
@@ -522,6 +531,42 @@ def decode_row(table_row: Mapping) -> np.ndarray:
     return a.reshape(c, n)
 
 
+ARROW_POOL_ENV = "ARROW_DEFAULT_MEMORY_POOL"
+# Read by libarrow when it first picks its default pool, so it is set at THIS
+# module's import: every mirror read imports it before pyarrow (the pool helper
+# below covers a process that had pyarrow loaded already). An operator's own
+# choice of pool stands.
+os.environ.setdefault(ARROW_POOL_ENV, "system")
+
+
+def arrow_pool() -> str:
+    """Take mirror reads off pyarrow's bundled mimalloc; return the backend
+    name now in force. Idempotent; call before any parquet read.
+
+    mimalloc segfaults under this read: 16 reader threads decoding rmisc's row
+    groups (series of up to 69M values, hundreds of MB per allocation) died in
+    ``mi_thread_init`` <- ``_mi_malloc_generic`` <- ``PoolBuffer::Reserve`` <-
+    ``parquet ... ReserveLevels`` (NULL + 0x18) on every run of settlement
+    9608400's public pass (pyarrow 25.0.0), with pyarrow's own threads on or
+    off. The shard writer met the same allocator on worker threads
+    (``cascade/generation/shards.py``).
+
+    Two layers, because pyarrow has two defaults: :data:`ARROW_POOL_ENV` moves
+    libarrow's own default (page decompression allocates there), and
+    ``set_memory_pool`` moves the pool pyarrow hands the parquet reader (where
+    the crash was) even when libarrow had already chosen mimalloc."""
+    import pyarrow as pa
+
+    name = pa.default_memory_pool().backend_name
+    if name == "mimalloc":
+        log.warning("lane D public mirror: pyarrow was loaded before %s took effect; "
+                    "libarrow's own default pool stays mimalloc (reader pool moved to "
+                    "the system allocator)", ARROW_POOL_ENV)
+        pa.set_memory_pool(pa.system_memory_pool())
+        name = pa.default_memory_pool().backend_name
+    return name
+
+
 def read_row_group_series(size: int, pieces: Mapping[int, bytes], row_group: int,
                           row: int) -> tuple[str, np.ndarray]:
     """``(series_id, (C, L) float64)`` of one row of one row group, decoded
@@ -529,8 +574,12 @@ def read_row_group_series(size: int, pieces: Mapping[int, bytes], row_group: int
     import pyarrow as pa
     import pyarrow.parquet as pq
 
-    pf = pq.ParquetFile(pa.PythonFile(_SparseFile(size, pieces), mode="r"))
-    t = pf.read_row_group(int(row_group))
+    # One thread decodes this file, the reader pool's thread that owns it:
+    # the parallelism is one series per reader thread, not pyarrow's CPU pool
+    # multiplied on top of it (16 x 16 threads on a 16-core host).
+    arrow_pool()
+    pf = pq.ParquetFile(pa.PythonFile(_SparseFile(size, pieces), mode="r"), pre_buffer=False)
+    t = pf.read_row_group(int(row_group), use_threads=False)
     rec = {k: t.column(k)[int(row)].as_py() for k in ("series_id", "n_channels", "n_points")}
     for k in ("values", "values64"):
         col = t.column(k)[int(row)]
@@ -682,10 +731,13 @@ class PublicMirror:
             if arr.shape != (e["n_channels"], e["n_points"]) or arr.shape[1] != row["length"]:
                 raise MirrorError(f"{row['series_id']}: shape {arr.shape} is not the map's / "
                                   f"index length {row['length']}")
-            if values_sha256(arr) != e["values_sha256"]:
+            # canonicalised ONCE and hashed in place: each pass over a series
+            # is a pass over up to 550 MB, on every reader thread at once
+            arr = canonical_series(arr)
+            if _canonical_sha256(arr) != e["values_sha256"]:
                 raise MirrorError(f"{row['series_id']}: decoded values do not hash to the "
                                   f"shard map's values_sha256")
-            return canonical_series(arr)
+            return arr
 
         return d, read
 
@@ -820,7 +872,7 @@ def mirror_from_config(cfg: Mapping, *, cache_dir=None, budget_bytes: int | None
 __all__ = ["DEFAULT_PREFIX", "DEFAULT_READ_WORKERS", "DEFAULT_WARM_WORKERS", "INDEX_FILES", "MIRROR_CONFIG_PATH", "ROW_GROUP_TARGET_BYTES",
            "SHARDMAP_FIELDS", "SHARDMAP_FILE", "SHARDS_FILE", "SHARDS_SCHEMA",
            "SHARD_FIELDS", "SHARD_TARGET_BYTES", "BlobCache", "MirrorError", "PublicMirror",
-           "S3RangeStore", "StoreSpec", "base_key", "canonical_series", "decode_row",
+           "S3RangeStore", "StoreSpec", "arrow_pool", "base_key", "canonical_series", "decode_row",
            "index_key", "iter_shardmap", "load_mirror_config", "load_shards", "lookup",
            "mirror_from_config", "read_row_group_series", "shard_key", "shardmap_lines",
            "values_sha256", "WARM_SPAN_BYTES", "write_shard_index"]
