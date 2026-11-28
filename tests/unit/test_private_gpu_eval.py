@@ -373,6 +373,7 @@ def test_the_probe_script_reports_this_release(tmp_path):
     from cascade.validator.eval_offload import WORKER_PROBE
     from cascade.validator.private_worker import (
         SCHEMA,
+        SCHEMA_PAD_MASK,
         SCHEMA_QUANTILES,
         SCHEMA_QUANTILES_BATCHED,
     )
@@ -381,7 +382,8 @@ def test_the_probe_script_reports_this_release(tmp_path):
                           check=True, timeout=300)
     info = json.loads(proc.stdout.strip().splitlines()[-1])
     assert set(info["contract_fields"]) == {f.name for f in dataclasses.fields(TrainingContractConfig)}
-    assert set(info["schemas"]) == {SCHEMA, SCHEMA_QUANTILES, SCHEMA_QUANTILES_BATCHED}
+    assert set(info["schemas"]) == {SCHEMA, SCHEMA_QUANTILES, SCHEMA_QUANTILES_BATCHED,
+                                    SCHEMA_PAD_MASK}
 
 
 def test_an_out_of_date_host_gets_no_upload(checkpoint, tmp_path):

@@ -2486,16 +2486,20 @@ class RunnerLaneBOps:
         from ..shared.config import shared_ladder_quantile_batch
 
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
+        # [eval] pad_mask_from_block: the validator's rule at the same boundary
+        from ..shared.config import pad_mask_active
+
+        pad_mask = pad_mask_active(cfg.eval, int(block))
 
         def _eval(pointer: str):
             if pod is not None:                  # on the eval pod, never the box
                 return pod.evaluate(pointer, windows, num_samples=cfg.eval.num_samples,
                                     contract=contract, quantile_head=quantile_head,
-                                    quantile_batch=qbatch)
+                                    quantile_batch=qbatch, **({"pad_mask": True} if pad_mask else {}))
             return evaluate_checkpoint(self.fetch(pointer), windows,
                                        num_samples=cfg.eval.num_samples, device=self.device,
                                        contract=contract, quantile_head=quantile_head,
-                                       quantile_batch=qbatch)
+                                       quantile_batch=qbatch, **({"pad_mask": True} if pad_mask else {}))
 
         return judge_manifest(manifest, king_pointer=manifest.king_pointer,
                               king_scores=_eval(manifest.king_pointer), evaluate=_eval,
@@ -2519,14 +2523,17 @@ class RunnerLaneBOps:
         quantile_head = bool(cfg.quantile_head_at(int(block)))
         contract = cfg.training.at_block(int(block)).primary_size
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
+        from ..shared.config import pad_mask_active
+
+        pad_mask = pad_mask_active(cfg.eval, int(block))
         if pod is not None:                      # on the eval pod, never the box
             return pod.evaluate(pointer, windows, num_samples=cfg.eval.num_samples,
                                 contract=contract, quantile_head=quantile_head,
-                                quantile_batch=qbatch)
+                                quantile_batch=qbatch, **({"pad_mask": True} if pad_mask else {}))
         return evaluate_checkpoint(
             self.fetch(pointer), windows, num_samples=cfg.eval.num_samples,
             device=self.device, contract=contract,
-            quantile_head=quantile_head, quantile_batch=qbatch)
+            quantile_head=quantile_head, quantile_batch=qbatch, **({"pad_mask": True} if pad_mask else {}))
 
 
 def lane_b_queue_of(runner):

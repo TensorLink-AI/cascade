@@ -526,12 +526,18 @@ def _tier2_score_compare(
 
         qbatch = (shared_ladder_quantile_batch(cfg.eval, receipt.epoch_start_block)
                   if quantile_head else 1)
+        # [eval] pad_mask_from_block: the round's own padding rule
+        from ..shared.config import pad_mask_active
+
+        pad_mask = pad_mask_active(cfg.eval, receipt.epoch_start_block)
         ours = global_geomean(evaluate_checkpoint(
             retrained, windows, num_samples=cfg.eval.num_samples, device=device,
-            contract=contract, quantile_head=quantile_head, quantile_batch=qbatch))
+            contract=contract, quantile_head=quantile_head, quantile_batch=qbatch,
+            **({"pad_mask": True} if pad_mask else {})))
         theirs = global_geomean(evaluate_checkpoint(
             published, windows, num_samples=cfg.eval.num_samples, device=device,
-            contract=contract, quantile_head=quantile_head, quantile_batch=qbatch))
+            contract=contract, quantile_head=quantile_head, quantile_batch=qbatch,
+            **({"pad_mask": True} if pad_mask else {})))
     except Exception as e:  # noqa: BLE001
         return CheckResult(name, WARN, f"score comparison unavailable "
                                        f"({type(e).__name__}: {e}); {why}")

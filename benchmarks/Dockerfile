@@ -54,6 +54,9 @@ s.loader.exec_module(m); \
 
 # 3. the scorer itself
 COPY benchmarks/cascade_benchmark ./cascade_benchmark
+# the observed-mask / leading-pad mechanics are shared with the scoring paths
+# (cascade/eval/pad_mask.py); observed.py loads this copy by path
+COPY cascade/eval/pad_mask.py ./cascade_benchmark/_pad_mask.py
 RUN uv sync --frozen --extra time --extra fev \
     && .venv/bin/python /usr/local/bin/check_tls_trust.py
 
