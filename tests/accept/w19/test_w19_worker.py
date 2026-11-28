@@ -137,3 +137,18 @@ def test_idle_worker_join_is_immediate():
     w = _worker(h.HungStep())
     assert w.running is False
     assert w.join(0) is True
+
+
+def test_in_flight_names_the_running_boundary_only(step):
+    """2026-11-28: the weight fold waits (bounded) only for the step of ITS
+    boundary, so the worker says which boundary is in flight."""
+    w = _worker(step)
+    assert w.in_flight is None
+    assert w.submit(h.ARM_BLOCK)
+    assert step.started.wait(5)
+    assert w.in_flight == h.ARM_BLOCK
+    assert not w.submit(h.ARM_BLOCK + 900), "a second step started while one runs"
+    assert w.in_flight == h.ARM_BLOCK
+    step.release.set()
+    assert w.join(10)
+    assert w.in_flight is None

@@ -847,6 +847,26 @@ settlements. It is not rebuilt from the published reports. The rules:
   replays lane D from the published records and anchors continuity at its
   first receipt.
 
+### Lane D: when its court reaches the weights
+
+The vector at a settlement boundary pays lane D's court only when the
+settlement published at exactly that boundary is in the validator's memory.
+Three rules get it there in time (`cascade/validator/weights.py`):
+
+- The first push at a boundary submits the boundary's lane D step and waits
+  for it, at most `LANE_D_COURT_WAIT_S` (120 s), once per boundary. The log
+  line is `lane D: the weight push at boundary N waited X s`.
+- With no court after that (a restart, a node that does not produce lane D)
+  the push reads the signed published settlement at that boundary and pays
+  it if it verifies.
+- A push that still went out without a court is followed by a re-assert 100
+  blocks later (the chain's rate limit) once the court is known, instead of
+  the usual `weight_set_interval_blocks`.
+
+A lane D step slower than the bound therefore burns lane D's share for
+about 20 minutes of that settlement, not 36. A step that never publishes
+burns it for the settlement, as before.
+
 ## Satellite validators (DEC-CA-0058)
 
 A satellite does not evaluate anything. It replays the main validator's

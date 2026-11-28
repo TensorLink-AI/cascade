@@ -28,7 +28,13 @@ SEG2 = h.polls(h.B1 + 10, h.B2 + 900)          # B2's gate sweep hangs across it
 SEG3 = h.polls(h.B2 + 900, h.B2 + 1500)        # after the sweep returns
 
 
+COURT_WAIT_S = 0.3     # the test's bound (production: weights.LANE_D_COURT_WAIT_S)
+
+
 def test_inv6_hung_bench_sweep_never_delays_set_weights(tmp_path, cleanup):
+    """Invariant 6 as amended 2026-11-28: the push blocks never move; ONE
+    push per boundary waits at most the bound for that boundary's step
+    (test_w8b_weight_timing.py), every other poll is untouched."""
     h.w19_surface()
     cfg = h.chain_cfg(tmp_path / "v")
     fx = h.fixture(tmp_path)
@@ -36,6 +42,7 @@ def test_inv6_hung_bench_sweep_never_delays_set_weights(tmp_path, cleanup):
     cleanup(host)
     rig = h.Rig(tmp_path / "rig", cfg, fx, host=host)
     r = h.runner(cfg, step=rig.step)
+    r.lane_d_court_wait_s = COURT_WAIT_S
     chain = h.PollChain(SEG1[0])
     main = threading.get_ident()
 
@@ -60,6 +67,8 @@ def test_inv6_hung_bench_sweep_never_delays_set_weights(tmp_path, cleanup):
     h.drive(base, bchain, SEG1 + SEG2 + SEG3)
     assert chain.push_blocks() == bchain.push_blocks(), "lane D moved the weight-set timing"
     assert max(spent) < h.TICK_BUDGET_S, f"a poll waited {max(spent):.2f}s on lane D"
+    waited = [s for s in spent if s >= COURT_WAIT_S * 0.9]
+    assert len(waited) <= 1, f"{len(waited)} polls waited on the one hung settlement"
     gaps = [b - a for a, b in zip(chain.push_blocks(), chain.push_blocks()[1:], strict=False)]
     assert max(gaps) <= h.INTERVAL + h.POLL_BLOCKS - 1
     assert chain.last_vector()[h.CHALLENGER_UID] == pytest.approx(0.25, rel=1e-12)
