@@ -75,6 +75,10 @@ def test_eval_host_exposes_all_gpus_of_one_vm_but_never_combines_machines(tmp_pa
     assert host.host == "same-vm" and host.cuda_device == "0,1" and host.user == "ubuntu"
 
 
+_STAMPED_ROWS = {s: {"status": "ok", "rows": [], "bench_method": "observed_mask/2"}
+                 for s in SUITES}
+
+
 def test_both_cached_sides_are_invalidated_when_data_pins_change(tmp_path):
     for name in SUITES[:3]:
         root = tmp_path / name
@@ -86,9 +90,34 @@ def test_both_cached_sides_are_invalidated_when_data_pins_change(tmp_path):
     manifest.write_text(json.dumps({"tasks": {"sha256": "one"}, "datasets": []}))
     original = current_revisions(tmp_path)
     runner = SimpleNamespace(_vbench_cache={"king": {"scores": {"fev_crps": .8},
+                                                   "rows": _STAMPED_ROWS,
                                                    "revisions": original}},
                              bench_sweep_fn=None, bench_sweep_many_fn=None,
                              _vbench_current_data_revisions=lambda: current_revisions(tmp_path))
     assert ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": True})
     manifest.write_text(json.dumps({"tasks": {"sha256": "two"}, "datasets": []}))
     assert ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": True}) is None
+
+
+@pytest.mark.parametrize("rows, reused", [
+    (_STAMPED_ROWS, True),
+    # pre-cutover rows (no stamp = impute/0) and observed_mask/1 are swept again
+    ({s: {"status": "ok", "rows": []} for s in SUITES}, False),
+    ({s: {"status": "ok", "rows": [], "bench_method": "observed_mask/1"} for s in SUITES}, False),
+    # suites that disagree are never reused
+    ({**_STAMPED_ROWS, SUITES[0]: {"status": "ok", "rows": []}}, False),
+    (None, False),
+])
+def test_cached_side_is_reused_only_with_this_release_bench_method(rows, reused):
+    runner = SimpleNamespace(_vbench_cache={"king": {"scores": {"fev_crps": .8},
+                                                   "rows": rows, "revisions": {}}},
+                             bench_sweep_fn=None, bench_sweep_many_fn=None)
+    hit = ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": False})
+    assert (hit is not None) is reused
+
+
+def test_injected_sweep_owns_its_method():
+    runner = SimpleNamespace(_vbench_cache={"king": {"scores": {"fev_crps": .8},
+                                                   "rows": {}, "revisions": {}}},
+                             bench_sweep_fn=lambda e: None, bench_sweep_many_fn=None)
+    assert ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": False})
