@@ -120,6 +120,7 @@ class LaneDWorker:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._busy = False
+        self._boundary: int | None = None
         self._completed: set[int] = set()
         self.last_error: BaseException | None = None
 
@@ -128,6 +129,12 @@ class LaneDWorker:
         """A step is in flight."""
         with self._lock:
             return self._busy
+
+    @property
+    def in_flight(self) -> int | None:
+        """The boundary of the step in flight (``None``: none is)."""
+        with self._lock:
+            return self._boundary if self._busy else None
 
     def submit(self, boundary: int) -> bool:
         """Start ``step(boundary)`` off this thread; ``False`` (nothing
@@ -141,6 +148,7 @@ class LaneDWorker:
                 abandoned, self._failed = self._failed, None
                 self._completed.add(abandoned)
             self._busy = True
+            self._boundary = b
             # The sampler starts here, before the step's thread, so the step
             # starts as promptly as before (a thread start waits for the new
             # thread to run).

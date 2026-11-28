@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -26,6 +27,16 @@ WEIGHT_RETRY_BLOCKS = 25
 # blocks of the previous one is silently dropped by the chain. A forced early
 # re-assert (a forfeiture crowning) waits at least this long.
 WEIGHTS_RATE_LIMIT_BLOCKS = 100
+
+
+# The most ONE weight push per settlement boundary waits for that boundary's
+# lane D step (2026-11-28). The settlement's push used to land seconds before
+# the step published its court, so lane D's share burned until the next
+# re-assert (180 blocks, ~36 min of every 3 h settlement), and again after
+# every restart. The wait is bounded and taken once per boundary: a hung or
+# slow step costs one push this long and nothing after it (LANE_D_PLAN §3.2
+# invariant 6 as amended: weights never wait on lane D beyond this bound).
+LANE_D_COURT_WAIT_S = 120.0
 
 
 class WeightsMixin:
@@ -368,8 +379,12 @@ class WeightsMixin:
         """:meth:`_apply_weights_inner`, remembering the vector that LANDED
         (with the hotkeys it paid) for :meth:`_weights_keepalive_tick`."""
         before = self._last_weight_block
+        self._lane_d_court_missing = None
         vec = self._apply_weights_inner(client, round_id, reward_uids, boundary=boundary)
         if vec and self._last_weight_block is not None and self._last_weight_block != before:
+            # the vector that landed burned lane D's share for want of a court
+            # at this boundary (or did not): _lane_d_catch_up re-asserts early
+            self._lane_d_unpaid = self._lane_d_court_missing
             self._keepalive_client = client
             try:
                 hotkeys = list(client.registered_hotkeys())  # type: ignore[attr-defined]
@@ -452,10 +467,15 @@ class WeightsMixin:
             # (this module imports no lane D producer: W9 invariant 12). Not
             # active there, or force_burn ⇒ None: today's vector, byte for byte.
             lane_d = getattr(self.cfg, "lane_d", None)
-            d_court = (self._lane_d_court(int(boundary))
-                       if boundary is not None and lane_d is not None
-                       and lane_d.active(int(boundary)) and not self.cfg.validator.force_burn
-                       and not self._lane_d_genesis(int(boundary))
+            d_live = (boundary is not None and lane_d is not None
+                      and lane_d.active(int(boundary)) and not self.cfg.validator.force_burn)
+            d_known: list | None = None
+            if d_live:
+                ready, d_known = self._lane_d_court_ready(client, int(boundary))
+                if not ready:
+                    self._lane_d_court_missing = int(boundary)
+            d_court = (self._lane_d_court(int(boundary), known=d_known)
+                       if d_live and not self._lane_d_genesis(int(boundary))
                        else None)
             if lane_c_on or d_court is not None:
                 from ..shared.emission import EmissionPolicy
@@ -565,6 +585,99 @@ class WeightsMixin:
             self._last_weight_block = int(client.current_block())  # type: ignore[attr-defined]
         return vec
 
+    def _lane_d_court_ready(self, client: object, boundary: int) -> tuple[bool, list | None]:
+        """Have lane D's court at ``boundary`` in memory before the fold reads
+        it. Returns ``(ready, court)``: ``court`` is what ``court_for``
+        answered when it is known (the fold's one read on that path), and
+        ``ready`` is False when it is still unknown, i.e. lane D's share
+        burns in this vector. Exact boundary only: nothing is carried forward
+        from an older settlement (``court_for``'s contract; the audit pays a
+        record at the settlement's own boundary).
+
+        1. Already published or followed by this process: nothing to do.
+        2. Once per boundary: make sure the boundary's step is submitted (the
+           poll loop would only submit it after this push) and wait at most
+           :data:`LANE_D_COURT_WAIT_S` for it. A step in flight for another
+           boundary is not waited for.
+        3. Still unknown (a restart whose step cannot settle here, a push
+           landing between publish and memory): the signed settlement
+           published at exactly ``boundary`` (``load_published``).
+
+        A step without ``court_for`` (no court can ever be read) is ready.
+        Never raises."""
+        step = getattr(self, "lane_d_step", None)
+        court_for = getattr(step, "court_for", None)
+        if not callable(court_for):
+            return True, None
+
+        def read() -> list | None:
+            try:
+                return court_for(int(boundary))
+            except Exception:  # noqa: BLE001 — _lane_d_court re-reads and logs it
+                return None
+
+        court = read()
+        if court is not None:
+            return True, court
+        if getattr(self, "_lane_d_waited", None) != int(boundary):
+            self._lane_d_waited = int(boundary)
+            try:
+                tick = getattr(self, "_lane_d_tick", None)
+                if callable(tick):
+                    tick(client)
+                worker = getattr(self, "_lane_d_worker", None)
+                wait = float(getattr(self, "lane_d_court_wait_s", LANE_D_COURT_WAIT_S))
+                if wait > 0 and worker is not None and worker.in_flight == int(boundary):
+                    t0 = time.monotonic()
+                    done = worker.join(wait)
+                    log.info("lane D: the weight push at boundary %d waited %.1fs for the "
+                             "settlement's step (%s)", boundary, time.monotonic() - t0,
+                             "finished" if done else f"still running after the {wait:.0f}s "
+                             "bound; pushing without it")
+            except Exception as e:  # noqa: BLE001 — lane D never reaches the weight push
+                log.warning("lane D: waiting for the step at boundary %d failed (%s)",
+                            boundary, e)
+            court = read()
+            if court is not None:
+                return True, court
+        load = getattr(step, "load_published", None)
+        if callable(load):
+            try:
+                if load(int(boundary)):
+                    court = read()
+            except Exception as e:  # noqa: BLE001 — lane D never reaches the weight push
+                log.warning("lane D: published settlement at boundary %d unreadable (%s)",
+                            boundary, e)
+        return court is not None, court
+
+    def _lane_d_catch_up(self, client: object) -> None:
+        """The last vector that landed burned lane D's share because no court
+        was known at its boundary, and the court has arrived since: pull the
+        next re-assert forward to the earliest block the chain's
+        ``weights_rate_limit`` allows (an earlier push is a silent no-op),
+        instead of a full ``weight_set_interval_blocks`` later. Once per
+        such push; dropped when the head moves to the next boundary (that
+        settlement's own push decides). Never raises."""
+        b = getattr(self, "_lane_d_unpaid", None)
+        if b is None:
+            return
+        try:
+            if self._reassert_boundary(int(client.current_block())) != int(b):  # type: ignore[attr-defined]
+                self._lane_d_unpaid = None
+                return
+            court_for = getattr(getattr(self, "lane_d_step", None), "court_for", None)
+            if not callable(court_for) or court_for(int(b)) is None:
+                return
+            self._lane_d_unpaid = None
+            interval = int(self.cfg.validator.weight_set_interval_blocks)
+            if self._last_weight_block is not None and interval > WEIGHTS_RATE_LIMIT_BLOCKS:
+                self._last_weight_block -= interval - WEIGHTS_RATE_LIMIT_BLOCKS
+                log.info("lane D: the court at boundary %d arrived after the last weight "
+                         "push; re-assert pulled forward to the rate limit (%d blocks "
+                         "after that push)", b, WEIGHTS_RATE_LIMIT_BLOCKS)
+        except Exception as e:  # noqa: BLE001 — lane D never reaches the weight loop
+            log.warning("lane D catch-up check failed: %s", e)
+
     def _lane_d_genesis(self, boundary: int) -> bool:
         """DEC-CA-0076 (owner 2026-11-24): the published settlement in force
         at ``boundary`` has the house as KING_D (no miner ever held it):
@@ -580,14 +693,18 @@ class WeightsMixin:
             log.warning("lane D genesis unreadable at boundary %d (%s)", boundary, e)
             return False
 
-    def _lane_d_court(self, boundary: int) -> list[int | None]:
+    def _lane_d_court(self, boundary: int, *, known: list | None = None) -> list[int | None]:
         """W8b: lane D's court for a vector at ``boundary``, read ONLY through
         the injected ``lane_d_step.court_for`` (the settlement it published).
         No step, a step without ``court_for``, ``None`` or a raising read ⇒
-        the empty court: lane D's whole share burns (lanes A/B/C unchanged)."""
+        the empty court: lane D's whole share burns (lanes A/B/C unchanged).
+        ``known``: what ``court_for(boundary)`` already answered in this fold
+        (``_lane_d_court_ready``), so a known court is read once."""
         court_for = getattr(getattr(self, "lane_d_step", None), "court_for", None)
         if not callable(court_for):
             return []
+        if known is not None:
+            return [None if u is None else int(u) for u in known]
         try:
             court = court_for(int(boundary))
         except Exception as e:  # noqa: BLE001 — lane D never reaches the weight push

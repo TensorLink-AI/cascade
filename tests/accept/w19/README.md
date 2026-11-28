@@ -13,6 +13,19 @@ Invariant 6 (§3.2), verbatim:
 
 > 6. **Weights never wait for lane D** (off the poll thread; keep-alive). **(rev3)** #471 is merged (0c52d07) but not deployed (rc37 lacks it); it ships with S2b.
 >    (W19, X3 T15)
+>   **(amended 2026-11-28, owner go)** One weight push per settlement boundary may wait for that
+>   boundary's lane D step, bounded (`weights.LANE_D_COURT_WAIT_S`, 120 s) and once per boundary;
+>   every other push and every poll is untouched, and a hung step costs that one bounded wait.
+>   Reason: the settlement's own vector was pushed seconds before the step published its court,
+>   so lane D's share burned for a whole re-assert interval (~36 min of every 3 h settlement).
+
+The 2026-11-28 amendment is W8b's (`tests/accept/w8b/README.md` "Weight
+timing"): the bounded wait applies only to a step that exposes `court_for`
+(the production step). W19's fixtures (`HungStep`, the sweep step) expose
+none, so every `test_inv6_*` here still holds with no wait at all: a step
+that can never answer a court is never waited for. The worker gained
+`in_flight` (the boundary of the running step) so the push waits only for
+the step of its own boundary (`test_in_flight_names_the_running_boundary_only`).
 
 T15 (§4), verbatim:
 

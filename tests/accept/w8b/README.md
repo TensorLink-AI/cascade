@@ -199,6 +199,39 @@ poll thread, the bench and the reader run off it, the poll client's
 `block_hash` is never used by the step, X is unpaid while its sweep hangs and
 paid 0.25 once B2 is published.
 
+### The court reaches the settlement's own vector (2026-11-28)
+
+Mainnet, settlement 9,607,500: the manifest's vector was pushed at 19:29:28
+with no court ("none published (lane D share burns)"), the step published
+at 19:30:27, the next re-assert paid at 20:06:01. Every settlement and every
+restart burned lane D's share for up to one re-assert interval. Invariant 6
+is amended (plan §3.2) and `test_w8b_weight_timing.py` pins the contract:
+
+- **One bounded wait per boundary.** A push at a lane-D-active boundary
+  whose court is not in memory submits the boundary's step (the poll loop
+  would only submit it after the push) and waits at most
+  `weights.LANE_D_COURT_WAIT_S` (120 s) for it, once per boundary, only for
+  the step in flight for THAT boundary, only for a step with `court_for`.
+  Push blocks never move; a hung step costs one push the bound
+  (`test_inv6_hung_bench_sweep_never_delays_set_weights`,
+  `test_a_hung_step_delays_one_push_per_boundary_by_at_most_the_bound`).
+- **The published settlement, exact boundary.** Still unknown (a restart, a
+  node that cannot settle): `LaneDStep.load_published(boundary)` takes the
+  court from the signed settlement published at exactly that boundary,
+  verified as `_follow_published` verifies it, without settling, publishing
+  or sweeping. Nothing is carried forward from an older boundary; an edited
+  or unreadable settlement is not loaded.
+- **Catch-up.** A push that landed without a court marks its boundary; once
+  the court is known and the head is still at that boundary, the next
+  re-assert is pulled forward to the chain's `weights_rate_limit` (100
+  blocks after that push; earlier is a silent no-op) instead of the full
+  interval. Without a court the interval is untouched.
+- Unarmed, `force_burn`, or a court already in memory: no wait, no load, and
+  a known court is still read once.
+
+Other validators: timing only, no consensus constant. A node on older code
+pushes the burned vector first and converges at its next re-assert.
+
 ## Unarmed goldens (invariant 1)
 
 Recorded on main @ 54e7f23 (`helpers.py`): the shipped `chain.toml` (loader
