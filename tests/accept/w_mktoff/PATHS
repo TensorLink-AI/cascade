@@ -14,3 +14,12 @@ scripts/check_incident_rules.py
 docs/INCIDENT_RULES.md
 # 2026-11-28 16:48: judge_* pod calls get JUDGE_CALL_TIMEOUT_S (600 s timed out a full round).
 tests/unit/test_mkt_judge_call_timeout.py
+# 2026-11-28 20:35 owner ("didn't we make sure it could happen faster"): the
+# judge streams the covariate rows (validated up front, built per chunk of
+# whole batches on a thread pool while the previous chunk forecasts; rows
+# budget from the host's MemAvailable), whole-series sources cached per
+# snapshot, vectorised session flags; the snapshot crosses as one gzip archive.
+cascade/eval/marketcast.py
+cascade/pool/marketcast.py
+tests/accept/w_mktoff/legacy_judge.py
+tests/accept/w_mktoff/test_w_mktoff_fast.py

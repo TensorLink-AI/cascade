@@ -67,3 +67,31 @@ refused.
 
 No chain, storage, pod, torch or real key. Nothing here imports a module in
 PATHS at import time.
+
+## The judge is fast and memory-bounded (2026-11-28 20:35 follow-up)
+
+Round 7488676168881524362 (2 entries, `mkt:market`, context 32768, ~223k
+windows): the pod judge was still building covariate rows after 65 min at
+42 GB RSS on a 60 GB pod, GPU idle. Per window the rows code recomputed the
+asset's whole-history volume (`log_volume`, a Python loop over the full
+bank) and cross-market series and built three `datetime`s per block for the
+session flags (~0.3 s / window), and every window's rows were held at once.
+
+* whole-series sources are computed once per snapshot (cached on the
+  snapshot the worker keeps by digest: shared by every entry, horizon and
+  round on that pod); a window takes a view;
+* `session_rows` is vectorised (bit-identical: the same IEEE operations);
+* the rows are validated up front (a covariate fault is still decided
+  before any forecast) and then STREAMED: chunks of whole forecast batches
+  (the forecaster sees the very batches it saw before), the next chunk built
+  on a thread pool while the current one forecasts, at most two chunks
+  alive; the budget is a quarter of `MemAvailable` (256 MiB .. 8 GiB,
+  `CASCADE_MKT_JUDGE_ROWS_BYTES` overrides);
+* the base-with-covariates baseline is forecast on each chunk while its rows
+  are alive; an exception there is raised where it was raised before;
+* the snapshot crosses as one gzip-1 archive (454 MB -> ~60 MB), unpacked on
+  the pod (cached by digest as before).
+
+`test_w_mktoff_fast.py` compares against `legacy_judge.py` (the row path as
+it was, verbatim): the rows, the sidecars, every forecaster batch's input
+bytes and the whole round's report.

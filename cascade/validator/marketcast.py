@@ -208,6 +208,19 @@ MKT_SEEN_KEEP = 4096
 # estimate below before it is refused (the pod judges: mkt_offload.PodJudge)
 MKT_ROUND_RSS_BUDGET_BYTES = 512 * 1024 * 1024
 MKT_BOX_JUDGE_CAP_BYTES = 512 * 1024 * 1024
+# The judge's covariate rows are STREAMED (2026-11-28 20:41: the pod judge of
+# one mkt:market round held every window's rows at once — 42 GB RSS on a
+# 60 GB pod, still building after 65 min): at most this many bytes of rows
+# are alive at a time (the chunk being forecast + the one being built),
+# whatever the window count. Default: a quarter of the host's available
+# memory, clamped; ``CASCADE_MKT_JUDGE_ROWS_BYTES`` overrides.
+MKT_JUDGE_ROWS_FRACTION = 0.25
+MKT_JUDGE_ROWS_MIN_BYTES = 256 * 1024 * 1024
+MKT_JUDGE_ROWS_MAX_BYTES = 8 * 1024 * 1024 * 1024
+MKT_JUDGE_ROWS_BYTES_ENV = "CASCADE_MKT_JUDGE_ROWS_BYTES"
+# threads building one chunk's rows (numpy releases the GIL; default: the
+# host's cores, at most this many)
+MKT_JUDGE_ROW_THREADS_MAX = 16
 
 
 class MktFault(Exception):
@@ -576,10 +589,162 @@ def box_judge_bytes(snap, mc, targets) -> int:
 # ── rows (the main validator's GPU path; forecasters injected) ──────────────
 
 
+def judge_rows_budget_bytes() -> int:
+    """Bytes of covariate rows the judge keeps alive at once
+    (:data:`MKT_JUDGE_ROWS_FRACTION` of ``MemAvailable``, clamped to
+    [:data:`MKT_JUDGE_ROWS_MIN_BYTES`, :data:`MKT_JUDGE_ROWS_MAX_BYTES`];
+    :data:`MKT_JUDGE_ROWS_BYTES_ENV` overrides; 1 GiB when unreadable)."""
+    import os
+
+    env = os.environ.get(MKT_JUDGE_ROWS_BYTES_ENV, "").strip()
+    if env:
+        with contextlib.suppress(ValueError):
+            return max(1, int(float(env)))
+    avail = None
+    with contextlib.suppress(OSError, ValueError, IndexError), open("/proc/meminfo") as fh:
+        for line in fh:
+            if line.startswith("MemAvailable:"):
+                avail = int(line.split()[1]) * 1024
+                break
+    if avail is None:
+        return 1 << 30
+    return int(min(max(avail * MKT_JUDGE_ROWS_FRACTION, MKT_JUDGE_ROWS_MIN_BYTES),
+                   MKT_JUDGE_ROWS_MAX_BYTES))
+
+
+def _row_threads() -> int:
+    import os
+
+    return max(1, min(MKT_JUDGE_ROW_THREADS_MAX, int(os.cpu_count() or 1)))
+
+
+class _CovRows:
+    """The fine-tune's covariate rows of ``windows``, validated up front and
+    then BUILT ON DEMAND per chunk (W-MKTOFF 2026-11-28):
+
+    * the constructor raises exactly what :func:`_covariate_rows` raised
+      (the allow-list, then every window's past sources and shapes in window
+      order — :func:`~cascade.pool.marketcast.window_covariates_check` — and
+      the first window's known rows), building no row, so a fault is still
+      decided before the first forecast;
+    * :meth:`chunks` cuts a step group's index list into runs of WHOLE
+      ``batch``-sized batches (the forecaster sees the very batches the
+      all-at-once path gave it: same windows, same padding) holding at most
+      half the rows budget each;
+    * :meth:`stream` yields each chunk's ``(past, known)`` (dicts by window
+      index), the NEXT chunk built on a background thread pool while the
+      caller forecasts the current one — the CPU stage overlaps the GPU and
+      at most two chunks of rows are alive.
+
+    Rows are :func:`~cascade.pool.marketcast.window_covariates`' (the very
+    function the all-at-once path called per window), so every value is
+    bit-identical."""
+
+    def __init__(self, windows, snap, mc, covs, *, budget_bytes: int | None = None,
+                 threads: int | None = None):
+        from ..eval.marketcast import PAST_COVARIATES
+        from ..pool.marketcast import window_covariates, window_covariates_check
+        from ..shared.marketcast_recipe import covariates_problem
+
+        why = covariates_problem(list(covs), mc)
+        if why:
+            raise ValueError(why)
+        self.windows, self.snap, self.covs = windows, snap, tuple(covs)
+        self.ctx_len = int(mc.eval_context_length)
+        self.events = tuple(getattr(mc, "event_times", ()))
+        if self.covs:
+            for n, w in enumerate(windows):
+                # incident-ok: IR010 the judge: on the MarketCast pod (mkt_worker), in-process only under MKT_BOX_JUDGE_CAP_BYTES
+                window_covariates_check(snap, w, self.covs)
+                if n == 0:
+                    # incident-ok: IR010 the judge: on the MarketCast pod (mkt_worker), in-process only under MKT_BOX_JUDGE_CAP_BYTES
+                    window_covariates(snap, w, self.covs, context_length=self.ctx_len,
+                                      event_times=self.events)
+        names = set(self.covs)
+        self.n_past = sum(1 for c in PAST_COVARIATES if c in names)
+        self.n_known = (4 * ("calendar" in names) + 3 * ("session" in names)
+                        + 2 * ("events" in names))
+        self.budget = int(budget_bytes if budget_bytes is not None
+                          else judge_rows_budget_bytes())
+        self.threads = int(threads if threads is not None else _row_threads())
+        self.peak_alive_bytes = 0
+
+    def row_bytes(self, i: int) -> int:
+        w = self.windows[i]
+        n = int(np.asarray(w.context).size)
+        return 8 * (self.n_past * n + self.n_known * (n + int(w.steps)))
+
+    def chunks(self, idx: list[int], batch: int) -> list[list[int]]:
+        b = max(1, int(batch))
+        cap = max(1, self.budget // 2)
+        out: list[list[int]] = []
+        cur: list[int] = []
+        size = 0
+        for j0 in range(0, len(idx), b):
+            part = idx[j0:j0 + b]
+            pb = sum(self.row_bytes(i) for i in part)
+            if cur and size + pb > cap:
+                out.append(cur)
+                cur, size = [], 0
+            cur = cur + part
+            size += pb
+        if cur:
+            out.append(cur)
+        return out
+
+    def _one(self, i: int):
+        from ..pool.marketcast import window_covariates
+
+        if not self.covs:
+            return None, None
+        # incident-ok: IR010 the judge: on the MarketCast pod (mkt_worker), in-process only under MKT_BOX_JUDGE_CAP_BYTES
+        return window_covariates(self.snap, self.windows[i], self.covs,
+                                 context_length=self.ctx_len, event_times=self.events)
+
+    def build(self, chunk: list[int], pool=None) -> tuple[dict, dict]:
+        got = (list(pool.map(self._one, chunk)) if pool is not None and len(chunk) > 1
+               else [self._one(i) for i in chunk])
+        return ({i: p for i, (p, _k) in zip(chunk, got, strict=True)},
+                {i: k for i, (_p, k) in zip(chunk, got, strict=True)})
+
+    @contextlib.contextmanager
+    def stream(self, plan: list[list[int]]):
+        """``plan`` = the chunks in the order they are consumed; yields an
+        iterator of ``(chunk, past, known)``. Leaving the block early (a
+        fault) cancels the prefetch."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        if not self.covs:
+            yield iter((c, {i: None for i in c}, {i: None for i in c}) for c in plan)
+            return
+        rows = ThreadPoolExecutor(max_workers=self.threads, thread_name_prefix="mkt-rows")
+        ahead = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mkt-rows-next")
+
+        def gen():
+            fut = ahead.submit(self.build, plan[0], rows) if plan else None
+            for n, chunk in enumerate(plan):
+                past, known = fut.result()
+                fut = (ahead.submit(self.build, plan[n + 1], rows)
+                       if n + 1 < len(plan) else None)
+                alive = sum(self.row_bytes(i) for i in chunk) + (
+                    sum(self.row_bytes(i) for i in plan[n + 1]) if n + 1 < len(plan) else 0)
+                self.peak_alive_bytes = max(self.peak_alive_bytes, alive)
+                yield chunk, past, known
+                del past, known
+
+        try:
+            yield gen()
+        finally:
+            ahead.shutdown(wait=True, cancel_futures=True)
+            rows.shutdown(wait=True, cancel_futures=True)
+
+
 def _covariate_rows(windows, snap, mc, covs) -> tuple[list, list]:
-    """Per window the fine-tune's ``(past, known)`` covariate rows; raises
-    ``ValueError`` / ``KeyError`` / ``TypeError`` when the checkpoint's own
-    list is outside the allow-list or the windows cannot be given it."""
+    """Per window the fine-tune's ``(past, known)`` covariate rows, all at
+    once (the reference form; the judge streams them, :class:`_CovRows`);
+    raises ``ValueError`` / ``KeyError`` / ``TypeError`` when the
+    checkpoint's own list is outside the allow-list or the windows cannot be
+    given it."""
     from ..pool.marketcast import window_covariates
     from ..shared.marketcast_recipe import covariates_problem
 
@@ -658,55 +823,82 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
     try:
         # the checkpoint's own covariate list (marketcast_meta.json): checked
         # again HERE, inside the fault path — a bad name is the miner's fault
+        # the rows are validated here (a fault before any forecast, as when
+        # every row was built up front) and then streamed per chunk
         # incident-ok: IR010 the judge: on the MarketCast pod (mkt_worker), in-process only under MKT_BOX_JUDGE_CAP_BYTES
-        past, known = _covariate_rows(windows, snap, mc, covs)
+        rows_src = _CovRows(windows, snap, mc, covs)
     except (ValueError, KeyError, TypeError) as e:
         return replace(base_rows, fault=f"fine-tune covariates unusable: {e}"[:300]), None
     by_steps: dict[int, list[int]] = {}
     for i, w in enumerate(windows):
         by_steps.setdefault(int(w.steps), []).append(i)
+    groups = sorted(by_steps.items())
+    plans = [rows_src.chunks(idx, batch) for _steps, idx in groups]
     qb: list = [None] * len(windows)
     qf: list = [None] * len(windows)
-    for steps, idx in sorted(by_steps.items()):
-        todo = [i for i in idx if (snap.digest, windows[i].wid) not in base_cache]
-        if todo:
-            q = batched_forecasts(base_fc, [windows[i].context for i in todo], steps,
-                                  batch=batch, levels=knots)
-            for i, x in zip(todo, q, strict=True):
-                base_cache[(snap.digest, windows[i].wid)] = np.asarray(x, dtype=np.float32)
-        for i in idx:
-            qb[i] = base_cache[(snap.digest, windows[i].wid)]
-        try:
-            q = _ft_forward(ft_fc, windows, idx, steps, knots=knots, batch=batch, past=past,
-                            known=known)
-        except ValueError as e:      # the fine-tune rejects valid input: deterministic
-            return replace(base_rows, fault=f"fine-tune forecast failed: {e}"[:300]), None
-        for i, x in zip(idx, q, strict=True):
-            qf[i] = np.asarray(x, dtype=np.float32)
-            if not np.isfinite(qf[i]).all():
-                # review M11: never masked — a fine-tune that cannot forecast a
-                # valid eligible window loses (deterministic, signed, auditable)
-                return replace(base_rows, fault=f"fine-tune produced non-finite quantiles on "
-                                                f"{windows[i].wid}"[:300]), None
+    # review M13: a SECOND, reported (never gating) baseline — the base given
+    # the fine-tune's own covariates — forecast on each chunk while its rows
+    # are alive (float32 = what score_windows reads: published_quantiles);
+    # an exception there is raised where the all-at-once path raised it:
+    # after every group's fine-tune forecast succeeded
+    bcq: dict[int, np.ndarray] = {}
+    bc_err: BaseException | None = None
+    with rows_src.stream([c for plan in plans for c in plan]) as stream:
+        for (steps, idx), plan in zip(groups, plans, strict=True):
+            todo = [i for i in idx if (snap.digest, windows[i].wid) not in base_cache]
+            if todo:
+                q = batched_forecasts(base_fc, [windows[i].context for i in todo], steps,
+                                      batch=batch, levels=knots)
+                for i, x in zip(todo, q, strict=True):
+                    base_cache[(snap.digest, windows[i].wid)] = np.asarray(x, dtype=np.float32)
+            for i in idx:
+                qb[i] = base_cache[(snap.digest, windows[i].wid)]
+            for _ in plan:
+                chunk, past, known = next(stream)
+                try:
+                    q = _ft_forward(ft_fc, windows, chunk, steps, knots=knots, batch=batch,
+                                    past=past, known=known)
+                except ValueError as e:  # the fine-tune rejects valid input: deterministic
+                    return replace(base_rows,
+                                   fault=f"fine-tune forecast failed: {e}"[:300]), None
+                for i, x in zip(chunk, q, strict=True):
+                    qf[i] = np.asarray(x, dtype=np.float32)
+                if covs and bc_err is None:
+                    pp = [past[i] for i in chunk]
+                    kk = [known[i] for i in chunk]
+                    try:
+                        q2 = batched_forecasts(
+                            base_fc, [windows[i].context for i in chunk], steps, batch=batch,
+                            levels=knots,
+                            past=pp if any(p is not None for p in pp) else None,
+                            known=kk if any(k is not None for k in kk) else None)
+                    except Exception as e:  # noqa: BLE001 — re-raised below, in order
+                        bc_err = e
+                    else:
+                        for i, x in zip(chunk, q2, strict=True):
+                            bcq[i] = np.asarray(x, dtype=np.float32)
+                del past, known
+            for i in idx:
+                if not np.isfinite(qf[i]).all():
+                    # review M11: never masked — a fine-tune that cannot forecast a
+                    # valid eligible window loses (deterministic, signed, auditable)
+                    return replace(base_rows, fault=f"fine-tune produced non-finite quantiles "
+                                                    f"on {windows[i].wid}"[:300]), None
     if ft_cache is not None:
         for w, x in zip(windows, qf, strict=True):
             ft_cache[(entry.trained_pointer, snap.digest, w.wid)] = x
     bc = [float("nan")] * len(windows)
     if covs:
-        # review M13: a SECOND, reported (never gating) baseline — the base
-        # given the fine-tune's own covariates
-        for steps, idx in sorted(by_steps.items()):
-            pp = [past[i] for i in idx]
-            kk = [known[i] for i in idx]
-            q = batched_forecasts(base_fc, [windows[i].context for i in idx], steps,
-                                  batch=batch, levels=knots,
-                                  past=pp if any(p is not None for p in pp) else None,
-                                  known=kk if any(k is not None for k in kk) else None)
-            sc = score_windows([windows[i].target for i in idx], list(q), list(q), knots=knots,
+        if bc_err is not None:
+            raise bc_err
+        for _steps, idx in groups:
+            q = [bcq[i] for i in idx]
+            sc = score_windows([windows[i].target for i in idx], q, q, knots=knots,
                                coverage_levels=(), gated=False,
                                scales=[windows[i].scale for i in idx])
             for i, row in zip(idx, sc, strict=True):
                 bc[i] = row[0]
+        bcq.clear()
     scored = score_windows([w.target for w in windows], qb, qf, knots=knots,
                            coverage_levels=tuple(mc.coverage_levels),
                            gated=[base_suite(w.suite) in COVERAGE_GATE_SUITES for w in windows],
@@ -738,16 +930,24 @@ def reference_quantiles(pointer: str, windows, *, snap, mc, load_ft: Callable,
     todo = [i for i, w in enumerate(windows) if (pointer, snap.digest, w.wid) not in ft_cache]
     if todo:
         fc, covs = load_ft(pointer)
+        # validated over EVERY window (as the all-at-once rows were), streamed
         # incident-ok: IR010 the judge: on the MarketCast pod (mkt_worker), in-process only under MKT_BOX_JUDGE_CAP_BYTES
-        past, known = _covariate_rows(windows, snap, mc, covs)
+        rows_src = _CovRows(windows, snap, mc, covs)
         by_steps: dict[int, list[int]] = {}
         for i in todo:
             by_steps.setdefault(int(windows[i].steps), []).append(i)
-        for steps, idx in sorted(by_steps.items()):
-            q = _ft_forward(fc, windows, idx, steps, knots=knots, batch=batch, past=past,
-                            known=known)
-            for i, x in zip(idx, q, strict=True):
-                ft_cache[(pointer, snap.digest, windows[i].wid)] = np.asarray(x, dtype=np.float32)
+        groups = sorted(by_steps.items())
+        plan = [c for _steps, idx in groups for c in rows_src.chunks(idx, batch)]
+        with rows_src.stream(plan) as stream:
+            for steps, idx in groups:
+                for chunk in rows_src.chunks(idx, batch):
+                    got, past, known = next(stream)
+                    q = _ft_forward(fc, windows, got, steps, knots=knots, batch=batch,
+                                    past=past, known=known)
+                    for i, x in zip(got, q, strict=True):
+                        ft_cache[(pointer, snap.digest, windows[i].wid)] = np.asarray(
+                            x, dtype=np.float32)
+                    del past, known, chunk
     return [ft_cache[(pointer, snap.digest, w.wid)] for w in windows]
 
 
