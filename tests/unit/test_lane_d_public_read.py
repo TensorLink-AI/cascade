@@ -158,3 +158,16 @@ def test_the_eval_host_entry_point_dumps_its_threads_on_a_native_crash(monkeypat
     with pytest.raises(SystemExit):
         lane_d_forecasts.main(["--help"])
     assert len(calls) == 1 and calls[0].get("all_threads") is True
+
+
+def test_a_stderr_without_a_file_descriptor_does_not_stop_the_entry_point(monkeypatch, capsys):
+    """Captured or redirected stderr has no ``fileno``: the dump is lost, the
+    call still runs."""
+    import io
+
+    from cascade.eval import lane_d_forecasts
+
+    monkeypatch.setattr("sys.stderr", io.StringIO())
+    with pytest.raises(SystemExit) as e:
+        lane_d_forecasts.main(["--help"])
+    assert e.value.code == 0
