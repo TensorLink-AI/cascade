@@ -639,6 +639,13 @@ def _parse_indexes(items: Sequence[str]) -> dict[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # A crash in native code (the 2026-11-28 allocator segfault under the
+    # public read) would otherwise exit 139 with an EMPTY stderr: the box got
+    # "exited 139:" and nothing to diagnose it with. With this the Python
+    # frames of every thread go to stderr, and the box's _ssh keeps them.
+    import faulthandler
+
+    faulthandler.enable(file=sys.stderr, all_threads=True)
     args = _build_parser().parse_args(argv)
     # stdout carries exactly one JSON line; every log line goes to stderr.
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
