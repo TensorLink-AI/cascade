@@ -607,18 +607,45 @@ class LaneDStep:
                             "bound to the last published posterior (restore_state).", b, e)
             raise
 
-    def _follow_published(self, b: int) -> bool:
+    def load_published(self, boundary: int) -> bool:
+        """The weight fold's catch-up read (2026-11-28): when this process
+        holds no court for ``boundary`` (a restart, or a push that lands
+        before the step's own publish is in memory), take it from the signed
+        settlement PUBLISHED at exactly ``boundary``, verified as
+        :meth:`_follow_published` verifies it. The same record a satellite
+        follows and the audit pays: nothing is carried forward from an older
+        boundary. Safe from the poll thread while the step runs on its own
+        (``self.cfg`` is not touched). True when the court is known
+        afterwards. Never raises."""
+        try:
+            b = int(boundary)
+            with self._lock:
+                if b in self._courts:
+                    return True
+            cfg = self._cfg_at(b) if self._cfg_at is not None else self.cfg
+            if not cfg.lane_d.active(b):
+                return False
+            return self._follow_published(b, cfg=cfg)
+        except Exception as e:  # noqa: BLE001 — the weight loop never sees a lane D error
+            log.warning("lane D load_published(%r) failed: %s", boundary, e)
+            return False
+
+    def _follow_published(self, b: int, *, cfg: Any = None) -> bool:
         """#910: set the court of ``b`` from the published lane D report and
         receipt record at ``b``, verified by the audit's lane D checker
         (:func:`cascade.audit.checks.lane_d_pay`: the owner's signature, the
         receipt binding, every burn-class check, under the config in force
-        at ``b``; the signer pinned as the producer pins it). True when the
-        court is set (or already was). Never raises."""
+        at ``b``; the signer pinned as the producer pins it). ``cfg`` is the
+        config in force at ``b`` (default: the step's own, set by
+        ``__call__``). True when the court is set (or already was). Never
+        raises."""
         with self._lock:
             if b in self._courts:
                 return True
         if self.store is None:
             return False
+        if cfg is None:
+            cfg = self.cfg
         try:
             from types import SimpleNamespace
 
@@ -633,15 +660,14 @@ class LaneDStep:
                 return False
             # the pinned lane D report signer (W7b pinned_report_signer:
             # [manifest] validator_hotkey), else the main validator
-            owner = (str(getattr(self.cfg.manifest, "validator_hotkey", "") or "")
-                     or str(getattr(getattr(self.cfg, "netconfig", None), "owner_hotkey", "")
+            owner = (str(getattr(cfg.manifest, "validator_hotkey", "") or "")
+                     or str(getattr(getattr(cfg, "netconfig", None), "owner_hotkey", "")
                             or ""))
             if not owner:
                 return False
             from dataclasses import replace as _replace
 
-            cfg_v = _replace(self.cfg, manifest=_replace(self.cfg.manifest,
-                                                          validator_hotkey=owner))
+            cfg_v = _replace(cfg, manifest=_replace(cfg.manifest, validator_hotkey=owner))
             pay = lane_d_pay(SimpleNamespace(epoch_start_block=b), cfg_v,
                              {"report": report, "receipt": rec})
         except Exception as e:  # noqa: BLE001 — following never raises

@@ -4597,6 +4597,11 @@ These are pinned by tests in the WPs named.
 5. **Restarts are idempotent.** No re-score, no double crown. (W7c)
 6. **Weights never wait for lane D** (off the poll thread; keep-alive). **(rev3)** #471 is merged (0c52d07) but not deployed (rc37 lacks it); it ships with S2b.
    (W19, X3 T15)
+   **(amended 2026-11-28, owner go)** One weight push per settlement boundary may wait for that
+   boundary's lane D step, bounded (`weights.LANE_D_COURT_WAIT_S`, 120 s) and once per boundary;
+   every other push and every poll is untouched, and a hung step costs that one bounded wait.
+   Reason: the settlement's own vector was pushed seconds before the step published its court,
+   so lane D's share burned for a whole re-assert interval (~36 min of every 3 h settlement).
 7. **Replay compares structured fields only.** (W7d)
 8. **Targets never leave the box.** (W6c; see the proposed design changes in
    the changelog)

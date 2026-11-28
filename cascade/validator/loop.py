@@ -366,6 +366,11 @@ class ValidatorRunner(
     # None ⇒ no lane D work at all (the poll loop is unchanged).
     lane_d_step: Callable[[int], object] | None = None
     _lane_d_worker: LaneDWorker | None = field(default=None, repr=False)
+    # weights.py (2026-11-28): the boundary whose step one push already waited
+    # for, and the boundary whose landed vector had no lane D court yet
+    _lane_d_waited: int | None = field(default=None, repr=False)
+    _lane_d_unpaid: int | None = field(default=None, repr=False)
+    _lane_d_court_missing: int | None = field(default=None, repr=False)
     # Lane B weight-level checks (the judge's stage ``merge``, the merged-init
     # and acceptance rebuilds): injected in tests; None ⇒ a
     # ``lane_b_offload.LaneBPodRunner`` on the ``--eval-hosts`` host
@@ -1138,6 +1143,7 @@ class ValidatorRunner(
             except Exception as e:  # noqa: BLE001
                 log.warning("weight re-assert check failed: %s", e)
             self._lane_d_tick(client)
+            self._lane_d_catch_up(client)
             self._mkt_retry_poll(client)
             self._vbench_lease_tick()
             time.sleep(poll)
@@ -1155,7 +1161,9 @@ class ValidatorRunner(
 
     def _lane_d_tick(self, client: object) -> None:
         """W19 (invariant 6): submit the armed lane D settlement to the
-        off-thread worker and return at once; weights never wait on lane D.
+        off-thread worker and return at once; the poll never waits on lane D
+        (one weight push per boundary may, bounded:
+        ``WeightsMixin._lane_d_court_ready``).
         No step wired, or ``[lane_d]`` unarmed for the current boundary ⇒
         nothing is read, submitted or started. Never raises."""
         step = self.lane_d_step
