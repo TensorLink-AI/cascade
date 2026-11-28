@@ -183,6 +183,46 @@ class MktRemoteError(RuntimeError):
         self.text = f"{self.kind}: {msg}"
 
 
+def _gpu_oom(e: BaseException) -> bool:
+    """A forward pass that ran out of GPU memory (``torch.OutOfMemoryError``
+    / ``torch.cuda.OutOfMemoryError``, or the RuntimeError older torch
+    raised) — the one infra failure a smaller batch cures."""
+    return "OutOfMemory" in type(e).__name__ or "out of memory" in str(e).lower()
+
+
+def _free_gpu() -> None:
+    torch = sys.modules.get("torch")           # never imported here: the box has none
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _forecast_rows(fc, c, horizon: int, pc, kc, *, name: str = "pod"):
+    """``fc.forecast_batch`` on the rows of ``c``; a batch the GPU cannot
+    hold is split in two and each half forecast on its own, down to one row
+    (2026-11-28: a 64-row batch of 32k-step contexts wanted 14 GiB more on a
+    24 GB card and the round went unjudged for three settlements).
+
+    The halves keep the batch's padded width, so every row goes in exactly
+    as it would have — only the number of rows per forward changes. A single
+    row that does not fit raises the OOM unchanged (an offload error)."""
+    try:
+        return fc.forecast_batch(c, horizon, past_covariates=pc, future_covariates=kc)
+    except Exception as e:  # noqa: BLE001 — only a GPU OOM is retried
+        if not _gpu_oom(e) or len(c) < 2:
+            raise
+        why = f"{type(e).__name__}: {str(e)[:160]}"
+    # outside the except block: the traceback (and the tensors it pins) is gone
+    _free_gpu()
+    h = len(c) // 2
+    print(f"mkt worker: {name}: {len(c)}-row batch (T={c.shape[1]}) ran out of GPU memory "
+          f"({why}); forecasting it as {h} + {len(c) - h} rows", file=sys.stderr, flush=True)
+    cut = lambda a, lo, hi: None if a is None else a[lo:hi]          # noqa: E731
+    return np.concatenate([
+        np.asarray(_forecast_rows(fc, c[lo:hi], horizon, cut(pc, lo, hi), cut(kc, lo, hi),
+                                  name=name))
+        for lo, hi in ((0, h), (h, len(c)))], axis=0)
+
+
 class PodForecaster:
     """A pod-local model seen exactly as the box saw it through
     :class:`~cascade.validator.mkt_offload.RemoteForecaster` (the judge runs
@@ -205,8 +245,8 @@ class PodForecaster:
         pc = None if past_covariates is None else np.asarray(past_covariates, np.float64)
         kc = None if future_covariates is None else np.asarray(future_covariates, np.float64)
         try:
-            q = np.asarray(self.fc.forecast_batch(c, int(horizon), past_covariates=pc,
-                                                  future_covariates=kc), dtype=np.float64)
+            q = np.asarray(_forecast_rows(self.fc, c, int(horizon), pc, kc, name=self.name),
+                           dtype=np.float64)
         except Exception as e:  # noqa: BLE001 — classified as the wire did
             err, msg = type(e).__name__, str(e)[:2000]
             if _infra_like(e):

@@ -405,3 +405,79 @@ def test_box_base_resolve_still_refuses_a_wrong_sha(tmp_path, monkeypatch):
         resolve_pinned_base("org/timestral-28m@" + "a" * 40, "0" * 64)
     with pytest.raises(ValueError, match="not pinned"):
         resolve_pinned_base("org/timestral-28m", "0" * 64)
+
+
+# ── a batch the pod's GPU cannot hold is split, never the round lost ─────────
+
+class OutOfMemoryError(RuntimeError):
+    """Named as torch's: the worker recognises a GPU OOM by type name."""
+
+
+class _SmallGpu:
+    """A forecaster whose 'GPU' holds at most ``rows`` rows a forward; each
+    row's forecast is a function of that row's inputs only."""
+
+    quantile_levels = (0.1, 0.5, 0.9)
+
+    def __init__(self, rows: int):
+        self.rows, self.calls = rows, []
+
+    def forecast_batch(self, contexts, horizon, *, past_covariates=None, future_covariates=None):
+        self.calls.append(len(contexts))
+        if len(contexts) > self.rows:
+            raise OutOfMemoryError("CUDA out of memory. Tried to allocate 14.02 GiB.")
+        base = np.nansum(contexts, axis=1)
+        if past_covariates is not None:
+            base = base + np.nansum(past_covariates, axis=(1, 2))
+        if future_covariates is not None:
+            base = base + np.nansum(future_covariates, axis=(1, 2))
+        return base[:, None, None] * np.ones((1, int(horizon), 3)) * np.array([0.9, 1.0, 1.1])
+
+
+def _batch(n=7, T=5, h=2):
+    rng = np.random.default_rng(0)
+    return rng.normal(size=(n, T)), rng.normal(size=(n, 2, T)), rng.normal(size=(n, 3, T + h))
+
+
+def test_a_batch_too_big_for_the_gpu_is_split_and_every_row_keeps_its_forecast():
+    from cascade.validator.mkt_worker import PodForecaster
+
+    c, pc, kc = _batch()
+    want = PodForecaster(_SmallGpu(rows=99)).forecast_batch(c, 2, past_covariates=pc,
+                                                            future_covariates=kc)
+    small = _SmallGpu(rows=2)
+    got = PodForecaster(small).forecast_batch(c, 2, past_covariates=pc, future_covariates=kc)
+    np.testing.assert_array_equal(got, want)        # row order and covariate rows kept
+    assert small.calls[0] == 7 and max(small.calls[1:]) < 7
+    assert sum(n for n in small.calls if n <= 2) == 7       # every row forecast exactly once
+
+
+def test_split_works_without_covariates():
+    from cascade.validator.mkt_worker import PodForecaster
+
+    c, _pc, _kc = _batch()
+    want = PodForecaster(_SmallGpu(rows=99)).forecast_batch(c, 2)
+    np.testing.assert_array_equal(PodForecaster(_SmallGpu(rows=3)).forecast_batch(c, 2), want)
+
+
+def test_one_row_that_does_not_fit_is_a_pod_failure_not_a_loop():
+    from cascade.validator.mkt_worker import PodForecaster
+
+    small = _SmallGpu(rows=0)
+    with pytest.raises(MktOffloadError, match="OutOfMemoryError"):
+        PodForecaster(small).forecast_batch(_batch(n=4)[0], 2)
+    assert small.calls == [4, 2, 1]                  # halved to one row, then stopped
+
+
+def test_only_a_gpu_oom_is_retried_smaller():
+    from cascade.validator.mkt_worker import PodForecaster
+
+    class Broken(_SmallGpu):
+        def forecast_batch(self, contexts, horizon, **kw):
+            self.calls.append(len(contexts))
+            raise ValueError("bad covariates")
+
+    fc = Broken(rows=99)
+    with pytest.raises(ValueError, match="bad covariates"):
+        PodForecaster(fc).forecast_batch(_batch()[0], 2)
+    assert fc.calls == [7]
