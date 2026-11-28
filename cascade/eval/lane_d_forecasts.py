@@ -645,7 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     # frames of every thread go to stderr, and the box's _ssh keeps them.
     import faulthandler
 
-    faulthandler.enable(file=sys.stderr, all_threads=True)
+    with contextlib.suppress(OSError, ValueError):      # a stderr with no file descriptor
+        faulthandler.enable(file=sys.stderr, all_threads=True)
     args = _build_parser().parse_args(argv)
     # stdout carries exactly one JSON line; every log line goes to stderr.
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
