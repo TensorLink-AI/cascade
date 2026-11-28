@@ -82,7 +82,11 @@ def _start_cmd(host) -> str:
         seen.append(argv[-1])
         raise _Started
 
-    s = MktSession(host, popen=popen, device="cpu")
+    def run(argv, timeout):
+        # the pod already holds the shipped release package: no ssh is made
+        return subprocess.CompletedProcess(argv, 0, "HAVE_CODE\n", "")
+
+    s = MktSession(host, run=run, popen=popen, device="cpu")
     with pytest.raises(_Started):
         s.start()
     s.close()
