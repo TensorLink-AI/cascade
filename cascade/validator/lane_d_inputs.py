@@ -1125,6 +1125,31 @@ REMOTE_KILL_GRACE_S = 30
 REMOTE_LOCK_NAME = ".lane_d_eval.lock"
 
 
+
+STDERR_TAIL_CHARS = 600
+STDERR_FATAL_CHARS = 900
+
+
+def stderr_excerpt(raw: bytes | None) -> str:
+    """What of an eval-host request's stderr goes into its error: the last
+    ``STDERR_TAIL_CHARS`` characters and, when the interpreter died of a
+    fatal error, the part of faulthandler's dump that says why: the
+    ``Fatal Python error`` line and the frames of the thread that crashed
+    (``Current thread``; the start of the dump when no thread is marked).
+    The dump lists every thread and runs to pages; its tail alone is another
+    thread's idle frames, and on 2026-11-28 that hid a segfault for five
+    retries."""
+    text = (raw or b"").decode("utf-8", "replace")
+    tail = text[-STDERR_TAIL_CHARS:]
+    at = text.find("Fatal Python error")
+    if at < 0 or len(text) - at <= STDERR_TAIL_CHARS:
+        return tail
+    line = text[at:].split("\n", 1)[0]
+    cur = text.find("Current thread", at)
+    frames = text[cur if cur >= 0 else at + len(line):][:STDERR_FATAL_CHARS].strip()
+    return f"{line} | {frames} [...] {tail}"
+
+
 class SSHEvalHost:
     """The lane D eval host over SSH: ``hello()`` and ``forecast(...)`` run
     ``python -m cascade.eval.lane_d_forecasts`` on the first ``[[host]]`` of
@@ -1213,7 +1238,7 @@ class SSHEvalHost:
         if proc.returncode == 124:
             raise RuntimeError(f"{host.name}: lane D eval host request timed out on the host "
                                f"(timeout {max(1, int(limit) - REMOTE_KILL_GRACE_S)}s)")
-        err = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
+        err = stderr_excerpt(proc.stderr)
         if proc.returncode != 0:
             raise RuntimeError(f"{host.name}: lane D eval host exited {proc.returncode}: {err}")
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8").splitlines() if ln.strip()]

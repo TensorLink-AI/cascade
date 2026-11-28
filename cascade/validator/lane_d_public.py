@@ -132,7 +132,8 @@ def pick_cut(seed: str, ordinal: int, r: int, length: int, horizon: int, min_his
         return m + _hint(seed, "cut", ordinal, 1) % (L - h - m + 1)
     k = series_slots(L, h, m)
     o = _hint(seed, "offset", ordinal, 0) % (L - m - k * h + 1)
-    unused = [m + o + j * h for j in range(k) if m + o + j * h not in set(used)]
+    taken = set(used)      # built ONCE: a long series has ~L/h slots (a million at 69M points)
+    unused = [c for c in range(m + o, m + o + k * h, h) if c not in taken]
     return unused[_hint(seed, "slot", ordinal, r) % len(unused)]
 
 
@@ -359,14 +360,18 @@ def read_public_windows(draw: dict, *, index_dir, data_root=None, block_hash: st
     sids = sorted(by_series)
 
     def load(sid):
+        # The windows are cut ON the reader thread and only they leave it: a
+        # series can be 550 MB (rmisc), and the ordered map keeps 2 x workers
+        # results in flight — whole series there peaked the eval host at
+        # 37 GB (settlement 9608400). Same windows, same drops, same order.
         row = rows[sid]
-        return (reader(row) if reader is not None
-                else read_series(data_root, row, source=source))
+        series = (reader(row) if reader is not None
+                  else read_series(data_root, row, source=source))
+        return [build_window(series, w, block_hash=block_hash, max_channels=max_channels,
+                             min_history=int(draw["min_history"])) for w in by_series[sid]]
 
-    for sid, series in zip(sids, _ordered_map(load, sids, int(workers)), strict=True):
-        for w in by_series[sid]:
-            win, why = build_window(series, w, block_hash=block_hash, max_channels=max_channels,
-                                    min_history=int(draw["min_history"]))
+    for sid, built in zip(sids, _ordered_map(load, sids, int(workers)), strict=True):
+        for w, (win, why) in zip(by_series[sid], built, strict=True):
             if win is None:
                 dropped.append({"window_id": w["window_id"], "reason": why})
             else:

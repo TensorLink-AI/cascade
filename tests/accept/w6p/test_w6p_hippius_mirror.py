@@ -177,6 +177,54 @@ def test_nan_and_multichannel_series_round_trip(tmp_path):
     assert np.array_equal(a, idx.read_series(root, rows[0], source=fx.GIFT), equal_nan=True)
 
 
+def test_mirror_reads_stay_off_the_bundled_mimalloc_pool(tmp_path, monkeypatch):
+    """Settlement 9608400 (2026-11-28): every public pass segfaulted in
+    pyarrow's bundled mimalloc (``mi_thread_init`` under the parquet reader's
+    ``ReserveLevels``) with 16 reader threads on rmisc. A mirror read decodes
+    on another pool, on the calling thread only."""
+    import os
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pm = _pm()
+    assert os.environ.get(pm.ARROW_POOL_ENV), "libarrow's default pool is chosen at import"
+    b = _build(tmp_path, fx.RMISC)
+    idx = _idx()
+    m = idx.load_manifest(b["index"])
+    rows = list(idx.iter_index(b["index"]))
+    mirror = pm.PublicMirror(cache=pm.BlobCache(tmp_path / "cache", budget_bytes=10**9),
+                             stores=b["stores"])
+    _d, read = mirror.reader({"source": fx.RMISC, "index_sha256": m["index_sha256"],
+                              "files_sha256": m["files_sha256"],
+                              "windows": [{"ordinal": r["ordinal"]} for r in rows]})
+    before = pa.default_memory_pool()
+    try:
+        mimalloc = pa.mimalloc_memory_pool()
+    except NotImplementedError:
+        mimalloc = None
+    seen = []
+    real = pq.ParquetFile.read_row_group
+
+    def spy(self, i, *a, **kw):
+        seen.append((pa.default_memory_pool().backend_name, kw.get("use_threads")))
+        return real(self, i, *a, **kw)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", spy)
+    try:
+        if mimalloc is not None:
+            pa.set_memory_pool(mimalloc)                    # a process that loaded pyarrow first
+        got = read(rows[0])
+        assert np.array_equal(got, idx.read_series(b["root"], rows[0], source=fx.RMISC),
+                              equal_nan=True)
+        assert seen and all(pool != "mimalloc" for pool, _ in seen), seen
+        assert all(threads is False for _, threads in seen), (
+            "one reader thread decodes one file: pyarrow's CPU pool is not multiplied on top")
+        assert pm.arrow_pool() == pa.default_memory_pool().backend_name != "mimalloc"
+    finally:
+        pa.set_memory_pool(before)
+
+
 def test_ranged_fetch_verifies_and_falls_back_to_r2(tmp_path):
     b = _build(tmp_path, fx.GIFT)
     pm = _pm()

@@ -141,3 +141,54 @@ def test_the_eval_host_reads_with_the_mirrors_pool(tmp_path, monkeypatch):
     a = _build_parser().parse_args(["public", "--cache-dir", "c", "--budget-bytes", "1",
                                     "--public-workers", "24"])
     assert a.public_workers == 24
+
+
+def test_the_windows_are_cut_on_the_reader_threads_and_the_series_freed(tmp_path, monkeypatch):
+    """Settlement 9608400: whole series (up to 550 MB each in rmisc) waited in
+    the ordered queue behind one slow read, 2 x workers of them: 37 GB on the
+    eval host. Only the cut windows may leave a reader thread."""
+    import weakref
+
+    from cascade.validator import lane_d_public
+
+    idx, draws = _draws(tmp_path)
+    d = max(draws, key=lambda x: len({w["series_id"] for w in x["windows"]}))
+    workers = 3
+    assert len({w["series_id"] for w in d["windows"]}) >= 2 * workers + 2, "fixture too small"
+
+    class Tracking(Reader):
+        def __init__(self):
+            super().__init__(delay=0.0)
+            self.refs, self.live_peak, self.first = [], 0, True
+
+        def _live(self):
+            with self.lock:
+                self.live_peak = max(self.live_peak, sum(r() is not None for r in self.refs))
+
+        def __call__(self, row):
+            with self.lock:
+                slow, self.first = self.first, False
+            x = super().__call__(row)
+            with self.lock:
+                self.refs.append(weakref.ref(x))
+            if slow:
+                time.sleep(0.4)             # every other read finishes behind this one
+            self._live()
+            return x
+
+    threads = set()
+    real = lane_d_public.build_window
+
+    def spy(series, w, **kw):
+        threads.add(threading.current_thread().name)
+        return real(series, w, **kw)
+
+    serial = _read(d, idx, Reader(delay=0.0))
+    monkeypatch.setattr(lane_d_public, "build_window", spy)
+    r = Tracking()
+    par = _read(d, idx, r, workers=workers)
+    _same(serial, par)
+    assert threads and "MainThread" not in threads, f"windows cut on {sorted(threads)}"
+    assert r.live_peak <= workers, (
+        f"{r.live_peak} whole series alive at once with {workers} readers: finished series "
+        "are waiting in the queue")
