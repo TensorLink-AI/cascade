@@ -10,8 +10,6 @@ from __future__ import annotations
 
 import threading
 
-import pytest
-
 from tests.accept.w_mktoff import helpers as H
 
 
@@ -124,8 +122,12 @@ def test_a_worker_on_other_code_is_refused(tmp_path):
             super().__setattr__(k, v)
 
     sess, _h, _r = _session(tmp_path, make_worker=lambda root: Shadowed("cpu", root))
+    err = None
     try:
-        with pytest.raises(MktOffloadError, match="not this release's shipped package"):
-            sess.start()
+        sess.start()
+    except MktOffloadError as e:
+        err = e
     finally:
         sess.close()
+    assert err is not None, "a worker on another checkout's code served the round"
+    assert "not this release's shipped package" in str(err), err
