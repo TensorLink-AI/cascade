@@ -12,3 +12,5 @@ cascade/validator/marketcast.py
 # IR010 extended to the MarketCast judge's materialisers (rule, book).
 scripts/check_incident_rules.py
 docs/INCIDENT_RULES.md
+# 2026-11-28 16:48: judge_* pod calls get JUDGE_CALL_TIMEOUT_S (600 s timed out a full round).
+tests/unit/test_mkt_judge_call_timeout.py
