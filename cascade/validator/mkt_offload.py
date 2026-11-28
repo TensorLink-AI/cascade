@@ -80,6 +80,9 @@ CACHE_DIR = "_mkt_offload/cache"
 CACHE_KEEP = 8
 CKPT_FILES = ("config.json", "model.safetensors")
 CALL_TIMEOUT_S = 600.0
+# 2026-11-28: a judge_* op covers a whole round (every window x horizon of an entry) on the
+# pod: 600 s timed out at 16:48 (round 7488676168881524362). Bounded by the mkt request wait.
+JUDGE_CALL_TIMEOUT_S = 5400.0
 UPLOAD_TIMEOUT_S = 1800.0
 TOUCH_EVERY_S = 60.0
 # free bytes an upload needs beyond the checkpoint itself
@@ -641,7 +644,8 @@ class PodJudge:
         import hashlib
 
         got, arr = self.sess.call({**header, "snapshot": self.snapshot,
-                                   "round_id": self.round_id}, exact=True)
+                                   "round_id": self.round_id}, exact=True,
+                                  timeout_s=JUDGE_CALL_TIMEOUT_S)
         blob = None
         if "blob" in arr:
             blob = arr["blob"].astype(np.uint8, copy=False).tobytes()
