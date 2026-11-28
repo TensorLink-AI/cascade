@@ -28,6 +28,14 @@ SCHEMA_QUANTILES = "cascade-private-eval/2-quantiles"
 # A distinct schema, so a worker from before it REFUSES instead of answering at
 # batch 1 (whose numerics differ) — the round holds as infrastructure.
 SCHEMA_QUANTILES_BATCHED = "cascade-private-eval/3-quantiles-batched"
+# ``[eval] pad_mask_from_block``: a request scored with the pad mask
+# (:mod:`cascade.eval.pad_mask`: short histories masked, not edge-padded). It
+# WRAPS one of the schemas above (``metadata["inner_schema"]``); a distinct
+# outer string, so a worker from before the rule REFUSES ("incompatible")
+# instead of answering with edge-padded forecasts the fleet would not
+# reproduce — the round holds as infrastructure.
+SCHEMA_PAD_MASK = "cascade-private-eval/4-pad-mask"
+INNER_SCHEMAS = (SCHEMA, SCHEMA_QUANTILES, SCHEMA_QUANTILES_BATCHED)
 CHECKPOINT_FILES = ("config.json", "forecast_wrapper.py", "model.py", "weights.safetensors")
 
 
@@ -56,10 +64,12 @@ def checkpoint_hashes(directory: Path) -> dict:
 
 
 def write_request(path, checkpoint, windows, *, contract, num_samples, quantile_levels=None,
-                  hashes=None, quantile_batch=1):
+                  hashes=None, quantile_batch=1, pad_mask=False):
     """``quantile_levels`` set ⇒ a quantile-head request (:data:`SCHEMA_QUANTILES`);
     None ⇒ the sample request, byte-identical to before the knob. ``hashes``:
-    the caller's :func:`checkpoint_hashes` of ``checkpoint`` (saves a re-hash)."""
+    the caller's :func:`checkpoint_hashes` of ``checkpoint`` (saves a re-hash).
+    ``pad_mask`` ⇒ the request is wrapped in :data:`SCHEMA_PAD_MASK`; False is
+    byte-identical to before the rule."""
     from ..eval.torch_runtime import capture_runtime
 
     metadata = {"schema": SCHEMA, "contract": asdict(contract),
@@ -76,6 +86,9 @@ def write_request(path, checkpoint, windows, *, contract, num_samples, quantile_
             metadata["quantile_batch"] = int(quantile_batch)
     elif int(quantile_batch) > 1:
         raise ValueError("a batched decode is a quantile-head request only")
+    if pad_mask:
+        metadata["inner_schema"] = metadata["schema"]
+        metadata["schema"] = SCHEMA_PAD_MASK
     arrays = {f"h_{i}": np.ascontiguousarray(w.history, dtype=np.float64)
               for i, w in enumerate(windows)}
     arrays["metadata"] = np.frombuffer(json.dumps(metadata, allow_nan=False).encode(), dtype=np.uint8)
@@ -96,7 +109,10 @@ def run_request(checkpoint, request, output, *, device="cuda", workers=1, qualif
     # incident-ok: IR010 runs on the operator GPU pod, not the box
     with np.load(request, allow_pickle=False) as data:
         metadata = json.loads(data["metadata"].tobytes())
-        if metadata.get("schema") not in (SCHEMA, SCHEMA_QUANTILES, SCHEMA_QUANTILES_BATCHED):
+        pad_mask = metadata.get("schema") == SCHEMA_PAD_MASK
+        if pad_mask:
+            metadata["schema"] = metadata.get("inner_schema")
+        if metadata.get("schema") not in INNER_SCHEMAS:
             raise ValueError("incompatible private evaluation request")
         quantile_levels = None
         quantile_batch = 1
@@ -126,13 +142,13 @@ def run_request(checkpoint, request, output, *, device="cuda", workers=1, qualif
         baseline = forecast_checkpoint_windows(
             checkpoint, histories, horizons, num_samples=int(metadata["num_samples"]),
             device=device, contract=contract, workers=1, quantile_levels=quantile_levels,
-            quantile_batch=quantile_batch)
+            quantile_batch=quantile_batch, pad_mask=pad_mask)
         baseline_seconds = time.perf_counter() - started
     started = time.perf_counter()
     samples = forecast_checkpoint_windows(
         checkpoint, histories, horizons, num_samples=int(metadata["num_samples"]),
         device=device, contract=contract, workers=workers, quantile_levels=quantile_levels,
-        quantile_batch=quantile_batch)
+        quantile_batch=quantile_batch, pad_mask=pad_mask)
     seconds = time.perf_counter() - started
     if baseline is not None and (len(samples) != len(baseline) or any(
             not np.array_equal(a, b) for a, b in zip(samples, baseline, strict=True))):
@@ -141,7 +157,7 @@ def run_request(checkpoint, request, output, *, device="cuda", workers=1, qualif
     arrays["request_sha256"] = np.frombuffer(request_hash.encode(), dtype=np.uint8)
     np.savez(output, **arrays)
     return {"schema": metadata["schema"], "request_sha256": request_hash, "windows": len(histories),
-            "workers": workers, "quantile_batch": quantile_batch, "seconds": seconds, "sequential_seconds": baseline_seconds,
+            "workers": workers, "quantile_batch": quantile_batch, "pad_mask": pad_mask, "seconds": seconds, "sequential_seconds": baseline_seconds,
             "qualified": bool(qualify), "device": device,
             "torch": torch.__version__, "cuda": torch.version.cuda, "numpy": np.__version__,
             "devices": ([torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())]

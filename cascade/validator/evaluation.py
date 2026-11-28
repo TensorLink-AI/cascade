@@ -23,6 +23,12 @@ if TYPE_CHECKING:
 log = logging.getLogger("cascade.validator")
 
 
+def _pad_kw(pad_mask: bool) -> dict:
+    """``{"pad_mask": True}`` once ``[eval] pad_mask_from_block`` is in force,
+    else ``{}``: a pre-rule scoring call is exactly the call it always was."""
+    return {"pad_mask": True} if pad_mask else {}
+
+
 def _sentinel_kw(obj: object, round_id: str, rule: str) -> dict:
     """LANE_D_PLAN §16: the settlement's sentinel keywords for the lane-A
     bench gate (``{}`` unarmed — the gate call is then byte-identical)."""
@@ -178,6 +184,11 @@ class EvaluationMixin:
 
         qbatch = (shared_ladder_quantile_batch(self.cfg.eval, block)
                   if quantile_head and block is not None else 1)
+        # ``[eval] pad_mask_from_block`` (CONSENSUS, release-then-activate):
+        # short histories masked, not edge-padded, from that settlement on
+        from ..shared.config import pad_mask_active
+
+        pad_mask = pad_mask_active(getattr(self.cfg, "eval", None), block)
         private_host_fn = getattr(self, "private_eval_host_fn", None)
         workers = getattr(self, "private_eval_workers", 1)
         if private_host_fn is not None:
@@ -195,7 +206,7 @@ class EvaluationMixin:
             forecasts = forecasts_via_host(
                 host, dest, windows, contract=contract, num_samples=self.cfg.eval.num_samples,
                 workers=workers, timeout_s=self.private_eval_timeout_s, quantile_levels=levels,
-                quantile_batch=qbatch)
+                quantile_batch=qbatch, **_pad_kw(pad_mask))
             # Streamed one window at a time (validated in full first); the
             # downloaded samples file is released as soon as scoring ends.
             try:
@@ -212,7 +223,7 @@ class EvaluationMixin:
         return evaluate_checkpoint(
             dest, windows, num_samples=self.cfg.eval.num_samples, device=self.device,
             contract=contract, workers=workers, quantile_head=quantile_head,
-            quantile_batch=qbatch,
+            quantile_batch=qbatch, **_pad_kw(pad_mask),
         )
 
     @staticmethod

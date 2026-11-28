@@ -418,14 +418,20 @@ class LaneBPodRunner:
 
 
     def evaluate(self, pointer: str, windows: list, *, num_samples: int, contract,
-                 quantile_head: bool, quantile_batch: int) -> list:
+                 quantile_head: bool, quantile_batch: int, pad_mask: bool = False) -> list:
         """The pod's :func:`validator.evaluator.evaluate_checkpoint` of
         ``pointer`` on ``windows`` (device: :func:`pod_device`), decoded to
-        the same ``WindowScore`` list."""
-        doc = self._call("eval", pointer, {}, None, payload={
+        the same ``WindowScore`` list. ``pad_mask`` (``[eval]
+        pad_mask_from_block``) rides in the payload only when set, so a
+        pre-rule judge's payload is byte-identical (the pod runs this
+        release's :func:`code_bundle`, never its own code)."""
+        payload = {
             "windows": list(windows), "num_samples": int(num_samples), "contract": contract,
             "quantile_head": bool(quantile_head), "quantile_batch": int(quantile_batch),
-            "device": pod_device()}, timeout_s=EVAL_TIMEOUT_S)
+            "device": pod_device()}
+        if pad_mask:
+            payload["pad_mask"] = True
+        doc = self._call("eval", pointer, {}, None, payload=payload, timeout_s=EVAL_TIMEOUT_S)
         try:
             return decode_scores(doc)
         except (KeyError, TypeError, ValueError) as e:
@@ -1123,7 +1129,8 @@ def _pod_op(op: str, req: dict, run_dir: Path, root: Path) -> dict:
         out = encode_scores(evaluate_checkpoint(
             ckpt, payload["windows"], num_samples=payload["num_samples"],
             device=payload["device"], contract=payload["contract"],
-            quantile_head=payload["quantile_head"], quantile_batch=payload["quantile_batch"]))
+            quantile_head=payload["quantile_head"], quantile_batch=payload["quantile_batch"],
+            **({"pad_mask": True} if payload.get("pad_mask") is True else {})))
     elif op == "merge_check":
         from ..validator.expert_lane import merge_check_dirs
 

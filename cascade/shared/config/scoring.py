@@ -145,6 +145,18 @@ class EvalConfig:
     # only via release-then-activate at mix_tier_from_block (0 = flat split).
     mix_tier_from_block: int = 0
     mix_tier_jitter_alpha: float = 75.0
+    # ── Scoring pad mask (owner 2026-11-28 "we want mask not pad"; CONSENSUS,
+    # release-then-activate) ─────────────────────────────────────────────────
+    # From the settlement at epoch boundary ``pad_mask_from_block`` the duel
+    # scorer (lane A, local and the private eval worker) and the lane B judge
+    # stop edge-padding a short history: the left padding is UNOBSERVED (filled
+    # 0.0, outside the scaler, masked at the stem) and a patch that is entirely
+    # left padding is never an attention key (cascade.eval.pad_mask, the #988
+    # hook). A history with no padding scores byte-identically. Every validator
+    # (and the trainer, whose lane B self-judge must score as the fleet will)
+    # runs this release BEFORE the block; audit replay reads each receipt's own
+    # epoch_start_block. 0 = off (every settlement pads, as before).
+    pad_mask_from_block: int = 0
 
 
 @dataclass(frozen=True)
@@ -533,6 +545,23 @@ def shared_ladder_quantile_batch(eval_cfg: EvalConfig, block: int | None) -> int
             or not shared_ladder_active(eval_cfg, block)):
         return 1
     return SHARED_LADDER_QUANTILE_BATCH
+
+
+def pad_mask_active(eval_cfg: EvalConfig, block: int | None) -> bool:
+    """CONSENSUS gate (``[eval] pad_mask_from_block``): whether the settlement
+    at epoch boundary ``block`` scores short histories with the pad mask
+    (:func:`cascade.eval.pad_mask.scoring_wrapper`) instead of the pinned
+    wrapper's edge-pad. False with no block or before the block (0 = off)."""
+    gate = int(getattr(eval_cfg, "pad_mask_from_block", 0) or 0)
+    return gate > 0 and block is not None and int(block) >= gate
+
+
+def check_pad_mask(from_block) -> None:
+    """Load-time guardrail for ``[eval] pad_mask_from_block``: an int >= 0."""
+    if isinstance(from_block, bool) or not isinstance(from_block, int):
+        raise ValueError(f"[eval] pad_mask_from_block must be an integer block; got {from_block!r}")
+    if from_block < 0:
+        raise ValueError(f"[eval] pad_mask_from_block={from_block} must be >= 0")
 
 
 def check_shared_ladder(windows: int, from_block: int, horizons, scored_from_block: int) -> None:
