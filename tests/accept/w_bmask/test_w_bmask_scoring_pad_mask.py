@@ -339,8 +339,25 @@ def _score(ckpt, windows, **kw):
                                trust_checkpoint_code=True, **kw)
 
 
+def _bytes(v):
+    """A window score as comparable bytes: array fields by dtype, shape and
+    buffer (``==`` on arrays is elementwise), floats by their bits (NaN equals
+    itself)."""
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        return tuple((f.name, _bytes(getattr(v, f.name))) for f in dataclasses.fields(v))
+    if isinstance(v, np.ndarray):
+        return (v.dtype.str, v.shape, v.tobytes())
+    if isinstance(v, (float, np.floating)):
+        return np.float64(v).tobytes()
+    if isinstance(v, (list, tuple)):
+        return tuple(_bytes(i) for i in v)
+    if isinstance(v, dict):
+        return tuple((k, _bytes(v[k])) for k in sorted(v, key=str))
+    return v
+
+
 def _same(a, b) -> bool:
-    return len(a) == len(b) and all(dataclasses.astuple(x) == dataclasses.astuple(y)
+    return len(a) == len(b) and all(_bytes(x) == _bytes(y)
                                     for x, y in zip(a, b, strict=True))
 
 
@@ -385,8 +402,8 @@ def test_padded_windows_are_masked_and_leading_pad_keys_excluded(ckpt):
     assert out.shape == (1, HORIZON, 9) and np.isfinite(out).all()
     windows = _windows([CONTEXT, 6 * 32])
     on, off = _score(ckpt, windows, pad_mask=True), _score(ckpt, windows)
-    assert dataclasses.astuple(on[0]) == dataclasses.astuple(off[0])
-    assert dataclasses.astuple(on[1]) != dataclasses.astuple(off[1])
+    assert _bytes(on[0]) == _bytes(off[0])
+    assert _bytes(on[1]) != _bytes(off[1])
 
 
 @torch_mark
