@@ -787,13 +787,37 @@ def target_windows(snap: MktSnapshot, mc: MarketCastConfig, name: str, *,
 CROSS_ASSET = ("crypto", "BTC")
 
 
-def window_covariates(snap: MktSnapshot, w: MktWindow, names, *, context_length: int,
-                      event_times=()) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """The fine-tune's covariate rows for window ``w`` (the order of
-    :data:`cascade.eval.marketcast.PAST_COVARIATES` / ``KNOWN_COVARIATES``):
-    past rows aligned with ``w.context``, known rows over context + horizon."""
-    if not names:
-        return None, None
+def _derived(snap: MktSnapshot, b: dict, key: tuple, make):
+    """A whole-series covariate source of bank ``b`` (``snap.bank``'s dict,
+    cached on the snapshot for its lifetime), computed ONCE per snapshot
+    (2026-11-28: :func:`window_covariates` rebuilt the asset's whole-history
+    volume / funding / cross-market series for EVERY window — the
+    ``log_volume`` Python loop over the full bank per window — then sliced
+    it). The cached array is the very array the per-window call computed
+    (same function, same input), read-only; a window takes a view of it, so
+    the rows are bit-identical. A ``make`` that raises is not cached (every
+    window raises it again, as before)."""
+    cache = getattr(snap, "_cache", None)
+    if not isinstance(cache, dict):
+        return make()
+    k = ("_cov", id(b), *key)
+    hit = cache.get(k)
+    if hit is None:
+        got = make()
+        if isinstance(got, np.ndarray):
+            got.setflags(write=False)
+        # the bank dict stays referenced by the snapshot's own bar cache, so
+        # its id is stable for as long as this entry lives
+        hit = cache.setdefault(k, (b, got))
+    return hit[1]
+
+
+def _window_past_sources(snap: MktSnapshot, w: MktWindow, names):
+    """``(n_ctx, k0, t0, sources)``: what :func:`window_covariates` hands
+    :func:`~cascade.eval.marketcast.build_covariates` for window ``w`` — the
+    past series sliced to its context (views of the snapshot-cached
+    whole-series arrays, :func:`_derived`). Raises exactly what the
+    per-window computation raised."""
     n_ctx = int(w.context.size)
     k0 = w.index - n_ctx
     sl = slice(k0, w.index)
@@ -803,12 +827,15 @@ def window_covariates(snap: MktSnapshot, w: MktWindow, names, *, context_length:
     def _past(series):
         return None if series is None else np.asarray(series)[sl]
 
-    vol = _past(suite_series("liquidity", b, f, bar_minutes=bm)) if "volume" in b else None
+    vol = (_past(_derived(snap, b, ("liquidity", f, bm),
+                          lambda: suite_series("liquidity", b, f, bar_minutes=bm)))
+           if "volume" in b else None)
     fund = None
     if "funding" in b:
         from ..eval.marketcast import _block_end, funding_bp
 
-        fund = _past(funding_bp(_block_end(np.asarray(b["funding"]), f // bm)))
+        fund = _past(_derived(snap, b, ("funding", f, bm),
+                              lambda: funding_bp(_block_end(np.asarray(b["funding"]), f // bm))))
     from ..eval.marketcast import BP, CROSS_SERIES, _block_end, _lead_nan_diff
 
     want = set(names)
@@ -820,20 +847,53 @@ def window_covariates(snap: MktSnapshot, w: MktWindow, names, *, context_length:
             continue
         cb, ct0, cbm = snap.bank(ccls, ca, w.suite, f)
         if "close" in cb and (ct0, cbm) == (t0, bm):
-            extra[name] = _past(suite_series("returns", cb, f, bar_minutes=cbm))
-    with np.errstate(divide="ignore", invalid="ignore"):
-        if "open_interest" in want and "oi" in b:
-            # owner 2026-11-18: the change of log open interest per block, bp
+            extra[name] = _past(_derived(snap, cb, ("returns", f, cbm),
+                                         lambda cb=cb, cbm=cbm: suite_series(
+                                             "returns", cb, f, bar_minutes=cbm)))
+
+    def _oi():
+        with np.errstate(divide="ignore", invalid="ignore"):
             oi = _block_end(np.asarray(b["oi"], dtype=np.float64), f // bm)
-            extra["open_interest"] = _past(BP * _lead_nan_diff(np.log(np.where(oi > 0, oi,
-                                                                              np.nan))))
-        if "spread" in want and "spread" in b:
-            extra["spread"] = _past(_block_end(np.asarray(b["spread"], dtype=np.float64),
-                                               f // bm))
-    starts = t0 + 60.0 * f * np.arange(k0, w.index + w.steps)
-    return build_covariates(names, block_starts=starts, n_context=n_ctx, volume_series=vol,
-                            funding_series=fund, cross_series=extra.pop("cross_asset", None),
-                            series=extra, event_times=event_times)
+            return BP * _lead_nan_diff(np.log(np.where(oi > 0, oi, np.nan)))
+
+    def _spread():
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return _block_end(np.asarray(b["spread"], dtype=np.float64), f // bm)
+
+    if "open_interest" in want and "oi" in b:
+        # owner 2026-11-18: the change of log open interest per block, bp
+        extra["open_interest"] = _past(_derived(snap, b, ("oi", f, bm), _oi))
+    if "spread" in want and "spread" in b:
+        extra["spread"] = _past(_derived(snap, b, ("spread", f, bm), _spread))
+    return n_ctx, k0, t0, {"volume_series": vol, "funding_series": fund,
+                           "cross_series": extra.pop("cross_asset", None), "series": extra}
+
+
+def window_covariates(snap: MktSnapshot, w: MktWindow, names, *, context_length: int,
+                      event_times=()) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """The fine-tune's covariate rows for window ``w`` (the order of
+    :data:`cascade.eval.marketcast.PAST_COVARIATES` / ``KNOWN_COVARIATES``):
+    past rows aligned with ``w.context``, known rows over context + horizon."""
+    if not names:
+        return None, None
+    n_ctx, k0, t0, src = _window_past_sources(snap, w, names)
+    starts = t0 + 60.0 * w.freq_minutes * np.arange(k0, w.index + w.steps)
+    return build_covariates(names, block_starts=starts, n_context=n_ctx,
+                            event_times=event_times, **src)
+
+
+def window_covariates_check(snap: MktSnapshot, w: MktWindow, names) -> None:
+    """Raise exactly what :func:`window_covariates` raises for ``w``'s PAST
+    rows (the sources and their shape / name checks), building nothing: the
+    MarketCast judge's validation pass over every window before its first
+    forecast (the known rows — calendar / session / events of numeric block
+    starts — raise for no window)."""
+    if not names:
+        return
+    from ..eval.marketcast import past_covariate_rows
+
+    n_ctx, _k0, _t0, src = _window_past_sources(snap, w, names)
+    past_covariate_rows(names, n_context=n_ctx, **src)
 
 
 # ── the bucket source (validator side) ───────────────────────────────────────
@@ -887,7 +947,8 @@ __all__ = [
     "SnapshotError", "asset_series", "build_snapshot", "canonical_body", "coarse_grid",
     "fetch_class_bars", "fetch_coarse_bars", "needs_coarse",
     "load_snapshot", "sign_snapshot_meta", "snapshot_digest", "snapshot_grid",
-    "snapshot_windows", "verify_snapshot_signature", "window_covariates", "write_snapshot",
+    "snapshot_windows", "verify_snapshot_signature", "window_covariates",
+    "window_covariates_check", "write_snapshot",
     "native_dir", "native_grid", "needed_banks", "target_windows",
     "PHASE_HALF", "draw_problem", "draw_rank", "embargo_draw", "window_half", "window_kind",
 ]

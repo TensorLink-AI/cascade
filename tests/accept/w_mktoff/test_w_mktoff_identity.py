@@ -66,12 +66,22 @@ def test_pod_snapshot_view_must_match_the_box(tmp_path, monkeypatch):
     v, store, sess = H.rig(tmp_path / "r", snap)
     orig = H.local_run
 
+    from pathlib import Path
+
+    from cascade.validator.mkt_offload import cache_root_of
+
+    tampered = []
+
     def tamper(argv, timeout):
         got = orig(argv, timeout)
-        if argv[0] == "scp":
-            dest = argv[-1].split(":", 1)[1]
-            f = next(p for p in sorted(__import__("pathlib").Path(dest).rglob("close.npy")))
+        # the snapshot lands on the pod as one archive, unpacked by the publish
+        # step (2026-11-28): change a bar file of the unpacked copy
+        if argv[0] != "scp" and "tar -xzf" in argv[-1]:
+            snap_dir = next(p for p in Path(cache_root_of(sess.host)).iterdir()
+                            if p.name.startswith("snap-"))
+            f = next(p for p in sorted(snap_dir.rglob("close.npy")))
             shutil.copy(f.parent / "high.npy", f)          # a changed bar file
+            tampered.append(f)
         return got
 
     sess.run = tamper
@@ -79,6 +89,7 @@ def test_pod_snapshot_view_must_match_the_box(tmp_path, monkeypatch):
         assert v._mkt_publish_round(H.item(), holders=H.holders()) is False
     finally:
         sess.close()
+    assert tampered, "the pod's copy was never changed"
     assert store.puts == []
 
 
