@@ -1074,6 +1074,7 @@ eval_context_length = 32768                     # owner 2026-11-21: UP TO 32k co
 # horizon drawn from the embargo by the round block's hash (as chain.toml).
 embargo_eval_days  = 14                         # TESTNET-FAST (2026-11-24): 28 (floor: the 7-day 4hx42 / 1dx7 paths need a span >= 2 x 7 d)
 backtest_windows_per_cell = 4                   # TESTNET-FAST (2026-11-24): 48
+backtest_pick      = "draw"                     # "draw" | "newest" (owner 2026-11-29, as chain.toml)
 # A 1 h wait leaves no forward span (300 x 12 s - start_margin < 2 x 1 h), so the
 # testnet verdict is embargo-draw only; forward scoring returns with a wait of
 # >= 600 blocks and start_margin_seconds = 0 (1mx60).

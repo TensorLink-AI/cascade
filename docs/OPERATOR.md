@@ -2711,7 +2711,13 @@ embargo (`pool.marketcast.embargo_draw`): per (asset, series, horizon) the
 sha256(rule | round block hash | window id), lying wholly in the
 `embargo_eval_days` (28) before the trainer's `train_time` (never before the
 first UTC day no recipe can train on), in the judge or confirm half of a
-fixed public window partition; `1mx60` / `5mx36` (`forward_horizons`) also
+fixed public window partition. `backtest_pick = "newest"` (owner 2026-11-29,
+overlay-settable, default `"draw"`) replaces the hash rank with "latest
+start first": each cell takes its newest complete windows before
+`train_time`, in the same span and half, and the draw record carries
+`pick = "newest"` (a release without the rule refuses that record, so
+activate it by overlay only after every validator has the release);
+`1mx60` / `5mx36` (`forward_horizons`) also
 take up to `windows_per_cell` closed forward windows (after `train_time` +
 `start_margin_seconds`, by `train_time` + the wait). The main validator reads
 the round block's hash (the loop's chain client); each entry's rows carry the

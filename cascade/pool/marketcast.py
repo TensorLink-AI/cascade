@@ -634,6 +634,17 @@ def draw_rank(block_hash: str, wid: str) -> str:
     return hashlib.sha256(f"{EMBARGO_RULE}|{block_hash}|{wid}".encode()).hexdigest()
 
 
+PICK_NEWEST = "newest"
+
+
+def newest_rank(wid: str) -> int:
+    """A window's place under ``[marketcast] backtest_pick = "newest"`` (owner
+    2026-11-29): the later its start (the last field of the id), the earlier
+    it is taken — a cell's windows are its latest complete ones before the
+    dispatch. No hash: the pick is the same on every node by construction."""
+    return -int(str(wid).rsplit("|", 1)[1])
+
+
 def embargo_draw(mc: MarketCastConfig, *, train_time: float, phase: str, block: int,
                  block_hash: str, after: float) -> dict:
     """The signed draw record of one entry (DEC-CA-0074): every number
@@ -643,8 +654,12 @@ def embargo_draw(mc: MarketCastConfig, *, train_time: float, phase: str, block: 
     the dispatch (inside the embargo: :func:`embargo_span`), in the phase's half;
     forward windows (``forward_horizons`` only) start after ``after`` (the
     entry's :func:`~cascade.validator.marketcast.entry_after`) and end by
-    ``forward_hi`` = dispatch + ``verdict_wait_blocks``. Raises ``ValueError`` for a
-    malformed hash or phase."""
+    ``forward_hi`` = dispatch + ``verdict_wait_blocks``. ``pick`` is in the
+    record only under ``backtest_pick = "newest"`` (the hash-ranked draw's
+    record is unchanged byte for byte, so a release that does not know the
+    rule refuses a ``newest`` report instead of misreading it:
+    :func:`draw_problem`). Raises ``ValueError`` for a malformed hash or
+    phase."""
     from ..shared.config.marketcast import EMBARGO_RULE
 
     h = str(block_hash).strip().lower()
@@ -654,13 +669,16 @@ def embargo_draw(mc: MarketCastConfig, *, train_time: float, phase: str, block: 
         raise ValueError(f"unknown phase {phase!r}")
     t = float(train_time)
     lo = max(t - int(mc.embargo_eval_days) * DAY, embargo_span(mc, t)[0])
-    return {"rule": EMBARGO_RULE, "block": int(block), "block_hash": h, "phase": phase,
-            "half": PHASE_HALF[phase], "lo": float(lo), "hi": t,
-            "eval_days": int(mc.embargo_eval_days), "n": int(mc.backtest_windows_per_cell),
-            "forward_after": float(after),
-            "forward_hi": t + int(mc.wait_blocks) * BLOCK_SECONDS,
-            "forward_horizons": sorted(mc.forward_horizons),
-            "forward_n": int(mc.windows_per_cell)}
+    out = {"rule": EMBARGO_RULE, "block": int(block), "block_hash": h, "phase": phase,
+           "half": PHASE_HALF[phase], "lo": float(lo), "hi": t,
+           "eval_days": int(mc.embargo_eval_days), "n": int(mc.backtest_windows_per_cell),
+           "forward_after": float(after),
+           "forward_hi": t + int(mc.wait_blocks) * BLOCK_SECONDS,
+           "forward_horizons": sorted(mc.forward_horizons),
+           "forward_n": int(mc.windows_per_cell)}
+    if str(getattr(mc, "backtest_pick", "draw")) == PICK_NEWEST:
+        out["pick"] = PICK_NEWEST
+    return out
 
 
 def draw_problem(draw: dict, expected: dict) -> str:
@@ -705,11 +723,13 @@ def snapshot_windows(snap: MktSnapshot, mc: MarketCastConfig, suite: str, *,
     test`` on a held-out snapshot).
 
     ``draw`` (DEC-CA-0074, :func:`embargo_draw`; every validator / audit
-    path): every horizon takes the ``n`` best-ranked (:func:`draw_rank`)
+    path): every horizon takes the ``n`` best-ranked (:func:`draw_rank`; under
+    ``pick = "newest"`` the ``n`` latest, :func:`newest_rank`)
     eligible windows of the phase's half (:func:`window_half`) lying wholly
     in ``(lo, hi]``, plus — for a ``forward_horizons`` horizon — up to
     ``forward_n`` forward windows in ``(forward_after, min(snapshot end,
-    forward_hi)]`` spread evenly; ``after`` is then unused."""
+    forward_hi)]`` spread evenly (``newest``: the latest); ``after`` is then
+    unused."""
     if draw:
         return _drawn_windows(snap, mc, suite, draw)
     out: list[MktWindow] = []
@@ -743,6 +763,11 @@ def _drawn_windows(snap: MktSnapshot, mc: MarketCastConfig, suite: str,
     labels = mc.series_labels(suite) if hasattr(mc, "series_labels") else (suite,)
     fwd = tuple(draw.get("forward_horizons", ()))
     half, bh = int(draw["half"]), str(draw["block_hash"])
+    pick = draw.get("pick")
+    if pick not in (None, PICK_NEWEST):
+        # a rule this release does not know is never cut as the hash draw
+        raise ValueError(f"unknown draw pick {pick!r}")
+    rank = newest_rank if pick == PICK_NEWEST else (lambda w: draw_rank(bh, w))
     for h in mc.horizons_map[suite]:
         f, steps = _geometry(freqs, h)
         for cls, asset in mc.suite_assets(suite):
@@ -761,12 +786,13 @@ def _drawn_windows(snap: MktSnapshot, mc: MarketCastConfig, suite: str,
                 out.extend(cut_windows(
                     s, after=float(draw["lo"]), now=min(float(draw["hi"]), float(snap.end)),
                     limit=int(draw["n"]), keep=lambda w: window_half(w) == half,
-                    rank=lambda w: draw_rank(bh, w), **kw))
+                    rank=rank, **kw))
                 if h in fwd:
                     out.extend(cut_windows(
                         s, after=max(float(draw["forward_after"]), float(draw["hi"])),
                         now=min(float(draw["forward_hi"]), float(snap.end)),
-                        limit=int(draw["forward_n"]), **kw))
+                        limit=int(draw["forward_n"]),
+                        rank=newest_rank if pick == PICK_NEWEST else None, **kw))
     return sorted(out, key=lambda w: w.wid)
 
 
@@ -950,5 +976,6 @@ __all__ = [
     "snapshot_windows", "verify_snapshot_signature", "window_covariates",
     "window_covariates_check", "write_snapshot",
     "native_dir", "native_grid", "needed_banks", "target_windows",
-    "PHASE_HALF", "draw_problem", "draw_rank", "embargo_draw", "window_half", "window_kind",
+    "PHASE_HALF", "PICK_NEWEST", "draw_problem", "draw_rank", "embargo_draw", "newest_rank",
+    "window_half", "window_kind",
 ]

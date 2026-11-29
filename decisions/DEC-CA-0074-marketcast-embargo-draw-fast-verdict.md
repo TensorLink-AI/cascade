@@ -114,6 +114,7 @@ every window by its kind, and with the snapshot re-cuts the exact window set.
 |---|---|---|---|---|
 | `embargo_eval_days` | 28 | 1 … `embargo_days` − 1 | yes | the widest span inside the 30-day embargo (its first day is the commit day − 29); the 7-day paths need ≥ 2 × 7 days for an aligned window and get ~4 per cell (≈ 2 per half) |
 | `backtest_windows_per_cell` | 48 | 1 … 256 | yes | the old `windows_per_cell`: the main validator's per-entry GPU budget is unchanged, and ~4 aligned candidates per long-path cell mean the long paths take all they have |
+| `backtest_pick` | `"draw"` | `"draw"` \| `"newest"` | yes | addendum 2026-11-29 below |
 | `verdict_wait_blocks` | 3900 | ≤ 3900 (13 h) | yes | the owner's 13 h |
 | `forward_horizons` | 1m×60, 5m×36 | enabled horizons that fit the 13 h | release | the short paths fit without a wait |
 
@@ -139,3 +140,38 @@ Closed: the training relay (embargo), warm-start `init` (only this trainer's
 checkpoints, dispatched before the submission, whose own data ended before
 it), the pinned base (its revision predates any current embargo; a re-pin
 must too), the sandboxed generator (no network).
+
+## Addendum 2026-11-29: `backtest_pick = "newest"`
+
+Owner 2026-11-29: a cell should be judged on the most recent data available,
+one window per (asset, series, timeframe). `[marketcast] backtest_pick`
+selects how a cell's windows are taken from the draw span:
+
+- `"draw"` (default): the hash rank above. Nothing changes, and the signed
+  draw record is byte-identical to before.
+- `"newest"`: the same candidates (the fixed window grid, wholly inside
+  `(dispatch − embargo_eval_days, dispatch]`, the phase's half, the same
+  eligibility rules), taken latest start first, so a cell's
+  `backtest_windows_per_cell` windows are its newest complete ones before the
+  dispatch. The forward horizons take their latest closed forward windows
+  instead of an even spread. The draw record carries `pick = "newest"`.
+
+The grid is unchanged (a window starts on a multiple of its own length), so
+window ids, the judge / confirm halves and the audit bounds all still hold.
+"Newest" is therefore the last complete grid window in the phase's half: at
+most a few hours old for the 1m and 5m paths, one to two days for 15m×96 and
+1h×48, and up to several days for the 7-day 4h×42 and 1d×7 paths.
+
+Consensus: a release without the rule refuses a record with `pick`
+(`draw_problem` compares the union of keys) and an overlay naming
+`backtest_pick`. Ship the release to every validator, the trainer and the
+audit first; activate by a signed overlay at an era start.
+
+Leakage this reopens: the hash draw made the judged windows unknown until
+the round block. Under `"newest"` a miner knows at submission which grid
+windows are the latest, and for the long paths those windows are already
+(partly) closed. The generator scan is the remaining guard, and its
+reference snapshot lags the dispatch by up to 6 h and does not read 1m / 5m
+bars. Only windows that start after the submission are free of this; that
+was the alternative the owner did not choose (it waits up to 7 days for the
+long paths).
