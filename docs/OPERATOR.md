@@ -4309,8 +4309,38 @@ is blocked on an owner step.
 | `cascade-laned-readiness-measure` | 3 h, **builder VM only** | `scripts/laned_w1_measure.py --forge-dir … --readiness-out …` | `LANED_FORGE_DIR` (synced forge mirror), `LANED_EVIDENCE_STAGE` | Move the staged `laned_readiness.json` to the validator host's stage. With the elastic builder ([above](#elastic-lane-d-hosts-cascade-laned-elastic)), the VM exists only during a build, so the owner runs this command inside that cycle rather than from a standing timer. The template suits a standing testnet builder. |
 | `cascade-laned-evidence` | 3 h | `ops_jobs evidence` | `LANED_CHAIN_TOML`, `LANED_EVIDENCE_STAGE`, `LANED_PINNED_READINESS` / `LANED_PINNED_T7` (the inputs TOML `readiness` / `t7`) | **T7 is an owner step.** On the eval host pod run `python -P -m cascade.eval.lane_d_t7_pod --checkpoint-dir <a lane D entry> --histories <pool_d windows .npz> (or --synthetic-seed N) --host <eval_host> --gpu <model> --mem-gb <GB> --out t7.json` (CUDA, `source = "pod"`; every variant at 1000 and 5000 windows, the 5000 row gates, both under `window_sweep`), stage `t7.json`, then add `--t7`. A non-pod T7, an unparseable document, or one that disarms an armed context is refused (`--allow-disarm` overrides the last). |
 | `cascade-laned-vault-sweep` | daily 04:30 UTC | `ops_jobs vault-ledger`, then `python -P -m cascade.laned.vault_sweeper --dry-run` | `LANED_STATE`, `LANED_LEDGER`, `LANED_VAULT_DIR` / `LANED_ARCHIVE_DIR` (fs mode, testnet), `LANED_SWEEP_LOG_DIR` | A `--live` sweep needs the standing approval **D16** and a drop-in. S3 mode (`--s3 --archive-bucket`) takes its credentials from the owner's own mode-600 env file, never this one. |
-| `cascade-laned-king-check` | hourly | `ops_jobs king-check` | `LANED_STATE` (its persisted reports), `LANED_INDEX`, `LANED_SIGNER_SS58`; optional `--vault-dir` and `--mirror hub=… r2=… hf=…` local copies for the full re-hash | A red check after `cascade-laned-king-publish` ran is an owner look. |
-| `cascade-laned-king-publish` (+ `.path`) | on each publish request, hourly backstop; **testnet-ctl / builder, not the loaded 7 GB box** (one checkpoint in memory) | `ops_jobs king-publish` | `LANED_STATE` (its reports and `lane_d_publish_requests/`), `LANED_INTAKE_STATE` (ready licences), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*`, `HIPPIUS_HUB_TOKEN`, `HF_TOKEN`, `BACKUP_S3_*` | The validator's settlement step writes `lane_d_publish_requests/<boundary>.json` for each crowning (with the era's sentinel record). The job copies the king vault → Hub `{hub_namespace}/laned-king-c{context}-{hotkey8}`, R2 (`[storage] backup_bucket`, else `manifest_bucket`, under `lane-d-kings/`) and HF `tensorlink-dev/cascade-lane-d-kings`, re-signs the index, puts it on the manifest store and writes `LANED_INDEX`. Exit 3 without a ready licence record or a missing armed sentinel record. Live drop-in. **Takedown** (B13) is a one-shot: `ops_jobs takedown --digest D --reason licence\|rights --block B --index … --signer-ss58 … --chain-toml …` (`--dry-run` first). |
+| `cascade-laned-king-check` | hourly | `ops_jobs king-check` | `LANED_STATE` (its persisted reports), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_PUBLISH_PATH_UNIT` (`--path-unit`: the installed `cascade-laned-king-publish.path`); optional `--vault-dir` and `--mirror hub=… r2=… hf=…` local copies for the full re-hash (files are hashed as they stream) | A red check after `cascade-laned-king-publish` ran is an owner look. `path_unit_mismatch` / `path_unit_unreadable` under `problems.path_unit`: the installed path unit does not watch the validator's request folder (below); fix its `PathChanged=`. |
+| `cascade-laned-king-publish` (+ `.path`) | on each publish request, hourly backstop; **runs on the validator host, the 7 GB box included** (bounded memory, `MemoryMax=1G`) | `ops_jobs king-publish` | `LANED_STATE` (its reports and `lane_d_publish_requests/`), `LANED_INTAKE_STATE` (ready licences), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*`, `HIPPIUS_HUB_TOKEN`, `HF_TOKEN`, `BACKUP_S3_*` | The validator's settlement step writes `lane_d_publish_requests/<boundary>.json` for each crowning (with the era's sentinel record). The job copies the king vault → Hub `{hub_namespace}/laned-king-c{context}-{hotkey8}`, R2 (`[storage] backup_bucket`, else `manifest_bucket`, under `lane-d-kings/`) and HF `tensorlink-dev/cascade-lane-d-kings`, re-signs the index, puts it on the manifest store and writes `LANED_INDEX`. Exit 3 without a ready licence record or a missing armed sentinel record. Live drop-in. Memory, spool and trigger folder: below. **Takedown** (B13) is a one-shot: `ops_jobs takedown --digest D --reason licence\|rights --block B --index … --signer-ss58 … --chain-toml …` (`--dry-run` first). |
+
+**`king-publish` on the box.** The job signs the index with the validator
+hotkey, so it runs on the validator host. It holds no checkpoint in memory:
+each vault file is streamed to a spool directory on disk and hashed on the
+way (size and sha256 against the manifest; a mismatch is
+`vault_digest_mismatch` and no mirror is written), each mirror is uploaded
+from the spooled file, and each read-back is hashed in 8 MiB chunks (the Hub
+and HF read-backs download one file at a time into the same directory). The
+spool is a `laned-king-spool-*` directory under `--spool-dir` (default: the
+directory of `LANED_STATE`, a real disk; never point it at a tmpfs), removed
+when the job ends, also on a failure or `systemctl stop`. A `kill -9` or an
+OOM kill leaves it behind: delete `laned-king-spool-*` / `laned-mirror-*`
+there by hand. Free disk needed: the king's files (up to ~2.5 GB), its
+largest file once more and 1 GiB; with less the job exits 1
+(`lane_d_ops_king_publish_failed … spool_disk_low`) before any file is
+fetched or written.
+
+**The trigger folder.** The validator writes each request to
+`lane_d_publish_requests/` beside its `lane_d_state.json`, which sits beside
+`[validator] state_db_path` (`/root/cascade/lane_d_state.json` on a
+deployment whose state db is `/root/cascade/validator_state.db`). `LANED_STATE`
+must name that file. A systemd path unit reads no environment file, so
+`PathChanged=` in the installed `cascade-laned-king-publish.path` is a
+literal and must be `$(dirname "$LANED_STATE")/lane_d_publish_requests`; the
+template carries the env example's default. `king-check --path-unit
+$LANED_PUBLISH_PATH_UNIT` (in the template) reads the installed unit every
+hour and exits 1 with `lane_d_ops_king_unpublished` until it watches that
+folder, so a wrong or missing path unit is red before the first crowning,
+not silent. The hourly `cascade-laned-king-publish.timer` still publishes a
+king whose request the path unit missed.
 
 **Lane A item (testnet bring-up): qualify a compliant initial king.** Run
 `cascade-trainer --chain-toml chain.testnet.toml --work-root ./_train_work
@@ -4345,7 +4375,7 @@ writes to cascade-ops). Lines are `<ts> LEVEL cascade.lane_d.ops: <tag> …` in
 | `lane_d_ops_ledger_written` | info | ledger exported for the sweeper |
 | `lane_d_ops_ledger_failed` | error | state or closure unprovable; nothing written |
 | `lane_d_ops_king_ok` | info | every crowned report agrees with the index |
-| `lane_d_ops_king_unpublished` | critical | a crowned king is missing or disagrees (index, vault or mirror) |
+| `lane_d_ops_king_unpublished` | critical | a crowned king is missing or disagrees (index, vault or mirror), or the installed publish path unit watches the wrong folder |
 | `lane_d_ops_king_check_failed` | error | the index or the inputs are unreadable or unverified |
 | `lane_d_ops_house_source_current` | info | the installed house source is current |
 | `lane_d_ops_house_source_planned` | info | dry-run: the house source it would install |
@@ -4355,7 +4385,7 @@ writes to cascade-ops). Lines are `<ts> LEVEL cascade.lane_d.ops: <tag> …` in
 | `lane_d_ops_king_publish_planned` | info | dry-run: the kings it would publish |
 | `lane_d_ops_king_published` | warning | kings copied to the mirrors and the index re-signed |
 | `lane_d_ops_king_publish_blocked` | error | no ready licence record or an armed sentinel record missing (exit 3) |
-| `lane_d_ops_king_publish_failed` | error | a vault or mirror re-hash failed, or the wrong signer; index unchanged |
+| `lane_d_ops_king_publish_failed` | error | a vault or mirror re-hash failed, the spool disk is too full, or the wrong signer; index unchanged |
 | `lane_d_ops_takedown_planned` | info | dry-run (or already taken down) |
 | `lane_d_ops_takedown_done` | warning | Hub and HF copies removed, index re-signed |
 | `lane_d_ops_takedown_failed` | error | unknown king, a copy left behind, or the wrong signer; index unchanged |

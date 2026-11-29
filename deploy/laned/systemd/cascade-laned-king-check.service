@@ -7,7 +7,10 @@
 # (critical) when a crowned king is missing or disagrees: the
 # cascade-laned-king-publish job publishes it (started by the validator's
 # publish request for each crowning); a red check after it ran is an owner
-# look.
+# look. --path-unit reads the installed cascade-laned-king-publish.path: the
+# same exit 1 (path_unit_mismatch / path_unit_unreadable) unless its
+# PathChanged is lane_d_publish_requests beside LANED_STATE, the folder the
+# validator writes those requests to.
 
 [Unit]
 Description=cascade lane D king publication check (read-only)
@@ -18,7 +21,7 @@ WorkingDirectory=/
 Environment=PYTHONPATH=/root/cascade
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=/etc/cascade-laned-jobs.env
-ExecStart=/root/cascade/.venv/bin/python -P -m cascade.lane_d.ops_jobs king-check --state ${LANED_STATE} --index ${LANED_INDEX} --signer-ss58 ${LANED_SIGNER_SS58} --log-file ${LANED_LOG}
+ExecStart=/root/cascade/.venv/bin/python -P -m cascade.lane_d.ops_jobs king-check --state ${LANED_STATE} --index ${LANED_INDEX} --signer-ss58 ${LANED_SIGNER_SS58} --path-unit ${LANED_PUBLISH_PATH_UNIT} --log-file ${LANED_LOG}
 Nice=19
 MemoryMax=256M
 NoNewPrivileges=true
