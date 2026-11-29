@@ -32,6 +32,7 @@ import io
 import json
 import struct
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -196,7 +197,106 @@ def _free_gpu() -> None:
         torch.cuda.empty_cache()
 
 
-def _forecast_rows(fc, c, horizon: int, pc, kc, *, name: str = "pod"):
+# What the worker says on stderr while a call runs; the box relays these lines
+# into the validator log and stops counting a call as silent while they come
+# (cascade.validator.mkt_offload.MktSession).
+PROGRESS_PREFIX = "mkt worker: progress: "
+PROGRESS_EVERY_S = 30.0
+
+
+class _Progress:
+    """The running call's forecast count, one stderr line at most every
+    :data:`PROGRESS_EVERY_S` (2026-11-29: a judge_rows call ran 90 minutes
+    with nothing in the validator log, then timed out unseen). Counting and
+    printing only: no result depends on it."""
+
+    def __init__(self, clock=time.monotonic, out=None):
+        self.clock, self.out = clock, out
+        self.label = ""
+        self._reset()
+
+    def _reset(self) -> None:
+        self.t0 = self.last = self.clock()
+        self.done = self.total = self.windows = 0
+        self.tried_split = self.known_split = 0
+        self.T = 0
+
+    def begin(self, label: str) -> None:
+        self.label = str(label)
+        self._reset()
+
+    def plan(self, *, windows: int, forecasts: int) -> None:
+        """``forecasts`` window forecasts are coming in this call (every
+        model pass counted), over ``windows`` windows."""
+        self.windows, self.total = int(windows), int(forecasts)
+        self._emit()
+
+    def rows(self, n: int, T: int) -> None:
+        self.done += int(n)
+        self.T = int(T)
+        if self.label and self.clock() - self.last >= PROGRESS_EVERY_S:
+            self._emit()
+
+    def split(self, *, known: bool) -> None:
+        if known:
+            self.known_split += 1
+        else:
+            self.tried_split += 1
+
+    def end(self) -> None:
+        if self.label and (self.done or self.total):
+            self._emit(final=True)
+        self.label = ""
+
+    def line(self, *, final: bool = False) -> str:
+        took = max(self.clock() - self.t0, 1e-9)
+        rate = self.done / took
+        s = f"{PROGRESS_PREFIX}{self.label}: {self.done}"
+        if self.total:
+            s += f"/{self.total} window forecasts ({100.0 * self.done / self.total:.1f}%)"
+        else:
+            s += " window forecasts"
+        if self.windows:
+            s += f" over {self.windows} windows"
+        s += f" in {took:.0f}s ({rate:.1f}/s)"
+        if final:
+            s += ", done"
+        elif self.total and self.done and self.done < self.total:
+            s += f", ~{(self.total - self.done) / rate:.0f}s left at this rate"
+        if self.T:
+            s += f"; last batch T={self.T}"
+        if self.tried_split or self.known_split:
+            s += (f"; batches split for GPU memory: {self.tried_split} after a failed "
+                  f"forward, {self.known_split} up front")
+        return s
+
+    def _emit(self, *, final: bool = False) -> None:
+        self.last = self.clock()
+        print(self.line(final=final), file=self.out or sys.stderr, flush=True)
+
+
+PROGRESS = _Progress()
+
+
+def _fit_key(horizon: int, pc, kc) -> tuple[int, int, int]:
+    return (int(horizon), 0 if pc is None else int(np.shape(pc)[1]),
+            0 if kc is None else int(np.shape(kc)[1]))
+
+
+def _known_too_big(too_big: dict | None, key: tuple, rows: int, T: int) -> bool:
+    return too_big is not None and any(rows >= r and t <= T for r, t in too_big.get(key, ()))
+
+
+def _remember_too_big(too_big: dict | None, key: tuple, rows: int, T: int) -> None:
+    if too_big is None:
+        return
+    seen = too_big.setdefault(key, [])
+    # keep only what this failure does not already imply
+    seen[:] = [(r, t) for r, t in seen if not (r >= rows and t >= T)] + [(int(rows), int(T))]
+
+
+def _forecast_rows(fc, c, horizon: int, pc, kc, *, name: str = "pod",
+                   too_big: dict | None = None):
     """``fc.forecast_batch`` on the rows of ``c``; a batch the GPU cannot
     hold is split in two and each half forecast on its own, down to one row
     (2026-11-28: a 64-row batch of 32k-step contexts wanted 14 GiB more on a
@@ -204,23 +304,40 @@ def _forecast_rows(fc, c, horizon: int, pc, kc, *, name: str = "pod"):
 
     The halves keep the batch's padded width, so every row goes in exactly
     as it would have — only the number of rows per forward changes. A single
-    row that does not fit raises the OOM unchanged (an offload error)."""
-    try:
-        return fc.forecast_batch(c, horizon, past_covariates=pc, future_covariates=kc)
-    except Exception as e:  # noqa: BLE001 — only a GPU OOM is retried
-        if not _gpu_oom(e) or len(c) < 2:
-            raise
-        why = f"{type(e).__name__}: {str(e)[:160]}"
-    # outside the except block: the traceback (and the tensors it pins) is gone
-    _free_gpu()
-    h = len(c) // 2
-    print(f"mkt worker: {name}: {len(c)}-row batch (T={c.shape[1]}) ran out of GPU memory "
-          f"({why}); forecasting it as {h} + {len(c) - h} rows", file=sys.stderr, flush=True)
+    row that does not fit raises the OOM unchanged (an offload error).
+
+    ``too_big`` (one dict per :class:`PodForecaster`) remembers, per
+    ``(horizon, covariate rows)``, the ``(rows, T)`` of forwards that ran out
+    of memory: a batch at least that large in both is split without the
+    doomed forward (2026-11-29: every 64-row batch of a round failed once
+    before running as 32 + 32 — 244 failed forwards in 43 minutes). The
+    split is the one the failed forward leads to, so the rows are forecast
+    in the same batches either way."""
+    key, rows, T = _fit_key(horizon, pc, kc), len(c), int(np.shape(c)[1])
+    known = rows >= 2 and _known_too_big(too_big, key, rows, T)
+    if not known:
+        try:
+            q = fc.forecast_batch(c, horizon, past_covariates=pc, future_covariates=kc)
+        except Exception as e:  # noqa: BLE001 — only a GPU OOM is retried
+            if not _gpu_oom(e) or rows < 2:
+                raise
+            why = f"{type(e).__name__}: {str(e)[:160]}"
+        else:
+            PROGRESS.rows(rows, T)
+            return q
+        # outside the except block: the traceback (and the tensors it pins) is gone
+        _free_gpu()
+        _remember_too_big(too_big, key, rows, T)
+    h = rows // 2
+    PROGRESS.split(known=known)
+    if not known:
+        print(f"mkt worker: {name}: {rows}-row batch (T={T}) ran out of GPU memory "
+              f"({why}); forecasting it as {h} + {rows - h} rows", file=sys.stderr, flush=True)
     cut = lambda a, lo, hi: None if a is None else a[lo:hi]          # noqa: E731
     return np.concatenate([
         np.asarray(_forecast_rows(fc, c[lo:hi], horizon, cut(pc, lo, hi), cut(kc, lo, hi),
-                                  name=name))
-        for lo, hi in ((0, h), (h, len(c)))], axis=0)
+                                  name=name, too_big=too_big))
+        for lo, hi in ((0, h), (h, rows))], axis=0)
 
 
 class PodForecaster:
@@ -233,6 +350,8 @@ class PodForecaster:
 
     def __init__(self, fc, name: str = "pod"):
         self.fc, self.name = fc, str(name)
+        # the batch sizes this model did not fit (see :func:`_forecast_rows`)
+        self.too_big: dict[tuple, list[tuple[int, int]]] = {}
         self.quantile_levels = tuple(float(x) for x in fc.quantile_levels)
 
     def forecast_batch(self, contexts, horizon: int, *, past_covariates=None,
@@ -245,7 +364,8 @@ class PodForecaster:
         pc = None if past_covariates is None else np.asarray(past_covariates, np.float64)
         kc = None if future_covariates is None else np.asarray(future_covariates, np.float64)
         try:
-            q = np.asarray(_forecast_rows(self.fc, c, int(horizon), pc, kc, name=self.name),
+            q = np.asarray(_forecast_rows(self.fc, c, int(horizon), pc, kc, name=self.name,
+                                          too_big=self.too_big),
                            dtype=np.float64)
         except Exception as e:  # noqa: BLE001 — classified as the wire did
             err, msg = type(e).__name__, str(e)[:2000]
@@ -355,11 +475,13 @@ class Worker:
             entry = SimpleNamespace(miner_hotkey=str(e["miner_hotkey"]),
                                     trained_pointer=str(e["trained_pointer"]),
                                     target=str(e["target"]))
+            PROGRESS.begin(f"judge_rows round {rid} {entry.miner_hotkey[:8]} "
+                           f"{entry.target}/{header['phase']}")
             rows, data = M.compute_entry_rows(
                 entry, phase=str(header["phase"]), after=float(header["after"]), snap=snap,
                 mc=self.mc, base_fc=self._pod_fc(header["base"]), load_ft=self._load_ft(specs),
                 base_cache=self.base_cache, round_id=rid, ft_cache=self.ft_cache,
-                draw=header.get("draw") or None)
+                draw=header.get("draw") or None, progress=PROGRESS.plan)
             if data is not None:
                 self.datas[(rows.hotkey, rows.trained_pointer, rows.phase)] = data
             return self._reply(rows, data, n=len(rows.windows))
@@ -430,7 +552,12 @@ class Worker:
                                   future_covariates=arrays.get("kc"))
             return {}, {"q": np.asarray(q, dtype=np.float64)}
         if isinstance(op, str) and op.startswith("judge_"):
-            return self._judge(op, header, arrays)
+            if op not in ("judge_snapshot", "judge_round"):
+                PROGRESS.begin(f"{op} round {header.get('round_id', '?')}")
+            try:
+                return self._judge(op, header, arrays)
+            finally:
+                PROGRESS.end()
         raise ValueError(f"unknown op {op!r}")
 
     def serve(self, inp, out) -> int:
