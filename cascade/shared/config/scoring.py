@@ -156,6 +156,10 @@ class EvalConfig:
     # (and the trainer, whose lane B self-judge must score as the fleet will)
     # runs this release BEFORE the block; audit replay reads each receipt's own
     # epoch_start_block. 0 = off (every settlement pads, as before).
+    # Lane B also has its own gate, ``[lane_b] pad_mask_from_block`` (a plain
+    # code default, no network activation: LaneBConfig /
+    # ``lane_b_pad_mask_active``): its judging takes the mask from whichever
+    # of the two blocks comes first. Lane A reads only this key.
     pad_mask_from_block: int = 0
 
 
@@ -556,12 +560,33 @@ def pad_mask_active(eval_cfg: EvalConfig, block: int | None) -> bool:
     return gate > 0 and block is not None and int(block) >= gate
 
 
-def check_pad_mask(from_block) -> None:
-    """Load-time guardrail for ``[eval] pad_mask_from_block``: an int >= 0."""
+# ``[lane_b] pad_mask_from_block`` when the key is absent (owner 2026-11-24:
+# a lane B rule ships as a plain code default, never a network activation).
+# An epoch-grid block (900 x 10688).
+LANE_B_PAD_MASK_FROM_BLOCK = 9_619_200
+
+
+def lane_b_pad_mask_active(cfg, block: int | None) -> bool:
+    """Whether LANE B judging at boundary ``block`` (the expert judge and the
+    merge-acceptance scores; validator and trainer self-judge alike) scores
+    short histories with the pad mask: the network rule
+    (:func:`pad_mask_active`, ``[eval] pad_mask_from_block``) is in force, or
+    ``block`` is at/after ``[lane_b] pad_mask_from_block`` (0 = never by this
+    key). ``cfg`` is the whole chain config. Lane A never calls this."""
+    if pad_mask_active(getattr(cfg, "eval", None), block):
+        return True
+    gate = int(getattr(getattr(cfg, "lane_b", None), "pad_mask_from_block", 0) or 0)
+    return gate > 0 and block is not None and int(block) >= gate
+
+
+def check_pad_mask(from_block, table: str = "eval") -> None:
+    """Load-time guardrail for ``[eval]`` / ``[lane_b] pad_mask_from_block``:
+    an int >= 0."""
     if isinstance(from_block, bool) or not isinstance(from_block, int):
-        raise ValueError(f"[eval] pad_mask_from_block must be an integer block; got {from_block!r}")
+        raise ValueError(f"[{table}] pad_mask_from_block must be an integer block; "
+                         f"got {from_block!r}")
     if from_block < 0:
-        raise ValueError(f"[eval] pad_mask_from_block={from_block} must be >= 0")
+        raise ValueError(f"[{table}] pad_mask_from_block={from_block} must be >= 0")
 
 
 def check_shared_ladder(windows: int, from_block: int, horizons, scored_from_block: int) -> None:

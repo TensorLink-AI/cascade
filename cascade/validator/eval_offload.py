@@ -131,8 +131,8 @@ def check_private_worker(host, contract, *, quantile_levels=None, run=None,
     from .private_worker import SCHEMA_PAD_MASK, SCHEMA_QUANTILES, SCHEMA_QUANTILES_BATCHED
 
     if pad_mask and SCHEMA_PAD_MASK not in remote_schemas:
-        log.error("private eval host %s cannot score with the pad mask ([eval] "
-                  "pad_mask_from_block) — deploy this validator's release to the host; "
+        log.error("private eval host %s cannot score with the pad mask ([eval] / "
+                  "[lane_b] pad_mask_from_block) — deploy this validator's release to the host; "
                   "the round holds until then", host.name)
         raise PrivateEvalUnavailable("private evaluation worker is out of date")
     needs_batched = needs_quantiles and int(quantile_batch) > 1
