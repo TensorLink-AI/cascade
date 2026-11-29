@@ -4109,6 +4109,78 @@ and growth over 512 MiB is logged as an ERROR. The lint rule IR010 flags any
 new pool or checkpoint load in `cascade/validator/`. The published report is
 byte-identical either way (`tests/accept/w_offbox`).
 
+### Lane D long history (W6-S8)
+
+Since the 2026-11-29 builder release, a `pool_d` snapshot stores up to 131072
+history points per series (16384 before), so a model that declares 32768,
+65536 or 131072 can really be given that much. Which series a snapshot holds
+did not change: a series is kept or refused on its newest 16384 + 64 points,
+and the older points are added afterwards (a gappy old stretch ends the
+stored history; it never drops the series). There is no new config key and
+no activation block: `metadata.history_length` in each snapshot tells every
+reader how long its windows are, and a snapshot built before the release
+loads exactly as before.
+
+**Sizes (arithmetic from the November mirror counts; nothing here is
+measured).**
+
+| | before | after |
+|---|---|---|
+| one snapshot (`hist.npz`, float32) | about 0.13 GB | about 0.28–0.48 GB; 2.96 GB only if all 5,645 series had 131072 points (5,645 × 131,072 × 4 B) |
+| band slack inside it | none | at most 1,984 points per series (`max_horizon - horizon`), under 45 MB in total |
+| 13 pins on the box disk, the eval host disk and the bucket | about 1.7 GB | about 3.6–6.2 GB |
+| eval host memory while it loads the pins (float64) | about 3.4 GB | about 7–12.5 GB |
+| one settlement's public eval set (5,000 windows) | about 0.12 GB | about 0.24–0.42 GB |
+| one spent preview | about the snapshot's size | about the snapshot's size |
+
+The validator box holds none of it in memory: the pin sync copies
+`hist.npz` from the tar to disk in 1 MiB chunks and hashes it the same way
+(`tests/accept/w6_s8`). Check the box's and the eval host's free disk before
+the builder release (`df`), and read the first long build's `--evidence-out`
+(`max_history_len`, `long_history`) for the real numbers.
+
+**Rollout order.** The builder goes last.
+
+1. Validator, eval host and the publish jobs (`settlement_evals`,
+   `pool_d_spent`) run a release with this change. They behave exactly as
+   before while every pin is an old snapshot.
+2. Only then the builder. It syncs itself to `[pool_d_builder] release_dir`
+   before every build, so moving that directory to a release with this
+   change IS the switch: the next 3-hourly build is the first long snapshot.
+   Watch that build: wall time against the build budget, the first tar
+   upload above the old size, and `long_history` in its evidence.
+3. Pin sync on the box, then the usual rsync to the eval host.
+4. Settlements now run on mixed pins. A window that an older pin also holds
+   keeps the older (16384-point) copy; new window ids carry long history;
+   the score cache is cold once for those.
+5. Wait until every retained pin is a long snapshot (the 48 h embargo, plus
+   as long as an open entry still references an older pin). Arming a long
+   context earlier would judge a 32768 entry on leftover 16384-point
+   windows.
+6. Readiness from the pool: add `--readiness-out <path>` to the builder's
+   `build_args`, or run the builder CLI with it. It writes the
+   `laned_readiness/1` document counted on the built snapshot (per
+   `[lane_d] contexts` value: the series, and their distinct sources, whose
+   every window receives that many points). Stage it for `ops_jobs evidence
+   --readiness` in place of the forge-mirror measurement
+   (`cascade-laned-readiness-measure`), which counts what the source holds,
+   not what the pool stores. The evidence job still refuses a document that
+   would disarm an armed context.
+7. T7 for 32768 / 65536 / 131072 on the eval host, then `ops_jobs evidence
+   --t7`. The next settlement arms every context whose two gates pass. Check
+   the first signed report: `armed_contexts`, an entry declared at 32768
+   scored at 32768, and the history lengths in the published eval set.
+
+Not in this change: environment qualification beyond 16384, deep backfill
+and new long sources. Old validator code can still score a long snapshot
+(it reads `metadata.history_length`), but its pin sync reads each `hist.npz`
+whole into memory, which is why the validator goes first.
+
+**What becomes public.** The settlement eval set and the spent preview carry
+each window's history as the judge cut it (cap 131072, in `manifest.json`
+as `history_cap`). Long history is therefore published once a snapshot is
+spent, also before its context is armed.
+
 ### Lane D public half: warm the mirror before raising `public_weight`
 
 The public half draws 5000 windows from each public source per settlement

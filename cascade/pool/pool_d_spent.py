@@ -43,7 +43,8 @@ Memory-light: one series at a time (``hist.npz`` members are streamed into
 
 ``windows.npz`` (one row per window, the snapshot's fixed ``horizon`` window,
 in metadata order; single-channel, usable targets only): ``history``
-(float32, concatenated, last ``history_cap`` points), ``history_offsets``,
+(float32, concatenated, the judged history: the last ``history_length``
+points of the snapshot's member, at most ``history_cap``), ``history_offsets``,
 ``target`` (n, h) float32, ``target_ts`` / ``first_seen_ts`` (n, h) int64,
 ``house_quantiles`` (n, h, 9) float32 (NaN where the house was not forecast
 on that window), ``has_house``, ``house_crps`` / ``house_mase`` (NaN when
@@ -83,7 +84,9 @@ PREVIEW_SCHEMA = "lane-d-pool-preview/1"
 INDEX_SCHEMA = "lane-d-spent-index/1"
 INDEX_NAME = "index.json"
 FILES = ("windows.npz", "README.md", "manifest.json")   # upload order: manifest last
-HISTORY_CAP = 16384
+# W6-S8 (amended 2026-11-29): the preview carries the history the judge used,
+# so the cap is the longest scorer context.
+HISTORY_CAP = 131072
 DEFAULT_SLACK_HOURS = 6.0
 QUANTILE_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 HOUR = 3600
@@ -357,6 +360,14 @@ def _build(pin, pool_dir: Path, out: Path, *, cut, now, house, history_cap, rule
     if int(meta["as_of_ts"]) > int(cut):
         raise EmbargoViolation(f"{meta['snapshot']}: as_of {meta['as_of_ts']} after cut {cut}")
     h = int(meta["horizon"])
+    # The judged history of a series' newest window is the last
+    # ``history_length`` stored points (``lane_d._band_windows``); a band
+    # snapshot stores a little more in front of it (W6-S8 slack).
+    judged = int(meta.get("history_length") or 0)
+
+    def newest(a: np.ndarray) -> np.ndarray:
+        return a[..., -judged:] if judged and a.shape[-1] > judged else a
+
     counts = {"series": 0, "missing_clock": 0, "missing_arrays": 0, "unusable_target": 0,
               "multichannel": 0, "future_target": 0}
     sel: list[dict] = []
@@ -391,8 +402,9 @@ def _build(pin, pool_dir: Path, out: Path, *, cut, now, house, history_cap, rule
                 continue
             row = None
             if house is not None:
-                row = house.rows.get(hist_key(_member(hz, sid), wid))
-            sel.append({"s": s, "wid": wid, "n": int(min(int(np.prod(shape)), history_cap)),
+                row = house.rows.get(hist_key(newest(_member(hz, sid)), wid))
+            sel.append({"s": s, "wid": wid,
+                        "n": int(min(int(np.prod(shape)), history_cap, judged or history_cap)),
                         "row": row, "target": np.asarray(target, np.float32).reshape(-1)})
         qrows = house.read_rows(r["row"] for r in sel if r["row"] is not None) if house else {}
         n = len(sel)
@@ -407,7 +419,8 @@ def _build(pin, pool_dir: Path, out: Path, *, cut, now, house, history_cap, rule
             # pass 2: stream the histories, score the house where it forecast
             sa = _StreamedArray(zf, "history", np.float32, int(offsets[-1]))
             for i, r in enumerate(sel):
-                full = np.asarray(_member(hz, str(r["s"]["series_id"])), np.float64).reshape(-1)
+                full = newest(np.asarray(_member(hz, str(r["s"]["series_id"])),
+                                         np.float64).reshape(-1))
                 sa.write(full[-r["n"]:] if r["n"] else full[:0])
                 if r["row"] is not None:
                     from ..eval.lane_d_scorer import score_window

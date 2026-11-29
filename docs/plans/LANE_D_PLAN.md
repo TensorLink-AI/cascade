@@ -2695,7 +2695,7 @@ item is marked **(rev6.6)**.
 
 | Item | Decision | Landed in |
 |---|---|---|
-| (a) | **Lane D contexts up to 128k from launch, each armed when its gates pass (owner 2026-11-23, DECIDED).** `[lane_d] contexts` lists **every variant from launch: {4096, 8192, 16384, 32768, 65536, 131072}**. A miner declares any of them at `ready`; a value not in `contexts` is still refused (§1.1: "the miner declares a context from `[lane_d] contexts`"). The scorer keeps today's rule: it truncates each window to the history it really has, ≤ the declared context, no padding. So a model uses as much context as it supports and the data allows. **Arming is automatic per variant, not a separate S8 overlay.** A variant is armed once **both** gates pass: (1) ≥ `min_long_series` (300) series from ≥ 20 sources can use it (W1/R16 readiness counts, measured after the forge gap fix); (2) T7's wall time and memory for that variant pass on the eval host that scores lane D (≤ 50% of a settlement, §1.6). **Until a variant is armed, an entry that declared it is scored at ~~the highest armed variant~~ (rev6.15) the highest armed variant below its declared context, and is skipped `context_below_armed` (stays pending) when none is below it** (the declaration is valid because the value is in `contexts`; it isn't refused, and it is scored at its own context from the settlement its variant arms). The main validator computes the armed set per settlement and records it, with the evidence it used, in the signed report, so satellites verify it instead of re-deriving it (W7a field, follow-up). Quality beyond 16k stays unproven (32× the trained length, §1.1); T7 measures it. The comparison stays fair because king and challenger are scored on identical targets. Training length and recipe are the miner's (lane D is open weights). **Open, flagged (not decided here):** the brief named the launch eval host as "a 96 GB GPU (the bench pod valeval-blackwell4 is an RTX PRO 6000 96 GB)". D11 still says the launch eval host is a pinned-torch 2.4.1+cu124 pod and **not** Blackwell sm_120, because the pinned torch can't run there (§1.6, §10.2, D11). This rev keeps D11. Gate (2) is measured on whichever pinned-torch host scores lane D. On the ≥ 24 GB launch host, 32k–128k will likely fail gate (2) until the 96 GB pinned-torch valeval-laned is provisioned (W6-S8). Moving the launch eval host to a 96 GB pinned-torch pod is a separate owner call: **[DECIDE D11]** | §1.1 context bullet; §1.7 "Moved to stage S8" + harvest bullets; W2 row (`contexts` default); W6-S8 row; T7 row; §5 S8 row; D2, D10 (§6); §11.2 `docs/LANE_D.md` row; §17 S8 row; §17.4 D2 |
+| (a) | **Lane D contexts up to 128k from launch, each armed when its gates pass (owner 2026-11-23, DECIDED).** `[lane_d] contexts` lists **every variant from launch: {4096, 8192, 16384, 32768, 65536, 131072}**. A miner declares any of them at `ready`; a value not in `contexts` is still refused (§1.1: "the miner declares a context from `[lane_d] contexts`"). The scorer keeps today's rule: it truncates each window to the history it really has, ≤ the declared context, no padding. So a model uses as much context as it supports and the data allows. **Arming is automatic per variant, not a separate S8 overlay.** A variant is armed once **both** gates pass: (1) ≥ `min_long_series` (300) series from ≥ 20 sources can use it (~~W1/R16 readiness counts, measured after the forge gap fix~~ **(amended 2026-11-29, owner)** counted by the builder on the `pool_d` snapshot, §1.7); (2) T7's wall time and memory for that variant pass on the eval host that scores lane D (≤ 50% of a settlement, §1.6). **Until a variant is armed, an entry that declared it is scored at ~~the highest armed variant~~ (rev6.15) the highest armed variant below its declared context, and is skipped `context_below_armed` (stays pending) when none is below it** (the declaration is valid because the value is in `contexts`; it isn't refused, and it is scored at its own context from the settlement its variant arms). The main validator computes the armed set per settlement and records it, with the evidence it used, in the signed report, so satellites verify it instead of re-deriving it (W7a field, follow-up). Quality beyond 16k stays unproven (32× the trained length, §1.1); T7 measures it. The comparison stays fair because king and challenger are scored on identical targets. Training length and recipe are the miner's (lane D is open weights). **Open, flagged (not decided here):** the brief named the launch eval host as "a 96 GB GPU (the bench pod valeval-blackwell4 is an RTX PRO 6000 96 GB)". D11 still says the launch eval host is a pinned-torch 2.4.1+cu124 pod and **not** Blackwell sm_120, because the pinned torch can't run there (§1.6, §10.2, D11). This rev keeps D11. Gate (2) is measured on whichever pinned-torch host scores lane D. On the ≥ 24 GB launch host, 32k–128k will likely fail gate (2) until the 96 GB pinned-torch valeval-laned is provisioned (W6-S8). Moving the launch eval host to a 96 GB pinned-torch pod is a separate owner call: **[DECIDE D11]** | §1.1 context bullet; §1.7 "Moved to stage S8" + harvest bullets; W2 row (`contexts` default); W6-S8 row; T7 row; §5 S8 row; D2, D10 (§6); §11.2 `docs/LANE_D.md` row; §17 S8 row; §17.4 D2 |
 
 ## rev6.5 (owner 2026-11-23; main @ e77ee6e)
 
@@ -4145,6 +4145,32 @@ every challenger shares one window draw and the king's scores
   joined (not re-selected), with history extended to **16384 + 64**. It
   carries the A1 timestamps (data time and first-seen per target point) and
   the hist/tgt split (D18).
+- **(amended 2026-11-29, owner)** **Long history rides in `pool_d` ("one longer pool", W6-S8).**
+  Five decisions, which supersede the struck text below:
+  1. The builder stores up to **131072** history points per series and
+     channel in the `pool_d` snapshot itself. There is no separate
+     long-history archive. Which series a snapshot holds is still decided on
+     the newest 16384 + 64 points, exactly as before; the older points are
+     added afterwards, as far back as the series stays inside the
+     missing-fraction rule, and never refuse a series. Under horizon bands
+     the snapshot also keeps the `target_points - horizon` points that let
+     the window at the earliest cut reach the full length.
+  2. Publish what was judged: the settlement eval set and the spent preview
+     carry each window's history as the judge cut it (caps raised from 16384
+     to 131072).
+  3. Long history may sit on the eval host, inside the snapshots, before its
+     context is armed. It is scored only at an armed context (§1.1).
+  4. Not part of this change: environment qualification for 32k–128k, deep
+     backfill and the new long sources (they stay with R15 / R16 / W6-S8).
+  5. Readiness describes the pool, not the source mirror: the builder counts,
+     per context in `[lane_d] contexts`, the series and distinct sources of
+     the built snapshot whose every window receives that many points, and
+     writes the `laned_readiness/1` document from those counts
+     (`--readiness-out`).
+
+  Rollout order: validator, eval host and publish jobs first, the builder
+  last. A long context is armed only after every retained pin is a long
+  snapshot (`docs/OPERATOR.md`, "Lane D long history").
 - **(rev3) Moved to stage S8** (~~armed by overlay through `contexts`, D10~~
   **(rev6.6:** no overlay; each variant arms automatically when its two gates
   pass, §1.1**)**): history to 131072 + 64, deep backfill, the new long sources (option 3
@@ -4164,20 +4190,32 @@ every challenger shares one window draw and the king's scores
      feeds `pool` (an owner/builder retention change, not a code path
      validators run);
   2. start recording the deep-history live sources (item 3 below);
-  3. the `pool_d` builder (R13) appends each selected series' new points to a
+  3. ~~the `pool_d` builder (R13) appends each selected series' new points to a
      **long-history archive**, keeping up to **131072 + 64** points per series
      and channel. It uses the W6a join key, carries the per-point first-seen
      record (W6fs) once that exists, and lives in a private bucket,
-     sha-pinned per day.
+     sha-pinned per day.~~ **(amended 2026-11-29, owner)** No archive: the `pool_d` builder re-reads
+     the forge mirror on every build and stores up to 131072 history points
+     per series and channel in the snapshot (decision 1 above). Only points
+     with a first-seen record are stored, as before.
 - **What does not change:** `pool` and lane A (byte-identity test as
-  strict); nothing is scored, sent to an eval host or revealed from the
-  archive before its context is armed ~~at S8~~ **(rev6.6:** by its gates, §1.1**)**; nothing runs on the box.
+  strict); ~~nothing is scored, sent to an eval host or revealed from the
+  archive before its context is armed at S8 (rev6.6: by its gates, §1.1)~~; nothing runs on the box.
+  **(amended 2026-11-29, owner)** Nothing is scored above an armed context. Long history does reach
+  the eval host inside the snapshots, and is published with the eval sets
+  after the spent cut, before its context is armed (decisions 2 and 3 above).
 - **Size bound (arithmetic, not measured):** 4,633 series × 131,136 points ×
   4 B (float32) is about **2.4 GB** for a full copy. Stored append-only, the
   daily delta is small. Most series never reach 128k (see the table below),
-  so the real size is below this.
-- **Readiness signal:** R16 reports, per context rung (32k/64k/128k), how many
-  series and sources have reached it. ~~S8 arms a rung only when
+  so the real size is below this. **(amended 2026-11-29, owner)** The bound now applies to each
+  `pool_d` snapshot (no append-only archive, so every retained pin carries
+  its own copy); `docs/OPERATOR.md` ("Lane D long history") has the
+  per-snapshot arithmetic.
+- **Readiness signal:** ~~R16 reports, per context rung (32k/64k/128k), how many
+  series and sources have reached it.~~ **(amended 2026-11-29, owner)** The `pool_d` builder reports,
+  per context rung, how many series and distinct sources of the built
+  snapshot give every window that many history points, and writes the
+  `laned_readiness/1` document from those counts (decision 5 above). ~~S8 arms a rung only when
   `min_long_series` is met.~~ **(rev6.6)** A rung arms only when
   `min_long_series` is met **and** T7 passes for it (§1.1); no S8 overlay.
 - **Metadata:** per-series (per-channel) `end_ts`, `first_target_ts` and the
@@ -4190,9 +4228,12 @@ every challenger shares one window draw and the king's scores
 
   This keeps the existing privacy rule: targets and scoring stay local
   (`eval_offload.py:7-10`).
-- **"One longer pool" is ruled out on RAM.** The box validator loads every
+- ~~**"One longer pool" is ruled out on RAM.** The box validator loads every
   series as float64 (`validator/pool.py:71-77`). 1,000 series × 131k × 8 B is
-  about **1 GB**, on a 7 GB box.
+  about **1 GB**, on a 7 GB box.~~ **(amended 2026-11-29, owner)** Superseded: since W-OFFBOX the box
+  no longer loads pools (the pool phase runs on the eval host), and the
+  box's pin sync streams `hist.npz` to disk in chunks. "One longer pool" is
+  the design (decision 1 above).
 
 **Getting the history** (cheapest first):
 
@@ -4275,7 +4316,10 @@ default) see the per-cadence table in rev6.10 (a):
 
 - weights are fixed at `ready`;
 - the same series' recent tails are revealed in `pool` at about 48 h anyway;
-- long history is withheld so lane A generators can't mimic it.
+- ~~long history is withheld so lane A generators can't mimic it.~~
+  **(amended 2026-11-29, owner)** Publish what was judged: the settlement eval set and the spent
+  preview carry each window's history as the judge cut it, up to 131072
+  points, once the snapshot is spent (decision 2, §1.7 "`pool_d` (D12)").
 
 After the dispute window, `pool_d_tgt` and the window ids are published, so
 anyone can check a crowned king's targets afterwards.
@@ -4401,7 +4445,7 @@ Accept command exits 0**, never on a builder's word. Conventions:
 | R12 | Eval-host provisioning kit: on-rent check (`nvidia-smi -L`, VRAM, driver, disk), pinned known_hosts, venv sync, handshake, owner-paste setup and recovery scripts (§10.4) | W4 | ci (scripts) + pod + owner | `scripts/laned/accept R12` (shellcheck + dry-run) and `--evidence evidence/r12_pod.json` for a live run |
 | R13 | `pool_d` builder VM provisioning: disk, wall, retry, credentials placement (no secrets printed), systemd timer | — | builder + owner | `scripts/laned/accept R13 --evidence evidence/r13.json` |
 | R14 | Testnet stack provisioning (§10.3): testnet-ctl, testnet-eval, testnet `[netconfig] owner_hotkey` set (release-level edit), hourly testnet `pool_d`, pod TTLs and verified teardown | R13 | testnet + owner | `scripts/laned/accept R14 --evidence evidence/r14.json` |
-| R16 | **(rev5)** Long-history harvest (§1.7 "Harvest now, score later"): sub-hourly forge-mirror retention on; deep-history sources recording; the builder's append-only per-series archive up to 131072 + 64 (W6a join key, private bucket, daily sha pin); per-rung readiness counts. Never scored before S8; never on the box | R13, W6a | builder + owner | `scripts/laned/accept R16 --evidence evidence/r16.json` (archive grows daily; `pool` bytes unchanged) |
+| R16 | **(rev5)** Long-history harvest (§1.7 "Harvest now, score later"): sub-hourly forge-mirror retention on; deep-history sources recording; ~~the builder's append-only per-series archive up to 131072 + 64 (W6a join key, private bucket, daily sha pin); per-rung readiness counts~~ **(amended 2026-11-29, owner)** no archive: the long history is stored in each `pool_d` snapshot and the per-rung readiness counts come from the built snapshot (W6-S8, §1.7). Never scored before S8; never on the box | R13, W6a | builder + owner | `scripts/laned/accept R16 --evidence evidence/r16.json` (archive grows daily; `pool` bytes unchanged) |
 | R15 | **(rev3)** Testnet pool_mkt cadence for lane D: a scheduled publish for the testnet lane D path that doesn't depend on `[marketcast] from_block` (today scheduled runs skip while it is 0, `publish-mkt-pool.yml:84-95`) | R14 | ci + testnet | `scripts/laned/accept R15 --evidence evidence/r15.json` (≥ 4 consecutive 6 h snapshots published on testnet) |
 
 **Lane D core**
@@ -4428,12 +4472,12 @@ Accept command exits 0**, never on a builder's word. Conventions:
 | W5i | **RETIRED (owner 2026-11-24, DECIDED), rev6.18 D24: not built; the public half replaces it.** ~~**(rev6.9, owner 2026-11-23)** Slow-cadence backtest windows and their scoring weight (rev6.9 spec). (1) **Windows builder:** the per-cadence horizon bins; bin and h drawn per window from the boundary block hash ~~(`sha256(block_hash ‖ series_id ‖ "lane_d_backtest")`)~~ **(on merge with rev6.10)** by the W5j seeded per-cell draw (W5i supplies the slow-cadence cells and the hold-out rule), the same for king and every cohort member; daily short ⇒ a forward window at the drawn h through W5a's both-clocks rule; every other slow bin ⇒ a backtest hold-out (the last h points of the pinned `pool_d` snapshot's series, history before it, no padding); `backtest_short_history` skip; floors, freeze and `max_source_share` count forward windows only. (2) **Scorer/verdict:** forward and backtest sub-scores, combined as `log R = (1 − c)·log R_fwd + c·log clamp(R_bt, r_floor, 1/r_floor)` with `c = min(backtest_weight_cap, n_bt/(n_bt + n_fwd))`, clamped inside every bootstrap replicate of the max-T cohort LCB. (3) **Config:** `backtest_weight_cap`, `backtest_ratio_floor`; the loader refuses `backtest_weight_cap > 0` unless `1 − backtest_ratio_floor ** backtest_weight_cap < d_margin` (re-checked on overlay adoption); ~~default 0 = nothing built or scored~~ **(rev6.15)** default 0.05 (on at launch); 0 = nothing built or scored. (4) **Report:** per window `kind`, `freq_class`, `bin`, `h`; per entry and bar `forward` and `backtest` sub-scores plus the combined score. (5) **Audit + replay:** re-derive the draws, the clamp and the combined verdict independently. Touched modules: `cascade/validator/lane_d.py` (`load_pool`, `window_id`, `judge_cohort`), `cascade/validator/lane_d_forward.py` (per-window h for daily short), `cascade/validator/lane_d_frozen.py` (forward-only floors), `cascade/eval/lane_d_scorer.py` (h ≤ 180 per window; already capped at 512), `cascade/eval/bootstrap.py` (the combined statistic for `cohort_maxt_lcbs`), `cascade/shared/config/lane_d.py` (keys + inequality), `cascade/validator/schemas/lane_d_report_1.json` and `cascade/validator/lane_d_report.py` (fields + cross-field checks), `cascade/audit/lane_d.py` (W9 re-derivation), `cascade/satellite/lane_d_replay.py` (W7d, independent implementation), `cascade/validator/lane_d_inputs.py` (W8c supplies backtest histories and targets). **Follow-up (W11):** the cascade-ops alert on backtest gain ≫ forward gain~~ | W5a, W5b, W5d, W7a, W9, W7d, W5j | ci + testnet | `scripts/laned/accept W5i` |
 | W6a | `pool_d` selection = `pool`'s selected series ids (joined, not re-selected). **(rev5) Join rule:** the emitted `series_id` isn't stable. Collision suffixes `-2`, `-3`… are assigned in sort order (`builder.py:361-370, 471-480`), and `content_hash` is the sha256 of the (truncated) values (`:295`), so it changes whenever the tail moves and differs between `pool` and `pool_d` histories. Join on **(source, the pre-suffix source series key, channel)**, both built in the **same builder run** from the same forge records, never by emitted id or content hash. A key collision inside one source refuses the series from `pool_d` (logged) | W1 | ci + builder | `scripts/laned/accept W6a` (`pool` bytes unchanged) |
 | W6fs | **(rev3, launch-blocking)** First-seen recording: an append-only ingest log in the forge mirror path recording, per partition or point, the first time our mirror saw it, plus a per-feed mirror-lag measurement (source publish stamp where available). **Scope:** a recorder + reader used only by the `pool_d` builder. **Invariant:** `pool` bytes and lane A windows byte-identical (the test diffs a `pool` build with and without the recorder). **Tests:** first-seen never later than any snapshot containing the point; rewrites and backfills keep the *first* time; lag computed per feed. Not implemented in this PR  **(rev5) Attestation (B12):** a ~~daily~~ **(rev6.11)** per-3-hourly-period digest (Merkle root) of the ingest log is committed **before** any snapshot uses that ~~day's~~ period's records **(rev6.26: before the snapshot is cut; the period must have ended by its `as_of`, the root may follow `as_of`)**: in the signed receipt, or on chain via the main validator's commitment. A snapshot whose first-seen records postdate their committed root is refused. **(rev6.10) Release-time record:** W6fs is **required** for the embargo rule (`release(p) = first_seen(p) + e`). The recorder doesn't store `release` (it's derived, so the catalog can't rewrite history). It stores first-seen per point under the B12 Merkle root, plus per feed the measured `max(data_ts − first_seen)`, which W6b uses to force `e = 0` on publish-ahead feeds (rec). Test: release is recomputable from the signed first-seen record and the pinned `e` alone | W1 | builder | `scripts/laned/accept W6fs --evidence evidence/w6fs.json` |
-| W6b | **(rev3)** Extended history **to 16384 + 64** + per-series (per-channel) `end_ts` / `first_target_ts`. **(rev6.1)** Also writes, for **every** series, `frontier` (a list, possibly empty: one record per earlier snapshot holding that series), and, for **every** feed in `pool_d`, a `feeds` entry (`mirror_lag_hours`, a number or `null`, and `forecast_product`). A `pool_d` in which any series lacks `frontier` (absent or `null`) or any feed lacks a `feeds` entry is **invalid**; the builder's tests assert that none does (RV3 BLOCKING 1: W5a's eligibility fails open on a missing key). **(rev6.10)** Each `feeds` entry also carries `embargo_hours`, the **effective** value: the TSBench-Forge catalog's per-feed `embargo_hours` (`sources.yaml`, read by the `pool_d` builder alongside the catalog fields `tsbench_forge.py:340` already reads), clamped to `[lane_d] embargo_hours`; the global value when the catalog has none; **0** for a feed W6fs shows as publish-ahead (rec). ~~**(rev6.11)** The sub-hourly zero is applied per series by W5a from `freq`, not written here.~~ **(rev6.12)** No sub-hourly zero: the pinned value applies to every series of the feed. A negative or non-numeric catalog value leaves the feed out of `feeds` (fail closed). `pool` bytes unchanged | W6a, W6fs, W2e | builder | `scripts/laned/accept W6b --evidence evidence/w6b.json` |
+| W6b | **(rev3)** Extended history **to 16384 + 64** (**(amended 2026-11-29, owner)** stored to 131072 + 64 by W6-S8; a series is still kept or refused on its newest 16384 + 64 points) + per-series (per-channel) `end_ts` / `first_target_ts`. **(rev6.1)** Also writes, for **every** series, `frontier` (a list, possibly empty: one record per earlier snapshot holding that series), and, for **every** feed in `pool_d`, a `feeds` entry (`mirror_lag_hours`, a number or `null`, and `forecast_product`). A `pool_d` in which any series lacks `frontier` (absent or `null`) or any feed lacks a `feeds` entry is **invalid**; the builder's tests assert that none does (RV3 BLOCKING 1: W5a's eligibility fails open on a missing key). **(rev6.10)** Each `feeds` entry also carries `embargo_hours`, the **effective** value: the TSBench-Forge catalog's per-feed `embargo_hours` (`sources.yaml`, read by the `pool_d` builder alongside the catalog fields `tsbench_forge.py:340` already reads), clamped to `[lane_d] embargo_hours`; the global value when the catalog has none; **0** for a feed W6fs shows as publish-ahead (rec). ~~**(rev6.11)** The sub-hourly zero is applied per series by W5a from `freq`, not written here.~~ **(rev6.12)** No sub-hourly zero: the pinned value applies to every series of the feed. A negative or non-numeric catalog value leaves the feed out of `feeds` (fail closed). `pool` bytes unchanged | W6a, W6fs, W2e | builder | `scripts/laned/accept W6b --evidence evidence/w6b.json` |
 | W6c | `pool_d_hist` / `pool_d_tgt` split | W6b | ci + builder | `scripts/laned/accept W6c` |
 | W6d | Pinning on Hippius; digests in reports; retention. **(rev6.11)** **Cadence: one `pool_d` snapshot every 3 h** (owner 2026-11-23), built on lane D's own CPU builder, independent of lane A's daily `pool`; each build finishes before a settlement boundary (rec); retention keeps every snapshot an open entry's eligible or frozen set references; the build wall must stay < 3 h (alert otherwise). **(rev6.10)** The pinned snapshot (sha256 in every report) is the only source of the per-feed `embargo_hours` a verdict used; the report also carries the sha256 of the catalog `sources.yaml` the builder read, for provenance only (never re-read by audit or replay) | W6c, W3a | builder | `scripts/laned/accept W6d --evidence evidence/w6d.json` |
 | W6rv | **(rev6.11)** **Not needed (owner 2026-11-23: "don't need for lane A, it's only for lane D"); not built.** **Guard note:** lane A's `publish-pool.yml` cadence must not increase unless this WP ships first. ~~**(rev6.10, rec; needs owner yes: changes lane A reveal timing, not pool bytes)**~~ Enforce the embargo at the reveal side so lane A's ~48 h (today emergent: `keep_newest = 2`, `cascade/pool/reveal.py:66-79`, `cli.py:384-388`, × daily cron `publish-pool.yml:45`) can't drift below `[lane_d] embargo_hours`: `select_reveals` also withholds any snapshot built less than `embargo_hours` ago, for every reveal prefix (`--lane`) that can carry forge points; both read the one chain.toml value. **Tests:** three real snapshots published inside 48 h (keep_newest alone would reveal the oldest) ⇒ the oldest is withheld until 48 h after its own build, so every point is revealed ≥ `first_seen + embargo_hours`; revealed bytes unchanged; sentinel handling unchanged | W2e | ci | `scripts/laned/accept W6rv` |
 | W6s-*n* | **(rev3: moved to S8)** One WP per deep-history source (option 3, §1.7), each passing cleaning, domain and source keys | W6b | builder | `scripts/laned/accept W6s-<name> --evidence evidence/w6s_<name>.json` |
-| W6-S8 | **(rev3)** S8 long-context work: history to 131072 + 64, deep backfill, valeval-laned (96 GB pinned-torch) provisioning. **(rev6.6)** S8 is no longer the gate for the 32k–128k contexts (they are in `contexts` from launch and arm automatically on `min_long_series` + T7, §1.1). W6-S8 still owns the 131072 + 64 history/backfill work and valeval-laned provisioning~~, which in practice is what lets those variants pass their gates~~ **(amended 2026-11-29)**: 32k–128k are measured on the eval host that scores lane D, and valeval-laned is provisioned only if a variant does not fit there (T7) | W6d | builder + pod | `scripts/laned/accept W6-S8 --evidence evidence/w6s8.json` |
+| W6-S8 | **(rev3)** S8 long-context work: history to 131072 + 64, deep backfill, valeval-laned (96 GB pinned-torch) provisioning. **(rev6.6)** S8 is no longer the gate for the 32k–128k contexts (they are in `contexts` from launch and arm automatically on `min_long_series` + T7, §1.1). W6-S8 still owns the 131072 + 64 history/backfill work and valeval-laned provisioning~~, which in practice is what lets those variants pass their gates~~ **(amended 2026-11-29)**: 32k–128k are measured on the eval host that scores lane D, and valeval-laned is provisioned only if a variant does not fit there (T7). **(amended 2026-11-29, owner)** The 131072 history is stored in the `pool_d` snapshot itself (§1.7, five decisions; `tests/accept/w6_s8`); deep backfill and the new long sources are separate work | W6d | builder + pod | `scripts/laned/accept W6-S8 --evidence evidence/w6s8.json` |
 | W3b1 | Gate suite draw from the boundary block hash | W1.5 | ci | `scripts/laned/accept W3b1` |
 | W3b2 | Paired sweep vs KING_D and house on one host | W3b1 | ci (recorded suite outputs) + pod | `scripts/laned/accept W3b2` |
 | W3b3 | **(rev5)** Sentinel sweep + publish: the era's §16 sentinel suite (not fixed TIME), swept and published for every new king, never gating | W3b2 | ci | `scripts/laned/accept W3b3` |

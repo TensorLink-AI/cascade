@@ -3,8 +3,9 @@
 Runs on the dedicated ``pool_d`` CPU builder, never on the box. One snapshot
 holds, for every series the W6a join selected from lane A's ``pool``:
 
-* history up to ``history_length`` (16384) points plus the ``horizon`` (64)
-  target, cut from the SAME forge mirror at the snapshot's ``as_of_ts``;
+* history up to ``history_length`` (131072) points plus the ``horizon`` (64)
+  target, cut from the SAME forge mirror at the snapshot's ``as_of_ts``
+  (long history, W6-S8, below);
 * per series (per channel) the data time and the W6fs first-seen time of
   every target point (``target_ts``, ``first_seen_ts``), ``first_target_ts``
   and ``end_ts``;
@@ -31,6 +32,21 @@ together with its series (fail closed; the snapshot stays valid). The files
 (``metadata.json``, ``hist.npz``, ``tgt.npz``) are written deterministically,
 so the snapshot sha256 is a content address anyone can re-derive. Lane A's
 ``pool`` is never written or changed here.
+
+Long history (W6-S8, amended 2026-11-29). Which series a snapshot holds is
+decided exactly as before, on the newest ``MEMBERSHIP_HISTORY`` (16384)
+history points plus the target (:func:`_cut`: missing fraction, degenerate).
+A kept series is then extended backwards, inside the same freshest segment,
+up to ``history_length`` (131072) points while the stored history still
+satisfies ``max_missing_frac`` (:func:`_extend_back`); a gappy old stretch
+shortens the extension, it never drops the series, and the newest 16384 + 64
+values are the same bytes as a 16384 build's. Under horizon bands each series
+also keeps ``target_points - horizon`` more points, so the window at the
+region's earliest cut still reaches ``history_length``. ``history_len`` is the
+stored length; :func:`long_history_counts` counts, per ``[lane_d] contexts``
+value, the series and sources whose every window receives that many points
+(the per-variant arming gate's ``laned_readiness/1`` input, measured on the
+pool itself).
 
 W2e note: ``[lane_d] embargo_hours`` is read from the parsed ``[lane_d]``
 table when it carries the key, else the plan default 48 (rev6.10 (a)).
@@ -69,7 +85,12 @@ from .builder import _interp_channel, _sanitize_id
 
 POOL_D_SCHEMA = "pool_d/1"
 BUILDER_VERSION = "cascade-pool-d/1"
-HISTORY_LENGTH = 16_384
+HISTORY_LENGTH = 131_072
+# W6-S8: the keep / refuse rule reads the newest this many history points (plus
+# the target), whatever ``history_length`` stores, so the long history never
+# changes which series a snapshot holds.
+MEMBERSHIP_HISTORY = 16_384
+READINESS_SCHEMA = "laned_readiness/1"   # cascade.eval.lane_d_scorer.READINESS_SCHEMA
 # The loader's [lane_d] embargo_hours default (W2e), never a second literal.
 DEFAULT_EMBARGO_HOURS = float(LaneDConfig.embargo_hours)
 EVIDENCE_SCHEMA = "laned-evidence/w6b/1"
@@ -185,10 +206,20 @@ def write_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
             zf.writestr(info, buf.getvalue())
 
 
+def _file_sha256(path: Path) -> str:
+    """sha256 of a file, read in 1 MiB chunks (the box hashes each synced
+    snapshot; a long ``hist.npz`` must never be held in memory there)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def snapshot_sha256(pool_dir: Path | str) -> str:
     """The snapshot digest :func:`cascade.validator.lane_d.load_pool` computes."""
     d = Path(pool_dir)
-    return hashlib.sha256("".join(hashlib.sha256((d / n).read_bytes()).hexdigest()
+    return hashlib.sha256("".join(_file_sha256(d / n)
                                   for n in SNAPSHOT_FILES).encode()).hexdigest()
 
 
@@ -225,11 +256,13 @@ def _channel_column(entry: Mapping, sel, sub, excluded) -> str | None:
 
 
 def _cut(values: np.ndarray, cfg: PoolDBuildConfig) -> tuple[np.ndarray, np.ndarray] | str:
-    """``(history float32, target float32)`` or a refusal reason."""
+    """The membership cut: ``(history float32, target float32)`` over the
+    newest ``min(history_length, MEMBERSHIP_HISTORY)`` history points plus the
+    target, or a refusal reason."""
     h = int(cfg.horizon)
     if values.size < h + int(cfg.min_context):
         return "too_short"
-    tail = values[-(int(cfg.history_length) + h):]
+    tail = values[-(min(int(cfg.history_length), MEMBERSHIP_HISTORY) + h):]
     target, hist = tail[-h:], tail[:-h]
     if not np.isfinite(target).all():
         return "target_gap"
@@ -239,6 +272,56 @@ def _cut(values: np.ndarray, cfg: PoolDBuildConfig) -> tuple[np.ndarray, np.ndar
     if np.ptp(filled) == 0.0 or float(np.std(filled)) < cfg.min_std:
         return "degenerate"
     return filled.astype(np.float32), target.astype(np.float32)
+
+
+def _extend_back(older: np.ndarray, kept: np.ndarray, room: int,
+                 cfg: PoolDBuildConfig) -> np.ndarray:
+    """The long history in front of the membership cut (W6-S8): at most
+    ``room`` of the ``older`` raw points (the same segment, right before the
+    cut), interpolated, float32, oldest first.
+
+    Walking back from the cut, the extension stops before the first point at
+    which the stored history (``kept``, the cut's raw history, plus the
+    extension) would have more than ``max_missing_frac`` non-finite points,
+    and it starts at a real value (never a constant-extrapolated edge). Gaps
+    inside it are linearly interpolated between their real neighbours. The
+    cut's own values are not touched."""
+    cand = np.asarray(older[-room:] if room > 0 else older[:0], dtype=np.float64)
+    if not cand.size:
+        return np.zeros(0, np.float32)
+    bad = ~np.isfinite(cand[::-1])                      # nearest the cut first
+    n_bad = int((~np.isfinite(kept)).sum()) + np.cumsum(bad)
+    over = np.flatnonzero(n_bad / (kept.size + np.arange(1, cand.size + 1))
+                          > cfg.max_missing_frac)
+    real = np.flatnonzero(~bad[:int(over[0]) if over.size else cand.size])
+    if not real.size:
+        return np.zeros(0, np.float32)
+    k = int(real[-1]) + 1
+    filled, _ = _interp_channel(np.concatenate([cand[-k:], np.asarray(kept, np.float64)]))
+    return filled[:k].astype(np.float32)
+
+
+def long_history_counts(meta: Mapping, contexts: Sequence[int]) -> list[dict]:
+    """Per context, ascending: how many series of a snapshot (and how many
+    distinct ``source`` clusters) give EVERY window that many history points.
+    A window at the region's earliest cut sees ``history_len -
+    (target_points - horizon)`` points (``history_len`` without bands)."""
+    h = int(meta["horizon"])
+    usable = [(int(s["history_len"]) - (int(s.get("target_points", h)) - h),
+               str(s.get("source") or s["series_id"])) for s in meta["series"]]
+    out = []
+    for c in sorted({int(c) for c in contexts}):
+        hit = [src for n, src in usable if n >= c]
+        out.append({"context": c, "series": len(hit), "sources": len(set(hit))})
+    return out
+
+
+def readiness_doc(meta: Mapping, contexts: Sequence[int]) -> dict:
+    """The ``laned_readiness/1`` document of one snapshot: exactly ``{"schema",
+    "rungs": [{"context", "series", "sources"}]}``, the shape the per-variant
+    arming gate reads (``cascade.eval.lane_d_scorer.armed_record``), counted
+    on the pool itself rather than on the forge mirror."""
+    return {"schema": READINESS_SCHEMA, "rungs": long_history_counts(meta, contexts)}
 
 
 def _dedupe_repeated_ts(ts: np.ndarray, seen: np.ndarray, values: np.ndarray
@@ -467,10 +550,7 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
                 if bad is not None:
                     refused[sel.pool_d_series_id] = bad
                     continue
-                for t in seg_ts:
-                    roots_used.add(index.root_for(feed, pj, int(t)))
                 sid = sel.pool_d_series_id
-                hist[sid], tgt[sid] = h_vals, t_vals
                 region = None
                 if cfg.horizon_bands:
                     r = region_points(freq, col_vals[lo:hi][-n_used:], n_used, cfg)
@@ -482,6 +562,19 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
                         reg_ts, reg_seen = target_ts, first_seen_ts
                     clocks[sid] = np.asarray([reg_ts, reg_seen], dtype=np.int64)
                     region = r
+                # W6-S8: the membership cut above decided keep / refuse and
+                # the region; only now is the history extended backwards, to
+                # ``history_length`` plus the region's slack (so the window at
+                # the region's earliest cut still reaches ``history_length``).
+                seg = col_vals[lo:hi]
+                room = (int(cfg.history_length) + (region or int(cfg.horizon))
+                        - int(cfg.horizon) - h_vals.size)
+                older = _extend_back(seg[:-n_used], seg[-n_used:-t_vals.size], room, cfg)
+                if older.size:
+                    h_vals = np.concatenate([older, h_vals])
+                for t in ts_arr[lo:hi][-(h_vals.size + t_vals.size):]:
+                    roots_used.add(index.root_for(feed, pj, int(t)))
+                hist[sid], tgt[sid] = h_vals, t_vals
                 series_out.append({
                     "series_id": sid, "pool_series_id": sel.pool_series_id,
                     "source": sel.cluster, "feed": feed, "panel": panel,
@@ -818,6 +911,10 @@ def main(argv: list[str] | None = None) -> int:
                          "the loader's default chain.toml)")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--evidence-out", type=Path, default=None)
+    ap.add_argument("--readiness-out", type=Path, default=None,
+                    help="write this snapshot's laned_readiness/1 document (series and "
+                         "sources per [lane_d] contexts value, counted on the pool); the "
+                         "input of `cascade.lane_d.ops_jobs evidence --readiness`")
     ap.add_argument("--max-unreadable-files", type=int, default=None,
                     help="systemic-read-failure guard (default 50)")
     ap.add_argument("--max-unreadable-frac", type=float, default=None,
@@ -845,7 +942,8 @@ def main(argv: list[str] | None = None) -> int:
     # [lane_d] horizon / embargo_hours always come from a chain config: the
     # named file, else the loader's default chain.toml (item 7: the builder
     # never falls back to a hard-coded embargo).
-    cfg = PoolDBuildConfig.from_lane_d(load_chain_config(args.chain_toml).lane_d)
+    lane_d_cfg = load_chain_config(args.chain_toml).lane_d
+    cfg = PoolDBuildConfig.from_lane_d(lane_d_cfg)
     guard = {k: v for k, v in (("max_unreadable_files", args.max_unreadable_files),
                                ("max_unreadable_frac", args.max_unreadable_frac))
              if v is not None}
@@ -899,8 +997,14 @@ def main(argv: list[str] | None = None) -> int:
           f"feeds={summary.n_feeds} refused={len(summary.refused)}"
           + (f" quarantined={len(summary.quarantine)}" if summary.quarantine else "")
           + (f" unreadable={len(summary.unreadable)}" if summary.unreadable else ""))
+    meta = json.loads((args.out / "metadata.json").read_text(encoding="utf-8"))
+    contexts = tuple(getattr(lane_d_cfg, "contexts", ()) or ())
+    if args.readiness_out is not None:
+        args.readiness_out.parent.mkdir(parents=True, exist_ok=True)
+        args.readiness_out.write_text(
+            json.dumps(readiness_doc(meta, contexts), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
     if args.evidence_out is not None:
-        meta = json.loads((args.out / "metadata.json").read_text(encoding="utf-8"))
         doc = {
             "schema": EVIDENCE_SCHEMA, "wp": "W6b", "source": "builder",
             "generated_by": "cascade.pool.pool_d_build", "host": socket.gethostname(),
@@ -909,6 +1013,7 @@ def main(argv: list[str] | None = None) -> int:
             "n_series": summary.n_series, "n_feeds": summary.n_feeds,
             "history_length": int(cfg.history_length),
             "max_history_len": max(int(s["history_len"]) for s in meta["series"]),
+            "long_history": long_history_counts(meta, contexts),
             "problems": validate_pool_d(args.out), "lane_a_unchanged": True,
             "lane_a_pool_sha256": lane_a_pool_sha256(args.lane_a_pool),
             "catalog_sha256": meta["catalog_sha256"],
@@ -933,6 +1038,7 @@ __all__ = [
     "BUILDER_VERSION",
     "DEFAULT_EMBARGO_HOURS",
     "HISTORY_LENGTH",
+    "MEMBERSHIP_HISTORY",
     "POOL_D_SCHEMA",
     "PoolDBuildConfig",
     "PoolDSummary",
@@ -941,7 +1047,9 @@ __all__ = [
     "lane_a_pool_sha256",
     "lane_a_ref_path",
     "lane_d_embargo_hours",
+    "long_history_counts",
     "main",
+    "readiness_doc",
     "replay_lane_a",
     "snapshot_sha256",
     "validate_pool_d",
