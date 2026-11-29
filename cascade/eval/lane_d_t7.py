@@ -1,10 +1,15 @@
 """T7 measurement kit for lane D context variants (LANE_D_PLAN §4 T7, §1.6).
 
-The T7 pod run times the lane D scorer per context variant on the launch eval
-host (4k/8k/16k) or on ``valeval-laned`` (32k–128k, S8 only), checks that a
-4k checkpoint and a byte copy declared at 128k score identically on windows
-with ≤ 4096 history, and writes ``evidence/t7.json`` (schema ``laned_t7/1``)
-from :func:`build_evidence` with ``json.dump``.
+The T7 pod run times the lane D scorer per context variant (4k–128k) on the
+eval host that scores lane D, checks that a 4k checkpoint and a byte copy
+declared at 128k score identically on windows with ≤ 4096 history, and writes
+``evidence/t7.json`` (schema ``laned_t7/1``) from :func:`build_evidence` with
+``json.dump``.
+
+No variant is tied to a host name (plan D11 rev6.18, T7 rev6.6): every row
+records the ``host`` and ``gpu`` it was measured on, and a bigger host is
+needed only when a variant does not fit the budget on the one that scores
+lane D.
 
 A variant is armed only when its projected settlement wall time and its peak
 memory fit the budget: ≤ 50% of a settlement and the host GPU's memory
@@ -46,8 +51,6 @@ from .lane_d_scorer import SCORER_CONTEXTS, batch_plan, forecast_quantiles
 SCHEMA = "laned_t7/1"
 WP = "W5d"
 LAUNCH_VARIANTS: tuple[int, ...] = (4096, 8192, 16384)
-S8_HOST = "valeval-laned"          # 96 GB, rented only at S8 for 32k–128k
-MAX_LAUNCH_VARIANT = max(LAUNCH_VARIANTS)
 TRAINED_CONTEXT = 4096             # 128 patches: the training row length
 DECLARED_CONTEXT = max(SCORER_CONTEXTS)
 MIN_MODELS = 10                    # up to 8 entries + KING_D + house per settlement
@@ -101,10 +104,6 @@ def _check_setup(*, host, gpu, variant, budget, n_models, n_windows) -> int:
     for name, value in (("host", host), ("gpu", gpu)):
         if not isinstance(value, str) or not value.strip():
             raise ValueError(f"{name} must be a non-empty string, got {value!r}")
-    if v <= MAX_LAUNCH_VARIANT and host == S8_HOST:
-        raise ValueError(f"variant {v} is measured on the launch eval host, never {S8_HOST}")
-    if v > MAX_LAUNCH_VARIANT and host != S8_HOST:
-        raise ValueError(f"variant {v} is an S8 variant, measured on {S8_HOST}, not {host!r}")
     if _int(n_models, "n_models") < MIN_MODELS:
         raise ValueError(f"n_models must be ≥ {MIN_MODELS} (8 entries + KING_D + house), "
                          f"got {n_models!r}")
@@ -279,5 +278,5 @@ def short_window_check(checkpoint_dir, histories, *, horizon, device: str = "cpu
 
 
 __all__ = ["CPU_PEAK_MEM_SOURCE", "CUDA_PEAK_MEM_SOURCE", "LAUNCH_VARIANTS",
-           "PEAK_MEM_SOURCES", "S8_HOST", "SCHEMA", "ShortHistoryError", "build_evidence",
+           "PEAK_MEM_SOURCES", "SCHEMA", "ShortHistoryError", "build_evidence",
            "measure_variant", "settlement_budget", "short_window_check", "variant_row"]
