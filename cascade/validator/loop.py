@@ -1151,11 +1151,19 @@ class ValidatorRunner(
     def _mkt_retry_poll(self, client: object) -> None:
         """In-window retry of the MarketCast offloaded report publish (owner
         2026-11-28; :meth:`MarketCastMixin._mkt_retry_tick`). Nothing is read
-        unless a run left rounds without a report. Never raises."""
-        if not self.__dict__.get("_mkt_pub_retry"):
-            return
+        unless a run left rounds without a report. The first poll of a
+        process also queues the saved rounds a restart left without a report
+        (:meth:`MarketCastMixin._mkt_resume_at_start`). Never raises."""
         try:
-            self._mkt_retry_tick(int(client.current_block()))  # type: ignore[attr-defined]
+            head = None
+            if not self.__dict__.get("_mkt_resume_done"):
+                head = int(client.current_block())  # type: ignore[attr-defined]
+                self._mkt_resume_at_start(head)
+            if not self.__dict__.get("_mkt_pub_retry"):
+                return
+            if head is None:
+                head = int(client.current_block())  # type: ignore[attr-defined]
+            self._mkt_retry_tick(head)
         except Exception as e:  # noqa: BLE001
             log.warning("marketcast retry poll failed: %s", e)
 
