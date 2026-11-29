@@ -87,9 +87,23 @@ those (`windows.npz`) or on your own data with `--series S.npz`.
 
 Real lane D evaluation windows, each with the score of the current king (the
 house, the best lane A checkpoint), and a script that judges your checkpoint
-against it by the settlement rule (both halves, 50/50, the crown bar):
+against it by the settlement rule (both halves, 50/50, the crown bar).
 
-<https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/README.md>
+One command downloads it (about 190 MB, every file checked against a sha256
+pinned in the CLI) and scores your checkpoint:
+
+```bash
+cascade lane-d example --out ./example-round                       # download only
+cascade lane-d example --out ./example-round \
+    --candidate ./my-trained-ckpt --context 4096 --device cuda     # download, then score
+```
+
+Files already in `--out` with the right sha256 are kept, so the second
+command downloads nothing. `--max-windows 200` is a quick smoke run;
+`--json` gives your score and the house's for every window.
+
+What is in it
+(<https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/README.md>):
 
 | File | What |
 |---|---|
@@ -97,6 +111,9 @@ against it by the settlement rule (both halves, 50/50, the crown bar):
 | [`public_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/public_windows.npz) | The 496 public-benchmark windows settlement 9,615,600 judged (GiftEvalPretrain and RMISC, horizons 32 to 928), with the house's CRPS and MASE per window |
 | [`score_round.py`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/score_round.py) | Scores your checkpoint on both files and prints the verdict |
 | [`manifest.json`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/manifest.json) | sha256 of each file, the settlement's parameters and bar |
+
+Without the CLI (an older checkout), fetch the files and run the script that
+ships with the round:
 
 ```bash
 mkdir example-round && cd example-round
@@ -108,8 +125,8 @@ python /path/to/example-round/score_round.py \
     --round /path/to/example-round --candidate ./my-trained-ckpt --context 4096
 ```
 
-It prints your gain over the house on each half, the combined lower bound,
-the bar, and whether you would clear. You do not need the house weights: the
+Either way it prints your gain over the house on each half, the combined
+lower bound, the bar, and whether you would clear. You do not need the house weights: the
 round stores the house's score for every window. It is an unsigned example,
 not a settlement. The live pool validators judge on is newer and private, so
 treat the result as directional.

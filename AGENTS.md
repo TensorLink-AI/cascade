@@ -116,6 +116,10 @@ agent's role is to prepare and check the entry locally. Read
 
 - Free, local and offline: `cascade lane-d test`, `cascade lane-d export`,
   `cascade lane-d verify` and `cascade lane-d status` (read-only).
+- `cascade lane-d example --out DIR --candidate CKPT --context C` downloads
+  the public example round (real windows with the king's score on each,
+  sha256-checked) and judges the checkpoint by the settlement rule. It needs
+  no king checkpoint and submits nothing.
 - `cascade lane-d test CKPT --king KING --context C --pool-dir P` (or
   `--series S.npz`) scores the checkpoint the way validators do, with their
   own code: the window draw, `score_window` and `judge_cohort` against the
@@ -324,6 +328,7 @@ All read-only or local:
 | `cascade lane-b test DIR ...` | Local selected-expert training, target checks and directional acceptance |
 | `cascade lane-c test DIR ...` | Local pinned-base training and forward held-out scoring |
 | `cascade lane-c fetch-base ...` | Download and digest-check the pinned base |
+| `cascade lane-d example --out DIR [--candidate CKPT --context C]` | Download the public lane D example round and score a checkpoint against the king's stored scores |
 | `cascade lane-d test CKPT ...` | Local lane D scoring with the validators' judge against the king's checkpoint and the crown bar |
 | `cascade lane-d export SRC --out DIR` / `cascade lane-d verify DIR` | Write and check a lane D entry locally |
 | `cascade lane-c snapshot DIR ...` | Download public bars for local experiments |

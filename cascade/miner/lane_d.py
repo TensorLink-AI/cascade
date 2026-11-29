@@ -26,6 +26,11 @@ D14) and the repo's own ``model.py`` / ``forecast_wrapper.py`` bytes.
   local checkpoint offline with the validators' own lane D code (draw,
   ``score_window``, ``judge_cohort``, the crown bar); directional, submits
   nothing (``cascade.miner.lane_d_preview``, loaded at call time).
+* ``example --out DIR [--candidate CKPT --context C]`` — download the public
+  example round (real evaluation windows with the king's score on each,
+  every file checked against a pinned sha256) and judge a checkpoint on it
+  by the settlement rule; needs no king checkpoint, submits nothing
+  (``cascade.miner.lane_d_example``, loaded at call time).
 
 No flag takes a credential or a URL to a grant (§1.2). The hotkey signs; the
 coldkey is never opened. The lane D intake and ingest helpers are loaded at
@@ -121,6 +126,7 @@ def _chain_args(p: argparse.ArgumentParser) -> None:
 
 LANE_D_EPILOG = """\
 examples (one dedicated hotkey; BF16 weights; MIT is the only licence):
+  cascade lane-d example --out ./example-round --candidate ./trained-ckpt --context 4096 --device cuda
   cascade lane-d test ./trained-ckpt --king ./king --context 16384 --pool-dir ./pool_d --device cuda
   cascade lane-d export ./trained-ckpt --out ./entry
   cascade lane-d verify ./entry
@@ -190,6 +196,9 @@ def add_lane_d(sub: argparse._SubParsersAction) -> None:
     # `lane-d test`: the offline preview, loaded at call time (W9 invariant 12:
     # it imports the validators' lane D scoring code).
     importlib.import_module("cascade.miner.lane_d_preview").add_lane_d_test(lsub)
+    # `lane-d example`: the public example round (download, verify, score),
+    # loaded at call time for the same reason.
+    importlib.import_module("cascade.miner.lane_d_example").add_lane_d_example(lsub)
 
 
 def _run(args: argparse.Namespace, body) -> int:
