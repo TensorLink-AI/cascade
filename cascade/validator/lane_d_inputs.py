@@ -1383,6 +1383,51 @@ _REQUIRED_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_signe
                   "eval_hosts", "eval_cache_dir", "eval_cache_budget_bytes", "readiness", "t7")
 
 
+# The start-up vault check is waited for this long at most (seconds): a slow
+# or dead gateway never holds the validator's start longer.
+VAULT_PROBE_WAIT_S = 20.0
+
+
+def report_vault_readable(vault, prefix: str) -> bool:
+    """Whether the validator's vault key can read the vault (one
+    ``VaultClient.probe_read``), logged: ``lane_d_vault_unreadable`` (ERROR)
+    when the key is refused or no key pair is usable, since every entry's
+    presigned GET grant would then fail on the eval host;
+    ``lane_d_vault_probe_failed`` (WARNING) when the gateway did not answer
+    and nothing is known. Never raises; logs env names only."""
+    from ..lane_d import hippius_vault as hv
+
+    try:
+        vault.probe_read(prefix)
+        used = " / ".join(vault.credential_env())
+    except hv.VaultProbeError as e:
+        if e.kind != "unavailable":
+            log.error("lane_d_vault_unreadable: the validator's vault key cannot read bucket "
+                      "%s (%s): lane D entries would fail their pod fetch. Set %s / %s to a "
+                      "key that reads it (unset, %s / %s is used)", vault.bucket, e,
+                      hv.VAULT_ACCESS_KEY_ENV, hv.VAULT_SECRET_KEY_ENV, hv.ACCESS_KEY_ENV,
+                      hv.SECRET_KEY_ENV)
+            return False
+        why = e.detail
+    except Exception as e:  # noqa: BLE001 — a start-up check never stops the validator
+        why = type(e).__name__
+    else:
+        log.info("lane D vault: bucket %s is readable with %s", vault.bucket, used)
+        return True
+    log.warning("lane_d_vault_probe_failed: could not check that the validator's vault key "
+                "reads bucket %s (%s); not verified", vault.bucket, why)
+    return False
+
+
+def _probe_vault_at_load(vault, prefix: str) -> None:
+    """:func:`report_vault_readable` once, on its own daemon thread, waited
+    for at most :data:`VAULT_PROBE_WAIT_S` (it still logs when it ends)."""
+    t = threading.Thread(target=report_vault_readable, args=(vault, prefix), daemon=True,
+                         name="lane-d-vault-probe")
+    t.start()
+    t.join(VAULT_PROBE_WAIT_S)
+
+
 def load_inputs_services(cfg: Any, path) -> dict:
     """The production collaborators of :func:`build_lane_d_inputs` from the
     operator's TOML file at ``path`` (names and locations only; the vault
@@ -1418,6 +1463,10 @@ def load_inputs_services(cfg: Any, path) -> dict:
                                                   # set = the pool phase runs ON the host
         eval_score_cache_dir = "/root/lane_d_score_cache"  # optional: the host's B6 cache
         box_pool_budget_bytes = 67108864          # optional: the in-process load cap
+
+    The vault key is checked once here (:func:`report_vault_readable`): a key
+    that cannot read ``[lane_d_ops] vault_bucket`` is one ERROR line
+    (``lane_d_vault_unreadable``), never a refusal to load.
 
     Returns the keyword arguments. ``bench_host`` is the W3b6a
     :class:`~cascade.validator.lane_d_bench_host.SSHBenchHost` on
@@ -1455,6 +1504,7 @@ def load_inputs_services(cfg: Any, path) -> dict:
     except ValueError as e:
         raise LaneDInputsConfigError(f"[lane_d_ops]: {e}") from e
     vault = VaultClient(VaultEndpoint.from_storage(cfg.storage, bucket=ops.vault_bucket))
+    _probe_vault_at_load(vault, f"{ops.vault_prefix}/")
     intake = Path(raw["intake_state_dir"])
     grants = VaultGetGrants(vault, vault_prefix=ops.vault_prefix, intake_state_dir=intake,
                             expires_seconds=int(raw.get("grant_expires_seconds", 3600)))
@@ -1502,4 +1552,5 @@ __all__ = ["BOX_POOL_BUDGET_BYTES", "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
            "SETTLE_REQUEST_SCHEMA", "DocumentFile", "HostJudge", "LaneDInputsConfigError",
            "LaneDInputsError", "LaneDInputsSource", "PinFilePool", "RemoteForecasts",
            "SSHEvalHost", "VaultGetGrants", "build_lane_d_inputs", "forecast_windows",
-           "load_inputs_services", "pinned_windows", "pool_dir_bytes"]
+           "load_inputs_services", "pinned_windows", "pool_dir_bytes",
+           "report_vault_readable"]

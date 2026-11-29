@@ -59,7 +59,8 @@ _VERDICT_GAINS = ("halves", "sources")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 # §1.2: nothing URL- or credential-shaped is ever published.
 _FORBIDDEN = ("://", "X-Amz-", "x-amz-", "Signature=", "Credential=", "presigned")
-_SECRET_ENV = ("HIPPIUS_S3_ACCESS_KEY", "HIPPIUS_S3_SECRET_KEY", "HF_TOKEN")
+_SECRET_ENV = ("HIPPIUS_S3_ACCESS_KEY", "HIPPIUS_S3_SECRET_KEY", "HF_TOKEN",
+               "CASCADE_LANE_D_VAULT_ACCESS_KEY", "CASCADE_LANE_D_VAULT_SECRET_KEY")
 
 
 # ── helpers ─────────────────────────────────────────────────────────────────
