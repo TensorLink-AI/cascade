@@ -268,10 +268,16 @@ class LaneBMixin:
             # stage ``merge`` runs where _lane_b_merge_ops says (the validator:
             # its eval host — this process never loads a checkpoint's weights)
             merge_check = self._lane_b_merge_ops(fetch_dir).merge_check
-            king_scores = self._evaluate(king, windows, training, block=block)
+            # [lane_b] pad_mask_from_block: the lane B rule at this boundary
+            # (the trainer's self-judge reads it at the same block)
+            from .evaluation import lane_b_pad_kw
+
+            pad_kw = lane_b_pad_kw(self.cfg, block)
+            king_scores = self._evaluate(king, windows, training, block=block, **pad_kw)
             js = judge_manifest(
                 em, king_pointer=king.trained_pointer, king_scores=king_scores,
-                evaluate=lambda p: self._evaluate(_as_entry(p), windows, training, block=block),
+                evaluate=lambda p: self._evaluate(_as_entry(p), windows, training,
+                                                  block=block, **pad_kw),
                 fetch_dir=fetch_dir, merge_check=merge_check,
                 cfg=self.cfg.lane_b, seed=str(base_seed),
                 # DEC-CA-0050 merge guards: refuse a non-finite expert delta

@@ -2486,10 +2486,11 @@ class RunnerLaneBOps:
         from ..shared.config import shared_ladder_quantile_batch
 
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
-        # [eval] pad_mask_from_block: the validator's rule at the same boundary
-        from ..shared.config import pad_mask_active
+        # [lane_b] pad_mask_from_block (or the network rule, [eval]
+        # pad_mask_from_block): the validator's lane B rule at the same boundary
+        from ..shared.config import lane_b_pad_mask_active
 
-        pad_mask = pad_mask_active(cfg.eval, int(block))
+        pad_mask = lane_b_pad_mask_active(cfg, int(block))
 
         def _eval(pointer: str):
             if pod is not None:                  # on the eval pod, never the box
@@ -2523,9 +2524,10 @@ class RunnerLaneBOps:
         quantile_head = bool(cfg.quantile_head_at(int(block)))
         contract = cfg.training.at_block(int(block)).primary_size
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
-        from ..shared.config import pad_mask_active
+        # the validator's lane B rule at the same acceptance block
+        from ..shared.config import lane_b_pad_mask_active
 
-        pad_mask = pad_mask_active(cfg.eval, int(block))
+        pad_mask = lane_b_pad_mask_active(cfg, int(block))
         if pod is not None:                      # on the eval pod, never the box
             return pod.evaluate(pointer, windows, num_samples=cfg.eval.num_samples,
                                 contract=contract, quantile_head=quantile_head,
