@@ -20,7 +20,16 @@ king's bytes are pinned by
 
 A mirror client is any object with ``put(key, data)``, ``get(key)`` (raises
 ``KeyError`` when absent), ``list(prefix)`` (sorted keys), ``size(key)`` and
-``delete(key)``. ``put`` takes a key and bytes and nothing else.
+``delete(key)``. ``put`` takes a key and bytes and nothing else. A client (and
+the vault) may also offer two optional streaming methods, and the production
+ones do: ``put_file(key, path)`` stores the local file ``path`` and
+``get_to(key, fileobj)`` writes the object to ``fileobj.write`` in chunks
+(``KeyError`` when absent). Publication and every re-hash use them when they
+are there, so a checkpoint is never held in memory: it goes from the vault to
+a spool directory on disk, one file at a time and hashed as it streams, from
+there to each mirror, and each read-back is hashed chunk by chunk
+(:data:`cascade.lane_d.storage.STREAM_CHUNK_BYTES`). A client without them is
+given and asked for whole files as bytes (test fakes, small local copies).
 
 Takedown (rev5, B13): a licence or rights claim removes the Hub and HF copies
 (:func:`takedown`); the vault, the R2 copy, the digest and the verdict record
@@ -37,9 +46,12 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from . import storage as _storage
 from .intake import (
     MANIFEST_OBJECT,
     VAULT_PREFIX,
@@ -66,11 +78,17 @@ TAKEDOWN_MIRRORS = ("hub", "hf")
 
 OK, MISSING, DIGEST_MISMATCH = "ok", "missing", "digest_mismatch"
 
+# The spool of one publication: ``<spool dir>/laned-king-spool-*``, removed
+# when the king is done or refused. The disk under it must hold the king's
+# files, one mirror read-back and this much more.
+SPOOL_PREFIX = "laned-king-spool-"
+SPOOL_MARGIN_BYTES = 1 << 30
+
 PUBLISH_CODES = (
     "mirror_missing", "mirror_digest_mismatch", "vault_digest_mismatch",
     "index_field_missing", "index_field_invalid", "index_duplicate_digest",
     "index_signature_invalid", "unknown_king", "takedown_reason_invalid",
-    "takedown_incomplete",
+    "takedown_incomplete", "spool_disk_low",
 )
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -100,10 +118,6 @@ def mirror_prefix(digest: str) -> str:
     return f"{KINGS_PREFIX}/{digest}/"
 
 
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def canonical_json(obj) -> bytes:
     """``sort_keys``, compact separators, ASCII, no NaN (``ValueError``)."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
@@ -113,10 +127,72 @@ def canonical_json(obj) -> bytes:
 # ── the vault entry and its re-hash ──────────────────────────────────────────
 
 
-def _vault_files(vault, hotkey: str, digest: str) -> tuple[bytes, dict, dict[str, bytes]]:
-    """``(manifest bytes, manifest, {name: bytes})`` of a vault entry whose
-    manifest hashes to ``digest`` and whose every file hashes to its manifest
-    sha256 and size; ``PublishError("vault_digest_mismatch")`` otherwise."""
+class _Overrun(Exception):
+    """A stream longer than the size its manifest lists."""
+
+
+class _Hashed:
+    """A write-only sink: the sha256 and size of what passes through,
+    forwarded to ``out`` when given. More than ``limit`` bytes is
+    :class:`_Overrun` (a file is never read past its manifest size)."""
+
+    def __init__(self, limit: int, out=None):
+        self._sha = hashlib.sha256()
+        self._limit = int(limit)
+        self._out = out
+        self.size = 0
+
+    def write(self, chunk) -> int:
+        self.size += len(chunk)
+        if self.size > self._limit:
+            raise _Overrun
+        self._sha.update(chunk)
+        if self._out is not None:
+            self._out.write(chunk)
+        return len(chunk)
+
+    def matches(self, meta: Mapping) -> bool:
+        return self._sha.hexdigest() == str(meta["sha256"]) and self.size == int(meta["size"])
+
+
+def _read_into(client, key: str, sink) -> None:
+    """Object ``key`` into ``sink.write``: chunk by chunk when the client
+    streams (``get_to``), else its whole ``get``. ``KeyError`` when absent."""
+    get_to = getattr(client, "get_to", None)
+    if callable(get_to):
+        get_to(key, sink)
+    else:
+        sink.write(bytes(client.get(key)))
+
+
+def _put_spooled(client, key: str, path: Path, size: int) -> None:
+    """The spooled file ``path`` to ``key``: read from disk by the client
+    (``put_file``) when it is larger than one chunk and the client streams,
+    else one ``put`` of its bytes."""
+    put_file = getattr(client, "put_file", None)
+    if callable(put_file) and size > _storage.STREAM_CHUNK_BYTES:
+        put_file(key, path)
+    else:
+        client.put(key, path.read_bytes())
+
+
+def spool_bytes_needed(manifest: Mapping) -> int:
+    """Free disk the spool of this entry needs: every file, the largest one
+    once more (a mirror read-back that downloads to disk) and
+    :data:`SPOOL_MARGIN_BYTES`."""
+    sizes = [int(meta["size"]) for meta in manifest["files"].values()]
+    return sum(sizes) + max(sizes, default=0) + SPOOL_MARGIN_BYTES
+
+
+def _vault_files(vault, hotkey: str, digest: str,
+                 spool: Path | None = None) -> tuple[bytes, dict, dict[str, Path]]:
+    """``(manifest bytes, manifest, {name: spooled path})`` of a vault entry
+    whose manifest hashes to ``digest`` and whose every file hashes to its
+    manifest sha256 and size; ``PublishError("vault_digest_mismatch")``
+    otherwise. Each file is hashed as it streams, one at a time. With
+    ``spool`` (a directory) it is also written there, after a check that the
+    disk has room (``spool_disk_low``, no file fetched); without it nothing
+    is kept and the paths are empty."""
     try:
         prefix = entry_prefix(hotkey, digest)
     except IntakeError as e:
@@ -133,16 +209,31 @@ def _vault_files(vault, hotkey: str, digest: str) -> tuple[bytes, dict, dict[str
         if isinstance(e, PublishError):
             raise
         raise PublishError("vault_digest_mismatch", f"unreadable manifest: {e}") from None
-    files: dict[str, bytes] = {}
-    for name, meta in sorted(manifest["files"].items()):
+    if spool is not None:
+        need, free = spool_bytes_needed(manifest), shutil.disk_usage(spool).free
+        if free < need:
+            raise PublishError("spool_disk_low",
+                               f"{spool} has {free} bytes free, king {digest} needs {need} "
+                               f"(its files, one read-back and {SPOOL_MARGIN_BYTES} spare)")
+    paths: dict[str, Path] = {}
+    for i, (name, meta) in enumerate(sorted(manifest["files"].items())):
         try:
-            data = bytes(vault.get(prefix + name))
+            if spool is None:
+                sink = _Hashed(meta["size"])
+                _read_into(vault, prefix + name, sink)
+            else:
+                paths[name] = spool / f"{i:04d}"
+                with open(paths[name], "wb") as out:
+                    sink = _Hashed(meta["size"], out)
+                    _read_into(vault, prefix + name, sink)
         except KeyError:
             raise PublishError("vault_digest_mismatch", f"no {prefix}{name}") from None
-        if _sha256(data) != str(meta["sha256"]) or len(data) != int(meta["size"]):
+        except _Overrun:
+            raise PublishError("vault_digest_mismatch",
+                               f"{prefix}{name} fails its re-hash") from None
+        if not sink.matches(meta):
             raise PublishError("vault_digest_mismatch", f"{prefix}{name} fails its re-hash")
-        files[name] = data
-    return raw, manifest, files
+    return raw, manifest, paths
 
 
 def _vault_hotkey(vault, digest: str) -> str | None:
@@ -158,7 +249,8 @@ def _vault_hotkey(vault, digest: str) -> str | None:
 
 
 def _verify_one(digest: str, mirror) -> str:
-    """One mirror's verdict on ``digest``, re-read and re-hashed now."""
+    """One mirror's verdict on ``digest``, re-read and re-hashed now (each
+    file chunk by chunk when the mirror streams)."""
     prefix = mirror_prefix(digest)
     try:
         raw = bytes(mirror.get(prefix + MANIFEST_OBJECT))
@@ -172,11 +264,14 @@ def _verify_one(digest: str, mirror) -> str:
     except (UnicodeDecodeError, ValueError, KeyError, TypeError):
         return DIGEST_MISMATCH
     for name, meta in sorted(files.items()):
+        sink = _Hashed(meta["size"])
         try:
-            data = bytes(mirror.get(prefix + name))
+            _read_into(mirror, prefix + name, sink)
         except KeyError:
             return MISSING
-        if _sha256(data) != str(meta["sha256"]) or len(data) != int(meta["size"]):
+        except _Overrun:
+            return DIGEST_MISMATCH
+        if not sink.matches(meta):
             return DIGEST_MISMATCH
     return OK
 
@@ -188,7 +283,8 @@ def verify_mirrors(digest: str, mirrors: Mapping) -> dict[str, str]:
 
 
 def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
-                 alert: Callable[[dict], object]) -> dict:
+                 alert: Callable[[dict], object],
+                 spool_dir: str | os.PathLike | None = None) -> dict:
     """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the Hub, R2 and
     HF mirrors under ``lane-d-kings/<digest>/`` and read every mirror back.
 
@@ -196,14 +292,30 @@ def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
     nothing written); all three mirrors are required (``mirror_missing``,
     nothing written); a mirror that reads back other bytes is alerted and
     refused (``mirror_digest_mismatch``). A mirror that already holds the
-    king intact is not rewritten. The vault is only read."""
+    king intact is not rewritten. The vault is only read.
+
+    The entry is spooled to a fresh ``laned-king-spool-*`` directory under
+    ``spool_dir`` (default: the system temp directory) and sent to the mirrors
+    from there; that directory is removed before this returns or raises. A
+    disk without room for it is refused first (``spool_disk_low``, nothing
+    fetched, nothing written)."""
     absent = [name for name in MIRRORS if name not in mirrors]
     if absent:
         raise PublishError("mirror_missing", f"publishing needs every mirror; missing {absent}")
+    spool = Path(tempfile.mkdtemp(prefix=SPOOL_PREFIX, dir=spool_dir))
     try:
-        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest)
+        return _publish_spooled(hotkey, digest, vault, mirrors, alert, spool)
+    finally:
+        shutil.rmtree(spool, ignore_errors=True)
+
+
+def _publish_spooled(hotkey: str, digest: str, vault, mirrors: Mapping,
+                     alert: Callable[[dict], object], spool: Path) -> dict:
+    try:
+        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest, spool)
     except PublishError as e:
-        alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
+        if e.code == "vault_digest_mismatch":
+            alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
         raise
     prefix = mirror_prefix(digest)
     for name in MIRRORS:
@@ -211,7 +323,8 @@ def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
         if _verify_one(digest, client) == OK:
             continue
         for fname in sorted(files):
-            client.put(prefix + fname, files[fname])
+            _put_spooled(client, prefix + fname, files[fname],
+                         int(manifest["files"][fname]["size"]))
         client.put(prefix + MANIFEST_OBJECT, raw_manifest)
     verdicts = {name: _verify_one(digest, mirrors[name]) for name in MIRRORS}
     bad = [name for name, v in verdicts.items() if v != OK]
@@ -440,7 +553,8 @@ def sync_cards(repo_root, index, signer_ss58: str) -> list[Path]:
 
 def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
     """§11.1: the report's crowned digest, the index, the vault and the
-    mirrors must agree. Read-only (vault and mirror ``get``/``list`` only).
+    mirrors must agree. Read-only (vault and mirror ``get``/``list`` only,
+    ``get_to`` where offered: files are hashed as they stream, none is kept).
     Returns problem codes; ``[]`` means everything agrees. The report's
     signature is the caller's check (``verify_report``)."""
     crowned = report.get("crowned") if isinstance(report, Mapping) else None
@@ -600,8 +714,9 @@ def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, s
 
 __all__ = ["HF_MIRROR_REPO", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
            "MIRRORS", "PUBLISH_CODES", "PUBLISH_REQUESTS_DIR", "PUBLISH_REQUEST_SCHEMA",
-           "PublishError", "SENTINEL_NOT_ARMED", "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS",
-           "build_index", "check_one_digest", "hub_repo", "index_body", "index_bytes",
-           "king_entry", "mirror_prefix", "model_card", "provenance", "publish_index",
-           "publish_king", "publish_request", "publish_request_path", "sentinel_entry",
-           "sync_cards", "takedown", "verify_index", "verify_mirrors"]
+           "PublishError", "SENTINEL_NOT_ARMED", "SPOOL_MARGIN_BYTES", "SPOOL_PREFIX",
+           "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS", "build_index", "check_one_digest",
+           "hub_repo", "index_body", "index_bytes", "king_entry", "mirror_prefix",
+           "model_card", "provenance", "publish_index", "publish_king", "publish_request",
+           "publish_request_path", "sentinel_entry", "spool_bytes_needed", "sync_cards",
+           "takedown", "verify_index", "verify_mirrors"]

@@ -32,6 +32,9 @@ Jobs:
 * ``king-check``: every crowned persisted report against the signed lane D
   index (and, given local copies, the vault and the mirrors): §11.1 "one
   digest, one identity" via :func:`cascade.lane_d.publish.check_one_digest`.
+  With ``--path-unit`` (the installed ``cascade-laned-king-publish.path``) it
+  also fails when that unit does not watch the folder the validator writes
+  publish requests to (``lane_d_publish_requests`` beside ``--state``).
 * ``house-source``: verify a ``laned_house_source/1`` produced on a pod by
   ``python -P -m cascade.lane_d.house_source build`` (D47 BF16 cast, D46 T)
   against its ``laned_house_provenance/1`` (stdlib re-hash, no weights read)
@@ -42,8 +45,11 @@ Jobs:
   to the Hub, R2 and HF mirrors (:func:`cascade.lane_d.publish.publish_king`,
   read-back re-hash), re-sign ``champions/lane_d/index.json`` with the
   validator hotkey, put it on the public store and write the local copy
-  ``king-check`` reads. Holds one checkpoint in memory (~2.5 GB): run it where
-  that fits (testnet-ctl / the builder VM), not on a loaded box.
+  ``king-check`` reads. A checkpoint is never held in memory: it is spooled
+  to a directory on disk (``--spool-dir``, default the directory of
+  ``--state``; removed when the job ends) and streamed from there, so the job
+  runs on the box. It refuses (exit 1, nothing written) when that disk has
+  less free than the king's files, one read-back and 1 GiB.
 * ``takedown``: B13, unpublish one king from the Hub and HF mirrors and
   re-sign the index (``--reason licence|rights``).
 
@@ -65,7 +71,9 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 log = logging.getLogger("cascade.lane_d.ops")
@@ -396,6 +404,8 @@ def king_check(args) -> dict:
     vault = FilesystemStorage(args.vault_dir) if args.vault_dir else None
     full = vault is not None and bool(mirrors)
     problems: dict[str, list[str]] = {}
+    if args.path_unit is not None and (found := _path_unit_problem(args.path_unit, args.state)):
+        problems["path_unit"] = [found]
     crowned = 0
     for report in _reports(args.state):
         if report.get("crowned") is None:
@@ -420,8 +430,9 @@ def king_check(args) -> dict:
     out = {"job": "king-check", "crowned_reports": crowned, "scope": "full" if full else "index",
            "problems": problems}
     if problems:
-        log.critical("lane_d_ops_king_unpublished %d crowned settlement(s) disagree with the "
-              "published index/mirrors: %s", len(problems), problems)
+        log.critical("lane_d_ops_king_unpublished %d problem(s): crowned settlement(s) disagree "
+              "with the published index/mirrors, or the publish path unit watches the wrong "
+              "folder: %s", len(problems), problems)
         raise _CheckFailed(out)
     log.info("lane_d_ops_king_ok %d crowned settlement(s) agree with the index (%s check)",
           crowned, out["scope"])
@@ -432,6 +443,24 @@ class _CheckFailed(Exception):
     def __init__(self, out: dict):
         super().__init__("check failed")
         self.out = out
+
+
+def _path_unit_problem(unit: Path, state_path: Path) -> str | None:
+    """``None`` when the systemd path unit file ``unit`` has a ``PathChanged=``
+    on the folder the validator writes publish requests to
+    (:func:`cascade.lane_d.publish.publish_request_path` of ``state_path``);
+    else the problem code. A path unit reads no environment file, so this is
+    the check that its literal path follows ``--state``."""
+    from .publish import publish_request_path
+
+    want = os.path.realpath(publish_request_path(state_path, 0).parent)
+    try:
+        lines = Path(unit).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return "path_unit_unreadable"
+    watched = [v.strip() for k, sep, v in (ln.partition("=") for ln in lines)
+               if sep and k.strip() == "PathChanged"]
+    return None if want in (os.path.realpath(v) for v in watched if v) else "path_unit_mismatch"
 
 
 # ── house-source (D46 / D47, produced on a pod) ──────────────────────────────
@@ -522,13 +551,27 @@ def _fs_or_live(args, cfg_needed: bool):
     return cfg, vault
 
 
-def _mirrors_for(args, cfg, king: dict) -> dict:
+def _mirrors_for(args, cfg, king: dict, tmp_dir: Path | None = None) -> dict:
     if args.mirror:
         return _mirrors(args.mirror)
     from .mirrors import open_live_mirrors
 
     return open_live_mirrors(cfg, context=int(king["context"]), hotkey=str(king["hotkey"]),
-                             digest=str(king["digest"]))
+                             digest=str(king["digest"]), tmp_dir=tmp_dir)
+
+
+class _TermAsExit:
+    """SIGTERM (``systemctl stop``, a shutdown) as ``SystemExit`` while a king
+    is being published, so the spool directory is removed on the way out."""
+
+    def __enter__(self):
+        self._main = threading.current_thread() is threading.main_thread()
+        if self._main:
+            self._prev = signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+
+    def __exit__(self, *exc):
+        if self._main:
+            signal.signal(signal.SIGTERM, self._prev)
 
 
 def _index_store(args, cfg):
@@ -612,11 +655,14 @@ def king_publish(args) -> dict:
     def alert(doc: dict) -> None:
         log.error("lane_d_ops_king_publish_failed mirror alert %s", json.dumps(doc, sort_keys=True))
 
+    spool = Path(args.spool_dir if args.spool_dir is not None else Path(args.state).parent)
     published = []
     for king in planned:
         try:
-            res = publish_king(hotkey=king["hotkey"], digest=king["digest"], vault=vault,
-                               mirrors=_mirrors_for(args, cfg, king), alert=alert)
+            with _TermAsExit():
+                res = publish_king(hotkey=king["hotkey"], digest=king["digest"], vault=vault,
+                                   mirrors=_mirrors_for(args, cfg, king, tmp_dir=spool),
+                                   alert=alert, spool_dir=spool)
         except PublishError as e:
             raise JobError(f"king {king['digest'][:16]}: {e}") from None
         published.append(res)
@@ -765,6 +811,9 @@ def add_parser(subparsers) -> None:
     k.add_argument("--signer-ss58", required=True, help="the pinned report / index signer")
     k.add_argument("--vault-dir", type=Path, default=None, help="local vault copy (full check)")
     k.add_argument("--mirror", action="append", default=[], help="NAME=DIR local mirror copy")
+    k.add_argument("--path-unit", type=Path, default=None,
+                   help="the installed cascade-laned-king-publish.path: fail unless it watches "
+                        "lane_d_publish_requests beside --state")
     common(k)
     k.set_defaults(job_func=king_check)
 
@@ -797,6 +846,10 @@ def add_parser(subparsers) -> None:
     kp.add_argument("--state", type=Path, required=True, help="lane_d_state.json")
     kp.add_argument("--intake-state-dir", type=Path, required=True,
                     help="the intake state dir (the ready licence record)")
+    kp.add_argument("--spool-dir", type=Path, default=None,
+                    help="existing directory on disk the king is spooled under while it is "
+                         "copied (default: the directory of --state); needs the king's size, "
+                         "one read-back and 1 GiB free")
     publication(kp, index_help="the local champions/lane_d/index.json copy king-check reads")
     kp.set_defaults(job_func=king_publish)
 
