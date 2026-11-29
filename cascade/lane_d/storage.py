@@ -6,6 +6,12 @@ key raises ``KeyError``. :class:`FilesystemStorage` is the adapter CI and the
 walking skeleton use; the private ``cascade-lane-d-vault`` bucket adapter
 (W3a) implements the same four methods.
 
+King publication moves whole checkpoints, so a storage may also offer the two
+optional streaming methods ``put_file(key, path)`` (store the local file
+``path``) and ``get_to(key, fileobj)`` (write the object to ``fileobj`` in
+chunks, ``KeyError`` when absent); :func:`copy_stream` is the one chunked copy
+they share and :data:`STREAM_CHUNK_BYTES` the most it holds in memory.
+
 :func:`fetch_presigned` is the eval pod's only way to read the vault
 (§1.2: presigned GETs only, never a credential on a pod): one size-capped,
 sha256-checked GET of a presigned URL, with no ``Authorization`` header and
@@ -28,6 +34,9 @@ FETCH_CODES = ("oversize", "size_mismatch", "digest_mismatch", "fetch_failed")
 # Seconds any single connect/read may block before the GET fails.
 FETCH_TIMEOUT_S = 120.0
 _CHUNK = 1 << 20
+# Bytes per read when a vault or mirror object is streamed: the most a king
+# publication step holds of a checkpoint at once.
+STREAM_CHUNK_BYTES = 8 << 20
 _SCHEMES = ("http", "https")
 
 
@@ -49,6 +58,18 @@ class LaneDStorage(abc.ABC):
     @abc.abstractmethod
     def size(self, key: str) -> int:
         """The object's size in bytes; ``KeyError`` when absent."""
+
+
+def copy_stream(src, dst) -> int:
+    """Copy the binary stream ``src`` into ``dst.write`` in reads of at most
+    :data:`STREAM_CHUNK_BYTES`; returns the bytes copied."""
+    total = 0
+    while True:
+        chunk = src.read(STREAM_CHUNK_BYTES)
+        if not chunk:
+            return total
+        dst.write(chunk)
+        total += len(chunk)
 
 
 def check_key(key: str) -> str:
@@ -100,6 +121,23 @@ class FilesystemStorage(LaneDStorage):
         if not p.is_file():
             raise KeyError(key)
         return p.stat().st_size
+
+    def put_file(self, key: str, path: str | os.PathLike) -> None:
+        """``put`` from the local file ``path``, copied in chunks."""
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.part-{os.getpid()}")
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            copy_stream(src, dst)
+        os.replace(tmp, p)
+
+    def get_to(self, key: str, fileobj) -> None:
+        """``get`` written to ``fileobj`` in chunks; ``KeyError`` when absent."""
+        p = self._path(key)
+        if not p.is_file():
+            raise KeyError(key)
+        with open(p, "rb") as src:
+            copy_stream(src, fileobj)
 
 
 class FetchError(RuntimeError):
@@ -216,4 +254,5 @@ def fetch_presigned_bytes(url: str, *, max_size: int, timeout_s: float = FETCH_T
 
 
 __all__ = ["FETCH_CODES", "FETCH_TIMEOUT_S", "FetchError", "FilesystemStorage", "LaneDStorage",
-           "check_key", "fetch_presigned", "fetch_presigned_bytes"]
+           "STREAM_CHUNK_BYTES", "check_key", "copy_stream", "fetch_presigned",
+           "fetch_presigned_bytes"]

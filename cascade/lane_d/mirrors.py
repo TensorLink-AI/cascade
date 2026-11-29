@@ -5,7 +5,10 @@ data)``, ``get(key)`` (``KeyError`` when absent), ``list(prefix)`` (sorted full
 keys), ``size(key)`` and ``delete(key)``, with keys
 ``lane-d-kings/<digest>/<file>``. This module adapts the existing storage
 backends to that interface; it adds no bucket, no repo namespace and no
-credential name:
+credential name. Both adapters also offer the optional streaming pair
+``put_file(key, path)`` / ``get_to(key, fileobj)``, which publication uses so
+that a checkpoint is uploaded from a file on disk and read back in chunks of
+:data:`~cascade.lane_d.storage.STREAM_CHUNK_BYTES`, never held in memory:
 
 * **hub**: the public Hippius Hub repo ``{[storage] hub_namespace}/laned-king-
   c{context}-{hotkey8}`` (:func:`cascade.lane_d.publish.hub_repo`; one repo per
@@ -39,14 +42,18 @@ import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from . import storage as _storage
 from .publish import HF_MIRROR_REPO, KINGS_PREFIX, hub_repo, mirror_prefix
-from .storage import check_key
+from .storage import check_key, copy_stream
 
 HUB_REPO_TYPE = "model"
 HF_REPO_TYPE = "dataset"
 R2_ACCESS_KEY_ENV = "BACKUP_S3_ACCESS_KEY"
 R2_SECRET_KEY_ENV = "BACKUP_S3_SECRET_KEY"
 HF_TOKEN_ENVS = ("HF_TOKEN", "HUGGINGFACE_API_KEY")
+# Parts of one R2 upload in flight at once: with STREAM_CHUNK_BYTES parts this
+# is the most of a checkpoint an upload holds in memory.
+TRANSFER_THREADS = 2
 _MISSING_NAMES = frozenset(("EntryNotFoundError", "RemoteEntryNotFoundError",
                             "RepositoryNotFoundError", "RevisionNotFoundError",
                             "LocalEntryNotFoundError"))
@@ -74,13 +81,17 @@ def _missing(exc: BaseException) -> bool:
 class RepoMirror:
     """A mirror over one HF-shaped repo (``hippius_hub.HippiusApi`` or
     ``huggingface_hub.HfApi``). ``path_of(key)`` maps a mirror key to the
-    file path in the repo (``None``: the key is outside this mirror)."""
+    file path in the repo (``None``: the key is outside this mirror). A
+    download lands in a fresh directory under ``tmp_dir`` (default: the system
+    temp directory) that is removed before the call returns."""
 
     def __init__(self, api, *, repo_id: str, repo_type: str,
-                 path_of: Callable[[str], str | None], key_of: Callable[[str], str | None]):
+                 path_of: Callable[[str], str | None], key_of: Callable[[str], str | None],
+                 tmp_dir: str | os.PathLike | None = None):
         self.api = api
         self.repo_id = str(repo_id)
         self.repo_type = str(repo_type)
+        self.tmp_dir = tmp_dir
         self._path_of = path_of
         self._key_of = key_of
         self._created = False
@@ -91,28 +102,47 @@ class RepoMirror:
             raise KeyError(key)
         return path
 
-    def put(self, key: str, data: bytes) -> None:
+    def _upload(self, key: str, source) -> None:
         path = self._path(key)
         if not self._created:
             self.api.create_repo(self.repo_id, repo_type=self.repo_type, private=False,
                                  exist_ok=True)
             self._created = True
-        self.api.upload_file(path_or_fileobj=bytes(data), path_in_repo=path,
+        self.api.upload_file(path_or_fileobj=source, path_in_repo=path,
                              repo_id=self.repo_id, repo_type=self.repo_type,
                              commit_message=f"lane D king: {key}")
 
-    def get(self, key: str) -> bytes:
+    def put(self, key: str, data: bytes) -> None:
+        self._upload(key, bytes(data))
+
+    def put_file(self, key: str, path: str | os.PathLike) -> None:
+        """``put`` of the local file ``path``: the API reads it from disk."""
+        self._upload(key, os.fspath(path))
+
+    def _download(self, key: str, tmp: str) -> Path:
         path = self._path(key)
-        tmp = tempfile.mkdtemp(prefix="laned-mirror-")
         try:
-            try:
-                local = self.api.hf_hub_download(repo_id=self.repo_id, filename=path,
-                                                 repo_type=self.repo_type, local_dir=tmp)
-            except Exception as e:
-                if _missing(e):
-                    raise KeyError(key) from None
-                raise
-            return Path(local).read_bytes()
+            return Path(self.api.hf_hub_download(repo_id=self.repo_id, filename=path,
+                                                 repo_type=self.repo_type, local_dir=tmp))
+        except Exception as e:
+            if _missing(e):
+                raise KeyError(key) from None
+            raise
+
+    def get(self, key: str) -> bytes:
+        tmp = tempfile.mkdtemp(prefix="laned-mirror-", dir=self.tmp_dir)
+        try:
+            return self._download(key, tmp).read_bytes()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def get_to(self, key: str, fileobj) -> None:
+        """``get`` written to ``fileobj`` in chunks: the file is downloaded to
+        disk under ``tmp_dir`` and read from there."""
+        tmp = tempfile.mkdtemp(prefix="laned-mirror-", dir=self.tmp_dir)
+        try:
+            with open(self._download(key, tmp), "rb") as src:
+                copy_stream(src, fileobj)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -152,7 +182,8 @@ class RepoMirror:
             raise
 
 
-def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str) -> RepoMirror:
+def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str,
+               tmp_dir: str | os.PathLike | None = None) -> RepoMirror:
     """The Hub mirror of ONE king: its repo holds ``<file>`` for the key
     ``lane-d-kings/<digest>/<file>``; any other key is outside it."""
     prefix = mirror_prefix(digest)
@@ -161,16 +192,19 @@ def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str) -
         return key[len(prefix):] if key.startswith(prefix) and len(key) > len(prefix) else None
 
     return RepoMirror(api, repo_id=hub_repo(namespace, context, hotkey),
-                      repo_type=HUB_REPO_TYPE, path_of=path_of, key_of=lambda p: prefix + p)
+                      repo_type=HUB_REPO_TYPE, path_of=path_of, key_of=lambda p: prefix + p,
+                      tmp_dir=tmp_dir)
 
 
-def hf_mirror(api, *, repo_id: str = HF_MIRROR_REPO) -> RepoMirror:
+def hf_mirror(api, *, repo_id: str = HF_MIRROR_REPO,
+              tmp_dir: str | os.PathLike | None = None) -> RepoMirror:
     """The HF dataset mirror: the file path in the dataset is the key."""
 
     def under(key: str) -> str | None:
         return key if key.startswith(f"{KINGS_PREFIX}/") else None
 
-    return RepoMirror(api, repo_id=repo_id, repo_type=HF_REPO_TYPE, path_of=under, key_of=under)
+    return RepoMirror(api, repo_id=repo_id, repo_type=HF_REPO_TYPE, path_of=under, key_of=under,
+                      tmp_dir=tmp_dir)
 
 
 class S3Mirror:
@@ -195,6 +229,34 @@ class S3Mirror:
         body = resp["Body"]
         try:
             return body.read()
+        finally:
+            close = getattr(body, "close", None)
+            if callable(close):
+                close()
+
+    def put_file(self, key: str, path: str | os.PathLike) -> None:
+        """``put`` of the local file ``path``: a multipart upload read from
+        disk in parts of one chunk."""
+        from boto3.s3.transfer import TransferConfig
+
+        chunk = _storage.STREAM_CHUNK_BYTES
+        self._client().upload_file(
+            os.fspath(path), self.bucket, check_key(key),
+            ExtraArgs={"ContentType": "application/octet-stream"},
+            Config=TransferConfig(multipart_threshold=chunk, multipart_chunksize=chunk,
+                                  max_concurrency=TRANSFER_THREADS))
+
+    def get_to(self, key: str, fileobj) -> None:
+        """``get`` written to ``fileobj`` in chunks."""
+        try:
+            resp = self._client().get_object(Bucket=self.bucket, Key=check_key(key))
+        except Exception as e:
+            if _missing(e):
+                raise KeyError(key) from None
+            raise
+        body = resp["Body"]
+        try:
+            copy_stream(body, fileobj)
         finally:
             close = getattr(body, "close", None)
             if callable(close):
@@ -297,19 +359,22 @@ def _r2_client(storage, environ: Mapping[str, str]):
 
 def open_live_mirrors(cfg, *, context: int, hotkey: str, digest: str,
                       environ: Mapping[str, str] | None = None,
-                      hub_api=None, hf_api=None, r2_client=None) -> dict:
+                      hub_api=None, hf_api=None, r2_client=None,
+                      tmp_dir: str | os.PathLike | None = None) -> dict:
     """``{"hub", "r2", "hf"}`` mirror clients for one king from the loaded
     ``ChainConfig`` (``[storage]``). The ``*_api`` / ``r2_client`` arguments
-    replace the live backends (tests)."""
+    replace the live backends (tests). ``tmp_dir`` is where the Hub and HF
+    mirrors download a file for a read-back (default: the system temp
+    directory)."""
     env = os.environ if environ is None else environ
     storage = cfg.storage
     hub = hub_api if hub_api is not None else _LazyApi(lambda: _hub_api(env))
     hf = hf_api if hf_api is not None else _LazyApi(lambda: _hf_api(env))
     r2 = (lambda: r2_client) if r2_client is not None else _lazy(lambda: _r2_client(storage, env))
     return {"hub": hub_mirror(hub, namespace=str(getattr(storage, "hub_namespace", "cascade")),
-                              context=context, hotkey=hotkey, digest=digest),
+                              context=context, hotkey=hotkey, digest=digest, tmp_dir=tmp_dir),
             "r2": S3Mirror(r2, bucket=r2_bucket(storage)),
-            "hf": hf_mirror(hf)}
+            "hf": hf_mirror(hf, tmp_dir=tmp_dir)}
 
 
 class _LazyApi:
