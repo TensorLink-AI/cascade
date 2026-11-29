@@ -311,6 +311,53 @@ def _native_snapshot(tmp_path, mc, *, end):
     return P.load_snapshot(tmp_path, verify_signature=False)
 
 
+def test_newest_pick_cuts_each_cells_latest_window_from_a_snapshot(tmp_path):
+    """Owner 2026-11-29 (``backtest_pick = "newest"``): one window per
+    (asset, series, horizon) — the latest complete one before the dispatch in
+    the phase's half; the forward paths take their latest closed window."""
+    base = replace(load_chain_config("chain.toml").marketcast,
+                   assets=(("crypto", ("BTC", "ETH")),), min_dollar_volume_24h=0.0)
+    end = T0 + 200 * 86400
+    snap = _native_snapshot(tmp_path / "s", base, end=end)
+    tt = float(end - 10 * 3600)                      # 10 h of closed forward bars
+    kw = dict(train_time=tt, phase="judge", block=7200, block_hash="0x" + "ab" * 32,
+              after=tt + base.start_margin_seconds)
+    # every eligible window of the half: the hash draw with room for them all
+    # (the densest cell, 1mx60 over 28 days, has 672 candidates, half per phase)
+    wide = replace(base, backtest_windows_per_cell=512, windows_per_cell=512)
+    one = replace(base, backtest_pick="newest", backtest_windows_per_cell=1, windows_per_cell=1)
+    d_all, d_new = P.embargo_draw(wide, **kw), P.embargo_draw(one, **kw)
+    assert d_new["pick"] == "newest" and "pick" not in d_all
+    every = P.target_windows(snap, wide, "market", after=0.0, draw=d_all)
+    got = P.target_windows(snap, one, "market", after=0.0, draw=d_new)
+    for kind in ("backtest", "forward"):
+        best: dict = {}
+        for w in every:
+            if P.window_kind(d_all, w.start) == kind:
+                key = (w.cls, w.asset, w.suite, w.horizon)
+                best[key] = max(best.get(key, 0.0), w.start)
+        mine = [w for w in got if P.window_kind(d_new, w.start) == kind]
+        assert best and len(mine) == len(best)       # exactly one window per cell
+        assert {(w.cls, w.asset, w.suite, w.horizon): w.start for w in mine} == best, kind
+    back = [w for w in got if P.window_kind(d_new, w.start) == "backtest"]
+    assert {w.horizon for w in back} == {"1mx60", "5mx36", "15mx96", "1hx48", "4hx42", "1dx7"}
+    assert all(P.window_half(w.wid) == 0 and d_new["lo"] < w.start and w.end <= tt
+               for w in back)
+    assert {w.horizon for w in got if w not in back} <= set(base.forward_horizons)
+    # the same record re-cuts the same windows, whatever the block hash
+    again = P.target_windows(snap, one, "market", after=0.0,
+                             draw={**d_new, "block_hash": "0x" + "cd" * 32})
+    assert [w.wid for w in again] == [w.wid for w in got]
+    # the confirm half never shares a window with the judge half
+    dc = P.embargo_draw(one, **{**kw, "phase": "confirm"})
+    conf = [w for w in P.target_windows(snap, one, "market", after=0.0, draw=dc)
+            if P.window_kind(dc, w.start) == "backtest"]
+    assert conf and not {w.wid for w in back} & {w.wid for w in conf}
+    # a pick this release does not know is never cut as something else
+    with pytest.raises(ValueError, match="pick"):
+        P.target_windows(snap, one, "market", after=0.0, draw={**d_new, "pick": "oldest"})
+
+
 def test_native_banks_snapshot_and_composite_windows(tmp_path):
     mc = replace(load_chain_config("chain.toml").marketcast,
                  assets=(("crypto", ("BTC", "ETH")),), min_dollar_volume_24h=0.0,

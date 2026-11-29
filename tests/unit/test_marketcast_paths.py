@@ -74,6 +74,12 @@ def test_draw_and_path_config_is_checked():
         parse_marketcast({**grid, "embargo_eval_days": 30})
     with pytest.raises(ValueError, match="backtest_windows_per_cell"):
         parse_marketcast({**grid, "backtest_windows_per_cell": 257})
+    # owner 2026-11-29: how a cell's windows are picked — two rules, no other
+    assert mc.backtest_pick == "draw"
+    assert parse_marketcast({**grid, "backtest_pick": "newest"}).backtest_pick == "newest"
+    for bad in ("latest", "", 1, None):
+        with pytest.raises(ValueError, match="backtest_pick"):
+            parse_marketcast({**grid, "backtest_pick": bad})
     with pytest.raises(ValueError, match="paths"):
         parse_marketcast({**grid, "frequencies": {"returns": ["1mx60"]}})
     # owner 2026-11-24: a verdict within 13 h — a longer wait is capped in code

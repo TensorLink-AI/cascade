@@ -140,6 +140,11 @@ ALLOWED: dict[str, frozenset[str] | None] = {
         # DEC-CA-0074: the embargo eval-draw length, backtest windows per cell
         # and the <= 13 h inconclusive wait (code-bounded by the loader)
         "embargo_eval_days", "backtest_windows_per_cell", "verdict_wait_blocks",
+        # owner 2026-11-29: how a cell's backtest windows are picked ("draw" =
+        # the block-hash rank, "newest" = the latest before the dispatch); the
+        # loader refuses any other value. A consensus rule: activate by
+        # overlay only once the fleet runs a release that knows it
+        "backtest_pick",
         # containment (owner 2026-11-24): MarketCast's start is movable LATER
         # than the typed block, forward-only (:func:`start_refusals`,
         # :func:`retroactive_changes`) — lane C's launch is overlay-gated

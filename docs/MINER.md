@@ -2101,7 +2101,10 @@ Every lane-C entry (DEC-CA-0056 review 2026-10-19):
   trainer), days no leg ever reads (`data.end` ≤ your commit's UTC date −
   30 days) — `backtest_windows_per_cell` (48) per asset, series and
   timeframe, ranked by the hash of the settlement block that registers your
-  entry (it does not exist while you train). The `1mx60` and `5mx36` paths
+  entry (it does not exist while you train). Under `backtest_pick =
+  "newest"` (owner 2026-11-29; off unless the network config in force says
+  so) the windows are instead each cell's latest complete ones before the
+  dispatch. The `1mx60` and `5mx36` paths
   also take their forward windows already closed in the snapshot (start ≥
   `start_margin_seconds` after dispatch). Nothing waits for windows to close:
   the verdict comes at the first settlement after your leg. It publishes the per-window losses

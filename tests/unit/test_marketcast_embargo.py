@@ -45,6 +45,7 @@ def test_shipped_rule_is_a_13h_verdict_on_the_embargo():
     mc = load_chain_config("chain.toml").marketcast
     assert mc.wait_blocks == VERDICT_WAIT_MAX_BLOCKS == 3900          # 13 h of 12 s blocks
     assert (mc.embargo_eval_days, mc.backtest_windows_per_cell) == (28, 48)
+    assert mc.backtest_pick == "draw"                # the hash draw unless an overlay says so
     assert mc.embargo_eval_days < mc.embargo_days
     assert mc.forward_horizons == ("1mx60", "5mx36")
     # TESTNET-FAST (owner 2026-11-24): a ~1 h verdict on the embargo draw only
@@ -59,7 +60,7 @@ def test_shipped_rule_is_a_13h_verdict_on_the_embargo():
     from cascade.shared import netconfig as N
 
     # the eval-draw knobs are overlay-settable (code-bounded by the loader)
-    assert {"embargo_eval_days", "backtest_windows_per_cell",
+    assert {"embargo_eval_days", "backtest_windows_per_cell", "backtest_pick",
             "verdict_wait_blocks"} <= N.ALLOWED["marketcast"]
     # DEC-CA-0075 (owner 2026-11-24): overlay-settable — each leg's
     # dispatch-time embargo is recorded and used, so a change never scores
@@ -115,6 +116,86 @@ def test_draw_is_deterministic_hash_ranked_and_halves_are_disjoint():
         P.embargo_draw(MC, train_time=1.0, phase="judge", block=1, block_hash="5a" * 32, after=1)
     with pytest.raises(ValueError, match="phase"):
         P.embargo_draw(MC, train_time=1.0, phase="x", block=1, block_hash=H, after=1)
+
+
+def test_newest_pick_takes_a_cells_latest_windows_and_is_its_own_rule():
+    """Owner 2026-11-29: ``backtest_pick = "newest"`` — a cell's windows are
+    its latest complete ones before the dispatch, in the phase's half."""
+    from cascade.eval.marketcast import cut_windows, window_id
+
+    tt = 1_795_000_000.0
+    kw = dict(train_time=tt, phase="judge", block=9_600_000, block_hash=H, after=tt + 3600)
+    d = P.embargo_draw(MC, **kw)
+    # the default record is the pre-2026-11-29 one, key for key (an older
+    # release still accepts every "draw" report)
+    assert set(d) == {"rule", "block", "block_hash", "phase", "half", "lo", "hi", "eval_days",
+                      "n", "forward_after", "forward_hi", "forward_horizons", "forward_n"}
+    newest = replace(MC, backtest_pick="newest", backtest_windows_per_cell=1)
+    dn = P.embargo_draw(newest, **kw)
+    assert dn == {**d, "n": 1, "pick": "newest"}
+    # the two rules never pass for one another, either way round
+    same_n = {**dn, "n": d["n"]}
+    assert "pick" in P.draw_problem(same_n, d) and "pick" in P.draw_problem(d, same_n)
+    e = _entry(tt)
+    rows = MktEntryRows("hk", "p", "mkt:market", "judge", tt + 3600,
+                        draw=entry_draw(e, newest, phase="judge", block=9_600_000,
+                                        block_hash=H))
+    assert rows.draw["pick"] == "newest"
+    assert _draw_mismatch(e, rows, newest, phase="judge", block=9_600_000,
+                          fresh_after=0.0) == ""
+    assert "pick" in _draw_mismatch(e, rows, replace(newest, backtest_pick="draw"),
+                                    phase="judge", block=9_600_000, fresh_after=0.0)
+    # the rank: later start first, whatever the block hash
+    ids = [f"crypto:BTC|returns|1mx60|{1_790_000_000 + 3600 * i}" for i in range(50)]
+    assert sorted(ids, key=P.newest_rank) == ids[::-1]
+
+    # the cut: one hour windows of a 1-minute series, 20 days to the dispatch
+    t0 = int(tt) // 86400 * 86400 - 20 * 86400
+    n = (int(tt) - t0) // 60 + 600                   # bars run on past the dispatch
+    s = 100.0 + np.cumsum(np.random.default_rng(5).normal(0, 0.1, n))
+    geo = dict(cls="crypto", asset="BTC", suite="returns", horizon="1mx60", freq_minutes=1,
+               steps=60, t0=float(t0), context_length=512, after=d["lo"], now=d["hi"])
+    for half in (0, 1):
+        def keep(w, half=half):
+            return P.window_half(w) == half
+
+        every = cut_windows(s, keep=keep, **geo)                    # all of the half
+        assert len(every) > 100 and all(P.window_half(w.wid) == half for w in every)
+        for k in (1, 3):
+            got = cut_windows(s, keep=keep, rank=P.newest_rank, limit=k, **geo)
+            assert [w.wid for w in got] == [w.wid for w in every[-k:]]
+            assert all(d["lo"] < w.start and w.end <= tt for w in got)
+        # the hash draw of the same cell picks other windows
+        drawn = cut_windows(s, keep=keep, rank=lambda w: P.draw_rank(H, w), limit=3, **geo)
+        assert {w.wid for w in drawn} != {w.wid for w in every[-3:]}
+    # the latest window of a half ends within a few windows of the dispatch
+    last = max(w.end for w in cut_windows(s, keep=lambda w: P.window_half(w) == 0,
+                                          rank=P.newest_rank, limit=1, **geo))
+    assert tt - last < 12 * 3600
+    assert window_id("crypto", "BTC", "returns", "1mx60", every[-1].start) == every[-1].wid
+
+
+def test_backtest_pick_is_armed_by_overlay_and_reaches_the_judge_pod():
+    from cascade.shared import netconfig as N
+    from cascade.validator.mkt_worker import mc_from_wire, mc_to_wire
+
+    base = load_chain_config("chain.toml")
+
+    def overlay(overrides):
+        body = N.next_overlay(overrides, 10**9, None, network=N.network_identity(base))
+        return N.build_config(base, body)
+
+    out = overlay({"marketcast": {"backtest_pick": "newest", "backtest_windows_per_cell": 1,
+                                  "windows_per_cell": 1}})
+    mc = out.marketcast
+    assert (mc.backtest_pick, mc.backtest_windows_per_cell, mc.windows_per_cell) == (
+        "newest", 1, 1)
+    assert P.embargo_draw(mc, train_time=1_795_000_000.0, phase="judge", block=1, block_hash=H,
+                          after=1.0)["pick"] == "newest"
+    with pytest.raises(N.NetConfigError, match="backtest_pick"):
+        overlay({"marketcast": {"backtest_pick": "latest"}})
+    # the pod's config is the validator's, field for field
+    assert mc_from_wire(mc_to_wire(mc)).backtest_pick == "newest"
 
 
 def test_signed_draw_must_be_the_rules():

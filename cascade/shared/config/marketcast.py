@@ -149,6 +149,11 @@ VERDICT_MAX_HOURS = 13
 VERDICT_WAIT_MAX_BLOCKS = 3900            # 13 h of 12 s blocks
 BACKTEST_WINDOWS_PER_CELL_MAX = 256
 EMBARGO_RULE = "embargo-v1"               # the signed draw rule name (rows + receipts)
+# Owner 2026-11-29: how a cell's backtest windows are picked inside the draw
+# span. "draw" = ranked by the round block's hash (DEC-CA-0074); "newest" =
+# the latest complete windows before the dispatch. Overlay-settable; a
+# consensus rule (every validator, the trainer and the audit read it).
+BACKTEST_PICKS = ("draw", "newest")
 DEFAULT_FORWARD_HORIZONS = ("1mx60", "5mx36")
 TIMESTRAL_MAX_HORIZON = 1024      # per forward pass; longer autoregresses on the median
 TIMESTRAL_PATCH = 32
@@ -489,9 +494,14 @@ class MarketCastConfig:
     # fixed public window partition. The ``forward_horizons`` also take up to
     # ``windows_per_cell`` forward windows already closed in the snapshot
     # (start > dispatch + start_margin_seconds, end <= dispatch +
-    # verdict_wait_blocks), never waited for.
+    # verdict_wait_blocks), never waited for. Owner 2026-11-29:
+    # ``backtest_pick = "newest"`` takes each cell's LATEST complete windows
+    # before the dispatch instead of the hash-ranked ones (and the latest
+    # closed forward windows instead of an even spread); "draw" is the rule
+    # above, unchanged.
     embargo_eval_days: int = 28
     backtest_windows_per_cell: int = 48
+    backtest_pick: str = "draw"
     forward_horizons: tuple[str, ...] = ()   # parse default: DEFAULT_FORWARD_HORIZONS enabled
     # DEC-CA-0075 (W-CMP): MarketCast as a declarative lane-C competition
     # spec (``[lane_c.specs.mkt]``, :mod:`cascade.shared.competition_spec`).
@@ -1116,6 +1126,10 @@ def parse_marketcast(raw: object, *, open_classes: bool = False) -> MarketCastCo
     if not 1 <= bwpc <= BACKTEST_WINDOWS_PER_CELL_MAX:
         raise ValueError(f"[marketcast] backtest_windows_per_cell must be in "
                          f"[1, {BACKTEST_WINDOWS_PER_CELL_MAX}]; got {bwpc}")
+    bpick = mc.get("backtest_pick", "draw")
+    if not isinstance(bpick, str) or bpick not in BACKTEST_PICKS:
+        raise ValueError(f"[marketcast] backtest_pick must be one of {BACKTEST_PICKS}; "
+                         f"got {bpick!r}")
     # absent = the default short paths this config enables (owner 2026-11-24:
     # 1m and 5m fit the 13 h without a wait); listed = exactly those
     fh = (_str_list(mc["forward_horizons"], "forward_horizons") if "forward_horizons" in mc
@@ -1197,7 +1211,8 @@ def parse_marketcast(raw: object, *, open_classes: bool = False) -> MarketCastCo
         composite_suite_weights=tuple(sorted(sw.items())), guards=gd, guard_floor=gfl,
         baseline_gate=bgate, event_times=tuple(sorted(evs)),
         native_intervals=nat, native_history_days=tuple(sorted(nhd.items())),
-        embargo_eval_days=fed, backtest_windows_per_cell=bwpc, forward_horizons=fh,
+        embargo_eval_days=fed, backtest_windows_per_cell=bwpc, backtest_pick=bpick,
+        forward_horizons=fh,
         **_parse_spec_fields(mc), open_classes=bool(open_classes),
     )
     unscorable = scorability_problems(cfg_out)
@@ -1252,5 +1267,5 @@ __all__ = [
     "mkt_base_pointer", "scorability_problems", "COMPOSITE_LAUNCH_SUITES", "COMPOSITE_TARGET",
     "NATIVE_INTERVALS", "OHLCV_FIELDS", "OHLCV_FIELD_NAMES", "base_suite",
     "horizon_path", "COMPOSITE_SUITE_WEIGHTS", "GUARD_METRICS", "GUARD_SUITES", "TAIL_SCORE_LEVELS",
-    "BACKTEST_WINDOWS_PER_CELL_MAX", "draw_problems", "is_gpu_type", "EMBARGO_RULE", "VERDICT_MAX_HOURS", "VERDICT_WAIT_MAX_BLOCKS",
+    "BACKTEST_PICKS", "BACKTEST_WINDOWS_PER_CELL_MAX", "draw_problems", "is_gpu_type", "EMBARGO_RULE", "VERDICT_MAX_HOURS", "VERDICT_WAIT_MAX_BLOCKS",
 ]

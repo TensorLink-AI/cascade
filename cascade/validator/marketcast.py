@@ -21,7 +21,8 @@ lane C (review fixes 2026-10-19):
    owner_hotkey``) computes each round's rows once, on its GPU: the signed
    snapshot active at the round's block, the entry's DRAWN windows
    (DEC-CA-0074, :func:`entry_draw`: per (asset, series, horizon) the
-   ``backtest_windows_per_cell`` best-ranked by the round block's hash, lying
+   ``backtest_windows_per_cell`` best-ranked by the round block's hash (the
+   latest ones under ``backtest_pick = "newest"``), lying
    wholly in the ``embargo_eval_days`` before the TRAINER-stamped dispatch —
    bars no leg reads — in the judge or confirm half of a fixed public
    partition; plus the ``forward_horizons``' closed forward windows after

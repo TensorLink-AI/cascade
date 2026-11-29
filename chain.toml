@@ -1753,6 +1753,11 @@ eval_context_length = 32768                     # owner 2026-11-21: UP TO 32k co
 # closed in the snapshot. Nothing waits for windows to close.
 embargo_eval_days  = 28                         # overlay-settable, 1 .. embargo_days - 1
 backtest_windows_per_cell = 48                  # overlay-settable, 1 .. 256: drawn per (asset, series, horizon)
+# Owner 2026-11-29: "draw" = the hash-ranked windows above; "newest" = each
+# cell's latest complete windows before the dispatch (and the latest closed
+# forward windows). A consensus rule: activate by overlay only once every
+# validator runs a release that knows it (an older one refuses the report).
+backtest_pick      = "draw"                     # overlay-settable: "draw" | "newest"
 forward_horizons   = ["1mx60", "5mx36"]         # also scored on closed forward windows (never waited for)
 windows_per_cell   = 48                         # forward windows per (asset, horizon), spread evenly
 start_margin_seconds = 3600                     # forward windows start >= 1 h after dispatch

@@ -75,7 +75,9 @@ cascade lane-c status https://submissions.cascadesub.net --hotkey <ss58>
   your leg's dispatch, which your recipe could not train on. Up to
   `backtest_windows_per_cell` (48) windows are drawn per asset, series and
   horizon, ranked by a hash of the settlement's block hash, so nobody can pick
-  them in advance. The short horizons (1m×60, 5m×36) also score forward
+  them in advance. When the network sets `backtest_pick = "newest"` (owner
+  2026-11-29; default `"draw"`), each cell instead takes its latest complete
+  windows before your leg's dispatch. The short horizons (1m×60, 5m×36) also score forward
   windows that have already closed. No window is waited for.
 - **Verdict at the first settlement after the leg.** An entry is judged at
   the first settlement after its leg finishes. An inconclusive entry may wait
