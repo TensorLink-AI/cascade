@@ -16,9 +16,11 @@ Rev6.4: Hippius has no Object Lock, so nothing here asks for one. A pending
 entry's integrity rests on content addressing (the manifest digest is in the
 object path) and the ingest re-hash.
 
-Credentials are env-only (``HIPPIUS_S3_ACCESS_KEY`` / ``HIPPIUS_S3_SECRET_KEY``)
-and never logged; presigned URLs leave this module only inside the grants the
-submit answer carries. ``boto3`` is imported lazily.
+Credentials are env-only and never logged: the vault's own pair
+(``CASCADE_LANE_D_VAULT_ACCESS_KEY`` / ``CASCADE_LANE_D_VAULT_SECRET_KEY``)
+when both are set, else ``HIPPIUS_S3_ACCESS_KEY`` / ``HIPPIUS_S3_SECRET_KEY``.
+Presigned URLs leave this module only inside the grants the submit answer
+carries. ``boto3`` is imported lazily.
 """
 
 from __future__ import annotations
@@ -48,7 +50,14 @@ S3_READ_TIMEOUT_S = 120
 S3_CONNECT_TIMEOUT_S = 10
 ACCESS_KEY_ENV = "HIPPIUS_S3_ACCESS_KEY"
 SECRET_KEY_ENV = "HIPPIUS_S3_SECRET_KEY"
+# The vault's own key pair, for a service whose HIPPIUS_S3_* key is denied on
+# the vault bucket (the validator's on 2026-11-29; a Hippius key's permissions
+# cannot be changed). Both set: used. Neither set: the pair above, as before.
+VAULT_ACCESS_KEY_ENV = "CASCADE_LANE_D_VAULT_ACCESS_KEY"
+VAULT_SECRET_KEY_ENV = "CASCADE_LANE_D_VAULT_SECRET_KEY"
 _MISSING_CODES = frozenset(("NoSuchKey", "NotFound", "404", "NoSuchUpload"))
+_DENIED_CODES = frozenset(("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch",
+                           "AllAccessDisabled", "401", "403"))
 
 
 @dataclass(frozen=True)
@@ -65,6 +74,19 @@ class VaultEndpoint:
         return cls(endpoint=str(getattr(storage, "s3_endpoint", "") or "https://s3.hippius.com"),
                    region=str(getattr(storage, "s3_region", "") or "decentralized"),
                    bucket=str(bucket))
+
+
+class VaultProbeError(RuntimeError):
+    """:meth:`VaultClient.probe_read` did not list the vault. ``kind`` is
+    ``"credentials"`` (no usable key pair in the env), ``"denied"`` (the
+    gateway refused this key) or ``"unavailable"`` (no answer, or any other
+    S3 error: nothing is known about the key). ``detail`` holds env names,
+    an S3 error code or an exception type, never a credential value."""
+
+    def __init__(self, kind: str, detail: str):
+        super().__init__(f"{kind}: {detail}")
+        self.kind = kind
+        self.detail = detail
 
 
 class VaultClient:
@@ -87,15 +109,47 @@ class VaultClient:
                 self._client = self._build()
             return self._client
 
+    def credential_env(self) -> tuple[str, str]:
+        """The env NAMES of the key pair in use: the vault's own pair when
+        both are set, else the ``HIPPIUS_S3_*`` pair. A half-set vault pair
+        never falls back, and no pair at all is the same ``RuntimeError``;
+        both messages hold names only."""
+        own = (VAULT_ACCESS_KEY_ENV, VAULT_SECRET_KEY_ENV)
+        have = [n for n in own if self._environ.get(n)]
+        if len(have) == 1:
+            unset = own[1] if have[0] == own[0] else own[0]
+            raise RuntimeError(f"half-set vault credentials: {have[0]} is set but {unset} is "
+                               f"not; set both, or neither to use {ACCESS_KEY_ENV} / "
+                               f"{SECRET_KEY_ENV}")
+        names = own if have else (ACCESS_KEY_ENV, SECRET_KEY_ENV)
+        if not all(self._environ.get(n) for n in names):
+            raise RuntimeError(f"missing vault credentials: set {VAULT_ACCESS_KEY_ENV} / "
+                               f"{VAULT_SECRET_KEY_ENV} (the vault's own key) or "
+                               f"{ACCESS_KEY_ENV} / {SECRET_KEY_ENV} in the service environment")
+        return names
+
+    def probe_read(self, prefix: str = "") -> None:
+        """Can this key read the vault? One ``ListObjectsV2`` (``MaxKeys=1``)
+        under ``prefix``: returns when it is answered, raises
+        :class:`VaultProbeError` otherwise. Reads no object, writes nothing."""
+        try:
+            client = self()
+        except RuntimeError as e:  # credential_env's refusals (names only)
+            raise VaultProbeError("credentials", str(e)) from None
+        try:
+            client.list_objects_v2(Bucket=self.bucket, Prefix=prefix, MaxKeys=1)
+        except Exception as e:
+            code, status = _code_status(e)
+            what = f"{type(e).__name__} {code or status or 'no S3 answer'}"
+            denied = code in _DENIED_CODES or status in (401, 403)
+            raise VaultProbeError("denied" if denied else "unavailable", what) from None
+
     def _build(self):
+        access, secret = (self._environ.get(n) for n in self.credential_env())
+
         import boto3  # noqa: PLC0415 — the [hippius] extra, loaded on first use
         from botocore.config import Config  # noqa: PLC0415
 
-        access = self._environ.get(ACCESS_KEY_ENV)
-        secret = self._environ.get(SECRET_KEY_ENV)
-        if not access or not secret:
-            raise RuntimeError(f"missing vault credentials: set {ACCESS_KEY_ENV} / "
-                               f"{SECRET_KEY_ENV} in the service environment")
         return boto3.client(
             "s3", endpoint_url=self.endpoint.endpoint, region_name=self.endpoint.region,
             aws_access_key_id=access, aws_secret_access_key=secret,
@@ -104,12 +158,18 @@ class VaultClient:
                           retries={"max_attempts": 2, "mode": "standard"}))
 
 
-def _is_missing(exc: BaseException) -> bool:
+def _code_status(exc: BaseException) -> tuple[str, object]:
+    """``(S3 error code, HTTP status)`` of a botocore error; ``("", None)``
+    for an exception that carries no S3 answer."""
     resp = getattr(exc, "response", None)
     if not isinstance(resp, dict):
-        return False
-    code = str((resp.get("Error") or {}).get("Code", ""))
-    status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        return "", None
+    return (str((resp.get("Error") or {}).get("Code", "")),
+            (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode"))
+
+
+def _is_missing(exc: BaseException) -> bool:
+    code, status = _code_status(exc)
     return code in _MISSING_CODES or status == 404
 
 
@@ -277,5 +337,6 @@ class HippiusMultipartMinter(GrantMinter):
 
 __all__ = [
     "DEFAULT_PART_BYTES", "GRANT_EXPIRES_SECONDS", "HippiusMultipartMinter", "MAX_PARTS",
-    "MAX_PART_BYTES", "S3VaultStorage", "VaultClient", "VaultEndpoint", "part_plan",
+    "MAX_PART_BYTES", "S3VaultStorage", "VAULT_ACCESS_KEY_ENV", "VAULT_SECRET_KEY_ENV",
+    "VaultClient", "VaultEndpoint", "VaultProbeError", "part_plan",
 ]
