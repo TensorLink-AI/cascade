@@ -1,0 +1,29 @@
+# W6-S8 long history in the lane D private pool (plan §1.7 "Long-history
+# supply", amended 2026-11-29: "one longer pool"; §3.0 W6-S8 row; README.md
+# has the contract).
+# The builder: history up to 131072 points behind an unchanged 16384 membership
+# cut, the band slack, per-context counts and the laned_readiness/1 document
+# (--readiness-out), and the chunked snapshot hash.
+cascade/pool/pool_d_build.py
+# The box-side join streams hist.npz to disk (pin sync on the validator box).
+cascade/pool/pool_d_split.py
+# Publish what was judged: the settlement eval set and the spent preview carry
+# the judged history (caps 131072; an old snapshot is cut at 16384 as before).
+cascade/eval/settlement_eval_build.py
+cascade/pool/settlement_evals.py
+cascade/pool/pool_d_spent.py
+# ONLY the `cascade lane-d` help epilog (declaring a longer context).
+cascade/miner/lane_d.py
+# The builder end to end on a parquet mirror (pandas / pyarrow: main CI's unit
+# job; the accept tests here are numpy-only).
+tests/unit/test_pool_d_long_history.py
+# The W6b tests and contract that pinned 16384 as the stored length.
+tests/accept/w6b/test_w6b_pool_d.py
+tests/accept/w6b/README.md
+# W6c's contract line for the box-side join (streamed, nothing left behind).
+tests/accept/w6c/README.md
+# The plan amendment and the docs (lengths, sizes, rollout order, arming).
+docs/plans/LANE_D_PLAN.md
+docs/LANE_D.md
+docs/MINER_LANE_D.md
+docs/OPERATOR.md

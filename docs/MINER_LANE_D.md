@@ -37,7 +37,8 @@ exists.
 - **BF16 weights only.** F32 is refused (`dtype_mismatch`). A 120m entry is
   about 2.5 GB.
 - **A declared context:** 4096, 8192, 16384, 32768, 65536 or 131072
-  (`contexts`).
+  (`contexts`). Use the same value in `test`, `submit` and `ready` (the
+  examples below use 16384; `--context 32768` works the same way).
 - **An MIT licence attestation.** MIT is the only licence accepted. You
   attest that the weights and training data may be published under it and
   that you used no restricted-licence teacher outputs (Timestral outputs,
@@ -129,7 +130,15 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   otherwise at the highest armed context below it. If none is armed below
   it, the entry waits (`context_below_armed`). You are never run above your
   declaration. A context arms when enough long series exist and the eval host
-  passes its time and memory check.
+  passes its time and memory check. "Enough long series" is counted on the
+  private pool itself: at least 300 series from at least 20 sources whose
+  every window has that many history points.
+- **History per window.** The private pool stores up to 131072 history
+  points per series (16384 in snapshots built before the 2026-11-29 builder
+  release). You receive the newest points of each window up to the context
+  you are scored at, never padded: a window with 20,000 stored points gives
+  a 32768 entry 20,000. A window that older pinned snapshots also hold
+  keeps its 16384-point copy until those snapshots retire.
 - **The bar.** Your gain's LCB must clear the crown bar against the lane D
   king (KING_D). The house (the current lane A king) exists only for lane
   D's genesis (owner 2026-11-24, DEC-CA-0076).
@@ -183,7 +192,10 @@ These are shares of the validators' weight vector, not TAO or dollars.
 - **Use long context.** You may declare up to 131072. A model that uses
   32k–128k of history well can beat a 4k king on long-seasonality series.
   Declare only what the model supports: an over-declared entry gains nothing
-  and may wait `context_below_armed`.
+  and may wait `context_below_armed`. Until a long context arms, a 32768
+  entry is scored at 16384 like everyone else; each signed report lists
+  what is armed (`armed_contexts`). `cascade lane-d test` assumes every
+  context is armed unless you pass `--armed-contexts 4096,8192,16384`.
 - **Train on multivariate data.** Panels are scored as panels. Related
   channels (covariates, sensor groups, sales hierarchies) are where a model
   can beat a univariate king.
@@ -258,9 +270,9 @@ no keys needed):
 | One boundary's receipt | `lane-d/receipts/lane_d_receipt_<boundary>.json` | Binds the report by `report_sha256` and chains the state hashes |
 | One boundary's report | `lane-d/reports/lane_d_report_<boundary>.json` | Signed by the validator (`signer`, `signature`) |
 | Spent pools index | [`lane-d/spent/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json) | Every published spent `pool_d` snapshot (`pools[]`: `as_of_ts`, `windows`, `windows_sha256`, `manifest_url`, `windows_url`, `readme_url`). Updated hourly; append-only |
-| One spent pool | `lane-d/spent/pool-preview-<as_of_ts>/` | `windows.npz` (history, target, both clocks, the house's 9 quantiles, CRPS and MASE per window), `manifest.json` (sha256s, counts, the spent rule's `cut_ts`), `README.md` (load snippet). Every window of the snapshot, not a settlement's draw; consecutive pools overlap, dedupe by `window_id` |
+| One spent pool | `lane-d/spent/pool-preview-<as_of_ts>/` | `windows.npz` (history as the judge used it, up to 131072 points; target, both clocks, the house's 9 quantiles, CRPS and MASE per window), `manifest.json` (sha256s, counts, the spent rule's `cut_ts`), `README.md` (load snippet). Every window of the snapshot, not a settlement's draw; consecutive pools overlap, dedupe by `window_id` |
 | Settlement eval sets index | [`lane-d/evals/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json) | Every published settlement eval set (`items[]`: `boundary`, `windows`, `windows_sha256`, `cut_ts`, `report_url`, `manifest_url`, `windows_url`, `readme_url`) and the settlements still `waiting` to retire. Updated hourly |
-| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (up to 16384 points) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` |
+| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` |
 | Live lane D board | `status/lane_d.json` | King, prior kings, queue, latest board and verdicts |
 
 A boundary is a block number that is a multiple of 900 (`epoch_blocks`,

@@ -90,7 +90,9 @@ arming gates measure.
 - **Armed per settlement, automatically (no overlay):** a variant is armed
   when both gates pass: (1) at least `min_long_series` (300) series from at
   least 20 sources have enough history for it (the pinned
-  `laned_readiness/1` document), and (2) its T7 wall time and memory fit the
+  `laned_readiness/1` document; since 2026-11-29 the `pool_d` builder counts
+  this on the snapshot it built, not on the source mirror), and (2) its T7
+  wall time and memory fit the
   settlement budget on the eval host that scores lane D (the pinned
   `laned_t7/1` pod document). The validator computes the armed set at every
   settlement and records it, with the two documents' sha256s, in the signed
@@ -110,6 +112,19 @@ arming gates measure.
   model and the same bytes declared at 16k score identically on windows with
   4096 points of history or less. A long context gains only where long
   history exists.
+- **How much history a window has.** A private-pool snapshot stores up to
+  131072 history points per series (16384 in snapshots built before the
+  2026-11-29 builder release), plus, under horizon bands, the few hundred
+  points that let the window at the earliest cut reach the same length. A
+  series with less history gives what it has, and an old gappy stretch ends
+  the stored history there. Which series a snapshot holds did not change:
+  that is still decided on the newest 16384 + 64 points. A window that
+  several pinned snapshots share is scored from the OLDEST pin's copy, so
+  after the builder release many windows still carry 16384 points until
+  the older pins retire (the 48 h embargo, plus as long as an open entry
+  still references them). A declared 32768 entry therefore receives 32768
+  points only on a window that stores that many, and only once 32768 is
+  armed.
 - Each lane D window is scored at its own horizon (see "Per-window
   horizons" below): up to 2048 points, drawn per window from GIFT-Eval's
   short / medium / long terms of the series' frequency. There is one lane D

@@ -127,6 +127,11 @@ examples (one dedicated hotkey; BF16 weights; MIT is the only licence):
   cascade lane-d submit https://submissions.cascadesub.net ./entry --context 16384 --wallet-name W --wallet-hotkey H
   cascade lane-d ready https://submissions.cascadesub.net --digest D --context 16384 --licence MIT --attest --wallet-name W --wallet-hotkey H
   cascade lane-d status https://submissions.cascadesub.net --hotkey SS58
+longer contexts: --context takes any [lane_d] contexts value (up to 131072), e.g.
+  cascade lane-d submit https://submissions.cascadesub.net ./entry --context 32768 --wallet-name W --wallet-hotkey H
+  cascade lane-d test ./trained-ckpt --king ./king --context 32768 --armed-contexts 4096,8192,16384 --pool-dir ./pool_d
+  An entry is scored at the highest ARMED context at or below the one it declares, so a
+  32768 entry is scored at 16384 until 32768 arms (each signed report lists `armed_contexts`).
 rules: `cascade rules d` prints the live [lane_d] values (contexts, bar, caps);
 guide: docs/MINER_LANE_D.md (competition brief), docs/LANE_D.md (mechanics)."""
 

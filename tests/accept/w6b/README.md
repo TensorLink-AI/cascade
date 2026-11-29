@@ -1,6 +1,7 @@
-# W6b acceptance tests: `pool_d` history to 16384 + 64, timestamps, `frontier`, `feeds`
+# W6b acceptance tests: `pool_d` history to 131072 + 64, timestamps, `frontier`, `feeds`
 
-Plan rows: §3.0 **W6b** (rev3 extended history **to 16384 + 64** and
+Plan rows: §3.0 **W6b** (rev3 extended history **to 16384 + 64**, raised to
+**131072 + 64** by W6-S8 on 2026-11-29: `tests/accept/w6_s8/README.md`; and
 per-series (per-channel) `end_ts` / `first_target_ts`; rev6.1 `frontier` for
 **every** series and a `feeds` entry for **every** feed, a `pool_d` missing
 either is **invalid**; rev6.10 the effective per-feed `embargo_hours`; rev6.12
@@ -30,8 +31,8 @@ written on the `pool_d` builder by the CLI below.
 
 | Name | Contract |
 |---|---|
-| `POOL_D_SCHEMA` / `BUILDER_VERSION` / `HISTORY_LENGTH` / `DEFAULT_EMBARGO_HOURS` | `"pool_d/1"` / `"cascade-pool-d/1"` / `16384` / `48.0` |
-| `PoolDBuildConfig` | frozen; `history_length=16384`, `horizon=64`, `min_context=256`, `max_missing_frac=0.2`, `min_std=1e-8`, `embargo_hours=48.0`; `PoolDBuildConfig.from_lane_d(lane_d_cfg)` takes `horizon` and `embargo_hours` from the parsed `[lane_d]` table |
+| `POOL_D_SCHEMA` / `BUILDER_VERSION` / `HISTORY_LENGTH` / `DEFAULT_EMBARGO_HOURS` | `"pool_d/1"` / `"cascade-pool-d/1"` / `131072` / `48.0` |
+| `PoolDBuildConfig` | frozen; `history_length=131072`, `horizon=64`, `min_context=256`, `max_missing_frac=0.2`, `min_std=1e-8`, `embargo_hours=48.0`; `PoolDBuildConfig.from_lane_d(lane_d_cfg)` takes `horizon` and `embargo_hours` from the parsed `[lane_d]` table |
 | `lane_d_embargo_hours(lane_d_cfg)` | see the W2e note; refuses (`ValueError`) a negative or non-finite value |
 | `effective_embargo_hours(entry, *, global_hours, publish_ahead)` | `0.0` when `publish_ahead`; else `min(entry["embargo_hours"], global_hours)` when the catalog entry carries one, else `global_hours`; `None` (fail closed) for a negative, non-finite, bool or non-numeric catalog value |
 | `build_pool_d(*, forge_dir, selection, first_seen_dir, as_of_ts, out_dir, cfg=None, prior_dirs=(), overwrite=False)` | writes one `pool_d/1` snapshot; returns `PoolDSummary` (`snapshot`, `sha256`, `n_series`, `n_feeds`, `refused` = `{pool_d_series_id: reason}`, `out_dir`); raises `ValueError` if the result fails `validate_pool_d` |
@@ -45,7 +46,10 @@ The directory has exactly `metadata.json`, `hist.npz` and `tgt.npz`, written
 deterministically (same inputs ⇒ same bytes, whatever the wall clock: no zip
 timestamps, sorted keys). `hist.npz` / `tgt.npz` hold one float32 array per
 `series_id`: the history (up to `history_length` points, gaps interpolated)
-and the target (the last `horizon` points, never interpolated).
+and the target (the last `horizon` points, never interpolated). W6-S8: a
+series is kept or refused on its newest 16384 + `horizon` points
+(`MEMBERSHIP_HISTORY`), exactly as when `history_length` was 16384; the
+older points are added afterwards and never refuse it.
 
 `metadata.json`:
 
@@ -145,7 +149,8 @@ python -P -m cascade.pool.pool_d_build --forge-dir D --first-seen-dir L \
 `--evidence-out` writes `{"schema": "laned-evidence/w6b/1", "wp": "W6b",
 "source": "builder", "generated_by": "cascade.pool.pool_d_build", "host",
 "generated_ts", "snapshot", "as_of_ts", "sha256", "n_series", "n_feeds",
-"history_length", "max_history_len", "problems": [], "lane_a_unchanged":
+"history_length", "max_history_len", "long_history": [{"context", "series",
+"sources"}], "problems": [], "lane_a_unchanged":
 true, "lane_a_pool_sha256", "catalog_sha256", "refused": {reason: count},
 "digest"}`; `lane_a_pool_sha256` = sha256 of the sorted lines
 `f"{name} {sha256}"` over `metadata.json` and every `*.npy`; `digest` = sha256
@@ -172,7 +177,7 @@ fields only).
 
 | Row text | Test |
 |---|---|
-| history to 16384 + 64 | `test_history_extended_to_16384_plus_64`, `test_short_series_keeps_what_it_has` |
+| history to 131072 + 64 (W6-S8; 16384 + 64 before) | `test_history_extended_to_131072_plus_64`, `test_short_series_keeps_what_it_has` |
 | per-series (per-channel) `end_ts` / `first_target_ts` | `test_target_timestamps_and_first_seen` |
 | first-seen never later than the snapshot | `test_points_after_as_of_are_not_used` |
 | `frontier` for every series, possibly empty | `test_frontier_every_series_and_prior_snapshots` |
