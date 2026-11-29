@@ -119,6 +119,16 @@ LEGACY_WORKER_PROFILES: dict[str, WorkerConfigProfile] = {
             name="worker-v2.1.0-mkt-rc2", source_commit="6c9cab9",
             keep=(*LEG_TABLES, "lane_c", "marketcast"),
             down_convert=(("marketcast", "verdict_wait_blocks", _rc2_verdict_wait_blocks),)),
+    # mkt-rc3 = mkt-rc2 (6c9cab9) + ONLY #991 (flat-context NaN gradient fix,
+    # 3e639af7): the config loader is rc2's, so the same keep / down_convert.
+    # 2026-11-29: this entry lived only as a hand-edit on a deployed tree and
+    # was lost at the next trainer release — every MarketCast leg then got the
+    # raw chain.toml and died in the pod's loader ("unscorable (suite, horizon)").
+    "sha256:b1ce417dffb15e08ca915d210447eea00aff345fa055f8475b56dc4b1c25911c":
+        WorkerConfigProfile(
+            name="worker-v2.1.0-mkt-rc3", source_commit="3e639af",
+            keep=(*LEG_TABLES, "lane_c", "marketcast"),
+            down_convert=(("marketcast", "verdict_wait_blocks", _rc2_verdict_wait_blocks),)),
 }
 
 
