@@ -23,3 +23,8 @@ cascade/eval/marketcast.py
 cascade/pool/marketcast.py
 tests/accept/w_mktoff/legacy_judge.py
 tests/accept/w_mktoff/test_w_mktoff_fast.py
+# 2026-11-29 (owner: "should we put logging in"): one entry's judge_rows needs hours on a
+# 24 GB card; the worker reports progress, the session copies it into the validator log and
+# a judge call lives while it comes (bounded); a batch size that did not fit is remembered.
+tests/unit/test_mkt_judge_progress.py
+tests/unit/test_marketcast_review2.py

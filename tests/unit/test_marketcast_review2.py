@@ -170,6 +170,37 @@ def test_non_finite_finetune_is_a_fault_and_non_finite_base_is_excluded(tmp_path
     assert j.n == len(rows.windows) - 1
 
 
+def test_the_judge_says_how_many_window_forecasts_a_call_will_make(tmp_path):
+    """2026-11-29: the pod's progress lines need the size of the job — the
+    base on windows not cached yet, the fine-tune, and (with covariates) the
+    base given them."""
+    from cascade.validator.marketcast import compute_entry_rows
+
+    snap = _snap(tmp_path / "s")
+    mc = replace(MC, min_dollar_volume_24h=0.0)
+    kw = dict(phase="judge", after=T0 + 60 * 1560.0, snap=snap, mc=mc, round_id="r")
+    said, cache = [], {}
+    base, ft = _Fc(2.0), _Fc(1.0)
+    rows, _ = compute_entry_rows(_entry(), base_fc=base, base_cache=cache,
+                                 load_ft=lambda p: (ft, ("calendar",)),
+                                 progress=lambda **k: said.append(k), **kw)
+    n = len(rows.windows)
+    assert n and said == [{"windows": n, "forecasts": 3 * n}]
+    assert base.n + ft.n == 3 * n                    # what it said is what it ran
+    said.clear()
+    base.n = ft.n = 0
+    compute_entry_rows(_entry(), base_fc=base, base_cache=cache,          # base now cached
+                       load_ft=lambda p: (ft, ()), progress=lambda **k: said.append(k), **kw)
+    assert said == [{"windows": n, "forecasts": n}] and base.n + ft.n == n
+
+    def broken(**k):
+        raise RuntimeError("log-only")
+
+    rows2, _ = compute_entry_rows(_entry(), base_fc=base, base_cache=cache,
+                                  load_ft=lambda p: (ft, ()), progress=broken, **kw)
+    assert not rows2.fault                           # a reporting failure never fails a judge
+
+
 # ── M14 ──────────────────────────────────────────────────────────────────────
 
 
