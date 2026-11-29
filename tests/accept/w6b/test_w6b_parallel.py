@@ -76,9 +76,11 @@ def test_band_clocks_do_not_depend_on_jobs(world, tmp_path):
     assert "clk.npz" in got and got == tree_sha(tmp_path / "serial")
 
 
-def test_unreadable_and_quarantined_partitions_merge_the_same(tmp_path, capsys):
+def test_unreadable_and_quarantined_partitions_merge_the_same(tmp_path, capfd):
     """A quarantined partition and one that went unreadable after the record
-    step: the workers report them and the metadata lists them as serial does."""
+    step: the workers report them (on the real stderr, so `capfd`: a forked
+    worker's writes never reach a `capsys` buffer) and the metadata lists
+    them as serial does."""
     b, sel, fs = mods()
     root = forge_mirror(tmp_path / "forge")
     (root / "data" / "air_temp" / "2026-11-20.parquet").write_bytes(CORRUPT)
@@ -91,9 +93,9 @@ def test_unreadable_and_quarantined_partitions_merge_the_same(tmp_path, capsys):
     kw = dict(forge_dir=root, selection=selection, first_seen_dir=root / "first_seen",
               as_of_ts=AS1)
     s = b.build_pool_d(out_dir=tmp_path / "serial", jobs=1, **kw)
-    capsys.readouterr()
+    assert "skipping unreadable partition data/fx_fwd/" in capfd.readouterr().err
     p = b.build_pool_d(out_dir=tmp_path / "par", jobs=3, **kw)
-    assert "skipping unreadable partition data/fx_fwd/" in capsys.readouterr().err
+    assert "skipping unreadable partition data/fx_fwd/" in capfd.readouterr().err
     assert tree_sha(tmp_path / "par") == tree_sha(tmp_path / "serial")
     m = meta(tmp_path / "par")
     assert m["quarantine"] and [u[0] for u in m["unreadable_partitions"]] == ["fx_fwd"]
