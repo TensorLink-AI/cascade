@@ -38,6 +38,10 @@ chain_toml         = "/root/cascade/chain.toml"        # the DEPLOYED chain.toml
 # extra pool_d_build flags. The W6b replay must use lane A's publish flags (not in
 # provenance.json): --max-panel-series-per-feed = publish-pool.yml's value, and
 # --mv-pack because every live snapshot is past [scoring] mv_score_from_block.
+# Add "--jobs", "N" to build feeds in N worker processes (same snapshot bytes
+# for every N; tests/accept/w6b/test_w6b_parallel.py). Each worker holds one
+# feed's first-seen points: the one-process build measured 1.8 GB RSS on
+# 2026-11-29, so keep N * 2 GB under the builder's RAM and N under its cores.
 build_args         = ["--mv-pack", "--max-panel-series-per-feed", "20"]
 
 [[pool_d_builder.types]]

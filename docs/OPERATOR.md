@@ -4030,6 +4030,16 @@ configured by `deploy/laned/elastic.toml` (operator-only, never consensus).
 | `pool-d-builder` | Shadeform CPU VM (VM mode, user `shadeform`); any type with `num_gpus > 0` is refused | every 3 h (`cascade-laned-pool-d.timer`, 00/03/…/21:05 UTC) | right after `pool_d_publish` and `state-push`, unless `keep_warm = true`; always on failure |
 | `lane-d-eval-host` | Lium, through the existing adapter (digest-pinned worker image, host quarantine, lemon recording) | for a settlement with lane D work: `ceil(entries / per_host_entries)` hosts, at most `max_hosts` | when that settlement's scoring has decided (`down --cohort-done`) |
 
+**Builder speed.** `pool_d_build --jobs N` (through `[pool_d_builder]
+build_args`) builds feeds in N worker processes and merges them in feed
+order, so the snapshot sha256 is the same for every N. The default is 1.
+Measured 2026-11-29 on the 14-core builder: the one-process build stage took
+97 min of a 2 h 45 min run on one core at 1.8 GB RSS. Each worker holds one
+feed's first-seen points, so keep `N * 2 GB` under the builder's RAM. A
+worker that dies fails the build with `feed_worker_died` before anything is
+written; the next slot retries. The build prints `pool_d: <n> feeds built in
+<s> s (jobs=N)` to the builder log.
+
 **Costs.** Builder: the cheapest available type meeting the spec, at the
 2026-11-24 snapshot `massedcompute cpu_small` $0.22/h (40 GB / 800 GB) or
 `cpu_medium` $0.44/h (80 GB / 1600 GB), times the build hours (boot +

@@ -189,4 +189,5 @@ fields only).
 | event feeds: per-series refusal, dedupe (#841) | `test_w6b_event_feeds.py` |
 | the snapshot uses the root this build committed (same bytes, re-derivable) | `test_snapshot_uses_the_root_this_build_committed` |
 | builder CLI + lane A replay guard | `test_cli_builds_with_lane_a_replay`, `test_cli_refuses_lane_a_mismatch` |
+| `--jobs`: feeds built in worker processes, same bytes for every value, a worker error or death fails the build before anything is written (2026-11-29) | `test_w6b_parallel.py` |
 | evidence from the real run | `test_evidence_*` |
