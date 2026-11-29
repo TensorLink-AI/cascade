@@ -54,6 +54,7 @@ from .rounds import (
 from .scoring import _GIFT_GATE_MODES as _GIFT_GATE_MODES
 from .scoring import _MARGIN_MODES as _MARGIN_MODES
 from .scoring import (
+    LANE_B_PAD_MASK_FROM_BLOCK,
     SHARED_LADDER_QUANTILE_BATCH,
     EvalConfig,
     ScoringConfig,
@@ -65,6 +66,7 @@ from .scoring import (
     effective_margin_mode,
     effective_win_margin_start,
     init_gate_mode_at,
+    lane_b_pad_mask_active,
     margin_v2_active,
     margin_v2_configured,
     mv_score_active,
@@ -212,6 +214,8 @@ __all__ = [
     "check_shared_ladder",
     "check_pad_mask",
     "pad_mask_active",
+    "lane_b_pad_mask_active",
+    "LANE_B_PAD_MASK_FROM_BLOCK",
     "SHARED_LADDER_QUANTILE_BATCH",
     "shared_ladder_active",
     "shared_ladder_quantile_batch",

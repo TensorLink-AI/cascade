@@ -742,6 +742,21 @@ the hotkey signature. Declared rows change only which rows the leg trains.
 The leg is judged by the same qualification and merge-acceptance code as a
 leg whose rows the trainer picked.
 
+**Short histories are masked, not edge-padded, from block 9619200.**
+`[lane_b] pad_mask_from_block` (code default `9619200`; `0` = never by this
+key) is a lane B default, not a network activation. From that settlement
+boundary the lane B expert judge and the merge-acceptance scores mask a
+short history instead of edge-padding it, on the trainer and on the main
+validator at the same block. The network rule `[eval] pad_mask_from_block`
+still applies to lane B when it comes first, and lane A reads only that key,
+so the duel is unchanged. No manifest, receipt or lane B report field records
+the choice, and a satellite replays the signed rows without scoring, so a
+satellite needs no update. The main validator, the trainer and the private
+eval host must run this release before the block: a host without the
+pad-mask worker holds the lane B judgement (it never falls back to the
+edge-pad). Leave the key out of `chain.toml` and out of overlays; the code
+default is the rule.
+
 **The sentinel is neither a guard nor a target for its era.** With the
 cross-lane sentinel armed (`[v2] sentinel_from_block`), the era's sentinel
 suite is left out of the lane B public guards and is not required that era.

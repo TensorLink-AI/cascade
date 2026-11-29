@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .scoring import LANE_B_PAD_MASK_FROM_BLOCK, check_pad_mask
+
 # The DEC-CA-0055 margin-tiered start share's defaults (owner 2026-10-20;
 # placeholders to calibrate against seed-replica noise on the private pool):
 # ``(lcb_threshold, start_bp)``, thresholds descending.
@@ -740,6 +742,20 @@ class LaneBConfig:
     # CONSENSUS: qualifications are unpaid until an incremental merge passes
     # acceptance at a scheduled warm start. 0 preserves historical payouts.
     acceptance_from_block: int = 0
+    # Scoring pad mask for LANE B judging (owner 2026-11-24: a lane B rule is
+    # a plain code default, no network activation). From boundary block
+    # ``pad_mask_from_block`` the expert judge and the merge-acceptance
+    # scores (validator and the trainer's self-judge, read at the same
+    # block) mask a short history's padding instead of edge-padding it;
+    # 0 = never by this key. The
+    # network rule ``[eval] pad_mask_from_block`` still turns it on earlier
+    # (``lane_b_pad_mask_active``). Lane A never reads this key, and no
+    # receipt, manifest or report field records it. The main validator, the
+    # trainer and the private eval host run this release before the block (a
+    # host without the pad-mask request schema holds the round). Leave it to
+    # this default; do not set it by overlay (a node on older code refuses an
+    # overlay naming a key it does not know).
+    pad_mask_from_block: int = LANE_B_PAD_MASK_FROM_BLOCK
     # Who pays for a lane-B leg (TRAINER POLICY): "miner" (the default,
     # DEC-CA-0059 item 8) rents on the miner's deposited key through
     # ``/v1/lane-b/fund`` with no operator fallback; "operator" keeps the
@@ -930,6 +946,8 @@ def parse_lane_b(lb: dict, *, from_block: int | None = None,
         raise ValueError(f"[lane_b] until_block must be an integer >= 0 (0 = no end); got {ub!r}")
     if ub and ub < fb:
         raise ValueError(f"[lane_b] until_block={ub} must follow from_block")
+    pad_mask_from = lb.get("pad_mask_from_block", LANE_B_PAD_MASK_FROM_BLOCK)
+    check_pad_mask(pad_mask_from, "lane_b")
     cfg = LaneBConfig(
         from_block=fb,
         until_block=int(ub),
@@ -971,6 +989,7 @@ def parse_lane_b(lb: dict, *, from_block: int | None = None,
             lb.get("acceptance_from_block", 0),
             int(v2_from_block) if v2_from_block is not None else max(0, fb - 1),
             "acceptance_from_block"),
+        pad_mask_from_block=int(pad_mask_from),
         leg_funding=str(lb.get("leg_funding", "miner")),
         **track,
     )

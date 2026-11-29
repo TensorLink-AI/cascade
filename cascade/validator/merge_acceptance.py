@@ -110,6 +110,7 @@ def verify_acceptance(runner, manifest):
 
     from ..shared.hippius import StorageError
     from ..shared.lane_b import merge_identity
+    from .evaluation import lane_b_pad_kw
     from .expert_lane import verdict_windows
     from .lane_b import LaneBTransient
 
@@ -166,9 +167,12 @@ def verify_acceptance(runner, manifest):
             def scores(pointer):
                 if pointer not in scores_cache:
                     try:
+                        # [lane_b] pad_mask_from_block: the lane B rule at
+                        # the acceptance block (the trainer's merge_scores
+                        # reads it at the same block)
                         scores_cache[pointer] = runner._evaluate(
                             replace(king, trained_pointer=pointer), windows, contract,
-                            block=block)
+                            block=block, **lane_b_pad_kw(cfg, block))
                     except Exception as e:
                         raise StorageError(f"acceptance scoring unavailable: {e}") from e
                 return scores_cache[pointer]
