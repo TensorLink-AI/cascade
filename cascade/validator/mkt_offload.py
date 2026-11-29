@@ -95,6 +95,14 @@ JUDGE_CALL_TIMEOUT_S = 5400.0
 # the provisioner's (mkt_lease_max_hours while the request heartbeat is fresh).
 JUDGE_PROGRESS_GRACE_S = 1800.0
 JUDGE_CALL_MAX_S = 12 * 3600.0
+# Owner 2026-11-29 ("we can't wait any longer"): the pod judge skips the review-M13 pass —
+# the base model given the fine-tune's covariates. It is reported, never gating, and it is
+# half of a covariate entry's slow forecasts: measured 59,785 windows per entry at ~7 (RTX
+# 3090) to ~9.5 (L40S) covariate forecasts a second, so two entries with it need 7-9 h and
+# the trainer records the round absent first. Off: the rows carry ``bc`` = NaN and the
+# report has no ``gain_vs_base_cov`` — as for a fine-tune that takes no covariates. The
+# verdict, the published quantiles and every gate are unchanged.
+POD_COV_BASELINE = False
 # how often a waiting call looks at what the worker printed, and how many of its
 # non-progress lines one call copies into the log (the tail is kept for errors regardless)
 STDERR_RELAY_EVERY_S = 5.0
@@ -761,6 +769,7 @@ class PodJudge:
         got, blob = self._call({
             "op": "judge_rows", "phase": str(phase), "after": float(after),
             "draw": dict(draw or {}), "base": self.base.model,
+            "cov_baseline": bool(POD_COV_BASELINE),
             "entry": {"miner_hotkey": entry.miner_hotkey,
                       "trained_pointer": entry.trained_pointer, "target": entry.target},
             "specs": {entry.trained_pointer: sp}})

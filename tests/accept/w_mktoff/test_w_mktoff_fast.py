@@ -201,7 +201,7 @@ def test_session_flags_vectorised_bit_identical(monkeypatch):
         assert E.session_rows(chunk).tobytes() == L.legacy_session_rows(chunk).tobytes()
 
 
-def test_report_bytes_equal_the_reference_path(tmp_path, monkeypatch):
+def test_report_bytes_equal_the_reference_path(tmp_path, monkeypatch, pod_cov_baseline):
     """The whole round (every branch of the fixture: covariates, none, a
     near-duplicate reference, the holder pairing, faults, an infra
     deferral) judged on the pod with a one-batch rows budget publishes the

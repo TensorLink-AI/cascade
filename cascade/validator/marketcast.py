@@ -788,7 +788,8 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
                        base_fc, load_ft: Callable, base_cache: dict, round_id: str = "",
                        batch: int = 64, ft_cache: dict | None = None,
                        draw: dict | None = None,
-                       progress: Callable | None = None
+                       progress: Callable | None = None,
+                       cov_baseline: bool = True
                        ) -> tuple[MktEntryRows, bytes | None]:
     """Forecast the base and the fine-tune on EVERY eligible window of the
     entry and return ``(rows, quantile sidecar bytes)``. ``load_ft(pointer)
@@ -809,7 +810,10 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
     the rows (None = the plain forward-only cut after ``after``: tests).
     ``progress(windows=, forecasts=)`` is told once, before the first
     forecast, how many window forecasts the call will make (the pod worker's
-    progress lines: log-only, never a result)."""
+    progress lines: log-only, never a result). ``cov_baseline=False`` skips
+    the review-M13 pass (the base given the fine-tune's covariates): it is
+    reported, never gating — half of a covariate entry's slow forecasts — and
+    its rows then carry ``bc`` = NaN, as for a fine-tune that takes none."""
     from ..eval.marketcast import COVERAGE_GATE_SUITES
     from ..eval.timestral_adapter import batched_forecasts
     from ..pool.marketcast import target_windows
@@ -844,7 +848,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
         fresh = sum((snap.digest, w.wid) not in base_cache for w in windows)
         with contextlib.suppress(Exception):   # log-only: never fails a judge
             progress(windows=len(windows),
-                     forecasts=fresh + len(windows) * (2 if covs else 1))
+                     forecasts=fresh + len(windows) * (2 if covs and cov_baseline else 1))
     qb: list = [None] * len(windows)
     qf: list = [None] * len(windows)
     # review M13: a SECOND, reported (never gating) baseline — the base given
@@ -874,7 +878,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
                                    fault=f"fine-tune forecast failed: {e}"[:300]), None
                 for i, x in zip(chunk, q, strict=True):
                     qf[i] = np.asarray(x, dtype=np.float32)
-                if covs and bc_err is None:
+                if covs and cov_baseline and bc_err is None:
                     pp = [past[i] for i in chunk]
                     kk = [known[i] for i in chunk]
                     try:
@@ -899,7 +903,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
         for w, x in zip(windows, qf, strict=True):
             ft_cache[(entry.trained_pointer, snap.digest, w.wid)] = x
     bc = [float("nan")] * len(windows)
-    if covs:
+    if covs and cov_baseline:
         if bc_err is not None:
             raise bc_err
         for _steps, idx in groups:

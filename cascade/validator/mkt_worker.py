@@ -481,7 +481,8 @@ class Worker:
                 entry, phase=str(header["phase"]), after=float(header["after"]), snap=snap,
                 mc=self.mc, base_fc=self._pod_fc(header["base"]), load_ft=self._load_ft(specs),
                 base_cache=self.base_cache, round_id=rid, ft_cache=self.ft_cache,
-                draw=header.get("draw") or None, progress=PROGRESS.plan)
+                draw=header.get("draw") or None, progress=PROGRESS.plan,
+                cov_baseline=bool(header.get("cov_baseline", True)))
             if data is not None:
                 self.datas[(rows.hotkey, rows.trained_pointer, rows.phase)] = data
             return self._reply(rows, data, n=len(rows.windows))

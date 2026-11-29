@@ -33,7 +33,8 @@ def _run(tmp_path, snap, *, on_pod, monkeypatch):
     return store, calls
 
 
-def test_pod_judge_report_and_sidecars_are_byte_identical(tmp_path, monkeypatch):
+def test_pod_judge_report_and_sidecars_are_byte_identical(tmp_path, monkeypatch,
+                                                          pod_cov_baseline):
     from cascade.shared.marketcast_report import INFRA_DEFERRED, load_mkt_report
 
     snap = H.snapshot(tmp_path / "snap")
@@ -56,6 +57,50 @@ def test_pod_judge_report_and_sidecars_are_byte_identical(tmp_path, monkeypatch)
     # the reference path cut windows in the validator process; the pod judge never
     assert any(n == "target_windows" for n, _t in old_calls)
     assert new_calls == [], new_calls
+
+
+
+def test_pod_judge_skips_only_the_reported_covariate_baseline(tmp_path, monkeypatch):
+    """Owner 2026-11-29: by default the pod judge skips the review-M13 pass
+    (the base given the fine-tune's covariates — reported, never gating, half
+    of a covariate entry's slow forecasts). The report then differs from the
+    reference path's in exactly that: no per-window ``bc``, no
+    ``gain_vs_base_cov``. Every loss, verdict, gate and sidecar is the same."""
+    import json
+
+    from cascade.validator import mkt_offload as O
+
+    assert O.POD_COV_BASELINE is False
+    snap = H.snapshot(tmp_path / "snap")
+    old, _ = _run(tmp_path / "old", snap, on_pod=False, monkeypatch=monkeypatch)
+    new, _ = _run(tmp_path / "new", snap, on_pod=True, monkeypatch=monkeypatch)
+    key = "marketcast/round-7001.json"
+    assert new.puts == old.puts
+    for k in old.puts:
+        if k != key:
+            assert new.objs[k] == old.objs[k], k          # the sidecars: byte for byte
+
+    def strip(node, seen):
+        if isinstance(node, dict):
+            for name in ("bc", "gain_vs_base_cov"):
+                if name in node:
+                    seen.add(name)
+                    del node[name]
+            for name in ("signature", "sig", "sha256"):
+                node.pop(name, None)
+            for x in node.values():
+                strip(x, seen)
+        elif isinstance(node, list):
+            for x in node:
+                strip(x, seen)
+        return node
+
+    ref_had, pod_had = set(), set()
+    ref = strip(json.loads(old.objs[key]), ref_had)
+    pod = strip(json.loads(new.objs[key]), pod_had)
+    assert "bc" in ref_had                          # the fixture has a covariate entry
+    assert pod_had == set()                         # the pod made neither
+    assert pod == ref
 
 
 def test_pod_snapshot_view_must_match_the_box(tmp_path, monkeypatch):
