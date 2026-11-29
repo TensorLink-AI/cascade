@@ -28,6 +28,7 @@ import numpy as np
 import pytest
 
 from .helpers import (
+    ALL_CONTEXTS,
     CPU_PEAK_MEM_SOURCE,
     DECLARED_128K,
     HORIZON,
@@ -38,7 +39,6 @@ from .helpers import (
     PINNED_TORCH,
     POD_PEAK_MEM_SOURCES,
     ROW_KEYS,
-    S8_HOST,
     T7_SCHEMA,
     TRAINED_CONTEXT,
     WP,
@@ -57,6 +57,16 @@ TOOL = {"git_sha": "1f" * 20, "git_dirty": False}
 # Measured-looking numbers for the offline builder tests (inputs, not evidence).
 WALL = {4096: 610.0, 8192: 1490.0, 16384: 4310.0}
 MEM = {4096: 3.1, 8192: 7.4, 16384: 19.8}
+# Plan D11 (rev6.18) / T7 (rev6.6): 32k–128k are measured on the eval host that
+# scores lane D, like 4k–16k. The numbers are an unofficial probe on that host
+# (RTX 4090, 24 GB; 5000 windows, 10 models): inputs to the offline builder,
+# not evidence.
+LONG_CONTEXTS = (32768, 65536, 131072)
+LONG_WALL = {32768: 776.0, 65536: 1551.0, 131072: 3470.0}
+LONG_MEM = 9.5
+# Host names of every kind: the launch host, an arbitrary name, and the name
+# the rev5 kit reserved for the long variants. None of them means anything.
+HOST_NAMES = (LAUNCH_HOST, "eval-1", "valeval-laned", "some other pod")
 
 
 CUDA_PEAK = POD_PEAK_MEM_SOURCES[0]
@@ -91,6 +101,22 @@ def _row(t7, *, host=LAUNCH_HOST, gpu=GPU, variant, wall_s, peak_mem_gb, budget,
           "peak_mem_gb": peak_mem_gb, "peak_mem_source": CUDA_PEAK, "budget": budget,
           "n_models": MIN_MODELS, "n_windows": n_windows}
     return _rv3(t7).variant_row(**{**kw, **over})
+
+
+def _accepted(build, what: str):
+    """``build()``; a refusal by the kit is an assertion that carries its reason."""
+    try:
+        return build()
+    except ValueError as e:
+        raise AssertionError(f"{what}: refused: {e}") from e
+
+
+def _long_row(t7, variant, *, host=LAUNCH_HOST, mem_gb=24.0, **over):
+    """A 32k–128k row measured on ``host`` (default: the launch eval host)."""
+    kw = {"host": host, "variant": variant, "wall_s": LONG_WALL[variant],
+          "peak_mem_gb": LONG_MEM, "budget": t7.settlement_budget(mem_gb), "n_windows": 5000}
+    return _accepted(lambda: _row(t7, **{**kw, **over}),
+                     f"variant {variant} measured on host {host!r}")
 
 
 def _rows(t7, wall=None, mem=None, variants=LAUNCH_CONTEXTS, host=LAUNCH_HOST):
@@ -168,7 +194,79 @@ def test_builder_constants():
     t7 = _t7()
     assert t7.SCHEMA == T7_SCHEMA
     assert tuple(t7.LAUNCH_VARIANTS) == LAUNCH_CONTEXTS
-    assert t7.S8_HOST == S8_HOST
+
+
+def test_builder_has_no_host_name_rule():
+    """Plan D11 (rev6.18) / T7 (rev6.6): nothing in the kit names a host. A
+    variant is measured on whatever host scores lane D."""
+    t7 = _t7()
+    for name in ("S8_HOST", "MAX_LAUNCH_VARIANT"):
+        assert not hasattr(t7, name), f"lane_d_t7.{name} is the rev5 host pin: remove it"
+        assert name not in t7.__all__
+    src = inspect.getsource(t7)
+    assert "valeval-laned" not in src, "lane_d_t7 still names a host"
+
+
+@pytest.mark.parametrize("host", HOST_NAMES)
+@pytest.mark.parametrize("variant", LONG_CONTEXTS)
+def test_builder_accepts_a_long_variant_on_any_host_name(variant, host):
+    """A 32k/64k/128k row is accepted whatever the host is called, survives
+    build_evidence as pod evidence, and is armed because its numbers fit."""
+    t7 = _t7()
+    r = _long_row(t7, variant, host=host)
+    assert (r["host"], r["gpu"], r["variant"], r["input_len"]) == (host, GPU, variant, variant)
+    assert r["peak_mem_source"] == CUDA_PEAK and r["fits"] is True, r
+    ev = _accepted(lambda: _good(rows=[*_rows(t7), r]),
+                   f"evidence with a {variant} row on {host!r}")
+    assert ev["source"] == "pod"
+    got = {x["variant"]: x for x in ev["rows"]}[variant]
+    assert got["host"] == host and got["peak_mem_source"] == CUDA_PEAK and got["fits"] is True
+    assert ev["armed"] == [*LAUNCH_CONTEXTS, variant] and ev["passed"] is True
+    assert evidence_problems(ev, check_git=False) == []
+
+
+@pytest.mark.parametrize("host", HOST_NAMES)
+def test_builder_accepts_a_launch_variant_on_any_host_name(host):
+    """The other direction of the old pin: 4k–16k rows on any host name."""
+    t7 = _t7()
+    ev = _accepted(lambda: _good(rows=_rows(t7, host=host)), f"launch rows on {host!r}")
+    assert {r["host"] for r in ev["rows"]} == {host}
+    assert ev["armed"] == list(LAUNCH_CONTEXTS) and ev["passed"] is True
+    assert evidence_problems(ev, check_git=False) == []
+
+
+def test_builder_all_six_variants_on_the_one_eval_host():
+    t7 = _t7()
+    rows = [*_rows(t7), *(_long_row(t7, v) for v in LONG_CONTEXTS)]
+    ev = _accepted(lambda: _good(rows=rows), "all six variants on the launch eval host")
+    assert [r["variant"] for r in ev["rows"]] == list(ALL_CONTEXTS)
+    assert {(r["host"], r["gpu"]) for r in ev["rows"]} == {(LAUNCH_HOST, GPU)}
+    assert ev["armed"] == list(ALL_CONTEXTS) and ev["passed"] is True
+    assert evidence_problems(ev, check_git=False) == []
+    json.dumps(ev)
+
+
+@pytest.mark.parametrize("over", [{"wall_s": MAX_BUDGET_WALL_S + 1.0}, {"peak_mem_gb": 24.5}],
+                         ids=["wall", "memory"])
+@pytest.mark.parametrize("variant", LONG_CONTEXTS)
+def test_builder_does_not_arm_a_long_variant_over_budget(variant, over):
+    """A long variant is gated by its numbers alone: over the wall budget or
+    over the host GPU's memory it is recorded with fits = False and not armed."""
+    t7 = _t7()
+    r = _long_row(t7, variant, **over)
+    assert r["fits"] is False, r
+    ev = _accepted(lambda: _good(rows=[*_rows(t7), r]), f"evidence with an over-budget {variant}")
+    got = {x["variant"]: x for x in ev["rows"]}[variant]
+    assert got["fits"] is False and variant not in ev["armed"]
+    assert ev["armed"] == list(LAUNCH_CONTEXTS) and ev["passed"] is True
+    assert evidence_problems(ev, check_git=False) == []
+    # a hand edit that arms it anyway is caught by the verifier
+    edited = copy.deepcopy(ev)
+    for x in edited["rows"]:
+        if x["variant"] == variant:
+            x["fits"] = True
+    edited["armed"] = sorted([*edited["armed"], variant])
+    assert any(".fits" in p for p in evidence_problems(edited, check_git=False))
 
 
 def test_builder_budget_is_half_a_settlement():
@@ -205,15 +303,13 @@ def test_builder_row_refuses_malformed_input():
                 {"variant": 2048, "input_len": 2048, "history_min": 2048},
                 {"n_models": MIN_MODELS - 1},
                 {"n_windows": 0}, {"wall_s": 0.0}, {"peak_mem_gb": float("nan")},
-                {"host": ""},
-                {"variant": 32768, "input_len": 32768, "history_min": 32768,
+                {"host": ""}, {"host": "   "}, {"host": None}, {"gpu": ""},
+                {"variant": 32768, "input_len": 32768, "history_min": 32767,
                  "history_max": 32768},
-                {"variant": 8192, "input_len": 8192, "history_min": 8192, "history_max": 8192,
-                 "host": S8_HOST}):
+                {"variant": 32768, "input_len": 16384, "history_min": 32768,
+                 "history_max": 32768}):
         with pytest.raises(ValueError):
             t7.variant_row(**{**good, **bad})
-    t7.variant_row(**{**good, "variant": 32768, "input_len": 32768, "history_min": 32768,
-                      "history_max": 40000, "host": S8_HOST})
 
 
 def test_builder_row_records_the_input_that_ran():
@@ -329,13 +425,16 @@ def test_builder_fails_without_every_launch_variant_or_when_4096_does_not_fit():
     assert evidence_problems(ev, check_git=False) == []
 
 
-def test_builder_with_s8_rows():
+def test_builder_with_long_rows_from_a_bigger_host():
+    """A bigger host is needed only when a variant does not fit: its rows sit
+    in the same document, each with its own host, gpu and budget."""
     t7 = _t7()
     budget = t7.settlement_budget(96.0)
-    s8 = [_row(t7, host=S8_HOST, gpu="NVIDIA RTX PRO 6000", variant=v, wall_s=w,
-               peak_mem_gb=m, budget=budget, n_windows=300)
-          for v, w, m in ((32768, 3100.0, 41.0), (65536, 5300.0, 77.0), (131072, 9800.0, 140.0))]
-    ev = _good(rows=_rows(t7) + s8)
+    big = [_accepted(lambda v=v, w=w, m=m: _row(
+               t7, host="bigger-eval-host", gpu="NVIDIA RTX PRO 6000", variant=v, wall_s=w,
+               peak_mem_gb=m, budget=budget, n_windows=300), f"variant {v} on a bigger host")
+           for v, w, m in ((32768, 3100.0, 41.0), (65536, 5300.0, 77.0), (131072, 9800.0, 140.0))]
+    ev = _good(rows=_rows(t7) + big)
     assert ev["armed"] == [4096, 8192, 16384, 32768, 65536]
     assert evidence_problems(ev, check_git=False) == []
 
@@ -407,7 +506,8 @@ def test_verifier_rejects_builder_evidence_that_did_not_exercise_its_variant(edi
     (lambda e: e["rows"][2].__setitem__("fits", False), "rows[2].fits"),
     (lambda e: e["rows"][1].__setitem__("wall_s", MAX_BUDGET_WALL_S * 2), "rows[1].fits"),
     (lambda e: e["rows"][0]["budget"].__setitem__("wall_s", 10800.0), "rows[0].budget"),
-    (lambda e: e["rows"][2].__setitem__("host", S8_HOST), "rows[2].host"),
+    (lambda e: e["rows"][2].__setitem__("host", ""), "rows[2].host"),
+    (lambda e: e["rows"][2].__setitem__("gpu", " "), "rows[2].gpu"),
     (lambda e: e["rows"][0].__setitem__("n_models", 1), "rows[0].n_models"),
     (lambda e: e["rows"][0].__setitem__("variant", 12288), "rows[0].variant"),
     (lambda e: e["rows"].__setitem__(1, copy.deepcopy(e["rows"][0])), "rows"),
@@ -420,6 +520,21 @@ def test_verifier_rejects_builder_evidence_that_did_not_exercise_its_variant(edi
 def test_verifier_rejects_a_hand_edit(edit, prefix, base):
     problems = _tampered(edit, base=base)
     assert any(p.startswith(prefix) for p in problems), problems
+
+
+@pytest.mark.parametrize("host", HOST_NAMES)
+@pytest.mark.parametrize("base", ["fixture", "builder"])
+def test_verifier_has_no_host_name_rule(host, base):
+    """Verifier side of D11 (rev6.18): any host name on any row verifies; a
+    hand-written 32k row measured on the launch eval host verifies too."""
+    assert _tampered(lambda e: [r.__setitem__("host", host) for r in e["rows"]], base=base) == []
+    ev = _fixture()
+    for v in LONG_CONTEXTS:
+        ev["rows"].append({**ev["rows"][0], "host": host, "variant": v, "input_len": v,
+                           "history_min": v, "history_max": v + 64,
+                           "wall_s": LONG_WALL[v], "peak_mem_gb": LONG_MEM, "n_windows": 5000})
+    ev["armed"] = list(ALL_CONTEXTS)
+    assert evidence_problems(ev, check_git=False) == []
 
 
 def test_verifier_rejects_a_hidden_failure():
@@ -459,10 +574,9 @@ def test_measure_variant_refuses_short_history_before_loading(monkeypatch, tmp_p
     below it. The refusal is typed and comes before torch or the checkpoint."""
     t7 = _rv3(_t7())
     monkeypatch.setitem(sys.modules, "torch", None)
-    host = S8_HOST if context > 16384 else LAUNCH_HOST
     with pytest.raises(t7.ShortHistoryError):
         t7.measure_variant(tmp_path / "absent", [series(n, seed=n) for n in lengths],
-                           context=context, horizon=HORIZON, host=host, gpu=GPU,
+                           context=context, horizon=HORIZON, host=LAUNCH_HOST, gpu=GPU,
                            n_models=MIN_MODELS, budget=t7.settlement_budget(24.0),
                            device="cuda:0")
 

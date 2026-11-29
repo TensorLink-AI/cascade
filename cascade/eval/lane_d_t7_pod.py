@@ -171,7 +171,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gpu", required=True, help="the GPU model, as nvidia-smi names it")
     p.add_argument("--mem-gb", type=float, required=True, help="the GPU's memory (budget)")
     p.add_argument("--variants", type=lambda s: _ints(s, "--variants"),
-                   default=LAUNCH_VARIANTS, help="contexts to measure (default 4096,8192,16384)")
+                   default=LAUNCH_VARIANTS,
+                   help="contexts to measure (default 4096,8192,16384; 32768,65536,131072 "
+                        "are measured the same way, on this same host)")
     p.add_argument("--window-counts", type=lambda s: _ints(s, "--window-counts"),
                    default=DEFAULT_WINDOW_COUNTS,
                    help="window counts per variant (default 1000,5000; the largest gates)")

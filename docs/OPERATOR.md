@@ -3975,7 +3975,7 @@ publishes is Approve-tier.
 |---|---|---|
 | `cascade-laned-intake` | the box, loopback behind Caddy (`deploy/cascade-laned-intake.service`, `python -P -m cascade.lane_d`) | `POST /v1/lane-d/submit`, `POST /v1/lane-d/ready`, `GET /v1/lane-d/queue`; mints `presigned_multipart` upload grants and never logs one |
 | Vault | private bucket `cascade-lane-d-vault`, prefix `lane-d` (`[lane_d_ops] vault_bucket` / `vault_prefix`) | entries at `lane-d/<hotkey>/<digest>/`; never a shared bucket |
-| Launch eval host | `[lane_d_ops] eval_host` (empty until the S4 bring-up) | holds a copy of the pinned `pool_d` snapshots; loads them, cuts the windows, forecasts the cohort, KING_D and the house at 4k–16k context, and scores and judges them (the settlement's pool phase, W-OFFBOX) |
+| Launch eval host | `[lane_d_ops] eval_host` (empty until the S4 bring-up) | holds a copy of the pinned `pool_d` snapshots; loads them, cuts the windows, forecasts the cohort, KING_D and the house at the armed contexts, and scores and judges them (the settlement's pool phase, W-OFFBOX) |
 | `pool_d` builder | a dedicated small CPU VM | builds the private `pool_d` snapshots; never the box or a rented GPU pod |
 | Main validator | the box | sends the pins and the state to the eval host, binds the judged record it returns to the pins, runs the bench gate, signs the `lane-d-report/1` report and writes `lane_d_state.json`; it loads no `pool_d` snapshot |
 
@@ -4027,9 +4027,12 @@ file (the W4 acceptance test does the same for every qualified entry). The
 on-rent check (`nvidia-smi -L`, VRAM, driver, disk), pinned known_hosts and a
 dry run. It gets presigned GETs only, never a credential.
 
-**S8: long context.** `valeval-laned` (80–96 GB, any GPU in a qualified
-scoring environment, at least 300 GB disk for the prefetch
-cache and `pool_d_hist`) is rented only at S8, for the 32k–128k contexts.
+**S8: long context.** The 32k–128k contexts are measured (T7) and scored on
+the eval host that scores lane D, the same host as 4k–16k; no context is
+tied to a host name. A bigger host, `valeval-laned` (80–96 GB, any GPU in a
+qualified scoring environment, at least 300 GB disk for the prefetch
+cache and `pool_d_hist`), is rented at S8 only if a variant does not fit
+the budget there.
 No overlay arms a context: every variant is in `contexts` from launch and
 the validator arms it at each settlement once its readiness count
 (`laned_readiness/1`) and its T7 row (`cascade/eval/lane_d_t7.py`,
