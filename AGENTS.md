@@ -106,8 +106,10 @@ promotion, which is off from 9586800. See the rewards summary below.
 ## Lane D (open weights)
 
 Lane D's template is unarmed; on mainnet the signed launch overlay arms it
-at block 9586800, scored on live windows only at launch
-(`public_weight = 0.0`). Check `cascade status --json` (`lanes.d`). It takes a trained `cascade_pyramid`
+at block 9586800; a later signed overlay turned the public half on
+(`public_weight = 0.5`). Check `cascade status --json` (`lanes.d`). An
+[example round](docs/MINER_LANE_D.md#example-round) lets a checkpoint be
+scored against the king before submitting. It takes a trained `cascade_pyramid`
 checkpoint, not a generator: the human trains the weights anywhere, and the
 agent's role is to prepare and check the entry locally. Read
 [docs/LANE_D.md](docs/LANE_D.md) first.
