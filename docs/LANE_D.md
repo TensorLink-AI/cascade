@@ -102,8 +102,9 @@ arming gates measure.
   that settlement. It stays `pending` with the skip reason
   `context_below_armed` and is judged once a variant at or below its
   context arms. The model trains on 4096-point rows, so quality beyond 16k is
-  unproven until T7 measures it; in practice 32k–128k pass gate (2) only on
-  the 96 GB eval host (stage S8).
+  unproven until T7 measures it. 32k–128k are measured on the eval host that
+  scores lane D, like 4k–16k; a bigger eval host (stage S8) is needed only
+  if a variant does not fit there.
 - The lane D scorer never pads: each window's history is truncated to the
   largest patch multiple it really has, up to your declared context. A 4k
   model and the same bytes declared at 16k score identically on windows with

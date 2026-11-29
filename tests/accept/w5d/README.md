@@ -23,6 +23,7 @@ Accept: `scripts/laned/accept W5d` (CI, tiny model) and, for T7,
 | (#785) settlement-size micro-batching: deterministic window chunks under the CUDA grid limit; uncut inputs byte-identical, cut ones re-derivable per micro-batch | `test_forward_batch_size_is_tokens_over_patches`, `test_forward_batch_stays_under_the_grid_limit_at_every_context`, `test_forecast_refuses_a_non_positive_max_tokens_before_loading`, `test_micro_batched_forecast_is_deterministic_and_re_derivable` (torch) |
 | T7 CI half: a 4k checkpoint and its declared-128k copy score identically on ≤ 4096-history windows | `test_t7_4k_checkpoint_and_declared_128k_copy_identical_on_short_windows` (torch; also 8k and 16k) |
 | T7 pod half: wall time + memory per variant, armed only if it fits | `test_evidence_*` (read `$LANED_EVIDENCE`), `test_builder_*`, `test_verifier_*`, `test_measure_variant_and_short_window_check_on_a_tiny_model` (torch) |
+| (D11 rev6.18, T7 rev6.6) 32k–128k are measured on the eval host that scores lane D: no host name decides which variant a row certifies; `fits` / `armed` come only from the numbers | `test_builder_has_no_host_name_rule`, `test_builder_accepts_a_long_variant_on_any_host_name`, `test_builder_accepts_a_launch_variant_on_any_host_name`, `test_builder_all_six_variants_on_the_one_eval_host`, `test_builder_does_not_arm_a_long_variant_over_budget`, `test_builder_with_long_rows_from_a_bigger_host`, `test_verifier_has_no_host_name_rule`, `test_long_variants_are_measured_on_the_same_host` (pod command), and in `test_w5d_arming.py` (documents built by the real kit): `test_a_long_variant_measured_on_the_scoring_host_arms`, `test_every_long_variant_arms_from_one_host_document`, `test_a_long_variant_without_a_t7_row_does_not_arm`, `test_a_long_variant_over_budget_on_the_scoring_host_does_not_arm`, `test_a_long_variant_below_min_long_series_does_not_arm_on_a_fitting_row` |
 | (RV3) a variant row is only certified on inputs that exercise it: `input_len == variant`, every history ≥ variant, memory = the variant's own CUDA peak | `test_builder_row_records_the_input_that_ran`, `test_builder_row_refuses_*`, `test_builder_pod_evidence_refuses_process_peak_rss`, `test_builder_refuses_a_hand_edited_row`, `test_measure_variant_refuses_short_history_before_loading`, `test_verifier_rejects_*_that_did_not_exercise_its_variant`, the tiny-model test (torch; a forward pre-hook checks the model input really is 8192 points) |
 
 ## Module contract: `cascade/eval/lane_d_scorer.py`
@@ -137,8 +138,11 @@ On main these tests fail on the `_s()` assertion (the names are absent).
 
 The pod run calls these and writes `evidence/t7.json` with `json.dump`.
 
-- `SCHEMA == "laned_t7/1"`, `LAUNCH_VARIANTS == (4096, 8192, 16384)`,
-  `S8_HOST == "valeval-laned"`.
+- `SCHEMA == "laned_t7/1"`, `LAUNCH_VARIANTS == (4096, 8192, 16384)`. There
+  is no `S8_HOST` and no host rule (plan D11 rev6.18, T7 rev6.6): every
+  variant, 4k to 128k, is measured on the eval host that scores lane D, and a
+  bigger host is needed only if a variant does not fit there. A row records
+  the `host` and `gpu` it ran on; nothing depends on a host name.
 - `settlement_budget(mem_gb, *, settlement_blocks=900, block_seconds=12.0,
   fraction=0.5) -> {"wall_s": blocks*seconds*fraction, "mem_gb": mem_gb}`
   (§1.6: ≤ 50% of a settlement; mem = the host GPU's memory).
@@ -150,9 +154,8 @@ The pod run calls these and writes `evidence/t7.json` with `json.dump`.
   with exactly those keys plus `fits = wall_s <= budget["wall_s"] and
   peak_mem_gb <= budget["mem_gb"]`. `ValueError` when `variant` is not in
   `LANE_D_CONTEXTS`, `n_models < 10` (8 entries + KING_D + house),
-  `n_windows < 1`, a time/memory is not positive and finite, a host/gpu is
-  empty, or the host rule breaks: variants ≤ 16384 on the launch eval host
-  (never `valeval-laned`), variants > 16384 on `valeval-laned`. RV3 adds:
+  `n_windows < 1`, a time/memory is not positive and finite, or a host/gpu
+  is empty. Any non-empty host name is accepted for any variant. RV3 adds:
   - `input_len` is the model input length in points that actually ran (the
     single `batch_plan` key); `ValueError` unless `input_len == variant`.
   - `history_min` / `history_max` are the shortest and longest window
@@ -203,7 +206,8 @@ n_windows`. Per row (RV3) it requires `input_len` an int equal to `variant`,
 `process_peak_rss` is refused). It requires `source == "pod"` (the builder's CI
 runs use `"ci"`), `torch == "2.4.1+cu124"`, a clean `tool.git_sha` commit
 that has `cascade/eval/lane_d_t7.py`, unique variants covering the launch set,
-the host rule, and recomputes `fits`, `armed`, `short_window.identical` and
+non-empty `host` and `gpu` strings (no host rule: any host name, any
+variant), and recomputes `fits`, `armed`, `short_window.identical` and
 `passed`. The gate test also wants `passed: true`. The `"wp"`/`"passed"`
 keys also satisfy `accept`'s generic evidence step.
 
