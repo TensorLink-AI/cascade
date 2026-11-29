@@ -32,7 +32,7 @@ from dataclasses import dataclass
 
 from .intake import IntakeError
 from .service import UPLOAD_PATH, GrantMinter
-from .storage import LaneDStorage, check_key
+from .storage import LaneDStorage, check_key, copy_stream
 
 MIB = 1 << 20
 # Hippius multipart limits (plan §1.2): parts of at most 512 MiB, at most
@@ -216,6 +216,21 @@ class S3VaultStorage(LaneDStorage):
                 raise KeyError(key) from None
             raise
         return int(resp["ContentLength"])
+
+    def get_to(self, key: str, fileobj) -> None:
+        """``get`` written to ``fileobj`` in chunks (king publication: a
+        checkpoint is never held in memory)."""
+        try:
+            resp = self._c().get_object(Bucket=self._c.bucket, Key=check_key(key))
+        except Exception as e:
+            if _is_missing(e):
+                raise KeyError(key) from None
+            raise
+        body = resp["Body"]
+        try:
+            copy_stream(body, fileobj)
+        finally:
+            body.close()
 
 
 def part_plan(size: int) -> list[tuple[int, int]]:
