@@ -787,7 +787,8 @@ def _ft_forward(fc, windows, idx, steps, *, knots, batch, past, known):
 def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
                        base_fc, load_ft: Callable, base_cache: dict, round_id: str = "",
                        batch: int = 64, ft_cache: dict | None = None,
-                       draw: dict | None = None
+                       draw: dict | None = None,
+                       progress: Callable | None = None
                        ) -> tuple[MktEntryRows, bytes | None]:
     """Forecast the base and the fine-tune on EVERY eligible window of the
     entry and return ``(rows, quantile sidecar bytes)``. ``load_ft(pointer)
@@ -805,7 +806,10 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
     come from the float32 quantiles the sidecar publishes
     (:func:`~cascade.shared.marketcast_report.score_windows`). ``draw``
     (DEC-CA-0074, :func:`entry_draw`) is the windows' signed draw; it rides
-    the rows (None = the plain forward-only cut after ``after``: tests)."""
+    the rows (None = the plain forward-only cut after ``after``: tests).
+    ``progress(windows=, forecasts=)`` is told once, before the first
+    forecast, how many window forecasts the call will make (the pod worker's
+    progress lines: log-only, never a result)."""
     from ..eval.marketcast import COVERAGE_GATE_SUITES
     from ..eval.timestral_adapter import batched_forecasts
     from ..pool.marketcast import target_windows
@@ -834,6 +838,13 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
         by_steps.setdefault(int(w.steps), []).append(i)
     groups = sorted(by_steps.items())
     plans = [rows_src.chunks(idx, batch) for _steps, idx in groups]
+    if progress is not None:
+        # the base (windows not cached yet), the fine-tune, and — with
+        # covariates — the base given them (review M13)
+        fresh = sum((snap.digest, w.wid) not in base_cache for w in windows)
+        with contextlib.suppress(Exception):   # log-only: never fails a judge
+            progress(windows=len(windows),
+                     forecasts=fresh + len(windows) * (2 if covs else 1))
     qb: list = [None] * len(windows)
     qf: list = [None] * len(windows)
     # review M13: a SECOND, reported (never gating) baseline — the base given

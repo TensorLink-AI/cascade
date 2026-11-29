@@ -62,6 +62,7 @@ import numpy as np
 from .mkt_worker import (
     _LEN,
     FRAME_MAX,
+    PROGRESS_PREFIX,
     SCHEMA,
     MktRemoteError,
     decode_frame,
@@ -82,7 +83,22 @@ CKPT_FILES = ("config.json", "model.safetensors")
 CALL_TIMEOUT_S = 600.0
 # 2026-11-28: a judge_* op covers a whole round (every window x horizon of an entry) on the
 # pod: 600 s timed out at 16:48 (round 7488676168881524362). Bounded by the mkt request wait.
+# A judge call that reports nothing keeps this; one that reports progress: see below.
 JUDGE_CALL_TIMEOUT_S = 5400.0
+# 2026-11-29: one entry's judge_rows needs about three hours on a 24 GB card (three model
+# passes over ~30k windows). It was cut at JUDGE_CALL_TIMEOUT_S with nothing in the log, the
+# session was closed and every retry started the round over — the round was never judged.
+# The worker now prints a progress line at most every mkt_worker.PROGRESS_EVERY_S; each one
+# the session sees moves the call's deadline to now + JUDGE_PROGRESS_GRACE_S, never past
+# JUDGE_CALL_MAX_S from the call's start. A worker that reports nothing keeps the plain
+# JUDGE_CALL_TIMEOUT_S, so a hung pod is still dropped as before. The pod's own lifetime is
+# the provisioner's (mkt_lease_max_hours while the request heartbeat is fresh).
+JUDGE_PROGRESS_GRACE_S = 1800.0
+JUDGE_CALL_MAX_S = 12 * 3600.0
+# how often a waiting call looks at what the worker printed, and how many of its
+# non-progress lines one call copies into the log (the tail is kept for errors regardless)
+STDERR_RELAY_EVERY_S = 5.0
+STDERR_RELAY_LINES_MAX = 40
 UPLOAD_TIMEOUT_S = 1800.0
 TOUCH_EVERY_S = 60.0
 # free bytes an upload needs beyond the checkpoint itself
@@ -267,6 +283,14 @@ class MktSession:
         self.call_timeout_s, self.device = float(call_timeout_s), str(device)
         self.proc = None
         self._err = None
+        # the worker's stderr is read by offset (os.pread): the file's own
+        # offset is the worker's write position and is never moved
+        self._err_off = 0
+        self._err_other = 0
+        # the running call's deadline; a judge call's moves with progress
+        self._t0 = self._deadline = self._hard = 0.0
+        self._extend_s = 0.0
+        self._last_progress: float | None = None
         self._models: dict[str, RemoteForecaster] = {}
         self.calls = 0
         self.hello: dict = {}
@@ -292,6 +316,7 @@ class MktSession:
                f"cascade.validator.mkt_worker --serve --device {shlex.quote(self.device)} "
                f"--root .")
         self._err = tempfile.TemporaryFile()  # noqa: SIM115 — lives as long as the session
+        self._err_off = 0
         try:
             self.proc = self.popen(build_ssh_argv(h, cmd), stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=self._err)
@@ -361,21 +386,77 @@ class MktSession:
         if self._err is None:
             return ""
         with contextlib.suppress(Exception):
-            self._err.seek(0)
-            return self._err.read()[-600:].decode("utf-8", "replace")
+            fd = self._err.fileno()
+            size = os.fstat(fd).st_size
+            return os.pread(fd, 600, max(0, size - 600)).decode("utf-8", "replace")
         return ""
 
-    def _read_exact(self, n: int, deadline: float) -> bytes:
+    def _relay_stderr(self) -> bool:
+        """Copy what the worker printed since the last look into the log;
+        True when a progress line was among it. Log-only: a failure to read
+        is never a failure of the call."""
+        if self._err is None:
+            return False
+        try:
+            data = os.pread(self._err.fileno(), 1 << 16, self._err_off)
+        except (OSError, ValueError):
+            return False
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            if len(data) < (1 << 16):
+                return False                   # an unfinished line: next look
+            cut = len(data) - 1                # one huge line: taken as it is
+        self._err_off += cut + 1
+        seen = False
+        for raw in data[:cut].split(b"\n"):
+            line = "".join(ch if ch.isprintable() else " "
+                           for ch in raw.decode("utf-8", "replace")).strip()
+            if not line:
+                continue
+            if line.startswith(PROGRESS_PREFIX):
+                seen = True
+                log.info("marketcast offload: %s: %s", self.host.name,
+                         line[len(PROGRESS_PREFIX):][:400])
+                continue
+            self._err_other += 1
+            if self._err_other <= STDERR_RELAY_LINES_MAX:
+                log.info("marketcast offload: %s worker: %s", self.host.name, line[:300])
+            elif self._err_other == STDERR_RELAY_LINES_MAX + 1:
+                log.info("marketcast offload: %s worker: more lines in this call are not "
+                         "copied here", self.host.name)
+        return seen
+
+    def _look(self) -> None:
+        """A waiting call's periodic look at the worker: relay its lines and,
+        for a call that lives on progress, move the deadline."""
+        if not self._relay_stderr():
+            return
+        now = time.monotonic()
+        self._last_progress = now
+        if self._extend_s > 0:
+            self._deadline = min(max(self._deadline, now + self._extend_s), self._hard)
+
+    def _read_exact(self, n: int) -> bytes:
         fd = self.proc.stdout.fileno()
         sel = selectors.DefaultSelector()
         sel.register(fd, selectors.EVENT_READ)
         buf = bytearray()
         try:
             while len(buf) < n:
-                left = deadline - time.monotonic()
+                now = time.monotonic()
+                left = self._deadline - now
                 if left <= 0:
-                    raise MktOffloadError(f"{self.host.name}: worker reply timed out")
-                if not sel.select(left):
+                    self._look()
+                    left = self._deadline - time.monotonic()
+                if left <= 0:
+                    said = ("the worker reported no progress"
+                            if self._last_progress is None else
+                            f"its last progress line came {now - self._last_progress:.0f}s "
+                            "before")
+                    raise MktOffloadError(f"{self.host.name}: worker reply timed out after "
+                                          f"{now - self._t0:.0f}s ({said})")
+                if not sel.select(min(left, STDERR_RELAY_EVERY_S)):
+                    self._look()
                     continue
                 chunk = os.read(fd, min(1 << 20, n - len(buf)))
                 if not chunk:
@@ -387,22 +468,37 @@ class MktSession:
         return bytes(buf)
 
     def call(self, header: dict, arrays: dict | None = None, *,
-             timeout_s: float | None = None, exact: bool = False) -> tuple[dict, dict]:
+             timeout_s: float | None = None, exact: bool = False,
+             progress_extends_s: float = 0.0, max_s: float | None = None
+             ) -> tuple[dict, dict]:
         """One request. ``exact`` (the judge ops): a non-infra error comes
         back as the type the pod raised — ``MktForwardError`` and
         ``ValueError`` themselves, anything else :class:`MktRemoteError`
         carrying the type name — so the rows record what the in-process path
-        would have recorded."""
+        would have recorded.
+
+        The reply is due ``timeout_s`` after the request. With
+        ``progress_extends_s`` > 0 every progress line the worker prints
+        moves that to ``progress_extends_s`` after the line, never past
+        ``max_s`` from the request (default: no extension at all). What the
+        worker prints while the call waits is copied into the log."""
         if self.proc is None:
             raise MktOffloadError("marketcast offload session not started")
-        deadline = time.monotonic() + float(timeout_s or self.call_timeout_s)
+        first = float(timeout_s or self.call_timeout_s)
+        self._t0 = time.monotonic()
+        self._deadline = self._t0 + first
+        self._extend_s = max(0.0, float(progress_extends_s or 0.0))
+        self._hard = self._t0 + max(first, float(max_s) if max_s and self._extend_s else first)
+        self._last_progress, self._err_other = None, 0
         try:
             self.proc.stdin.write(encode_frame(header, arrays))
             self.proc.stdin.flush()
-            (n,) = _LEN.unpack(self._read_exact(_LEN.size, deadline))
+            (n,) = _LEN.unpack(self._read_exact(_LEN.size))
             if not 0 < n <= FRAME_MAX:
                 raise MktOffloadError(f"{self.host.name}: reply length {n} out of range")
-            reply, rarr = decode_frame(self._read_exact(n, deadline))
+            reply, rarr = decode_frame(self._read_exact(n))
+            with contextlib.suppress(Exception):   # the call's last lines; log-only
+                self._relay_stderr()
         except MktOffloadError:
             raise
         except (OSError, ValueError, KeyError) as e:
@@ -645,7 +741,9 @@ class PodJudge:
 
         got, arr = self.sess.call({**header, "snapshot": self.snapshot,
                                    "round_id": self.round_id}, exact=True,
-                                  timeout_s=JUDGE_CALL_TIMEOUT_S)
+                                  timeout_s=JUDGE_CALL_TIMEOUT_S,
+                                  progress_extends_s=JUDGE_PROGRESS_GRACE_S,
+                                  max_s=JUDGE_CALL_MAX_S)
         blob = None
         if "blob" in arr:
             blob = arr["blob"].astype(np.uint8, copy=False).tobytes()
