@@ -3979,6 +3979,20 @@ publishes is Approve-tier.
 | `pool_d` builder | a dedicated small CPU VM | builds the private `pool_d` snapshots; never the box or a rented GPU pod |
 | Main validator | the box | sends the pins and the state to the eval host, binds the judged record it returns to the pins, runs the bench gate, signs the `lane-d-report/1` report and writes `lane_d_state.json`; it loads no `pool_d` snapshot |
 
+**Vault key (env names only).** The intake, the main validator (it presigns
+the eval host's GET grants) and `king-publish` open the vault with
+`CASCADE_LANE_D_VAULT_ACCESS_KEY` / `CASCADE_LANE_D_VAULT_SECRET_KEY` when
+both are set in the service's environment, and with `HIPPIUS_S3_ACCESS_KEY` /
+`HIPPIUS_S3_SECRET_KEY` when neither is. Set the pair for a service whose
+`HIPPIUS_S3_*` key cannot read the vault bucket (a Hippius key's permissions
+cannot be changed). Only one of the two set is refused, never a fallback. The
+validator checks its key once when it loads `--lane-d-inputs` (one list call,
+read-only) and logs the result; it starts either way:
+`lane_d_vault_unreadable` (ERROR) means the key is refused or missing and
+every entry's pod fetch would fail; `lane_d_vault_probe_failed` (WARNING)
+means the gateway did not answer and nothing was checked. The vault sweep's
+S3 mode reads `HIPPIUS_S3_*` only.
+
 **The eval host runs a qualified scoring environment (plan rev6.18 B5).**
 Any GPU may score lane D when its environment is a `qualified` entry of
 `deploy/laned/scoring_envs.toml` at the settlement boundary: the GPU model is

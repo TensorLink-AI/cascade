@@ -22,6 +22,7 @@ from cascade.shared.config import ChainConfig, load_chain_config  # noqa: E402
 # Tests that need a credential set it explicitly via monkeypatch.setenv.
 _LIVE_CREDENTIAL_ENV = (
     "HIPPIUS_S3_ACCESS_KEY", "HIPPIUS_S3_SECRET_KEY",
+    "CASCADE_LANE_D_VAULT_ACCESS_KEY", "CASCADE_LANE_D_VAULT_SECRET_KEY",
     "HIPPIUS_HUB_TOKEN", "HIPPIUS_TOKEN",
     "HIPPIUS_HUB_USERNAME", "HIPPIUS_REGISTRY_USERNAME",
     "HIPPIUS_HUB_PASSWORD", "HIPPIUS_REGISTRY_PASSWORD",
