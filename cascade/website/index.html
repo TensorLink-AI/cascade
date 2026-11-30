@@ -1147,6 +1147,8 @@ tr.is-new td { background: rgba(126, 155, 126, 0.13); }
 .gate-cell .k { font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.05em; }
 .gate-cell .v { font-family: var(--font-mono); font-size: 20px; color: var(--ink); margin-top: 4px; }
 .gate-cell .s { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-top: 3px; overflow-wrap: anywhere; }
+.gate-cell .best-tag { display:inline-block; margin-left:6px; font:700 9px/1 var(--font-mono); text-transform:uppercase; letter-spacing:0.05em; color:var(--good); border:1px solid var(--good); padding:3px 6px; border-radius:2px; vertical-align:middle; }
+.best-note { font-family: var(--font-mono); font-size: 11px; margin-top: 8px; }
 .chart-sm { width: 100%; aspect-ratio: 3/1; }
 .chart-sm svg { width: 100%; height: 100%; display: block; }
 @media (max-width: 720px) { .chart-sm { aspect-ratio: 3/2; } }
@@ -1441,9 +1443,10 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
   </div>
 
   <details class="sec">
-    <summary class="section-label"><span>Lane D &middot; open weights</span><span class="muted">built, unarmed</span></summary>
+    <summary class="section-label"><span>Lane D &middot; open weights</span><span class="muted">live since block 9590400</span></summary>
     <div class="panel">
-      <p>Lane D takes miner-trained BF16 weights for the fixed cascade_pyramid architecture, judged against the lane D king on forward-only private windows. It is armed only by a signed overlay at an era boundary; check <code>status/lane_d.json</code> and <code>cascade status --json</code> (<code>lanes.d</code>) for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
+      <p>Lane D takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from lane A. Each settlement judges entries on up to 5,000 unseen live windows (new data, or data held back by the 48 h embargo) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 50/50. To take the throne a challenger must beat both the lane D king and the house (the lane A king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
+      <p>Check <code>status/lane_d.json</code> and <code>cascade status --json</code> (<code>lanes.d</code>) for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
     </div>
   </details>
 
@@ -1558,6 +1561,12 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
 
 
   <div id="page-train" hidden>
+
+    <div>
+      <div class="section-label"><span>Best model &middot; lane A or lane D</span><span id="best-when" class="muted"></span></div>
+      <div class="panel" id="best-model"><div class="empty">Loading&hellip;</div></div>
+      <div class="muted best-note" id="best-note"></div>
+    </div>
 
     <div>
       <div class="section-label"><span>Public benchmarks</span><span id="train-when" class="muted"></span></div>
@@ -3293,7 +3302,7 @@ function loadLdReports(){
   });
 }
 function loadLaneD(){
-  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; loadLdReports(); renderMinerQueue(); if(_page==="laned") renderLaneD(); }).catch(function(){});
+  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; loadLdReports(); renderMinerQueue(); if(_page==="laned") renderLaneD(); if(_page==="train") renderTrain(); }).catch(function(){});
   fetchJSON("lane-d/receipts/latest.json").then(function(d){ _ldReceipt=(d&&typeof d==="object")?d:null; if(_page==="laned") renderLaneD(); }).catch(function(){});
 }
 function ldReport(b){ return (b!=null&&_ldReports[String(b)])||null; }
@@ -3307,7 +3316,7 @@ function ldKingLabel(k){
 }
 function renderLdThrone(){
   var el=document.getElementById("ld-throne"), when=document.getElementById("ld-throne-when"); if(!el) return;
-  document.getElementById("ld-title").innerHTML="Lane D throne"+infoTip("Lane D","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. An entry is judged against the lane D king on forward-only private windows and is crowned when its gain LCB clears the crown bar. Before the first crown the house (a BF16 cast of the frozen lane A king) holds the throne.");
+  document.getElementById("ld-title").innerHTML="Lane D throne"+infoTip("Lane D","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. Each settlement judges an entry on up to 5,000 unseen live windows plus exactly 5,000 public windows, weighted 50/50. It is crowned when it beats both the lane D king and the house (a BF16 cast of the lane A king) by the crown bar, gains on each half and passes the public-benchmark gate. Until a miner is crowned the house holds the throne.");
   var d=_ld;
   if(!d){ when.textContent=""; lbPending(el,"Lane D not live",ldNotLiveText()); return; }
   var rep=ldReport(d.boundary), p=(rep&&rep.params)||{}, k=d.king||{}, eb=ldEpochBlocks(), fl=d.floors||{};
@@ -4024,9 +4033,87 @@ function renderTrainStats(rows, info){
     (!lastK?'<div class="empty">Current king benchmark pending</div>':'');
   when.textContent=lastK&&lastK.row.r.published_at?"benched round settled "+timeAgo(lastK.row.r.published_at):"";
 }
+// ── best model across lanes (owner 2026-11-30) ──────────────────────────
+// The single best model across lane A and lane D. Lane B experts merge INTO
+// the lane A king (status/v2.json lane_b.merged_total), so lane B has no
+// separate entry. The lane D king is status/lane_d.json king {digest, hotkey,
+// house, since_boundary, tenure_blocks}. While king.house is true the lane D
+// king IS the house, a BF16 copy of the lane A king, so the best model is the
+// lane A king. A miner-held lane D king has no published public-benchmark
+// numbers yet: an optional king.bench / king.public (GIFT-Eval CRPS and MASE)
+// is compared with the lane A king's signed GIFT-Eval readings by
+// geomean(CRPS, MASE), the lower is best; without it the lane A king stays
+// the benchmarked best. Never invents numbers. Same rule as stakeholders.html.
+function posNum(v){ return typeof v==="number"&&isFinite(v)&&v>0; }
+function giftPair(o){
+  if(!o||typeof o!=="object") return null;
+  var c=null, m=null;
+  if(o.gifteval_crps!=null||o.gifteval_mase!=null){ c=o.gifteval_crps; m=o.gifteval_mase; }
+  else if(o.gifteval&&typeof o.gifteval==="object"){ c=o.gifteval.crps; m=o.gifteval.mase; }
+  else if(o["gift-eval"]&&typeof o["gift-eval"]==="object"){ c=o["gift-eval"].crps; m=o["gift-eval"].mase; }
+  else if(o.scores&&typeof o.scores==="object") return giftPair(o.scores);
+  return (posNum(c)&&posNum(m))?{crps:c, mase:m}:null;
+}
+function ldKingBench(k){
+  if(!k||typeof k!=="object") return null;
+  var keys=["bench","public","public_bench","bench_scores"];
+  for(var i=0;i<keys.length;i++){ var g=giftPair(k[keys[i]]); if(g) return g; }
+  return null;
+}
+function giftScore(g){ return g&&posNum(g.crps)&&posNum(g.mase)?Math.sqrt(g.crps*g.mase):null; }
+// a: the lane A king {hotkey, pointer, crps, mase, ...} or null; ld: the
+// status/lane_d.json document or null. Returns which lane holds the best
+// model ("a" | "d") and why ("house" | "compared" | "d_unpublished" |
+// "a_pending" | "no_d").
+function bestModel(a, ld){
+  var aG=a&&posNum(a.crps)&&posNum(a.mase)?{crps:a.crps, mase:a.mase}:null;
+  var k=ld&&typeof ld==="object"&&ld.king&&typeof ld.king==="object"?ld.king:null;
+  var d={state:k?(k.house===true?"house":"miner"):"none",
+         hotkey:k&&k.hotkey?String(k.hotkey):"", digest:k&&k.digest?String(k.digest):"",
+         since:k&&k.since_boundary!=null&&isFinite(Number(k.since_boundary))?Number(k.since_boundary):null,
+         gift:k&&k.house!==true?ldKingBench(k):null};
+  var best="a", why="no_d", as=giftScore(aG), ds=giftScore(d.gift);
+  if(d.state==="house") why="house";
+  else if(d.state==="miner"){
+    if(as!=null&&ds!=null){ why="compared"; if(ds<as) best="d"; }
+    else why=ds==null?"d_unpublished":"a_pending";
+  }
+  return {best:best, why:why, a:{king:a||null, gift:aG, score:as}, d:d, dScore:ds};
+}
+function renderBestModel(rows){
+  var el=document.getElementById("best-model"), note=document.getElementById("best-note"), when=document.getElementById("best-when"); if(!el) return;
+  var cur=kingTrajectory(rows||[]).current, e=cur&&cur.entry, six=e&&e.six||{};
+  var ptr=_v2&&_v2.king&&_v2.king.pointer?String(_v2.king.pointer):"";
+  var a=e?{hotkey:e.hotkey, pointer:e.pointer, crps:six.gifteval_crps, mase:six.gifteval_mase, size:e.size}:null;
+  var b=bestModel(a, _ld), lb=_v2&&_v2.lane_b, merged=lb&&lb.merged_total!=null&&isFinite(Number(lb.merged_total))?Number(lb.merged_total):null;
+  function nums(g, score){
+    if(!g) return "benchmark pending";
+    return "GIFT-Eval CRPS "+fmt(g.crps,4)+" &middot; MASE "+fmt(g.mase,4)+" &middot; combined "+fmt(score,4);
+  }
+  var tag='<span class="best-tag">best</span>';
+  var aV=e?'<b title="'+esc(e.hotkey)+'">'+esc(shortHk(e.hotkey))+'</b>'+(e.size?' <span class="muted">'+esc(e.size)+'</span>':''):(ptr?'<span title="'+esc(ptr)+'">'+esc(shortDigest(ptr.split("@").pop().replace(/^sha256:/,"")))+'</span>':'<span class="muted">--</span>');
+  var aS=nums(b.a.gift,b.a.score)+(e?"":(ptr?" &middot; sitting king not benched yet":""));
+  var d=b.d, dV, dS;
+  if(d.state==="house"){ dV='<b>held by the house</b>'; dS="the house is a BF16 copy of the lane A king; no miner holds lane D yet"; }
+  else if(d.state==="miner"){
+    dV='<b title="'+esc(d.hotkey)+'">'+esc(shortHk(d.hotkey))+'</b> <span class="muted" title="'+esc(d.digest)+'">'+esc(shortDigest(d.digest))+'</span>';
+    dS=(d.gift?nums(d.gift,b.dScore):"public benchmark: not published yet")+(d.since!=null?" &middot; crowned at block "+esc(d.since):"");
+  } else { dV='<span class="muted">--</span>'; dS="waiting for status/lane_d.json"; }
+  var why={house:"the lane D king is a copy of it", compared:"lower GIFT-Eval geomean(CRPS, MASE)",
+           d_unpublished:"the only king with published benchmark numbers", a_pending:"not compared yet: its benchmark is pending",
+           no_d:"no lane D king loaded"}[b.why]||"";
+  el.innerHTML='<div class="gate-row">'+
+    statCell("Best model", '<b>'+(b.best==="d"?"Lane D king":"Lane A king")+'</b>', esc(why))+
+    statCell("Lane A king"+(b.best==="a"?tag:""), aV, aS)+
+    statCell("Lane D king"+(b.best==="d"?tag:""), dV, dS)+
+  '</div>';
+  if(note) note.textContent="Lane B experts merge into the lane A king"+(merged!=null?" ("+merged+" merged so far)":"")+", so lane B has no separate entry. Combined = geomean(CRPS, MASE); lower is better.";
+  if(when) when.textContent=_ld&&_ld.block!=null?"lane D status at block "+_ld.block:"";
+}
 function renderTrain(){
   if(!document.getElementById("train-charts")) return;
   var info=trainRows(), rows=info.rows;
+  renderBestModel(rows);
   renderTrainStats(rows, info);
   renderPareto(rows);
   renderTrainTable(rows);
