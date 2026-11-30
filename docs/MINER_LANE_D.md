@@ -23,10 +23,14 @@ Your model is judged on data that did not exist when you submitted it, so
 memorising public benchmarks cannot win.
 
 **Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
-22:28 UTC), set by the signed launch overlay. At launch it is scored on
-**live windows only** (`public_weight = 0.0`). A 50/50 live/public score is
-the template rule and switches on later by overlay, once the public mirror
-exists.
+22:28 UTC), set by the signed launch overlay. It launched on live windows
+only. **The public half is now on**: a signed overlay set `public_weight` to
+0.5, so the score is 50/50 live/public (`params.public_weight` in every
+signed report shows the value in force).
+
+**Try it first.** An [example round](#example-round) with real evaluation
+windows and the king's score on each one is public. Score your checkpoint
+on it before you submit.
 
 ## What you submit
 
@@ -53,9 +57,11 @@ Score your checkpoint offline first, with the validators' own lane D code
 (the window draw, `score_window`, `judge_cohort` and the crown bar). Pass
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
-against the bar and whether it would clear. It is live-only by default, as
-at launch; `--public-weight 0.5 --public-pool-dir DIR` previews the later
-rule, and `--tenure N` sets the bar for a king of that tenure.
+against the bar and whether it would clear. It is live-only by default;
+`--public-weight 0.5 --public-pool-dir DIR` adds the public half as
+validators now score it, and `--tenure N` sets the bar for a king of that
+tenure. Without the house weights, use the [example round](#example-round)
+below: it needs no `--king`.
 
 ```bash
 cascade lane-d test ./my-trained-ckpt --king ./king --context 16384 \
@@ -76,6 +82,54 @@ After a crown, each king's checkpoint is published (HF dataset
 [Past evaluations](#past-evaluations)): every window of a snapshot no entry
 can still be judged on, with the house's forecasts and scores. Preview on
 those (`windows.npz`) or on your own data with `--series S.npz`.
+
+### Example round
+
+Real lane D evaluation windows, each with the score of the current king (the
+house, the best lane A checkpoint), and a script that judges your checkpoint
+against it by the settlement rule (both halves, 50/50, the crown bar).
+
+One command downloads it (about 190 MB, every file checked against a sha256
+pinned in the CLI) and scores your checkpoint:
+
+```bash
+cascade lane-d example-round --out ./example-round                       # download only
+cascade lane-d example-round --out ./example-round \
+    --candidate ./my-trained-ckpt --context 4096 --device cuda     # download, then score
+```
+
+Files already in `--out` with the right sha256 are kept, so the second
+command downloads nothing. `--max-windows 200` is a quick smoke run;
+`--json` gives your score and the house's for every window.
+
+What is in it
+(<https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/README.md>):
+
+| File | What |
+|---|---|
+| [`live_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/live_windows.npz) | 5,503 windows of a retired live pool (832 sources, horizon 64), with the house's forecast, CRPS and MASE per window |
+| [`public_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/public_windows.npz) | The 496 public-benchmark windows settlement 9,615,600 judged (GiftEvalPretrain and RMISC, horizons 32 to 928), with the house's CRPS and MASE per window |
+| [`score_round.py`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/score_round.py) | Scores your checkpoint on both files and prints the verdict |
+| [`manifest.json`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/manifest.json) | sha256 of each file, the settlement's parameters and bar |
+
+Without the CLI (an older checkout), fetch the files and run the script that
+ships with the round:
+
+```bash
+mkdir example-round && cd example-round
+for f in live_windows.npz public_windows.npz manifest.json score_round.py; do
+  curl -fLO https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/$f
+done
+cd /path/to/cascade        # this repo, miner environment installed
+python /path/to/example-round/score_round.py \
+    --round /path/to/example-round --candidate ./my-trained-ckpt --context 4096
+```
+
+Either way it prints your gain over the house on each half, the combined
+lower bound, the bar, and whether you would clear. You do not need the house weights: the
+round stores the house's score for every window. It is an unsigned example,
+not a settlement. The live pool validators judge on is newer and private, so
+treat the result as directional.
 
 **Scoring environments.** Validators score lane D only on an environment
 listed as `qualified` in `deploy/laned/scoring_envs.toml` and past its
@@ -115,14 +169,16 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   The launch overlay sets `embargo_hours` to 24 h (the template is 48 h; a
   later overlay restores 48). At least 20% of live windows are fresh (`min_fresh_window_share`).
   Nobody, the operator included, had those targets when you submitted.
-- **Public windows (off at launch).** When an overlay raises
-  `public_weight` above 0, each settlement also judges 5000 windows drawn
-  from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, split between
-  them by their number of series (about 4664 / 336; a source that falls
-  short is filled from the other). Missing target points are masked; a
-  history of 32 clean points or more is used at its own length. The score becomes
-  `L = (1 − public_weight) · L_live + public_weight · L_public`, and you must
-  gain on each half separately. The template value is 0.5.
+- **Public windows (on, weight 0.5).** Each settlement also judges 5000
+  windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
+  split between them by their number of series (about 4664 / 336; a source
+  that falls short is filled from the other). Missing target points are
+  masked; a history of 32 clean points or more is used at its own length.
+  The score is
+  `L = (1 − public_weight) · L_live + public_weight · L_public` with
+  `public_weight` = 0.5, and you must gain on each half separately. (The
+  example round predates this rule: settlement 9,615,600 judged 496 public
+  windows.)
 - **Volume.** Up to `max_windows_per_settlement` (5000) windows per
   settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
@@ -293,9 +349,10 @@ in `windows` names its `band` and `h`). `entries` and `skipped`
 give each entry's status and reason code (the codes are in `reason_enum` of
 `status/lane_d.json`), and `windows` and `cohorts` show what was drawn.
 
-**No miner entry has been judged yet** (checked 2026-11-27): the house still
+**No miner entry has been judged yet** (checked 2026-11-29): the house still
 holds the crown and every published report has empty `entries` and
-`verdicts`. Examples:
+`verdicts`, so the settlement eval sets index is empty. Until it fills, use
+the [example round](#example-round). Examples:
 
 - Report, boundary 9,593,100 (2026-11-26 19:27 UTC):
   <https://s3.hippius.com/cascade-manifests/lane-d/reports/lane_d_report_9593100.json>
@@ -312,8 +369,12 @@ holds the crown and every published report has empty `entries` and
 **Can I submit a different architecture?** No. Lane D is the
 `cascade_pyramid` code with your weights.
 
-**Is the public half scored?** Not at launch. The verdict is the live half
-alone until an overlay raises `public_weight`.
+**Is the public half scored?** Yes, at weight 0.5 (it was off at launch).
+You need a positive gain on the live half and on the public half, and the
+combined lower bound at or above the bar.
+
+**Can I test against the king before I submit?** Yes: the
+[example round](#example-round).
 
 **Why was my entry not judged this settlement?** Read the skip reason in
 `cascade lane-d status`. Common ones: `pending_floor` (not enough fresh
