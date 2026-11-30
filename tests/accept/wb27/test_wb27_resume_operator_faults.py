@@ -79,7 +79,16 @@ def test_the_cli_resume_resets_operator_faults(tmp_path):
     assert "operator_faults" in help_text
 
 
+def _requires_the_reset(tmp_path):
+    """These keep-the-count cases only mean something next to the reset they
+    contrast with: a resumed operator-fault pause clears operator_faults."""
+    d = tmp_path / "reset"
+    d.mkdir()
+    test_resume_of_a_paused_entry_resets_operator_faults(d, "b")
+
+
 def test_the_timed_auto_resume_keeps_operator_faults(tmp_path):
+    _requires_the_reset(tmp_path)
     # nobody fixed anything: the losses still cap the miner-key rent
     t = [1000.0]
     qm = _q()
@@ -102,6 +111,7 @@ def test_the_timed_auto_resume_keeps_operator_faults(tmp_path):
 @pytest.mark.parametrize("status_name", ["PAUSED_SPEND_STATUS", "PAUSED_BUDGET_STATUS",
                                          "AWAITING_APPROVAL_STATUS"])
 def test_other_parked_states_keep_operator_faults(tmp_path, status_name):
+    _requires_the_reset(tmp_path)
     qm = _q()
     cls = {"PAUSED_SPEND_STATUS": qm.SPEND_CAP_CLASS, "PAUSED_BUDGET_STATUS": qm.BUDGET_CLASS,
            "AWAITING_APPROVAL_STATUS": qm.APPROVAL_CLASS}[status_name]
