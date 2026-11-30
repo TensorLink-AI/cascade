@@ -34,3 +34,7 @@ docs/archive/V2_FAQ.md
 docs/archive/TESTNET_E2E_CHECKLIST.md
 cascade/website/vercel.json
 tests/unit/test_website_vercel.py
+# Best model across lane A and lane D on both dashboards + live lane D wording
+# (owner 2026-11-30).
+cascade/website/stakeholders.html
+tests/unit/test_website_best_model.py

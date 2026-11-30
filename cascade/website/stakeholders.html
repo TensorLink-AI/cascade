@@ -671,10 +671,23 @@ button[title],a[title]{cursor:pointer}
 .swatch{width:16px;height:3px;display:inline-block}
 .swatch.dashed{background:repeating-linear-gradient(90deg,currentColor 0 4px,transparent 4px 7px)}
 .foot{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);border-top:var(--line-faint);padding-top:12px;display:flex;gap:14px;flex-wrap:wrap}
+.best-head{font-family:var(--font-title);font-weight:800;font-size:clamp(17px,1.8vw,21px);letter-spacing:-.01em;margin:4px 0 12px}
+.best-head .s{font-family:var(--font-mono);font-weight:500;font-size:11.5px;color:var(--muted);letter-spacing:0;margin-left:8px}
+.best-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.best-card{border:var(--line);background:var(--surface);padding:14px 16px 12px;min-width:0;display:flex;flex-direction:column;gap:6px}
+.best-card.is-best{border-style:solid;border-color:var(--accent)}
+.best-card .k{font-family:var(--font-mono);font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);display:flex;justify-content:space-between;gap:8px}
+.best-card .k .tag{color:var(--good);font-weight:700}
+.best-card .who{font-family:var(--font-mono);font-weight:600;font-size:15px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.best-card .nums{display:flex;gap:18px;flex-wrap:wrap;font-family:var(--font-mono);font-size:12px;color:var(--muted)}
+.best-card .nums b{color:var(--ink);font-size:15px;font-weight:600}
+.best-card .q{font-family:var(--font-mono);font-size:10.5px;color:var(--muted);line-height:1.4}
+.best-note{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);margin-top:8px}
 
 @media (max-width:760px){
   .page{padding:18px 16px 64px;gap:26px}
   .hero{grid-template-columns:1fr;gap:18px}
+  .best-grid{grid-template-columns:1fr}
   .header .wordmark{font-size:32px}
   .chart-wrap{aspect-ratio:1.6/1}
 }
@@ -831,6 +844,12 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
         <button class="btn" data-metric="crps" title="Probabilistic accuracy: CRPS (mean weighted quantile loss), same aggregation. Lower is better.">CRPS</button>
       </span></span></div>
     <div class="hero" id="hero"></div>
+  </section>
+
+  <!-- 1b. the single best model across lane A and lane D (owner 2026-11-30) -->
+  <section>
+    <div class="kicker"><span>Best model · lane A or lane D</span><span class="r">GIFT-Eval</span></div>
+    <div id="best"></div>
   </section>
 
   <!-- 2. big numbers -->
@@ -1050,7 +1069,7 @@ function scanBench(){
     if(_benchMissing[id]&&!newest[id]) return;
     _benchInflight[id]=true;
     fetchBenchRound(id)
-      .then(function(d){ delete _benchInflight[id]; delete _benchMissing[id]; _bench[id]=d; renderHero(); renderTrend(); })
+      .then(function(d){ delete _benchInflight[id]; delete _benchMissing[id]; _bench[id]=d; renderHero(); renderBest(); renderTrend(); })
       .catch(function(){ delete _benchInflight[id]; _benchMissing[id]=true; });
   });
 }
@@ -1147,6 +1166,93 @@ function renderHero(){
       '<a href="'+esc(_lb.source||"#")+'" target="_blank" rel="noopener" title="Space revision '+esc(_lb.space_revision||"")+'">leaderboard · '+esc(prettyDay(_lb.retrieved_at))+'</a>'):'';
   el.innerHTML='<div class="big">'+big+'</div><div><div class="rank">'+(bars||'<div class="hq">no reference models loaded</div>')+'</div>'+
     '<div class="rank-foot">'+foot+'</div></div>';
+}
+
+// ── render: best model across lanes ─────────────────────────────────────────
+// Owner 2026-11-30: name the single best model across lane A and lane D.
+// Lane B experts merge INTO the lane A king (status/v2.json lane_b
+// .merged_total), so lane B has no separate entry. The lane D king is the
+// validator's status/lane_d.json king {digest, hotkey, house, since_boundary,
+// tenure_blocks}. While king.house is true the lane D king IS the house, a
+// BF16 copy of the lane A king, so the best model is the lane A king. A
+// miner-held lane D king has no published public-benchmark numbers yet: an
+// optional king.bench / king.public (GIFT-Eval CRPS and MASE) is compared on
+// the same GIFT-Eval readings as the hero, by geomean(CRPS, MASE), and the
+// lower is best; without it the lane A king stays the benchmarked best.
+// Never invents numbers. Same rule as index.html bestModel().
+var _ld = null;
+function posNum(v){ return typeof v==="number"&&isFinite(v)&&v>0; }
+function giftPair(o){
+  if(!o||typeof o!=="object") return null;
+  var c=null, m=null;
+  if(o.gifteval_crps!=null||o.gifteval_mase!=null){ c=o.gifteval_crps; m=o.gifteval_mase; }
+  else if(o.gifteval&&typeof o.gifteval==="object"){ c=o.gifteval.crps; m=o.gifteval.mase; }
+  else if(o["gift-eval"]&&typeof o["gift-eval"]==="object"){ c=o["gift-eval"].crps; m=o["gift-eval"].mase; }
+  else if(o.scores&&typeof o.scores==="object") return giftPair(o.scores);
+  return (posNum(c)&&posNum(m))?{crps:c, mase:m}:null;
+}
+function ldKingBench(k){
+  if(!k||typeof k!=="object") return null;
+  var keys=["bench","public","public_bench","bench_scores"];
+  for(var i=0;i<keys.length;i++){ var g=giftPair(k[keys[i]]); if(g) return g; }
+  return null;
+}
+function giftScore(g){ return g&&posNum(g.crps)&&posNum(g.mase)?Math.sqrt(g.crps*g.mase):null; }
+// a: the lane A king {hotkey, pointer, crps, mase, ...} or null; ld: the
+// status/lane_d.json document or null. Returns which lane holds the best
+// model ("a" | "d") and why ("house" | "compared" | "d_unpublished" |
+// "a_pending" | "no_d").
+function bestModel(a, ld){
+  var aG=a&&posNum(a.crps)&&posNum(a.mase)?{crps:a.crps, mase:a.mase}:null;
+  var k=ld&&typeof ld==="object"&&ld.king&&typeof ld.king==="object"?ld.king:null;
+  var d={state:k?(k.house===true?"house":"miner"):"none",
+         hotkey:k&&k.hotkey?String(k.hotkey):"", digest:k&&k.digest?String(k.digest):"",
+         since:k&&k.since_boundary!=null&&isFinite(Number(k.since_boundary))?Number(k.since_boundary):null,
+         gift:k&&k.house!==true?ldKingBench(k):null};
+  var best="a", why="no_d", as=giftScore(aG), ds=giftScore(d.gift);
+  if(d.state==="house") why="house";
+  else if(d.state==="miner"){
+    if(as!=null&&ds!=null){ why="compared"; if(ds<as) best="d"; }
+    else why=ds==null?"d_unpublished":"a_pending";
+  }
+  return {best:best, why:why, a:{king:a||null, gift:aG, score:as}, d:d, dScore:ds};
+}
+function shortId(s){ s=String(s||""); return s.length>16?s.slice(0,8)+"…"+s.slice(-4):(s||"--"); }
+function renderBest(){
+  var el=document.getElementById("best"); if(!el) return;
+  var kvw=kingView(), king=kvw.king, ptr=_v2&&_v2.king&&_v2.king.pointer?String(_v2.king.pointer):"";
+  var a=king?{hotkey:king.hotkey, pointer:king.pointer, crps:king.crps, mase:king.mase, size:king.size, round_id:king.round_id}:null;
+  var b=bestModel(a, _ld), lb=_v2&&_v2.lane_b, merged=lb&&lb.merged_total!=null&&isFinite(Number(lb.merged_total))?Number(lb.merged_total):null;
+  function nums(g, score){
+    if(!g) return '<div class="nums"><span>benchmark pending</span></div>';
+    return '<div class="nums"><span>CRPS <b>'+num(g.crps,3)+'</b></span><span>MASE <b>'+num(g.mase,3)+'</b></span>'+
+      '<span title="geomean(CRPS, MASE): one number for both GIFT-Eval readings; lower is better">combined <b>'+num(score,3)+'</b></span></div>';
+  }
+  var aWho=king?esc(shortId(king.hotkey))+(king.size?' · '+esc(king.size):''):(ptr?'<span title="'+esc(ptr)+'">'+esc(shortId(splitRef(ptr).digest||ptr))+'</span>':'--');
+  var aQ=king?('signed bench report, settlement '+esc(String(king.round_id).slice(0,8))+(kvw.current?'':' · pending: the sitting king is not benched yet')):'awaiting the king&rsquo;s first signed GIFT-Eval report';
+  var cardA='<div class="best-card'+(b.best==="a"?' is-best':'')+'"><div class="k"><span>Lane A king</span>'+(b.best==="a"?'<span class="tag">best</span>':'')+'</div>'+
+    '<div class="who" title="'+esc(king?king.pointer:ptr)+'">'+aWho+'</div>'+nums(b.a.gift,b.a.score)+'<div class="q">'+aQ+'</div></div>';
+  var d=b.d, dWho, dNums, dQ;
+  if(d.state==="house"){
+    dWho='held by the house'; dNums='<div class="nums"><span>same model as the lane A king</span></div>';
+    dQ='the house is a BF16 copy of the lane A king; no miner holds lane D yet';
+  } else if(d.state==="miner"){
+    dWho='<span title="'+esc(d.hotkey)+'">'+esc(shortId(d.hotkey))+'</span>';
+    dNums=d.gift?nums(d.gift,b.dScore):'<div class="nums"><span>public benchmark: not published yet</span></div>';
+    dQ='<span title="'+esc(d.digest)+'">weights '+esc(shortId(d.digest))+'</span>'+(d.since!=null?' · crowned at block '+esc(d.since):'');
+  } else {
+    dWho='--'; dNums='<div class="nums"><span>no lane D status loaded</span></div>'; dQ='waiting for status/lane_d.json';
+  }
+  var cardD='<div class="best-card'+(b.best==="d"?' is-best':'')+'"><div class="k"><span>Lane D king</span>'+(b.best==="d"?'<span class="tag">best</span>':'')+'</div>'+
+    '<div class="who">'+dWho+'</div>'+dNums+'<div class="q">'+dQ+'</div></div>';
+  var why={house:"the lane D king is a copy of it",
+           compared:"lower GIFT-Eval geomean(CRPS, MASE)",
+           d_unpublished:"the only king with published benchmark numbers",
+           a_pending:"not compared yet: its benchmark is pending",
+           no_d:"no lane D king loaded"}[b.why]||"";
+  var head='<div class="best-head">'+(b.best==="d"?'Lane D king':'Lane A king')+'<span class="s">'+esc(why)+'</span></div>';
+  var note='<div class="best-note">Lane B experts merge into the lane A king'+(merged!=null?' ('+esc(merged)+' merged so far)':'')+', so lane B has no separate entry.</div>';
+  el.innerHTML=head+'<div class="best-grid">'+cardA+cardD+'</div>'+note;
 }
 
 // ── render: tiles ───────────────────────────────────────────────────────────
@@ -1376,7 +1482,7 @@ function renderChrome(){
   b.className="data-banner "+(_state==="offline"?"offline":"loading");
   b.textContent=_state==="offline"?"Can’t reach the public record right now — showing nothing rather than stale numbers.":"Loading the public record…";
 }
-function renderAll(){ renderChrome(); renderHero(); renderTiles(); renderTrend(); renderFoot(); }
+function renderAll(){ renderChrome(); renderHero(); renderBest(); renderTiles(); renderTrend(); renderFoot(); }
 
 document.getElementById("theme-toggle").addEventListener("click", function(){
   var dark=document.documentElement.dataset.theme!=="dark";
@@ -1402,7 +1508,7 @@ function poll(){
     .catch(function(){ _state="offline"; renderChrome(); });
   fetchJSON("status/chain.json").then(function(d){ _chain=d; renderTiles(); }).catch(function(){});
   // v2 status (trainer, unsigned): go-live, lineage counter, merged experts
-  fetchJSON("status/v2.json").then(function(d){ _v2=d; if(_rawIndex){ _index=v2Scope(_rawIndex); renderAll(); } else renderTiles(); }).catch(function(){});
+  fetchJSON("status/v2.json").then(function(d){ _v2=d; if(_rawIndex){ _index=v2Scope(_rawIndex); renderAll(); } else { renderTiles(); renderBest(); } }).catch(function(){});
   if(_pollN===1||_pollN%10===0||!_lb)
     fetchJSON("benchmarks/leaderboard-reference.json").catch(function(){
       // the bucket copy can 403/404: fall back to the packaged reference the
@@ -1412,6 +1518,8 @@ function poll(){
         return response.json();
       });
     }).then(function(d){ if(d&&Array.isArray(d.models)){ _lb=d; renderHero(); renderTrend(); } }).catch(function(){});
+  // lane D (validator, unsigned): the lane D king for the best-model panel
+  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; renderBest(); }).catch(function(){});
   fetchJSON("promotions/index.json").then(function(d){ _gens=Number(d&&d.latest_generation)||0; walkV2Gens(_gens); renderTiles(); }).catch(function(){});
 }
 renderCommunity();
