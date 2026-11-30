@@ -1,4 +1,4 @@
-"""``cascade lane-d example``: the public lane D example round.
+"""``cascade lane-d example-round``: the public lane D example round.
 
 An example round is real lane D evaluation data a miner can score a
 checkpoint on before submitting: a retired live pool (every target past its
@@ -7,7 +7,7 @@ judged, each window carrying the score of the king it was judged against
 (the house: the lane A king, BF16). The round stores the king's per-window
 scores, so no king checkpoint is needed.
 
-``cascade lane-d example`` downloads the round and checks every file against
+``cascade lane-d example-round`` downloads the round and checks every file against
 the manifest pinned here. With ``--candidate`` it also forecasts every window
 with that checkpoint, scores it with the validators' own ``score_window`` and
 judges it with their ``judge_cohort`` by the settlement rule::
@@ -64,7 +64,7 @@ class ExampleError(Exception):
 
 def add_lane_d_example(lsub) -> None:
     x = lsub.add_parser(
-        "example", help="Download the public example round (real evaluation windows with the "
+        "example-round", help="Download the public example round (real evaluation windows with the "
                         "king's score on each) and score a checkpoint on it; submits nothing.")
     x.add_argument("--out", type=Path, default=DEFAULT_OUT,
                    help=f"Folder to download into (default ./{DEFAULT_OUT}); files already "
@@ -85,7 +85,7 @@ def add_lane_d_example(lsub) -> None:
                    help=f"Example round id (default {DEFAULT_ROUND}).")
     x.add_argument("--base-url", default=BASE_URL, help="Where example rounds are published.")
     x.add_argument("--chain-toml", type=Path, default=None, help="Override chain.toml path.")
-    x.set_defaults(func=cmd_lane_d_example, command="lane-d example")
+    x.set_defaults(func=cmd_lane_d_example, command="lane-d example-round")
 
 
 def cmd_lane_d_example(args) -> int:
@@ -97,7 +97,7 @@ def cmd_lane_d_example(args) -> int:
             out.result(example_only=True, round=got["name"], dir=str(args.out),
                        url=got["url"], files=got["files"])
             out.info(f"example round {got['name']} is in {args.out}")
-            out.info(f"score a checkpoint: cascade lane-d example --out {args.out} "
+            out.info(f"score a checkpoint: cascade lane-d example-round --out {args.out} "
                      "--candidate CKPT_DIR --context 4096 --device cuda")
             return OK
         from ..shared.config import load_chain_config
@@ -333,7 +333,7 @@ def score_round(round_dir: Path, candidate: Path, *, context: int, device: str, 
     return {
         "example_only": True, "round": man["name"], "candidate": str(candidate),
         "context": {"declared": int(context), "effective": int(ctx)},
-        "public_weight": float(ld.public_weight), "bar": bar,
+        "public_weight": float(ld.public_weight), "crown_bar": bar,
         "cleared": bool(v["cleared"]), "lcb": float(v["lcb"]), "gain": float(v["gain"]),
         "halves": {h: {"n": int(halves[h]["n"]), "gain": float(halves[h]["gain"])}
                    for h in ("live", "public")},
@@ -362,7 +362,7 @@ def describe(res: dict) -> list[str]:
         f"  public half  n={h['public']['n']:5d}  gain vs king {_pct(h['public']['gain'])}  "
         f"(king {ho['public_geomean']:.4f}, you {yo['public_geomean']:.4f})",
         f"  combined gain {_pct(res['gain'])}, lower bound {_pct(res['lcb'])}, "
-        f"bar {_pct(res['bar'])}",
+        f"bar {_pct(res['crown_bar'])}",
         f"  would clear: {'YES' if res['cleared'] else 'no'} "
         "(needs lower bound >= bar and a positive gain on BOTH halves)",
     ]

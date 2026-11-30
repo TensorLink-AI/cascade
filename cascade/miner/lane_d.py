@@ -126,7 +126,7 @@ def _chain_args(p: argparse.ArgumentParser) -> None:
 
 LANE_D_EPILOG = """\
 examples (one dedicated hotkey; BF16 weights; MIT is the only licence):
-  cascade lane-d example --out ./example-round --candidate ./trained-ckpt --context 4096 --device cuda
+  cascade lane-d example-round --out ./example-round --candidate ./trained-ckpt --context 4096 --device cuda
   cascade lane-d test ./trained-ckpt --king ./king --context 16384 --pool-dir ./pool_d --device cuda
   cascade lane-d export ./trained-ckpt --out ./entry
   cascade lane-d verify ./entry
@@ -196,7 +196,7 @@ def add_lane_d(sub: argparse._SubParsersAction) -> None:
     # `lane-d test`: the offline preview, loaded at call time (W9 invariant 12:
     # it imports the validators' lane D scoring code).
     importlib.import_module("cascade.miner.lane_d_preview").add_lane_d_test(lsub)
-    # `lane-d example`: the public example round (download, verify, score),
+    # `lane-d example-round`: the public example round (download, verify, score),
     # loaded at call time for the same reason.
     importlib.import_module("cascade.miner.lane_d_example").add_lane_d_example(lsub)
 

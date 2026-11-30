@@ -1,4 +1,4 @@
-"""W10: `cascade lane-d example`, the public lane D example round (owner
+"""W10: `cascade lane-d example-round`, the public lane D example round (owner
 2026-11-29: "publish an example round ... so miners have something to score
 off", then "update miner docs and cli so people can easily download this").
 
@@ -169,7 +169,7 @@ def run(monkeypatch, capsys, served):
     def _run(*argv, round_id=ROUND):
         from cascade.miner.cli import main
 
-        rc = main(["lane-d", "example", *map(str, argv), "--round", round_id,
+        rc = main(["lane-d", "example-round", *map(str, argv), "--round", round_id,
                    "--base-url", served.as_uri(), "--json"])
         doc = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         return rc, doc
@@ -186,7 +186,7 @@ def test_lane_d_example_is_registered_with_json():
     (sub,) = [a for a in root._actions if isinstance(a, argparse._SubParsersAction)]
     (lsub,) = [a for a in sub.choices["lane-d"]._actions
                if isinstance(a, argparse._SubParsersAction)]
-    flags = {o for a in lsub.choices["example"]._actions for o in a.option_strings}
+    flags = {o for a in lsub.choices["example-round"]._actions for o in a.option_strings}
     assert {"--out", "--candidate", "--context", "--device", "--round", "--json"} <= flags
     assert ex.DEFAULT_ROUND in ex.ROUNDS and all(len(v) == 64 for v in ex.ROUNDS.values())
 
@@ -263,8 +263,8 @@ def test_a_better_checkpoint_clears_and_the_king_itself_does_not(run, tmp_path):
     d = doc["data"]
     assert d["example_only"] is True and d["round"] == f"example-{ROUND}"
     assert d["context"] == {"declared": 8192, "effective": 8192}
-    assert d["public_weight"] == 0.5 and d["bar"] == 0.02
-    assert d["cleared"] is True and d["lcb"] >= d["bar"] and d["gain"] >= d["lcb"]
+    assert d["public_weight"] == 0.5 and d["crown_bar"] == 0.02
+    assert d["cleared"] is True and d["lcb"] >= d["crown_bar"] and d["gain"] >= d["lcb"]
     # the window without a king score is left out; 0.25 cap keeps every source here
     assert d["halves"]["live"]["n"] == SOURCES * PER_SOURCE - 1
     assert d["halves"]["public"]["n"] == 40
@@ -278,7 +278,7 @@ def test_a_better_checkpoint_clears_and_the_king_itself_does_not(run, tmp_path):
     rc, doc = run("--out", out, "--candidate", same, "--context", 8192)
     assert rc == 0, doc
     d = doc["data"]
-    assert d["cleared"] is False and abs(d["gain"]) < 1e-9 and d["lcb"] < d["bar"]
+    assert d["cleared"] is False and abs(d["gain"]) < 1e-9 and d["lcb"] < d["crown_bar"]
     for half in ("live", "public"):
         for w in d["windows"][half]:
             assert w["crps"] == pytest.approx(w["house_crps"], rel=1e-9)
@@ -295,7 +295,7 @@ def test_bar_max_windows_and_context_flags(run, tmp_path):
     assert rc == 0, doc
     d = doc["data"]
     assert (d["halves"]["live"]["n"], d["halves"]["public"]["n"]) == (10, 10)
-    assert d["bar"] == 0.99 and d["cleared"] is False
+    assert d["crown_bar"] == 0.99 and d["cleared"] is False
     # declared above every armed context: scored at the highest armed one below it
     rc, doc = run("--out", out, "--candidate", good, "--context", 65536)
     assert rc == 0 and doc["data"]["context"] == {"declared": 65536, "effective": 16384}, doc

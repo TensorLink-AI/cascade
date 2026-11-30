@@ -93,8 +93,8 @@ One command downloads it (about 190 MB, every file checked against a sha256
 pinned in the CLI) and scores your checkpoint:
 
 ```bash
-cascade lane-d example --out ./example-round                       # download only
-cascade lane-d example --out ./example-round \
+cascade lane-d example-round --out ./example-round                       # download only
+cascade lane-d example-round --out ./example-round \
     --candidate ./my-trained-ckpt --context 4096 --device cuda     # download, then score
 ```
 
