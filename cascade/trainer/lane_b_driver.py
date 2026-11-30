@@ -2498,6 +2498,15 @@ class RunnerLaneBOps:
 
                 contract = lane_b_leg_contract(contract)
                 contract = apply_spec_levers(self.r.cfg.lane_b, contract, spec, int(block))
+                # 2026-11-30: a leg contract the pinned model cannot build fails
+                # on the pod every time; refuse it here, before generation and
+                # any rent (operator side: never charged, never burned)
+                from ..shared.lane_b_levers import model_contract_refusal
+
+                why = model_contract_refusal(base, contract)
+                if why is not None:
+                    raise LegFailure(f"refused before renting: {why}", miner_fault=False,
+                                     error_class="infra", burn=False)
                 label = leg_label(leg.sub.declared)   # the domain for a single target
                 gen = ResolvedGenerator(hotkey=leg.sub.hotkey, uid=leg.sub.uid,
                                         ref=leg.sub.gen_ref)

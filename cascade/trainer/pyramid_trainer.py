@@ -303,9 +303,12 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
 
     ctx_patches = lane_b_context_patches(contract.context_length, expert_selection,
                                          contract.patch_size)
-    cfg = CascadeMoEConfig.from_contract(
-        contract if int(contract.context_length) == 4096
-        else replace(contract, context_length=4096))
+    # the model (and the base checkpoint's guard) at the 4096 lock; the
+    # leg's window is ctx_patches (2026-11-30: the base check used the leg
+    # contract and refused every context lever above 4096)
+    model_contract = (contract if int(contract.context_length) == 4096
+                      else replace(contract, context_length=4096))
+    cfg = CascadeMoEConfig.from_contract(model_contract)
     if contract.training_steps < 1:
         raise ValueError("cascade_pyramid requires a positive training_steps budget")
     # Recipe values are explicit contract terms; refuse silently ignored alternatives.
@@ -352,7 +355,7 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
     if warm_start_dir is not None:
         from ..eval.checkpoint_guard import verify_checkpoint
 
-        verify_checkpoint(warm_start_dir, contract)
+        verify_checkpoint(warm_start_dir, model_contract)
         path = Path(warm_start_dir) / ("weights.safetensors" if expert_selection else STABLE_WEIGHTS_FILE)
         if not path.is_file():
             path = Path(warm_start_dir) / "weights.safetensors"
