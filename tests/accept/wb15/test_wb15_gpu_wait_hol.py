@@ -235,7 +235,10 @@ def _both_waiting(sc, *, esft: bool = False) -> None:
 
 
 def test_wait_order_least_recently_tried_first_then_claim_order():
-    from cascade.trainer.row_claims import wait_order
+    import cascade.trainer.row_claims as rc
+
+    assert hasattr(rc, "wait_order"), "row_claims.wait_order is missing (waiting entries not rotated)"
+    wait_order = rc.wait_order
 
     def e(reveal, phase_at, last_active=0.0):
         return SimpleNamespace(reveal_block=reveal, phase_at=phase_at,
