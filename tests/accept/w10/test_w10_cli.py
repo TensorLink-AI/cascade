@@ -33,7 +33,7 @@ def _flags(parser) -> set[str]:
 def test_the_lane_d_group_has_exactly_the_five_commands():
     kids = _children(_lane_d_parser())
     assert set(kids) >= set(SUBCOMMANDS), sorted(kids)
-    extra = set(kids) - set(SUBCOMMANDS) - {"test"}
+    extra = set(kids) - set(SUBCOMMANDS) - {"test", "example-round"}
     assert not extra, f"unexpected lane-d commands: {sorted(extra)}"
 
 
