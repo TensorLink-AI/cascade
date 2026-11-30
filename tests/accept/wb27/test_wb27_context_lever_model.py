@@ -68,7 +68,18 @@ def guard(monkeypatch):
     return cg, cls
 
 
+def _require_model_contract():
+    """The lever's model contract mapping (an assertion, not an ImportError,
+    on a release without it)."""
+    import importlib
+
+    mod = importlib.import_module("cascade.shared.lane_b_levers")
+    assert hasattr(mod, "model_contract"), "lane_b_levers.model_contract is missing"
+    return mod.model_contract
+
+
 def test_base_contract_is_a_4096_pyramid():
+    _require_model_contract()
     base = h.base_contract()
     assert base.base_arch == "cascade_pyramid" and base.context_length == 4096
 
@@ -94,6 +105,7 @@ def test_guard_builds_the_4096_model_for_a_lever_leg(guard, ctx):
 
 @pytest.mark.parametrize("ctx", (6144, 65536, 2048))
 def test_guard_still_refuses_an_off_lever_context(guard, ctx):
+    _require_model_contract()
     cg, _ = guard
     leg = replace(_leg(h.base_contract(), 4096), context_length=ctx)
     with pytest.raises(ValueError, match="context_length must equal 4096"):
@@ -103,6 +115,7 @@ def test_guard_still_refuses_an_off_lever_context(guard, ctx):
 @pytest.mark.parametrize("field,value", [("d_model", 1024), ("patch_size", 16),
                                          ("num_layers", 12), ("cpm_c_max", 8)])
 def test_guard_keeps_every_other_locked_field_strict(guard, field, value):
+    _require_model_contract()
     cg, _ = guard
     leg = replace(_leg(h.base_contract(), 8192), **{field: value})
     with pytest.raises(ValueError, match=f"{field} must equal"):
