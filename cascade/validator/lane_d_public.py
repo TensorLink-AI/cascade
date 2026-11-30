@@ -50,11 +50,32 @@ pyarrow, no data). :func:`read_public_windows` reads ONLY the drawn series
 the cut (at most :data:`PUBLIC_MAX_HISTORY` points), target = the next ``h``
 points; a ``(C, L)`` series is one multichannel window with F2's channel
 rule (:mod:`cascade.eval.lane_d_channels`: empty channels dropped, at most
-``[generator] max_channels`` kept by the block hash). A window is dropped,
-for every model alike, when its target holds a non-finite value
-(``public_nonfinite_target``), its finite history suffix is shorter than
-``m`` (``public_short_history``), no channel can be scored
-(``public_no_channel``) or its target has no scale (``public_no_scale``).
+``[generator] max_channels`` kept by the block hash).
+
+Owner 2026-11-30 (the data rules, the same for every model): a missing
+(non-finite) target point is MASKED, never a reason to drop: the scorers
+average over the points that exist (:func:`~cascade.eval.crps.pinball_components`,
+:func:`~cascade.eval.mase.mase`). A short history is used at its own length.
+A window is dropped only when it cannot be scored at all: its target has no
+finite point (``public_nonfinite_target``), its finite history suffix is
+shorter than one model patch (:data:`PUBLIC_MIN_FINITE_HISTORY` points,
+``public_short_history``), no channel can be scored (``public_no_channel``)
+or its target is all zero (``public_no_scale``). A channel of a
+multichannel series whose target is entirely missing leaves with the empty
+channels.
+
+**The judged set** (:func:`keep_public`, owner 2026-11-30; it replaces the
+equal-count cell balance on the public half, which judged 496 of 10,000
+drawn windows): of the windows that survive the data rules, exactly
+:data:`PUBLIC_KEEP_TOTAL` (5000) are judged, split between the sources in
+proportion to their number of series (:func:`keep_quotas`, largest
+remainder: GiftEvalPretrain 3,356,339 series and RMISC 241,950 give 4664 /
+336). Inside a source the windows are ranked by ``sha256(<block
+hash>:lane_d_public:keep:<window_id>)`` and the first ``quota`` kept; a
+source short of its quota is filled from the other sources' next windows in
+the same order. The windows left out are recorded as drops with reason
+:data:`KEEP_DROP` (the signed report schema is closed and already carries
+that reason, so every deployed checker reads the report unchanged).
 
 :func:`score_public_windows` scores each model's forecasts through F2's
 per-window API (:func:`~cascade.eval.lane_d_scorer.score_window`) and
@@ -71,6 +92,7 @@ import numpy as np
 from ..eval.lane_d_channels import apply_pick, channel_record, window_pick
 from ..eval.lane_d_public_index import PUBLIC_SOURCES, iter_index, load_manifest, read_series
 from ..eval.seasonality import get_seasonality
+from ..shared.lane_d_horizons import PATCH_POINTS
 from .lane_d_draw import split_quota
 
 PUBLIC_SCHEMA = "lane-d-public/1"
@@ -80,39 +102,101 @@ PUBLIC_MIN_HISTORY = 128
 PUBLIC_MAX_HISTORY = 131072
 DROP_REASONS = ("public_nonfinite_target", "public_short_history", "public_no_channel",
                 "public_no_scale")
-# Owner 2026-11-27: a kept public window left out by the box so every
-# (frequency class, band) cell of the public half holds the same count.
+# The signed report's reason for a surviving public window that is not judged
+# (schema ``lane-d-report/1``, a closed enum). Owner 2026-11-27 it named the
+# equal-count cell balance; owner 2026-11-30 it names the size rule
+# (:func:`keep_public`). The data never decides it: only the block hash does.
 BALANCE_DROP = "public_cell_balance"
+KEEP_DROP = BALANCE_DROP
+# Owner 2026-11-30: the public half judges exactly this many windows.
+PUBLIC_KEEP_TOTAL = 5000
+PUBLIC_KEEP_SCHEMA = "lane-d-public-keep/1"
+# The report's ``extensions`` key the rule is recorded under (logged; the
+# judged set itself is the signed drawn-minus-dropped window list).
+PUBLIC_KEEP_EXTENSION = "public_keep"
+# A history's finite suffix must hold one model patch to be forecast at all.
+PUBLIC_MIN_FINITE_HISTORY = PATCH_POINTS
 
 
 def public_seed(boundary_block_hash: str, source: str) -> str:
     return f"{boundary_block_hash}:{PUBLIC_SEED_TAG}:{source}"
 
 
-def balance_public(windows: list[dict], *, boundary_block_hash: str, min_cell: int
-                   ) -> tuple[list[dict], list[dict]]:
-    """Owner 2026-11-27: equal counts per ``(frequency class, band)`` cell of
-    the kept public windows (``{window_id, freq, band, ...}``): a cell below
-    ``min_cell`` is left out, every other keeps its ``m`` windows ranked first
-    by ``sha256(<block hash>:lane_d_public:balance:<window_id>)``.
-    ``(kept, [{window_id, reason: BALANCE_DROP}])``, both by window id."""
-    from ..shared.lane_d_horizons import cell_class
+def keep_quotas(series: Mapping[str, int], total: int = PUBLIC_KEEP_TOTAL) -> dict[str, int]:
+    """``total`` judged windows split between the sources in proportion to
+    their number of series (largest remainder, ties by source name)."""
+    n = {str(k): int(v) for k, v in series.items()}
+    whole = sum(n.values())
+    if not n or min(n.values()) < 0 or whole <= 0 or int(total) < 0:
+        raise ValueError(f"keep_quotas: series counts {n!r} / total {total!r} invalid")
+    quota = {k: int(total) * v // whole for k, v in n.items()}
+    left = int(total) - sum(quota.values())
+    for k in sorted(n, key=lambda k: (-(int(total) * n[k] % whole), k))[:left]:
+        quota[k] += 1
+    return dict(sorted(quota.items()))
 
-    seed = public_seed(str(boundary_block_hash), "balance")
+
+def _keep_rank(seed: str, window_id: str) -> tuple[str, str]:
+    return hashlib.sha256(f"{seed}:{window_id}".encode()).hexdigest(), window_id
+
+
+def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mapping[str, int],
+                total: int = PUBLIC_KEEP_TOTAL) -> tuple[list[dict], list[dict]]:
+    """Owner 2026-11-30: the public half's judged set. ``windows`` are the
+    drawn windows that survived the data rules (``{window_id, ...}``, the
+    source is the id's first field); ``series`` is every drawn source's
+    number of series. Each source keeps its :func:`keep_quotas` share, its
+    windows ranked by ``sha256(<block hash>:lane_d_public:keep:<window_id>)``;
+    what a source cannot fill is taken from the other sources' next windows
+    in the same order, so the set holds exactly ``total`` windows whenever
+    that many survive (all of them otherwise).
+    ``(kept, [{window_id, reason: KEEP_DROP}])``, both by window id."""
+    seed = public_seed(str(boundary_block_hash), "keep")
+    quota = keep_quotas(series, total)
     by: dict[str, list[dict]] = {}
     for w in windows:
-        by.setdefault(f"{cell_class(w['freq'])}|{w['band']}", []).append(w)
-    big = {k: v for k, v in by.items() if len(v) >= int(min_cell)}
-    m = min((len(v) for v in big.values()), default=0)
-    keep = set()
-    for v in big.values():
-        ranked = sorted(v, key=lambda w: (hashlib.sha256(
-            f"{seed}:{w['window_id']}".encode()).hexdigest(), w["window_id"]))
-        keep |= {w["window_id"] for w in ranked[:m]}
+        src = str(w["window_id"]).split(":", 1)[0]
+        if src not in quota:
+            raise ValueError(f"keep_public: window {w['window_id']!r} is of no drawn source")
+        by.setdefault(src, []).append(w)
+    keep: set[str] = set()
+    spare: list[str] = []
+    for src in sorted(by):
+        ranked = sorted((w["window_id"] for w in by[src]), key=lambda i: _keep_rank(seed, i))
+        keep.update(ranked[:quota[src]])
+        spare += ranked[quota[src]:]
+    short = int(total) - len(keep)
+    if short > 0:
+        keep.update(sorted(spare, key=lambda i: _keep_rank(seed, i))[:short])
     kept = sorted((w for w in windows if w["window_id"] in keep), key=lambda w: w["window_id"])
-    gone = sorted(({"window_id": w["window_id"], "reason": BALANCE_DROP} for w in windows
+    gone = sorted(({"window_id": w["window_id"], "reason": KEEP_DROP} for w in windows
                    if w["window_id"] not in keep), key=lambda x: x["window_id"])
     return kept, gone
+
+
+def keep_record(*, boundary_block_hash: str, series: Mapping[str, int], kept: list[dict],
+                total: int = PUBLIC_KEEP_TOTAL) -> dict:
+    """The rule as applied, for the report's ``extensions`` (plain JSON)."""
+    got: dict[str, int] = {str(k): 0 for k in series}
+    for w in kept:
+        got[str(w["window_id"]).split(":", 1)[0]] += 1
+    return {"schema": PUBLIC_KEEP_SCHEMA, "total": int(total),
+            "seed": public_seed(str(boundary_block_hash), "keep"),
+            "series": {str(k): int(v) for k, v in sorted(series.items())},
+            "quota": keep_quotas(series, total), "kept": dict(sorted(got.items())),
+            "reason": KEEP_DROP}
+
+
+def draw_series(draws) -> dict[str, int] | None:
+    """``{source: number of series}`` of a settlement's draws, or ``None``
+    when a draw does not carry it (a draw made by an older release)."""
+    out = {}
+    for d in draws:
+        n = d.get("n_series")
+        if type(n) is not int or n < 0:
+            return None
+        out[str(d["source"])] = n
+    return out or None
 
 
 def series_slots(length: int, horizon: int, min_history: int) -> int:
@@ -177,7 +261,9 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
     seed = public_seed(str(boundary_block_hash), source)
     cells: dict[str, list[tuple[int, int]]] = {}
     band_of: dict[int, tuple[str, int]] = {}
+    n_series = 0
     for row in iter_index(index_dir):
+        n_series += 1
         if bands:
             got = series_band(seed, row, bands, min_history=m, max_horizon=int(max_horizon))
             if got is None:
@@ -228,7 +314,10 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
             "seed": seed, "boundary_block_hash": str(boundary_block_hash),
             "n_windows": int(n_windows), "horizon": h, "min_history": m,
             "multi_window": multi, "capacity": dict(sorted(caps.items())),
-            "quota": dict(sorted(quota.items())), "windows": windows}
+            "quota": dict(sorted(quota.items())), "windows": windows,
+            # owner 2026-11-30: the source's size, the keep rule's weight
+            # (every index row; never part of the signed draw record)
+            "n_series": n_series}
 
 
 def public_record(draws: list[dict], dropped: Mapping[str, list[dict]] | None = None) -> dict:
@@ -265,9 +354,13 @@ def _finite_suffix(hist: np.ndarray) -> int:
 
 
 def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_channels: int,
-                 min_history: int = PUBLIC_MIN_HISTORY) -> tuple[dict | None, str | None]:
+                 min_history: int = PUBLIC_MIN_FINITE_HISTORY) -> tuple[dict | None, str | None]:
     """One drawn window from its ``(C, L)`` series: ``(window, None)`` or
-    ``(None, drop reason)``. Deterministic in (data, block hash)."""
+    ``(None, drop reason)``. Deterministic in (data, block hash).
+
+    Owner 2026-11-30: the target keeps its missing points (the scorers mask
+    them) and the history is its finite suffix at whatever length it has, as
+    long as it holds ``min_history`` points (one model patch)."""
     a = np.asarray(series, dtype=np.float64)
     a = a.reshape(1, -1) if a.ndim == 1 else a
     cut, h = int(w["cut"]), int(w["h"])
@@ -276,8 +369,17 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
     base = {"window_id": w["window_id"], "series_id": w["series_id"],
             "source": str(w["window_id"]).split(":", 1)[0], "family": w["family"],
             "freq": w["freq"], "seasonal_period": seasonal_period(w["freq"])}
+    if tgt.shape[1] != h:
+        return None, "public_nonfinite_target"
     rec = None
     if a.shape[0] >= 2:
+        # A channel with no target point at all cannot be scored: it leaves
+        # with the empty channels (F2's rule reads the history), unless that
+        # is every channel (then the window has no target).
+        dead = ~np.isfinite(tgt).any(axis=1)
+        if dead.any() and not dead.all():
+            hist = hist.copy()
+            hist[dead] = np.nan
         pick = window_pick({**base, "history": hist, "target": tgt}, block_hash, max_channels)
         if pick is None or not pick.scorable:
             return None, "public_no_channel"
@@ -287,12 +389,13 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
         rec = channel_record(pick)
         hist = np.atleast_2d(sliced["history"])
         tgt = np.atleast_2d(sliced["target"])
-    if tgt.shape[1] != h or not np.isfinite(tgt).all():
+    seen = np.isfinite(tgt)
+    if not seen.any():
         return None, "public_nonfinite_target"
     hist = hist[:, _finite_suffix(hist):]
     if hist.shape[1] < int(min_history):
         return None, "public_short_history"
-    if not (np.abs(tgt).sum(axis=1) > 0).any():
+    if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
         return None, "public_no_scale"
     uni = hist.shape[0] == 1
     return {**base, "history": hist[0].copy() if uni else hist.copy(),
@@ -367,8 +470,8 @@ def read_public_windows(draw: dict, *, index_dir, data_root=None, block_hash: st
         row = rows[sid]
         series = (reader(row) if reader is not None
                   else read_series(data_root, row, source=source))
-        return [build_window(series, w, block_hash=block_hash, max_channels=max_channels,
-                             min_history=int(draw["min_history"])) for w in by_series[sid]]
+        return [build_window(series, w, block_hash=block_hash, max_channels=max_channels)
+                for w in by_series[sid]]
 
     for sid, built in zip(sids, _ordered_map(load, sids, int(workers)), strict=True):
         for w, (win, why) in zip(by_series[sid], built, strict=True):
@@ -406,7 +509,10 @@ def score_public_windows(windows: list[dict], forecasts: Mapping[str, Mapping]) 
     return out
 
 
-__all__ = ["BALANCE_DROP", "DROP_REASONS", "balance_public", "series_band", "PUBLIC_MAX_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
+__all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_KEEP_EXTENSION",
+           "PUBLIC_KEEP_SCHEMA", "PUBLIC_KEEP_TOTAL", "PUBLIC_MAX_HISTORY",
+           "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
            "PUBLIC_SEED_TAG", "PUBLIC_WINDOWS_PER_SOURCE", "build_window", "cell_of",
-           "draw_public", "pick_cut", "public_record", "public_seed", "read_public_windows",
+           "draw_public", "draw_series", "keep_public", "keep_quotas", "keep_record",
+           "pick_cut", "public_record", "public_seed", "read_public_windows", "series_band",
            "score_public_windows", "seasonal_period", "series_slots"]

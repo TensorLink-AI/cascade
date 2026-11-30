@@ -49,10 +49,11 @@ class PublicHost(h.EvalHost):
         self.fault = fault
         self.drop_for = drop_for
 
-    def public_scores(self, digest, *, context, horizon, draws, block_hash, max_channels):
+    def public_scores(self, digest, *, context, horizon, draws, block_hash, max_channels,
+                      keep=None):
         self.public_calls.append({"digest": digest, "context": context, "horizon": horizon,
                                   "draws": draws, "block_hash": block_hash,
-                                  "max_channels": max_channels})
+                                  "max_channels": max_channels, "keep": keep})
         if digest == self.fault:
             raise h.forecasts_mod().LaneDForecastError("forecast_malformed", "w8c public")
         dropped = {}
@@ -190,3 +191,147 @@ def test_the_eval_host_scores_the_drawn_public_windows(tmp_path, monkeypatch):
     for r, w, qq in zip(rows, wins, q, strict=True):
         c, m_ = score_window(qq, w["target"], w["history"], 24)
         assert np.isclose(r["crps"], c) and np.isclose(r["mase"], m_)
+
+
+# ── the public half's size rule (owner 2026-11-30) ──────────────────────────
+
+
+def _lp():
+    from cascade.validator import lane_d_public
+
+    assert hasattr(lane_d_public, "keep_public"), (
+        "the public half has no size rule (owner 2026-11-30: exactly 5000 windows, split by "
+        "the sources' number of series)")
+    return lane_d_public
+
+
+def test_the_host_is_asked_for_the_judged_set_only(tmp_path):
+    """The box sends the size rule with the request (the total and each
+    source's number of series), so the host forecasts the judged set and
+    nothing else. A host on the release before the rule ignores the field."""
+    lp = _lp()
+    from cascade.eval.lane_d_public_index import iter_index
+
+    rig, indexes = _rig(tmp_path)
+    rig.source(h.B1)
+    series = {s: sum(1 for _ in iter_index(indexes[s])) for s in sorted(indexes)}
+    assert rig.eval_host.public_calls
+    for c in rig.eval_host.public_calls:
+        assert c["keep"] == {"schema": "lane-d-public-keep/1", "total": 5000,
+                             "series": series}, c["keep"]
+        assert lp.draw_series(c["draws"]) == series, "the counts are the draw's own"
+
+
+def test_the_ssh_request_carries_the_size_rule(tmp_path):
+    """SSHEvalHost.public_scores puts ``keep`` in the request it sends; a
+    call without one sends no such field (the request an older box sends)."""
+    _lp()
+    import json
+    from types import SimpleNamespace
+
+    from cascade.eval.lane_d_forecasts import PUBLIC_REPLY_SCHEMA
+
+    m = h.inputs_mod()
+    hosts = tmp_path / "hosts.toml"
+    hosts.write_text('[[host]]\nname = "laned-eval"\nhost = "10.0.0.9"\nstage = "final"\n',
+                     encoding="utf-8")
+    sent = []
+
+    def run(argv, *, input, capture_output, timeout, check):
+        if "hello" in argv[-1].split():
+            out = json.dumps(h.hello())
+        else:
+            sent.append(json.loads(input.decode("utf-8")))
+            out = json.dumps({"schema": PUBLIC_REPLY_SCHEMA, "ok": True, "scores": {},
+                              "dropped": {}})
+        return SimpleNamespace(returncode=0, stdout=out.encode(), stderr=b"")
+
+    host = m.SSHEvalHost(hosts, cache_dir="/c", budget_bytes=10, contexts=h.CONTEXTS, run=run)
+    host.hello()
+    keep = {"schema": "lane-d-public-keep/1", "total": 5000,
+            "series": {"gift_eval_pretrain": 22, "rmisc": 9}}
+    args = {"context": 128, "horizon": 8, "draws": [], "block_hash": "0x00", "max_channels": 4}
+    host.public_scores("d" * 64, **args, keep=keep)
+    host.public_scores("d" * 64, **args)
+    assert len(sent) == 2
+    assert sent[0]["keep"] == keep and "keep" not in sent[1]
+
+
+def _host_windows(n_gift: int, n_rmisc: int):
+    rng = np.random.default_rng(11)
+    return {src: [{"window_id": f"{src}:s{i}:200:h8", "series_id": f"s{i}", "source": src,
+                   "family": "fam", "freq": "H", "seasonal_period": 24,
+                   "history": rng.random(300) + 1.0, "target": rng.random(8) + 1.0,
+                   "channels": None} for i in range(n)]
+            for src, n in (("gift_eval_pretrain", n_gift), ("rmisc", n_rmisc))}
+
+
+def test_the_eval_host_forecasts_only_the_judged_set(tmp_path, monkeypatch):
+    lp = _lp()
+    fc = h.forecasts_mod()
+    wins = _host_windows(9, 7)
+    gone = {"gift_eval_pretrain": [{"window_id": "gift_eval_pretrain:gone:0:h8",
+                                    "reason": "public_short_history"}], "rmisc": []}
+
+    def fake_read(draw, *, index_dir, data_root, block_hash, max_channels):
+        return list(wins[draw["source"]]), list(gone[draw["source"]])
+
+    monkeypatch.setattr(lp, "read_public_windows", fake_read)
+    asked: list[int] = []
+
+    def forecast(ckpt, histories, *, context, horizon, contexts, device):
+        asked.append(len(histories))
+        return np.sort(np.random.default_rng(3).random((len(histories), 8, 9)) + 1.0, axis=-1)
+
+    class Cache:
+        def get(self, digest):
+            return tmp_path
+
+    draws = [{"source": s, "windows": []} for s in sorted(wins)]
+    bh = "0x" + "a1" * 32
+    series = {"gift_eval_pretrain": 3, "rmisc": 1}
+
+    def run(**kw):
+        asked.clear()
+        return fc.public_scores_entry(Cache(), "d" * 64, draws, public_root=tmp_path,
+                                      context=128, horizon=8, contexts=(128,), block_hash=bh,
+                                      max_channels=32, forecast=forecast, **kw)
+
+    every = run()
+    assert sum(asked) == 16, "without the rule (an older validator) every window is scored"
+    got = run(keep={"total": 8, "series": series})
+    assert sum(asked) == 8, "the host forecasts the judged set only"
+    alive = [w for src in sorted(wins) for w in wins[src]]
+    kept, _ = lp.keep_public(alive, boundary_block_hash=bh, series=series, total=8)
+    want = sorted(w["window_id"] for w in kept)
+    rows = [r for src in sorted(got["scores"]) for r in got["scores"][src]]
+    assert sorted(r["window_id"] for r in rows) == want
+    assert sum(r["window_id"].startswith("gift") for r in rows) == 6      # 3 : 1 of 8
+    # the drops stay the data drops: the validator re-derives the set from them
+    assert got["dropped"] == every["dropped"] == gone
+    # a kept window's score is the score it has when every window is scored
+    full = {r["window_id"]: r for src in every["scores"] for r in every["scores"][src]}
+    assert all(set(r) == set(full[r["window_id"]]) for r in rows)
+
+
+def test_a_malformed_size_rule_is_a_malformed_request():
+    _lp()
+    fc = h.forecasts_mod()
+    assert hasattr(fc, "_keep_field"), "the host does not read the request's size rule"
+    draws = [{"source": "gift_eval_pretrain"}, {"source": "rmisc"}]
+    good = {"schema": "lane-d-public-keep/1", "total": 5000,
+            "series": {"gift_eval_pretrain": 3_356_339, "rmisc": 241_950}}
+    bh = "0x" + "a1" * 32
+    assert fc._keep_field({"keep": good, "block_hash": bh}, draws) == {
+        "total": 5000, "series": good["series"]}
+    assert fc._keep_field({"block_hash": bh}, draws) is None, "an older validator sends none"
+    for bad in ({**good, "schema": "lane-d-public-keep/2"}, {**good, "total": 0},
+                {**good, "total": True}, {**good, "total": 5000.0},
+                {**good, "series": {"rmisc": 5}},
+                {**good, "series": {"gift_eval_pretrain": -1, "rmisc": 5}},
+                {**good, "series": {"gift_eval_pretrain": 0, "rmisc": 0}},
+                {**good, "series": {"gift_eval_pretrain": 1.5, "rmisc": 5}}, [good], "5000"):
+        with pytest.raises(ValueError):
+            fc._keep_field({"keep": bad, "block_hash": bh}, draws)
+    with pytest.raises(ValueError):
+        fc._keep_field({"keep": good, "block_hash": None}, draws)

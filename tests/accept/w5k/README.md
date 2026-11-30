@@ -46,9 +46,13 @@ before the cut (≤ 131072 points), the target the next `h` points.
   max_channels=)` reads ONLY the drawn series (W6p `read_series`) and builds
   each window. A `(C, L)` series is one multichannel window under F2's rule
   (`cascade.eval.lane_d_channels`: empty channels dropped, at most
-  `max_channels` by the block hash). Drops, identical for every model:
-  `public_nonfinite_target`, `public_short_history` (finite history suffix
-  < `m`), `public_no_channel`, `public_no_scale`.
+  `max_channels` by the block hash). Owner 2026-11-30: a missing target
+  point is masked (the window is scored on the points it has; a channel with
+  no target point at all leaves with the empty channels) and a short history
+  is used at its own length. Drops, identical for every model, only when
+  nothing can be scored: `public_nonfinite_target` (no target point at all),
+  `public_short_history` (finite history suffix < 32, one model patch),
+  `public_no_channel`, `public_no_scale` (all-zero target).
 - `score_public_windows(windows, {digest: {window_id: q}})` →
   `{digest: {source: [{window_id, family, crps, mase}]}}` through F2's
   `score_window`; a missing forecast is a `ValueError`.
@@ -62,9 +66,45 @@ before the cut (≤ 131072 points), the target the next `h` points.
 | RMISC: several non-overlapping windows per series | `test_small_rmisc_folders_give_several_non_overlapping_windows_per_series` |
 | reads only the drawn series | `test_reads_only_the_drawn_series` |
 | (C, L) windows under F2's channel rule | `test_multichannel_windows_follow_the_f2_channel_rule` |
-| drops | `test_unscorable_windows_are_dropped_for_every_model` |
+| drops; masked target points; short histories used | `test_unscorable_windows_are_dropped_for_every_model` |
+| a channel with no target point leaves the window | `test_a_channel_with_no_target_point_leaves_the_window` |
+| a masked target scores on the points it has | `test_a_masked_target_scores_on_the_points_it_has` |
 | per-source per-window scores via F2's API | `test_public_windows_score_through_the_f2_per_window_api` |
 | one draw for every model | `test_one_draw_serves_the_king_the_house_and_every_challenger` |
+
+## Size rule (owner 2026-11-30; `keep_public`, `test_w5k_keep.py`)
+
+The public half judges exactly `PUBLIC_KEEP_TOTAL` = 5000 of the windows that
+survive the drops above (all of them when fewer survive). There is no balance
+by cell in the public half.
+
+1. `draw_public` returns `n_series`, the number of rows in the source's index
+   (drawable or not). `draw_series(draws)` → `{source: n_series}`.
+2. `keep_quotas(series, total)`: each source's share of `total` in proportion
+   to its number of series, largest remainder, ties by source name
+   (3,356,339 / 241,950 series → 4664 / 336).
+3. `keep_public(windows, boundary_block_hash=, series=, total=)`: within a
+   source the windows are ranked by `sha256(f"{block_hash}:lane_d_public:keep:
+   {window_id}")` (ties by id) and the first `quota` are kept; a source that
+   cannot fill its share is filled from the other sources' spare windows in
+   the same rank order. Returns the kept windows (by id) and the windows left
+   out as drops with reason `public_cell_balance` (`KEEP_DROP`: the reason the
+   deployed report schema and checkers already know).
+4. `keep_record(...)` is the rule as applied, signed under the report's
+   `extensions.public_keep`: `{schema: "lane-d-public-keep/1", total, seed,
+   series, quota, kept, reason}`. The signed `public.sources` block is
+   unchanged (no new field).
+
+| Item | Test |
+|---|---|
+| 5000, split by number of series | `test_the_public_half_is_5000_split_by_number_of_series` |
+| exactly the total, each source at its share | `test_exactly_the_total_is_kept_each_source_at_its_share` |
+| a short source is filled from the other | `test_a_source_that_cannot_fill_its_share_is_filled_from_the_other` |
+| fewer survivors than the total are all kept | `test_fewer_survivors_than_the_total_are_all_kept` |
+| decided by the block hash alone | `test_the_kept_set_is_decided_by_the_block_hash_alone` |
+| a window of no drawn source is refused | `test_a_window_of_no_drawn_source_is_refused` |
+| the record | `test_the_keep_record_states_the_rule_as_applied` |
+| the draw carries the series count | `test_a_draw_carries_its_sources_number_of_series` |
 
 ## Hippius mirror reader (owner 2026-11-24, issue #894)
 

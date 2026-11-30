@@ -381,7 +381,7 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
                         block_hash: str | None, max_channels: int,
                         grant: Mapping | None = None, contract=None, expect=None,
                         device: str = "cpu", forecast: Callable | None = None,
-                        mirror=None) -> dict:
+                        mirror=None, keep: Mapping | None = None) -> dict:
     """One checkpoint's per-window scores on the settlement's public draws
     (rev6.18 A3, F4): each source's drawn series are read from the Hippius
     mirror when ``mirror`` is given (:class:`~cascade.eval.lane_d_public_mirror.
@@ -395,8 +395,19 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
     (:func:`~cascade.validator.lane_d_public.score_public_windows`).
     ``{"scores": {source: [{window_id, family, crps, mase}]}, "dropped":
     {source: [{window_id, reason}]}}``; the drops depend on the data only, so
-    they are the same for every digest. Raises :class:`LaneDForecastError`."""
-    from ..validator.lane_d_public import read_public_windows, score_public_windows
+    they are the same for every digest. Raises :class:`LaneDForecastError`.
+
+    ``keep`` (owner 2026-11-30; ``{"total", "series": {source: n}}`` of the
+    request): only the judged set is forecast and scored
+    (:func:`~cascade.validator.lane_d_public.keep_public` over the windows
+    that survive the data rules, by ``block_hash``); ``dropped`` stays the
+    data drops, from which the validator re-derives the same set. Without
+    it (a request of an older validator) every surviving window is scored."""
+    from ..validator.lane_d_public import (
+        keep_public,
+        read_public_windows,
+        score_public_windows,
+    )
 
     if mirror is None and public_root is None:
         raise LaneDForecastError("forecast_failed", "no public mirror: neither a Hippius "
@@ -426,6 +437,9 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
         windows += ws
         dropped[src] = drops
     windows.sort(key=lambda w: w["window_id"])
+    if keep is not None:
+        windows, _ = keep_public(windows, boundary_block_hash=str(block_hash),
+                                 series=keep["series"], total=int(keep["total"]))
     # owner 2026-11-27: each public window is forecast at its own h (its
     # target's length); one forecast per horizon group, windows in id order
     # inside it. Under the fixed rule every window is one group at
@@ -499,6 +513,28 @@ def warm_public(mirror, sources: Mapping[str, str], *, workers: int,
     return rc
 
 
+def _keep_field(meta: Mapping, draws: Sequence[Mapping]) -> dict | None:
+    """The request's optional ``keep`` (owner 2026-11-30): ``{"schema":
+    "lane-d-public-keep/1", "total": int >= 1, "series": {source: int}}``
+    naming every drawn source, or ``None`` when the request has none (an
+    older validator). ``ValueError`` on anything else."""
+    from ..validator.lane_d_public import PUBLIC_KEEP_SCHEMA
+
+    keep = meta.get("keep")
+    if keep is None:
+        return None
+    series = keep.get("series") if isinstance(keep, dict) else None
+    if (not isinstance(keep, dict) or keep.get("schema") != PUBLIC_KEEP_SCHEMA
+            or type(keep.get("total")) is not int or keep["total"] < 1
+            or not isinstance(series, dict)
+            or sorted(series) != sorted(str(d.get("source")) for d in draws)
+            or any(type(v) is not int or v < 0 for v in series.values())
+            or sum(series.values()) < 1 or not isinstance(meta.get("block_hash"), str)):
+        raise ValueError(f"request keep is not a {PUBLIC_KEEP_SCHEMA} rule over the drawn "
+                         "sources")
+    return {"total": keep["total"], "series": dict(series)}
+
+
 def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, public_root=None,
                  chain_toml=None, mirror=None) -> dict:
     """Answer one :data:`PUBLIC_REQUEST_SCHEMA` request (JSON): the
@@ -526,6 +562,7 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
     grant = meta.get("grant")
     if not isinstance(pinned, dict) or (grant is not None and not isinstance(grant, dict)):
         raise ValueError("request pinned / grant must be objects")
+    keep = _keep_field(meta, draws)
     cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
                           king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
     try:
@@ -547,7 +584,7 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
                                   block_hash=meta.get("block_hash"),
                                   max_channels=max_channels, grant=grant, contract=contract,
                                   device=device, mirror=None if public_root is not None
-                                  else mirror)
+                                  else mirror, keep=keep)
     except LaneDForecastError as e:
         log.warning("lane_d_public_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": PUBLIC_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}

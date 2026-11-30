@@ -169,12 +169,16 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   The launch overlay sets `embargo_hours` to 24 h (the template is 48 h; a
   later overlay restores 48). At least 20% of live windows are fresh (`min_fresh_window_share`).
   Nobody, the operator included, had those targets when you submitted.
-- **Public windows (on, weight 0.5).** Each settlement also draws 5000
-  windows from each of `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`;
-  the windows that survive the read checks and the cell-balance rule are
-  judged (496 at settlement 9,615,600). The score is
+- **Public windows (on, weight 0.5).** Each settlement also judges 5000
+  windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
+  split between them by their number of series (about 4664 / 336; a source
+  that falls short is filled from the other). Missing target points are
+  masked; a history of 32 clean points or more is used at its own length.
+  The score is
   `L = (1 − public_weight) · L_live + public_weight · L_public` with
-  `public_weight` = 0.5, and you must gain on each half separately.
+  `public_weight` = 0.5, and you must gain on each half separately. (The
+  example round predates this rule: settlement 9,615,600 judged 496 public
+  windows.)
 - **Volume.** Up to `max_windows_per_settlement` (5000) windows per
   settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
