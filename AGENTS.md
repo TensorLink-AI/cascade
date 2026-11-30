@@ -106,14 +106,20 @@ promotion, which is off from 9586800. See the rewards summary below.
 ## Lane D (open weights)
 
 Lane D's template is unarmed; on mainnet the signed launch overlay arms it
-at block 9586800, scored on live windows only at launch
-(`public_weight = 0.0`). Check `cascade status --json` (`lanes.d`). It takes a trained `cascade_pyramid`
+at block 9586800; a later signed overlay turned the public half on
+(`public_weight = 0.5`). Check `cascade status --json` (`lanes.d`). An
+[example round](docs/MINER_LANE_D.md#example-round) lets a checkpoint be
+scored against the king before submitting. It takes a trained `cascade_pyramid`
 checkpoint, not a generator: the human trains the weights anywhere, and the
 agent's role is to prepare and check the entry locally. Read
 [docs/LANE_D.md](docs/LANE_D.md) first.
 
 - Free, local and offline: `cascade lane-d test`, `cascade lane-d export`,
   `cascade lane-d verify` and `cascade lane-d status` (read-only).
+- `cascade lane-d example-round --out DIR --candidate CKPT --context C` downloads
+  the public example round (real windows with the king's score on each,
+  sha256-checked) and judges the checkpoint by the settlement rule. It needs
+  no king checkpoint and submits nothing.
 - `cascade lane-d test CKPT --king KING --context C --pool-dir P` (or
   `--series S.npz`) scores the checkpoint the way validators do, with their
   own code: the window draw, `score_window` and `judge_cohort` against the
@@ -322,6 +328,7 @@ All read-only or local:
 | `cascade lane-b test DIR ...` | Local selected-expert training, target checks and directional acceptance |
 | `cascade lane-c test DIR ...` | Local pinned-base training and forward held-out scoring |
 | `cascade lane-c fetch-base ...` | Download and digest-check the pinned base |
+| `cascade lane-d example-round --out DIR [--candidate CKPT --context C]` | Download the public lane D example round and score a checkpoint against the king's stored scores |
 | `cascade lane-d test CKPT ...` | Local lane D scoring with the validators' judge against the king's checkpoint and the crown bar |
 | `cascade lane-d export SRC --out DIR` / `cascade lane-d verify DIR` | Write and check a lane D entry locally |
 | `cascade lane-c snapshot DIR ...` | Download public bars for local experiments |
