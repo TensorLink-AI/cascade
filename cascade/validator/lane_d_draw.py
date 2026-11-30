@@ -191,61 +191,11 @@ def draw_windows(cells, *, boundary_block_hash: str, cfg, budget: int | None = N
 # ── per-window horizon bands (owner 2026-11-27) ─────────────────────────────
 
 
-def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
-                      budget: int | None = None) -> dict:
-    """The seeded draw of a cohort's band candidates (owner 2026-11-27).
-
-    ``cands``: ``{"window_id", "series_id", "source", "freq", "band", "h",
-    "t0", "t1", "embargo_window"}`` (``t0`` / ``t1`` the target's first / last
-    data time). Steps, one ``np.random.default_rng(_seed_to_int(seed))``
-    stream, ``seed = draw_seed(boundary_block_hash)``:
-
-    1. cells ``"<frequency class>|<band>"``; capacity = candidates; budget <
-       ``min_windows`` draws nothing;
-    2. quota: :func:`split_quota` (the live draw's even split);
-    3. per cell, ONE permutation of its fresh candidates then one of its
-       embargo candidates (cells in key order); picks go round-robin over the
-       cells in key order, each taking its next candidate whose target does
-       not overlap (in data time) a window already drawn from that series
-       (any band): fresh first, the band and the cut of every window are thus
-       the block hash's;
-    4. the source cap (:func:`cap_source_share`), then the minimum fresh
-       share (:func:`fresh_keep`, the last-drawn embargo windows dropped
-       first);
-    5. the floors after.
-
-    Every cell keeps what it drew (owner 2026-11-30: the cells are no longer
-    cut to equal counts and no cell is left out, as on the public half);
-    ``cells`` is the judged count per cell.
-    """
-    from ..shared.lane_d_horizons import cell_class
-
-    seed = draw_seed(boundary_block_hash)
-    max_w = int(cfg.max_windows_per_settlement)
-    total = max_w if budget is None else int(budget)
-    by_cell: dict[str, list[dict]] = {}
-    for c in sorted(cands, key=lambda c: str(c["window_id"])):
-        cell = f"{cell_class(c['freq'])}|{c['band']}"
-        by_cell.setdefault(cell, []).append({**c, "cell": cell})
-    caps = {k: len(v) for k, v in sorted(by_cell.items())}
-    out = {"seed": seed, "boundary_block_hash": str(boundary_block_hash),
-           "max_windows_per_settlement": max_w, "capacity": caps}
-    if total < int(cfg.min_windows):
-        return {**out, "quota": {k: 0 for k in caps}, "windows": [], "fresh_windows": 0,
-                "embargo_windows": 0, "meets_floors": False, "short_reason": None,
-                "deferred": DEFERRED_BUDGET, "cells": {}}
-    quota = split_quota(caps, total)
-    rng = np.random.default_rng(_seed_to_int(seed))
-    queues = {}
-    for k in sorted(by_cell):
-        fresh = [c for c in by_cell[k] if not c["embargo_window"]]
-        emb = [c for c in by_cell[k] if c["embargo_window"]]
-        queues[k] = ([fresh[i] for i in rng.permutation(len(fresh))]
-                     + [emb[i] for i in rng.permutation(len(emb))])
+def _round_robin(queues: dict, left: dict, taken: dict, picks: list) -> None:
+    """Picks go round-robin over the cells in key order, each taking its next
+    candidate whose target does not overlap (in data time) a window already
+    drawn from that series (any band, either pass)."""
     pos = {k: 0 for k in queues}
-    left = {k: int(quota[k]) for k in queues}
-    taken: dict[str, list[tuple[int, int]]] = {}
-    picks: list[dict] = []
     live = [k for k in sorted(queues) if left[k] > 0]
     while live:
         nxt = []
@@ -265,13 +215,96 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
             if left[k] > 0 and pos[k] < len(q):
                 nxt.append(k)
         live = nxt
+
+
+def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
+                      budget: int | None = None) -> dict:
+    """The seeded draw of a cohort's band candidates (owner 2026-11-27).
+
+    ``cands``: ``{"window_id", "series_id", "source", "freq", "band", "h",
+    "t0", "t1", "embargo_window"}`` (``t0`` / ``t1`` the target's first / last
+    data time) and, on a seen candidate only, ``"seen": True`` (owner
+    2026-11-30, below). Steps, one ``np.random.default_rng(_seed_to_int(seed))``
+    stream, ``seed = draw_seed(boundary_block_hash)``:
+
+    1. cells ``"<frequency class>|<band>"``; capacity = candidates; budget <
+       ``min_windows`` draws nothing;
+    2. the UNSEEN pass. Quota: :func:`split_quota` over the unseen candidates
+       (the live draw's even split). Per cell, ONE permutation of its fresh
+       candidates then one of its embargo candidates (cells in key order);
+       picks go round-robin over the cells in key order, each taking its next
+       candidate whose target does not overlap (in data time) a window already
+       drawn from that series (any band): fresh first, the band and the cut
+       of every window are thus the block hash's;
+    3. the SEEN pass (only with seen candidates): what is left of the budget
+       is split the same way over the seen candidates, one permutation per
+       cell (cells in key order, after every unseen permutation), the same
+       round-robin and the same per-series rule, so a series judged on an
+       unseen window is not drawn again;
+    4. the source cap (:func:`cap_source_share`) over all picks, then the
+       minimum fresh share WITHIN the unseen windows (:func:`fresh_keep`, the
+       last-drawn embargo windows dropped first), then the minimum unseen
+       share ``u = min_unseen_window_share``: with ``U`` unseen windows left
+       at most ``U (1 - u) / u`` seen windows are kept, the last-drawn
+       dropped first;
+    5. the floors after.
+
+    Without a seen candidate this is the draw as it was, byte for byte.
+    Every cell keeps what it drew (owner 2026-11-30: the cells are no longer
+    cut to equal counts and no cell is left out, as on the public half);
+    ``cells`` is the judged count per cell.
+    """
+    from ..shared.lane_d_horizons import cell_class
+
+    seed = draw_seed(boundary_block_hash)
+    max_w = int(cfg.max_windows_per_settlement)
+    total = max_w if budget is None else int(budget)
+    by_cell: dict[str, list[dict]] = {}
+    seen_cell: dict[str, list[dict]] = {}
+    caps: dict[str, int] = {}
+    for c in sorted(cands, key=lambda c: str(c["window_id"])):
+        cell = f"{cell_class(c['freq'])}|{c['band']}"
+        (seen_cell if c.get("seen") else by_cell).setdefault(cell, []).append({**c, "cell": cell})
+        caps[cell] = caps.get(cell, 0) + 1
+    caps = dict(sorted(caps.items()))
+    out = {"seed": seed, "boundary_block_hash": str(boundary_block_hash),
+           "max_windows_per_settlement": max_w, "capacity": caps}
+    if total < int(cfg.min_windows):
+        return {**out, "quota": {k: 0 for k in caps}, "windows": [], "fresh_windows": 0,
+                "embargo_windows": 0, "seen_windows": 0, "meets_floors": False,
+                "short_reason": None, "deferred": DEFERRED_BUDGET, "cells": {}}
+    quota = {k: 0 for k in caps}
+    quota.update(split_quota({k: len(v) for k, v in sorted(by_cell.items())}, total))
+    rng = np.random.default_rng(_seed_to_int(seed))
+    queues = {}
+    for k in sorted(by_cell):
+        fresh = [c for c in by_cell[k] if not c["embargo_window"]]
+        emb = [c for c in by_cell[k] if c["embargo_window"]]
+        queues[k] = ([fresh[i] for i in rng.permutation(len(fresh))]
+                     + [emb[i] for i in rng.permutation(len(emb))])
+    taken: dict[str, list[tuple[int, int]]] = {}
+    picks: list[dict] = []
+    _round_robin(queues, {k: int(quota[k]) for k in queues}, taken, picks)
+    if seen_cell:
+        q_seen = split_quota({k: len(v) for k, v in sorted(seen_cell.items())},
+                             total - len(picks))
+        s_queues = {k: [seen_cell[k][i] for i in rng.permutation(len(seen_cell[k]))]
+                    for k in sorted(seen_cell)}
+        _round_robin(s_queues, {k: int(q_seen[k]) for k in s_queues}, taken, picks)
+        for k, n in q_seen.items():
+            quota[k] += int(n)
     kept_ids = {w["window_id"] for w in cap_source_share(
         [{"window_id": w["window_id"], "source": w["source"]} for w in picks],
         max_share=float(cfg.max_source_share), seed=seed)}
     kept = [w for w in picks if w["window_id"] in kept_ids]           # draw order
-    emb = [w for w in kept if w["embargo_window"]]
-    k_emb = fresh_keep(len(emb), len(kept) - len(emb), float(cfg.min_fresh_window_share))
+    seen = [w for w in kept if w.get("seen")]
+    emb = [w for w in kept if w["embargo_window"] and not w.get("seen")]
+    n_unseen = len(kept) - len(seen)
+    k_emb = fresh_keep(len(emb), n_unseen - len(emb), float(cfg.min_fresh_window_share))
     gone = {w["window_id"] for w in emb[k_emb:]}
+    k_seen = fresh_keep(len(seen), n_unseen - len(gone),
+                        float(getattr(cfg, "min_unseen_window_share", 1.0)))
+    gone |= {w["window_id"] for w in seen[k_seen:]}
     ws = [w for w in kept if w["window_id"] not in gone]
     cells: dict[str, int] = {}
     for w in ws:
@@ -279,11 +312,12 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     final = sorted(ws, key=lambda w: w["window_id"])
     meets = _floors(final, cfg)
     short = SHORT_FRESH if not meets and _floors(kept, cfg) else None
-    n_emb = sum(1 for w in final if w["embargo_window"])
+    n_seen = sum(1 for w in final if w.get("seen"))
+    n_emb = sum(1 for w in final if w["embargo_window"] and not w.get("seen"))
     return {**out, "quota": quota, "windows": [{k: v for k, v in w.items()} for w in final],
-            "fresh_windows": len(final) - n_emb, "embargo_windows": n_emb,
-            "meets_floors": meets, "short_reason": short, "deferred": None,
-            "cells": dict(sorted(cells.items()))}
+            "fresh_windows": len(final) - n_emb - n_seen, "embargo_windows": n_emb,
+            "seen_windows": n_seen, "meets_floors": meets, "short_reason": short,
+            "deferred": None, "cells": dict(sorted(cells.items()))}
 
 
 __all__ = ["DEFERRED_BUDGET", "SHORT_FRESH", "cell_capacity", "cell_key",

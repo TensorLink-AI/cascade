@@ -66,7 +66,15 @@ quarterly, yearly.
   each cell's fresh then embargo candidates, picks round-robin over the cells,
   never a target overlapping (in data time) a window already drawn from that
   series; then the source cap, then the fresh share (the last-drawn embargo
-  windows go first). Owner 2026-11-30: no cut to equal counts and no cell
+  windows go first). Owner 2026-11-30, `min_unseen_window_share` below 1:
+  seen candidates (`"seen": True`; the settlement passes one window per
+  series of the newest snapshot that the forward rule turns away,
+  `seen_pick_ids`, and `pinned_windows` has them forecast) are drawn after
+  the unseen ones for what is left of the budget, never from a series already
+  drawn, and trimmed so the unseen windows are at least that share of the
+  judged set. A seen window is signed `rule: "seen"`; our three checkers
+  accept it only when `params.min_unseen_window_share` is below 1 and count
+  the fresh share over the unseen windows. Owner 2026-11-30: no cut to equal counts and no cell
   left out. Every cell keeps what it drew, and `cells` is the judged count
   per cell (`balance_cells` is gone; `min_cell_windows` decides nothing and
   stays only in the signed `horizon_bands` record, which the schema

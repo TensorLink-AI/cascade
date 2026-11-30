@@ -136,8 +136,8 @@
                                        "before_margin", "publish_ahead", "late_mirror",
                                        "absent_from_s0", "backfill"]},
     "confirmation_stage": {"type": "string", "enum": ["first"]},
-    "window_rule": {"type": "string", "enum": ["embargo", "embargo0"],
-                    "description": "rev6.10 (a): embargo when the window's effective embargo e > 0, else embargo0 (the rev3 rule)."},
+    "window_rule": {"type": "string", "enum": ["embargo", "embargo0", "seen"],
+                    "description": "rev6.10 (a): embargo when the window's effective embargo e > 0, else embargo0 (the rev3 rule). Owner 2026-11-30: seen = a window not provably unseen, drawn to fill the judged set (only with params.min_unseen_window_share below 1)."},
     "window_kind": {"type": "string", "enum": ["forward"],
                     "description": "rev6.18 D24: forward windows only (no backtest kind)."},
     "window_bin": {"type": "string", "enum": ["forward"],
@@ -214,6 +214,8 @@
                                        "description": "rev6.10 (b) / W5j: the settlement's judged-window budget."},
         "min_fresh_window_share": {"type": "number", "minimum": 0, "maximum": 1,
                                    "description": "rev6.12 (b): the least share of fresh windows in a frozen set."},
+        "min_unseen_window_share": {"type": "number", "exclusiveMinimum": 0, "maximum": 1,
+                                    "description": "Owner 2026-11-30: the least share of a cohort's judged windows that are unseen (fresh or embargo); present only below 1, when seen windows are drawn."},
         "eval_delay_hours": {"type": "number", "minimum": 0,
                              "description": "rev6.14 (a): the judging start j = T + eval_delay_hours (>= forward_margin_hours)."}
       }

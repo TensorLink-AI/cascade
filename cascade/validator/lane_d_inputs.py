@@ -92,7 +92,7 @@ from ..eval.lane_d_forecasts import (
     encode_request,
 )
 from ..shared.lane_d_horizons import bands_on
-from .lane_d_forward import window_reason
+from .lane_d_forward import SEEN_REASONS, seen_on, seen_pick_ids, window_reason
 from .lane_d_wiring import LaneDInputs
 
 log = logging.getLogger("cascade.validator.lane_d_inputs")
@@ -216,8 +216,13 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
 
     first: dict[str, Any] = {}
     bands = ld is not None and bands_on(ld)
-    for pool in pools:
+    # owner 2026-11-30: with ``min_unseen_window_share`` below 1 the newest
+    # pin's seen windows (one per series, :func:`seen_pick_ids`) are forecast
+    # too: the draw fills the judged set from them.
+    seen_ids = seen_pick_ids(pools[-1]) if bands and pools and seen_on(ld) else set()
+    for n, pool in enumerate(pools):
         feeds = pool.get("feeds") or {}
+        newest = n == len(pools) - 1
         for w in pool["windows"]:
             wid = w["window_id"]
             if wid and wid not in first:
@@ -225,9 +230,11 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
                 # (ineligible at the lowest bound any cohort has, and
                 # eligibility only tightens as the bound grows) is not
                 # forecast; the fixed rule forecasts every window.
-                if bands and bound_lo is not None and window_reason(
-                        w, feeds, float(bound_lo), ld, embargo=True) is not None:
-                    continue
+                if bands and bound_lo is not None:
+                    why = window_reason(w, feeds, float(bound_lo), ld, embargo=True)
+                    if why is not None and not (newest and wid in seen_ids
+                                                and why in SEEN_REASONS):
+                        continue
                 first[wid] = w
     cap = int(cap or 1)
     multi = [w for w in first.values() if np.ndim(w["history"]) == 2

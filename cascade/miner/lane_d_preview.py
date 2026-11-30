@@ -257,6 +257,38 @@ def _triples(pools: list[dict], ld, h: int, as_of: int | None, patch: int | None
     return out, refused
 
 
+def _seen_triples(pools: list[dict], ld, as_of: int | None, patch: int | None,
+                  unseen: set[str]) -> list[tuple]:
+    """The settlement's seen candidates (owner 2026-11-30): one window per
+    series of the newest snapshot that the forward / embargo rule turns away
+    for ``as_of``, so the preview draws the judged set the way a settlement
+    does. Empty without ``as_of`` (every window is then taken as unseen) or
+    when ``[lane_d] min_unseen_window_share`` is 1."""
+    from ..validator.lane_d import _usable
+    from ..validator.lane_d_forward import (
+        eligible_windows,
+        seen_on,
+        seen_pick_ids,
+        window_horizon,
+    )
+
+    if as_of is None or not pools or not seen_on(ld):
+        return []
+    pool = pools[-1]
+    ids = seen_pick_ids(pool)
+    by_id = {w["window_id"]: w for w in pool["windows"]}
+    out = []
+    for v in eligible_windows(pool, t_entry=int(as_of), t_king=int(as_of), cfg=ld):
+        w = by_id.get(v.window_id)
+        if (w is None or not v.seen or v.window_id not in ids or v.window_id in unseen
+                or "band" not in w or not _usable(w, window_horizon(w, ld))):
+            continue
+        if patch and np.shape(w["history"])[-1] < patch:
+            continue
+        out.append((w, pool, v))
+    return sorted(out, key=lambda t: t[0]["window_id"])
+
+
 def _forecast(ckpt: Path, ws: list[dict], *, context: int, horizon: int, armed, device: str
               ) -> dict:
     """``{window_id: (h, 9) | (k, h, 9)}`` — the eval host's forecast shape,
@@ -369,7 +401,9 @@ def run_preview(args, cfg) -> dict:
         [{"window_id": w["window_id"], "source": w["source"]} for w, _, _ in triples],
         max_share=float(ld.max_source_share), seed=cap_seed)}
     capped = [t for t in triples if t[0]["window_id"] in kept]
-    picked, draw, meets = _drawn(capped, ld, block_hash, int(ld.max_windows_per_settlement))
+    seen = _seen_triples(pools, ld, args.as_of, patch, {w["window_id"] for w, _, _ in triples})
+    picked, draw, meets = _drawn(capped, ld, block_hash, int(ld.max_windows_per_settlement),
+                                 seen)
     ws = [w for w, _, _ in picked]
     if not ws:
         raise PreviewError("no_windows", f"no scorable {h}-step window (eligible "
@@ -433,6 +467,7 @@ def run_preview(args, cfg) -> dict:
                     "judged": len(ws), "public": len(pub_ws), "refused": refused,
                     "fresh": None if draw is None else int(draw["fresh_windows"]),
                     "embargo": None if draw is None else int(draw["embargo_windows"]),
+                    "seen": None if draw is None else int(draw.get("seen_windows", 0)),
                     "sources": sources, "block_hash": block_hash},
         "floors": floors, "aggregate": agg, "verdict": verdict, "per_window": rows,
         "would_clear": would, "live_reward_guaranteed": False,

@@ -240,6 +240,8 @@ BOUNDS: dict[tuple[str, str], Bound] = {
     ("lane_d", "max_bench_holds"): _count(0, 64, why=_STALL),
     ("lane_d", "loser_ttl_eras"): _count(0, 1000, why=_STALL),
     ("lane_d", "max_mirror_lag_hours"): Bound(0.0, 168.0, lo_open=True, why=_STALL),
+    # owner 2026-11-30: the least unseen share of a judged set (1 = unseen only)
+    ("lane_d", "min_unseen_window_share"): Bound(0.0, 1.0, lo_open=True, why=_FREE_WIN),
     ("lane_d", "ready_ttl_blocks"): _count(1, 1_000_000, why=_STALL),
 }
 

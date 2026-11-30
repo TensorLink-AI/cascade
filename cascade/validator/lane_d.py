@@ -26,13 +26,11 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    the frozen members, judged on the intersection of their frozen sets that
    is eligible for ``max(T over cohort ∪ king)`` and has forecasts; the
    latest-T members are deferred until that intersection meets the floors.
-   A deferred member whose own frozen set cannot give a draw that meets
-   the floors (:func:`_own_draw_meets_floors`: forecasts, the other members
-   and the settlement's window budget aside) has its unjudged set opened
-   again (:func:`~cascade.validator.lane_d_frozen.reopen_frozen_set`, owner
-   2026-11-30), so it keeps growing instead of waiting on a set that can
-   never be judged; a member deferred for any other reason keeps its frozen
-   set.
+   With ``min_unseen_window_share`` below 1 (owner 2026-11-30: "like lane
+   A, with at least some guaranteed unseen data") those are the cohort's
+   UNSEEN windows and the draw fills the rest of the judged set with SEEN
+   windows of the newest snapshot (:func:`_seen_set`), at least that share
+   of the judged set staying unseen.
    Each judged window is scored, and its report row taken, from ONE
    snapshot: the earliest loaded one admitting it for that bound (RV4); the
    report names it (``windows[].snapshot_sha256``, ``pool.snapshots``).
@@ -176,8 +174,8 @@ from ..eval.lane_d_scorer import (
 from ..shared.lane_d_horizons import bands_on, cell_class
 from .lane_d_bench import paired_gate, sweep_record_text
 from .lane_d_draw import draw_band_windows, draw_windows, freq_class
-from .lane_d_forward import eligible_windows, window_horizon
-from .lane_d_frozen import advance_frozen_set, reopen_frozen_set
+from .lane_d_forward import eligible_windows, seen_on, seen_pick_ids, window_horizon
+from .lane_d_frozen import advance_frozen_set
 from .lane_d_gate import gate_record
 from .lane_d_house import check_house
 from .lane_d_queue import select_queue
@@ -909,6 +907,48 @@ def _cohort_set(pools: list[dict], members: list[str], bars: list[str], king_ts:
     return out, refused
 
 
+def _seen_set(pools: list[dict], members: list[str], bars: list[str], king_ts: int,
+              recs: dict[str, dict], forecasts: dict, cfg, pinned: dict[str, str],
+              picks: dict | None, unseen: list[tuple[dict, dict, object]]
+              ) -> list[tuple[dict, dict, object]]:
+    """The cohort's SEEN candidates (owner 2026-11-30; empty unless
+    ``min_unseen_window_share`` is below 1 under the band rule): the windows
+    of the NEWEST snapshot picked one per series
+    (:func:`~cascade.validator.lane_d_forward.seen_pick_ids`) whose verdict
+    for ``max(T over cohort ∪ king)`` is ``seen`` (not provably unseen, but
+    from a listed feed with recorded clocks, not a forecast product), with a
+    usable target, a usable forecast from every bar and member, and that no
+    member was judged on before. A window any snapshot admits as unseen for
+    that bound is never a seen candidate, nor one a cohort of this settlement
+    judged from another snapshot."""
+    if not seen_on(cfg) or not pools:
+        return []
+    pool = pools[-1]
+    t_entry = max(int(recs[m]["reveal_ts"]) for m in members)
+    admitted, _ = _admitted_versions(pools, t_entry, int(king_ts), cfg)
+    keep = seen_pick_ids(pool)
+    picks = picks or {}
+    taken = {w["window_id"] for w, _, _ in unseen}
+    out = []
+    for w, v in zip(pool["windows"], eligible_windows(
+            pool, t_entry=t_entry, t_king=int(king_ts), cfg=cfg), strict=True):
+        wid = w["window_id"]
+        if not wid or not v.seen or wid not in keep or wid in admitted or wid in taken \
+                or "band" not in w:
+            continue
+        if wid in pinned and pinned[wid] != pool["sha256"]:
+            continue
+        h = window_horizon(w, cfg)
+        if not _usable(w, h) or any(
+                _fc_ok(forecasts.get(b), wid, h, picks) is not True for b in bars):
+            continue
+        if any(wid in recs[m]["used_windows"]
+               or _fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
+            continue
+        out.append((w, pool, v))
+    return sorted(out, key=lambda x: x[0]["window_id"])
+
+
 def _draw_cells(picked: list[tuple[dict, dict, object]], cfg) -> list[dict]:
     """The W5j draw input for a cohort's eligible set: one forward cell per
     pool ``freq`` (timeframe, bin ``forward``, h = ``horizon``), one draw
@@ -943,12 +983,14 @@ def _draw_cells(picked: list[tuple[dict, dict, object]], cfg) -> list[dict]:
 
 
 def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
-           budget: int) -> tuple[list[tuple[dict, dict, object]], dict | None, bool]:
+           budget: int, seen: list[tuple[dict, dict, object]] | tuple = ()
+           ) -> tuple[list[tuple[dict, dict, object]], dict | None, bool]:
     """W5j: ``(judged windows, draw result, meets floors)`` of one cohort.
     With ``block_hash`` the judged windows are the seeded per-bin draw over
     the eligible set within ``budget``; without it (the legacy call, which
     can never crown: W5e fails it closed) the whole eligible set is judged
-    up to ``budget``, as before W5j."""
+    up to ``budget``, as before W5j. ``seen`` (:func:`_seen_set`) joins the
+    band draw only, as its seen candidates."""
     if block_hash is None:
         ws = picked[:max(0, int(budget))]
         return ws, None, _meets_floors([w for w, _, _ in ws], cfg)
@@ -956,9 +998,10 @@ def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
     # the band rule); windows without a band (a miner's own series in the
     # preview) keep the fixed-horizon draw
     if bands_on(cfg) and all("band" in w for w, _, _ in picked):
-        d = draw_band_windows([_band_cand(w, v) for w, _, v in picked],
+        both = [*picked, *seen]
+        d = draw_band_windows([_band_cand(w, v) for w, _, v in both],
                               boundary_block_hash=str(block_hash), cfg=cfg, budget=int(budget))
-        by_id = {w["window_id"]: (w, pool, v) for w, pool, v in picked}
+        by_id = {w["window_id"]: (w, pool, v) for w, pool, v in both}
         return [by_id[x["window_id"]] for x in d["windows"]], d, bool(d["meets_floors"])
     d = draw_windows(_draw_cells(picked, cfg), boundary_block_hash=str(block_hash), cfg=cfg,
                      budget=int(budget))
@@ -967,30 +1010,14 @@ def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
     return ws, d, bool(d["meets_floors"])
 
 
-def _own_draw_meets_floors(pools: list[dict], rec: dict, king_ts: int, cfg,
-                           block_hash: str) -> bool:
-    """Whether the seeded draw from one entry's own frozen set meets the
-    floors: over every window of the set that is admitted for its bound, has
-    a usable target and was not judged before, with the whole
-    ``max_windows_per_settlement`` as budget. Forecasts, the other cohort
-    members and what earlier cohorts left of the budget are left aside, so a
-    False is the set's own shortfall (owner 2026-11-30: such a set reopens),
-    never the eval host's or the cohort's."""
-    admitted, _ = _admitted_versions(pools, int(rec["reveal_ts"]), int(king_ts), cfg)
-    used = set(rec["used_windows"])
-    picked = [admitted[wid] for wid in sorted(rec["frozen_set"]["window_ids"])
-              if wid in admitted and wid not in used
-              and _usable(admitted[wid][0], window_horizon(admitted[wid][0], cfg))]
-    _, _, ok = _drawn(picked, cfg, block_hash, int(cfg.max_windows_per_settlement))
-    return bool(ok)
-
-
 def _band_cand(w: dict, v) -> dict:
     """A band draw candidate (:func:`~cascade.validator.lane_d_draw.draw_band_windows`)."""
     return {"window_id": w["window_id"], "series_id": str(w["series_id"]),
             "source": str(w["source"]), "freq": str(w.get("freq") or ""),
             "band": str(w["band"]), "h": int(w["h"]), "t0": int(w["target_ts"][0]),
-            "t1": int(w["target_ts"][-1]), "embargo_window": bool(v.embargo_window)}
+            "t1": int(w["target_ts"][-1]), "embargo_window": bool(v.embargo_window),
+            # owner 2026-11-30: present on a seen candidate only
+            **({"seen": True} if getattr(v, "seen", False) else {})}
 
 
 def _window_embargo_fields(w: dict, v, h: int) -> dict:
@@ -1007,7 +1034,10 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
     band = {"band": str(w["band"])} if w.get("band") is not None else {}
     return {**band, "freq": freq, "embargo_hours": e,
             "min_release_ts": int(min(w["first_seen_ts"])) + int(round(3600.0 * e)),
-            "rule": "embargo" if e > 0.0 else "embargo0",
+            # owner 2026-11-30: a seen window is admitted under no unseen
+            # rule; it names itself (``embargo_window`` False)
+            "rule": ("seen" if getattr(v, "seen", False)
+                     else "embargo" if e > 0.0 else "embargo0"),
             "embargo_window": bool(v.embargo_window),
             "timeframe": freq, "bin": "forward", "kind": "forward",
             "freq_class": freq_class(freq), "h": int(h), "origin": int(w["target_ts"][0])}
@@ -1103,6 +1133,10 @@ def _params(cfg) -> dict:
             "embargo_hours": float(cfg.embargo_hours),
             "max_windows_per_settlement": int(cfg.max_windows_per_settlement),
             "min_fresh_window_share": float(cfg.min_fresh_window_share),
+            # owner 2026-11-30: present only below 1 (at 1 the report is the
+            # one signed before the key existed)
+            **({"min_unseen_window_share": float(cfg.min_unseen_window_share)}
+               if seen_on(cfg) else {}),
             # rev6.14 (a): the judging start j = T + eval_delay_hours.
             "eval_delay_hours": float(cfg.eval_delay_hours)}
 
@@ -1562,23 +1596,19 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         budget = int(cfg.max_windows_per_settlement) - len(windows_out)
         eligible, refused = _cohort_set(pools, members, bars, king_ts, recs, forecasts, cfg,
                                         pinned, picks)
-        picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget)
+        # owner 2026-11-30: the seen candidates the draw fills the set with
+        seen_c = _seen_set(pools, members, bars, king_ts, recs, forecasts, cfg, pinned,
+                           picks, eligible)
+        picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget, seen_c)
         while members and not ok:
             m = members.pop()
             skip(m, "pending_floor", recs[m])
-            if boundary_block_hash is not None and not _own_draw_meets_floors(
-                    pools, recs[m], king_ts, cfg, boundary_block_hash):
-                # owner 2026-11-30: the set froze on its count before the
-                # draw's own rules (no two overlapping targets of a series,
-                # the source cap, the fresh share), and no draw from it meets
-                # the floors: unjudged, it reopens and keeps growing. A member
-                # deferred for another reason (the cohort's intersection, a
-                # missing forecast, the window budget) keeps its frozen set.
-                recs[m]["frozen_set"] = reopen_frozen_set(recs[m]["frozen_set"])
             if members:
                 eligible, refused = _cohort_set(pools, members, bars, king_ts, recs,
                                                 forecasts, cfg, pinned, picks)
-                picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget)
+                seen_c = _seen_set(pools, members, bars, king_ts, recs, forecasts, cfg,
+                                   pinned, picks, eligible)
+                picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget, seen_c)
         if not members:
             continue
         ws = [w for w, _, _ in picked]
@@ -1649,7 +1679,10 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                   "window_ids": [w["window_id"] for w in ws], "set_sha256": set_sha,
                   "first_seen_roots": [], "refused": refused,
                   # rev6.12 (b): the fresh / embargo split of the judged set.
-                  "fresh_windows": sum(1 for _, _, v in picked if not v.embargo_window),
+                  # owner 2026-11-30: seen windows are in neither count
+                  # (seen = the judged windows less both).
+                  "fresh_windows": sum(1 for _, _, v in picked
+                                       if not v.embargo_window and not v.seen),
                   "embargo_windows": sum(1 for _, _, v in picked if v.embargo_window)}
         if len(bars) > 1:
             # Present only with a house bar (absent, not null, when the
@@ -1672,7 +1705,7 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                 # the deployed checker binds it unchanged; the per-cell counts
                 # are the verdicts' ``cells``.
                 capacity = {}
-                for w, _, _ in eligible:
+                for w, _, _ in [*eligible, *seen_c]:
                     k = f"{str(w.get('freq') or '')}|forward"
                     capacity[k] = capacity.get(k, 0) + 1
             kept: dict[str, int] = {k: 0 for k in capacity}
@@ -1683,8 +1716,10 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                           "capacity": capacity,
                           # the candidate set the draw ran over
                           "candidates_sha256": hashlib.sha256("\n".join(sorted(
-                              w["window_id"] for w, _, _ in eligible)).encode()).hexdigest()})
-        fresh_idx = [i for i, (_, _, v) in enumerate(picked) if not v.embargo_window]
+                              w["window_id"] for w, _, _ in [*eligible, *seen_c]
+                          )).encode()).hexdigest()})
+        fresh_idx = [i for i, (_, _, v) in enumerate(picked)
+                     if not v.embargo_window and not v.seen]
         emb_idx = [i for i, (_, _, v) in enumerate(picked) if v.embargo_window]
         for m, r in zip(members, res, strict=True):
             rec = recs[m]

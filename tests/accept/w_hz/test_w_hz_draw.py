@@ -104,3 +104,101 @@ def test_a_budget_below_the_floor_draws_nothing():
     d = need(DRAW, "draw_band_windows")
     got = d.draw_band_windows(_cands(), boundary_block_hash=HASH_A, cfg=band_cfg(), budget=2)
     assert got["windows"] == [] and got["deferred"] == "window_budget"
+
+
+# ── seen windows fill the draw up to the budget (owner 2026-11-30) ──────────
+
+
+def _seen_cands(n_series, sources=4, *, tag="z"):
+    """Seen candidates: one window per series (the settlement picks one band
+    per series before the draw), bands in turn."""
+    out = []
+    for i in range(n_series):
+        end = 1_790_000_000 + i * 7
+        band, h = (("short", 64), ("medium", 480), ("long", 736))[i % 3]
+        out.append({"window_id": f"{tag}{i}:{end - (h - 1) * 60}:h{h}", "series_id": f"{tag}{i}",
+                    "source": f"src{i % sources}", "freq": "min", "band": band, "h": h,
+                    "t0": end - (h - 1) * 60, "t1": end, "embargo_window": False,
+                    "seen": True})
+    return out
+
+
+def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
+    """Like lane A, the live half judges windows over every series of the
+    pool; the unseen ones (newer than the entry) are drawn first and are at
+    least ``min_unseen_window_share`` of what is judged."""
+    d = need(DRAW, "draw_band_windows")
+    cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2)
+    unseen = _cands(n_series=8)
+    got = d.draw_band_windows([*unseen, *_seen_cands(80)], boundary_block_hash=HASH_A, cfg=cfg)
+    ws = got["windows"]
+    n_seen = sum(1 for w in ws if w.get("seen"))
+    assert got["seen_windows"] == n_seen == 32, "8 unseen windows carry at most 32 seen"
+    assert len(ws) == 40 and got["fresh_windows"] == 8 and got["embargo_windows"] == 0
+    assert {w["series_id"] for w in ws if not w.get("seen")} == {f"s{i}" for i in range(8)}
+    assert {w["band"] for w in ws if w.get("seen")} == {"short", "medium", "long"}
+    assert sum(got["cells"].values()) == len(ws) and got["meets_floors"]
+    # the budget bounds the fill when the unseen windows could carry more
+    full = d.draw_band_windows([*_cands(n_series=24), *_seen_cands(80)],
+                               boundary_block_hash=HASH_A, cfg=cfg)
+    assert len(full["windows"]) == cfg.max_windows_per_settlement == 60
+    assert full["seen_windows"] == 36 and full["fresh_windows"] == 24
+    again = d.draw_band_windows(list(reversed([*_cands(n_series=24), *_seen_cands(80)])),
+                                boundary_block_hash=HASH_A, cfg=cfg)
+    assert [w["window_id"] for w in again["windows"]] == [w["window_id"] for w in full["windows"]]
+    other = d.draw_band_windows([*_cands(n_series=24), *_seen_cands(80)],
+                                boundary_block_hash=HASH_B, cfg=cfg)
+    assert {w["window_id"] for w in other["windows"]} != {w["window_id"] for w in full["windows"]}
+
+
+def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
+    d = need(DRAW, "draw_band_windows")
+    cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2)
+    unseen = _cands(n_series=12)
+    alone = d.draw_band_windows(unseen, boundary_block_hash=HASH_A, cfg=cfg)
+    assert alone["seen_windows"] == 0
+    # seen candidates of the SAME series, overlapping the unseen targets
+    same = [{**c, "window_id": c["window_id"] + ":seen", "seen": True, "embargo_window": False}
+            for c in unseen]
+    got = d.draw_band_windows([*unseen, *same, *_seen_cands(30)],
+                              boundary_block_hash=HASH_A, cfg=cfg)
+    kept = [w for w in got["windows"] if not w.get("seen")]
+    assert [w["window_id"] for w in kept] == [w["window_id"] for w in alone["windows"]], \
+        "the unseen part of the draw changed when seen candidates joined"
+    assert not any(w["window_id"].endswith(":seen") for w in got["windows"]), \
+        "a series judged on an unseen window was drawn again as seen"
+    assert got["seen_windows"] == 30
+
+
+def test_without_the_unseen_share_no_seen_window_is_judged():
+    """``min_unseen_window_share = 1`` (the default) is the rule as it was."""
+    d = need(DRAW, "draw_band_windows")
+    cfg = band_cfg(min_windows=3, min_clusters=2)
+    assert cfg.min_unseen_window_share == 1.0
+    unseen = _cands(n_series=12)
+    alone = d.draw_band_windows(unseen, boundary_block_hash=HASH_A, cfg=cfg)
+    got = d.draw_band_windows([*unseen, *_seen_cands(30)], boundary_block_hash=HASH_A, cfg=cfg)
+    assert got["seen_windows"] == 0
+    assert [w["window_id"] for w in got["windows"]] == [w["window_id"] for w in alone["windows"]]
+
+
+def test_the_unseen_share_is_parsed_bounded_and_overlay_settable():
+    import pytest
+
+    from cascade.shared.config.lane_d import parse_lane_d
+    from cascade.shared.lane_d_horizons import seen_on
+
+    from .helpers import BAND_RAW, ERA, LIVE_ONLY
+
+    def parse(**over):
+        return parse_lane_d({**BAND_RAW, **LIVE_ONLY, **over}, era_blocks_at=lambda _b: ERA)
+
+    assert parse().min_unseen_window_share == 1.0 and not seen_on(parse())
+    cfg = parse(min_unseen_window_share=0.2)
+    assert cfg.min_unseen_window_share == 0.2 and seen_on(cfg)
+    for bad in (0.0, -0.1, 1.5):
+        with pytest.raises(Exception, match="min_unseen_window_share"):
+            parse(min_unseen_window_share=bad)
+    from cascade.shared.netconfig_bounds import BOUNDS
+
+    assert ("lane_d", "min_unseen_window_share") in BOUNDS

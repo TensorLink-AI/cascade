@@ -15,12 +15,10 @@ from .helpers import (
     BOUNDARY_1,
     CHALLENGER_UID,
     HASH_A,
-    HASH_B,
     HOUR,
     MINUTE,
     OLD_RELEASES,
     REPO,
-    SETTLEMENT,
     T0,
     band_cfg,
     band_series,
@@ -421,7 +419,7 @@ def test_a_deployed_checker_pays_a_report_under_the_size_rule(tmp_path, monkeypa
     assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])
 
 
-# ── the live half: no cut to equal counts, and a set that reopens ───────────
+# ── the live half: no cut to equal counts ───────────────────────────────────
 # (owner 2026-11-30)
 
 
@@ -482,75 +480,145 @@ def test_our_audit_binds_a_cohorts_cells_to_its_judged_windows(tmp_path):
     assert "cells" in f.findings[0][1]
 
 
-def _reopen_fixture(tmp_path, cfg):
-    """Two snapshots of 24 minutely series each (every band, different
-    series). A series' three candidates end at its newest point, so a frozen
-    set of 72 window ids gives a draw of 24 windows."""
+# ── the live half like lane A: windows over every series, with a guaranteed
+#    unseen share (owner 2026-11-30) ─────────────────────────────────────────
+
+
+def _seen_fleet(n: int, *, sources: int = 4) -> list[dict]:
+    """``n`` minutely series (every band) whose whole region is OLDER than
+    the entry: the forward rule turns every window of theirs away."""
+    return [band_series(f"hz-old-s{i % sources}-{i}", f"src{i % sources}", freq="min",
+                        step=MINUTE, region=736, start=T0 - 3 * 24 * HOUR + i * 7, bound=BOUND)
+            for i in range(n)]
+
+
+def _mixed(tmp_path, cfg, *, unseen_per_source=6, n_seen=40, state="state.json"):
     lane_d = need("cascade.validator.lane_d", "load_pool_for")
-    a = minute_fleet(bound=BOUND, sources=4, per_source=6)
-    b = [band_series(f"hz-later-s{s}-{k}", f"src{s}", freq="min", step=MINUTE, region=736,
-                     start=BOUND + 14 * HOUR + (s * 6 + k) * 7, bound=BOUND)
-         for s in range(4) for k in range(6)]
-    da = write_band_pool(tmp_path / "pool_a", a, feeds=feeds_for(a), snapshot="hz-a")
-    db = write_band_pool(tmp_path / "pool_b", b, feeds=feeds_for(b), snapshot="hz-b")
+    new = minute_fleet(bound=BOUND, sources=4, per_source=unseen_per_source)
+    fleet = [*new, *_seen_fleet(n_seen)]
+    d = write_band_pool(tmp_path / "pool", fleet, feeds=feeds_for(fleet))
     e, h = entry("alice"), house()
-    fc = forecasts([lane_d.load_pool_for(da, cfg), lane_d.load_pool_for(db, cfg)],
-                   [e["digest"]], h["digest"])
-    return da, db, e, h, fc
+    fc = forecasts([lane_d.load_pool_for(d, cfg)], [e["digest"]], h["digest"])
+    out = settle(cfg, BOUNDARY_1, d, [e], h, fc, {e["hotkey"]: CHALLENGER_UID},
+                 tmp_path / state, HASH_A)
+    assert out.report is not None
+    return out, {s["rec"]["series_id"] for s in new}
 
 
-def _frozen_set(state_path, e) -> dict:
-    import json
-
-    return json.loads(state_path.read_text())["entries"][e["digest"]]["frozen_set"]
+def _sid(w: dict) -> str:
+    return w["window_id"].split(":")[0]
 
 
-def test_a_frozen_set_whose_draw_misses_the_floors_reopens_and_is_judged(tmp_path):
-    """Found on mainnet (2026-11-30): a set froze on its count (1,142 to
-    1,432 window ids), the draw from it (one target per series where they
-    overlap, then the source cap and the fresh share) stayed under
-    ``min_windows``, and a frozen set never grows, so no entry was ever
-    judged. Unjudged, the set now opens again and grows until a draw from it
-    meets the floors. A set an entry was judged on stays frozen, and so does
-    the set of an entry deferred for another reason (here the eval host has
-    none of its forecasts): only the set's own shortfall reopens it."""
-    import hashlib
+def test_the_live_half_fills_to_the_budget_with_a_guaranteed_unseen_share(tmp_path):
+    """Owner 2026-11-30: like lane A the live half judges windows drawn over
+    every series of the pool, in the short / medium / long mix, and at least
+    ``min_unseen_window_share`` of them are unseen (newer than the entry).
+    Here 24 series are newer than the entry and 40 are older: all 24 are
+    judged, and seen windows fill the settlement's budget (60)."""
+    cfg = band_cfg(min_unseen_window_share=0.2)
+    out, new = _mixed(tmp_path, cfg)
+    rep = out.report
+    (c,), (v,) = rep["cohorts"], rep["verdicts"]
+    by_id = {w["window_id"]: w for w in rep["windows"]}
+    judged = [by_id[x] for x in c["window_ids"]]
+    seen = [w for w in judged if w["rule"] == "seen"]
+    unseen = [w for w in judged if w["rule"] != "seen"]
+    assert len(judged) == 60 and len(seen) == 36 and len(unseen) == 24
+    assert {_sid(w) for w in unseen} == new
+    assert not {_sid(w) for w in seen} & new
+    assert len({_sid(w) for w in judged}) == 60, "one judged window per series"
+    assert {w["band"] for w in seen} == {"short", "medium", "long"}
+    assert all(w["embargo_window"] is False for w in seen)
+    assert len(unseen) >= 0.2 * len(judged)
+    assert c["fresh_windows"] == 24 and c["embargo_windows"] == 0
+    assert v["halves"]["live"]["n"] == 60
+    assert rep["params"]["min_unseen_window_share"] == 0.2
+    # every judged window has a row for the entry and the king
+    rows = {(r["window_id"], r["digest"]) for r in rep["rows"]}
+    assert {(w["window_id"], d) for w in judged for d in (c["king_digest"], v["digest"])} <= rows
 
-    cfg = band_cfg(min_windows=30)
-    da, db, e, h, fc = _reopen_fixture(tmp_path, cfg)
-    state, uid = tmp_path / "state.json", {e["hotkey"]: CHALLENGER_UID}
-    first = settle(cfg, BOUNDARY_1, da, [e], h, fc, uid, state, HASH_A)
-    assert first.report["cohorts"] == [] and first.report["rows"] == []
-    (row,) = first.report["entries"]
-    assert (row["status"], row["reason"]) == ("pending", "pending_floor")
-    fs = _frozen_set(state, e)
-    assert len(fs["window_ids"]) == 72 >= cfg.min_windows, "fixture: the count met the floor"
-    assert fs["frozen"] is False and fs["set_sha256"] is None, \
-        "a set that cannot be judged stayed frozen: it can never grow"
-    second = settle(cfg, BOUNDARY_1 + SETTLEMENT, db, [e], h, fc, uid, state, HASH_B,
-                    prior_pool_dirs=[da])
-    (c,) = second.report["cohorts"]
-    assert len(c["window_ids"]) == 48 >= cfg.min_windows, "one judged window per series"
-    assert {r["digest"] for r in second.report["rows"]} == {e["digest"], h["digest"]}
-    fs2 = _frozen_set(state, e)
-    assert fs2["frozen"] is True and set(fs["window_ids"]) < set(fs2["window_ids"])
-    assert len(fs2["window_ids"]) == 144 and set(c["window_ids"]) <= set(fs2["window_ids"])
-    assert fs2["set_sha256"] == hashlib.sha256(
-        "\n".join(sorted(fs2["window_ids"])).encode()).hexdigest()
-    # the report of the settlement that judged it is clean under our audit
+
+def test_few_unseen_windows_bound_the_seen_fill(tmp_path):
+    """At a share of 0.5, 12 unseen windows carry at most 12 seen ones: the fill never
+    takes the unseen share under its floor."""
+    cfg = band_cfg(min_unseen_window_share=0.5)
+    out, new = _mixed(tmp_path, cfg, unseen_per_source=3)
+    (c,) = out.report["cohorts"]
+    by_id = {w["window_id"]: w for w in out.report["windows"]}
+    judged = [by_id[x] for x in c["window_ids"]]
+    assert sum(1 for w in judged if w["rule"] != "seen") == 12
+    assert sum(1 for w in judged if w["rule"] == "seen") == 12
+
+
+def test_a_report_with_seen_windows_passes_our_checkers(tmp_path):
+    import copy
+
     from cascade.audit.lane_d import lane_d_findings
+    from cascade.audit.lane_d_chain import MATCH, replay_chain
+    from cascade.validator.lane_d_report import sign_report
 
-    f = lane_d_findings(second.report, cfg, signer_hotkey=fixture_key("signer").ss58_address)
+    cfg = band_cfg(min_unseen_window_share=0.2)
+    out, _ = _mixed(tmp_path, cfg)
+    signer = fixture_key("signer")
+    f = lane_d_findings(out.report, cfg, signer_hotkey=signer.ss58_address)
     assert f.findings == [] and not f.transient, f.findings
-    # the eval host has no forecast of the entry: its set could be judged
-    # (24 windows against a floor of 9), so it stays frozen as it was
+    assert out.receipt is not None
+    (res,) = replay_chain({BOUNDARY_1: out.report}, [out.receipt], cfg,
+                          signer_ss58=signer.ss58_address)
+    assert res.mismatches == () and res.status == MATCH, res.mismatches
+    # a report that calls unseen windows seen until the share is missed is refused
+    bad = copy.deepcopy(out.report)
+    (c,) = bad["cohorts"]
+    ids = set(c["window_ids"])
+    flipped = 0
+    for w in bad["windows"]:
+        if w["window_id"] in ids and w["rule"] != "seen" and flipped < 20:
+            w["rule"], flipped = "seen", flipped + 1
+    f = lane_d_findings(sign_report(bad, signer), cfg, signer_hotkey=signer.ss58_address)
+    assert f.findings, "a report under the unseen share passed the audit"
+    # and a checker whose config has no seen rule refuses a seen window
+    f = lane_d_findings(out.report, band_cfg(), signer_hotkey=signer.ss58_address)
+    assert f.findings, "a seen window passed a checker that judges unseen windows only"
+
+
+def test_without_the_unseen_share_the_same_pool_judges_unseen_windows_only(tmp_path):
+    """``min_unseen_window_share = 1`` (the default): the settlement as it
+    was, with no new report field."""
+    out, new = _mixed(tmp_path, band_cfg())
+    rep = out.report
+    (c,) = rep["cohorts"]
+    by_id = {w["window_id"]: w for w in rep["windows"]}
+    assert {_sid(by_id[x]) for x in c["window_ids"]} == new
+    assert all(w["rule"] != "seen" for w in rep["windows"])
+    assert "min_unseen_window_share" not in rep["params"]
+
+
+def test_the_eval_host_forecasts_the_seen_candidates(tmp_path):
+    """The eval host's window list (``pinned_windows``) holds the seen
+    candidates of the newest snapshot, one per series, so the settlement has
+    their forecasts."""
+    inputs = need("cascade.validator.lane_d_inputs", "pinned_windows")
+    fwd = need("cascade.validator.lane_d_forward", "seen_pick_ids")
     lane_d = need("cascade.validator.lane_d", "load_pool_for")
-    low = band_cfg()
-    other = tmp_path / "no_forecasts.json"
-    house_only = forecasts([lane_d.load_pool_for(da, low)], [], h["digest"])
-    out = settle(low, BOUNDARY_1, da, [e], h, house_only, uid, other, HASH_A)
-    assert out.report["cohorts"] == []
-    (row,) = out.report["entries"]
-    assert (row["status"], row["reason"]) == ("pending", "pending_floor")
-    fs3 = _frozen_set(other, e)
-    assert fs3["frozen"] is True and len(fs3["window_ids"]) == 72 and fs3["set_sha256"]
+    cfg = band_cfg(min_unseen_window_share=0.2)
+    new = minute_fleet(bound=BOUND, sources=4, per_source=6)
+    old = _seen_fleet(40)
+    fleet = [*new, *old]
+    d = write_band_pool(tmp_path / "pool", fleet, feeds=feeds_for(fleet))
+    pool = lane_d.load_pool_for(d, cfg)
+    picked = fwd.seen_pick_ids(pool)
+    by_series: dict[str, int] = {}
+    for w in pool["windows"]:
+        if w["window_id"] in picked:
+            by_series[w["series_id"]] = by_series.get(w["series_id"], 0) + 1
+    assert set(by_series.values()) == {1} and len(by_series) == len(fleet)
+    assert fwd.seen_pick_ids(pool) == picked, "the pick is not a function of the pool"
+    new_ids = {s["rec"]["series_id"] for s in new}
+    unseen = {w["window_id"] for w in pool["windows"] if w["series_id"] in new_ids}
+    seen = {w["window_id"] for w in pool["windows"]
+            if w["series_id"] not in new_ids and w["window_id"] in picked}
+    assert len(unseen) == 72 and len(seen) == 40
+    wins, _ = inputs.pinned_windows([pool], cfg, 1, None, bound_lo=float(BOUND))
+    assert {w["window_id"] for w in wins} == unseen | seen
+    wins, _ = inputs.pinned_windows([pool], band_cfg(), 1, None, bound_lo=float(BOUND))
+    assert {w["window_id"] for w in wins} == unseen, "the default rule forecasts a seen window"

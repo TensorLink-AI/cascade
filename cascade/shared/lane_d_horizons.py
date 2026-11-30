@@ -147,7 +147,14 @@ def bands_on(cfg) -> bool:
     return bool(tuple(getattr(cfg, "horizon_bands", ()) or ()))
 
 
+def seen_on(cfg) -> bool:
+    """Seen windows are drawn (owner 2026-11-30): the band rule is on and
+    ``[lane_d] min_unseen_window_share`` is below 1. Off is the rule before
+    the key existed, byte for byte."""
+    return bands_on(cfg) and float(getattr(cfg, "min_unseen_window_share", 1.0)) < 1.0
+
+
 __all__ = ["BANDS", "CELL_CLASS", "GIFT_BASE_HORIZONS", "GIFT_SOURCE", "GIFT_TERM_MULTIPLIERS",
            "MAX_HORIZON_CAP", "PATCH_POINTS", "band_horizon", "band_slots", "band_table",
            "bands_for", "bands_on", "cell_class", "cell_key", "gift_base_freq",
-           "horizons_record"]
+           "horizons_record", "seen_on"]

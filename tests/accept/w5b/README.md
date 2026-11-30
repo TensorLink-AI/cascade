@@ -62,15 +62,6 @@ tests must stay green.
 - **Frozen is final.** Given a frozen `progress`, it returns a value equal to
   `progress`, whatever the pools or seed.
 
-`reopen_frozen_set(progress) -> dict` (owner 2026-11-30)
-
-- The one way a frozen set opens again. It returns a copy of `progress` with
-  `frozen = False`, `set_sha256 = None` and `seed = None`; `window_ids`,
-  `sources` and every other key are kept, and the input is never mutated.
-- The next `advance_frozen_set` on the result adds the newly eligible
-  windows to the kept ones and freezes again at the floors, with that
-  settlement's seed and a new `set_sha256`.
-
 ### `cascade/validator/lane_d.py`
 
 - `settle_lane_d` gains the keyword `prior_pool_dirs` (a sequence of paths,
@@ -85,22 +76,6 @@ tests must stay green.
   intersection of its members' frozen sets that also has forecasts, a subset
   of each frozen set (§1.3 Cohorts). The existing latest-T deferral keeps
   working.
-- **Reopen (owner 2026-11-30).** The live draw takes from a frozen set no
-  two overlapping targets of one series, then applies the source cap and the
-  fresh share, so a set that froze on its count can give a draw below the
-  floors: found on mainnet, sets of 1,142 to 1,432 windows whose draws never
-  reached `min_windows` (1,000), so no entry was ever judged. When a
-  member is deferred and the draw from its own frozen set (every admitted
-  window of the set with a usable target, the whole
-  `max_windows_per_settlement` as budget; forecasts and the other members
-  aside) misses the floors, the member stays `pending` / `pending_floor` as
-  before and its `frozen_set` is reopened (`reopen_frozen_set`): it grows
-  with the next snapshots and is judged at the first settlement whose draw
-  meets the floors. A member deferred for another reason (the cohort's
-  intersection, a forecast the eval host lacks, the settlement's window
-  budget) keeps its frozen set, as W5c pins. A set an entry was judged on is
-  never reopened. The rule is the validator's own bookkeeping: no report
-  field changes, and a checker never re-derives a frozen set.
 - The cap's seed is derived from the settlement (its boundary). The same
   settlement gives the same drop, and another settlement gives another.
 - After a first clear, the confirmation accumulates a fresh set that
@@ -182,7 +157,6 @@ main admitting a window if *any* snapshot admits it and then scoring the
 | dedup by window id | `test_union_dedups_by_window_id_across_snapshots` |
 | only §1.3-eligible windows join; max(T_E, T_K) | `test_union_counts_only_forward_eligible_windows` |
 | frozen set never changes; input not mutated | `test_frozen_set_never_changes_after_freeze` |
-| an unjudged frozen set reopens, keeps its ids and grows (owner 2026-11-30) | `test_an_unjudged_frozen_set_reopens_and_grows` (through the settlement: W-HZ `test_a_frozen_set_whose_draw_misses_the_floors_reopens_and_is_judged`) |
 | confirmation disjointness (`exclude`) | `test_union_skips_excluded_windows` |
 | persistence: JSON round trip continues identically | `test_union_progress_round_trips_through_json` |
 | T18e floors re-checked after the drop | `test_t18e_floors_are_rechecked_after_the_cap` |

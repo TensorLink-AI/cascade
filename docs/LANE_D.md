@@ -221,14 +221,24 @@ is drawn, frozen or judged before max(T_E, T_K) plus `eval_delay_hours`
 The forward-only rule sets the expected latency, and latency depends on data
 frequency. Evidence accumulates over every daily `pool_d` snapshot since T
 and freezes at the first settlement that meets the floors, `min_windows`
-(1000) and `min_clusters` (20 sources). The judged windows are a draw from
+(1000) and `min_clusters` (20 sources). The unseen judged windows are a draw from
 the frozen set (one target per series where candidates overlap, then the
-source cap and the fresh share), so a draw can come out under the floors
-although the set met them: the entry then stays `pending_floor`, its set
-opens again and keeps growing with every snapshot, and it freezes again at
-the next settlement, until a draw from it meets the floors (since
-2026-11-30; a set an entry was judged on never changes, nor one that waits
-only on the eval host's forecasts or on the other entries of its cohort). Five-minute and hourly feeds fill the
+source cap and the fresh share).
+
+**Like lane A, with a guaranteed unseen part** (`min_unseen_window_share`,
+owner 2026-11-30). The live half judges `max_windows_per_settlement` (5,000)
+windows drawn over every series of the newest snapshot, in the short /
+medium / long mix. The unseen windows (fresh or embargo, above) are drawn
+first; the rest of the budget is filled with *seen* windows: one window per
+series of the newest snapshot (the band picked by a hash of the window id)
+that the forward / embargo rule turns away, from a listed feed with recorded
+clocks. A series judged on an unseen window is not drawn again. At least
+`min_unseen_window_share` (0.2) of the judged windows are unseen, so few
+unseen windows bound the fill. A seen window is signed with `rule: "seen"`;
+it is public data a model could have trained on, and it counts in the live
+gain like any other window. `max_mirror_lag_hours` and the fresh share apply
+to the unseen part only. With `min_unseen_window_share = 1` only unseen
+windows are judged (the rule before 2026-11-30). Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
 at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,
 48 h in the template and once a later overlay restores it) fills the live half
@@ -406,9 +416,9 @@ defaults; the deployed overlay can change them):
   closes unjudged (`reveal_delay_exceeded`) and frees its slots.
 - `ready_ttl_blocks = 7200`: blocks between `ready` and your on-chain reveal
   before the entry expires (`ready_expired`).
-- `max_mirror_lag_hours = 6.0`: the most our mirror may trail a feed's public
-  source; windows from a slower feed are never eligible
-  (`mirror_lag_exceeded`).
+- `max_mirror_lag_hours = 24.0` (6 before 2026-11-30): the most our mirror may
+  trail a feed's public source; windows from a slower feed are never unseen
+  windows (`mirror_lag_exceeded`).
 
 Coldkeys are free, so these caps limit casual flooding, not a determined
 Sybil.

@@ -136,6 +136,13 @@ class LaneDConfig:
     # "first verdict ~6 h"): 0.2, was 0.5 (W1 forge: ~250 fresh windows at T+6 h).
     # Fresh windows are still drawn first and always included.
     min_fresh_window_share: float = 0.2
+    # Owner 2026-11-30 ("like lane A, with at least some guaranteed unseen
+    # data"): the least share of a judged live set that must be unseen windows
+    # (fresh + embargo). Below 1 the rest of the set is drawn from the newest
+    # snapshot's other windows ("seen": data a model could have trained on);
+    # 1 = unseen windows only (the rule before). The fresh share above is then
+    # counted within the unseen windows.
+    min_unseen_window_share: float = 1.0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -386,6 +393,9 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
     fresh = _float(ld.get("min_fresh_window_share", 0.2), "min_fresh_window_share")
     if not 0.0 <= fresh <= 1.0:
         raise ValueError(f"[lane_d] min_fresh_window_share must be in [0, 1]; got {fresh!r}")
+    unseen = _float(ld.get("min_unseen_window_share", 1.0), "min_unseen_window_share")
+    if not 0.0 < unseen <= 1.0:
+        raise ValueError(f"[lane_d] min_unseen_window_share must be in (0, 1]; got {unseen!r}")
     # rev6.18 A3 (F4): the public half's weight, range [0, 1), and the
     # per-window ratio clamp floor, range (0, 1). Not tied to any other key
     # (D24: the backtest cap and its loader inequality are deleted).
@@ -411,7 +421,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         alpha=_open_unit(ld.get("alpha", 0.05), "alpha"),
         bootstrap_B=_int(ld.get("bootstrap_B", 10_000), "bootstrap_B", lo=100),
         embargo_hours=embargo, max_windows_per_settlement=max_windows,
-        min_fresh_window_share=fresh, public_weight=public_weight,
+        min_fresh_window_share=fresh, min_unseen_window_share=unseen,
+        public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,
         d_margin_start=d_start, d_margin_warmup_settlements=d_warmup,
