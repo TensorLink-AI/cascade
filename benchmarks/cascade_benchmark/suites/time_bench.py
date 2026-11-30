@@ -10,10 +10,17 @@ forecasts directly as an array of shape
 ``(num_instances, num_quantiles, num_variates, prediction_length)``, and
 ``timebench`` computes the per-window metrics itself. We mirror TIME's own
 ``experiments/chronos2.py`` flow exactly, swapping their Chronos pipeline for the
-checkpoint's ``forecast`` wrapper: draw sample paths, reduce them to the TIME
-quantile grid, hand the array to ``save_window_predictions`` (which writes
-``metrics.npz`` using TIME's own metric code — so the numbers match the
-leaderboard), then read that back and average.
+checkpoint's ``forecast`` wrapper: the quantile head on the TIME grid (older
+checkpoints: sample paths reduced to it), hand the array to
+``save_window_predictions`` (which writes ``metrics.npz`` using TIME's own
+metric code — so the numbers match the leaderboard), then read that back and
+average.
+
+Multivariate tasks (``observed_mask/3``, :func:`forecast_array`): each eval
+instance's ``(V, L)`` context is forecast JOINTLY (all V channels one model
+input, at most 32 per input) and timebench scores the ``(N, q, V, H)`` array
+over all variates with its own metric code. Older bench methods forecast each
+variate on its own (an audit re-sweep reproduces them).
 
 Enable by pointing ``CASCADE_BENCH_TIME_DATASET`` (or ``TIME_DATASET``) at the
 Real-TSF/TIME data. ``CASCADE_BENCH_TIME_DATASETS`` optionally restricts the
@@ -32,8 +39,8 @@ import numpy as np
 
 from .. import cache
 from ..aggregate import _CRPS_ALIASES, _MASE_ALIASES, _ci_get
-from ..predictor import impute_history
-from ..predictor import load_wrapper_cached as _load_wrapper
+from ..multivariate import forecast_windows, impute_history, supports_joint
+from ..observed import joint_multivariate
 from ..results import SuiteResult
 from ._common import (
     SuitePlan,
@@ -44,6 +51,14 @@ from ._common import (
 )
 
 log = logging.getLogger("cascade_benchmark.time")
+
+def _load_wrapper(checkpoint_dir, device: str = "cpu"):
+    """``predictor.load_wrapper_cached`` (imported lazily: the predictor pulls in
+    gluonts, and this module's forecast assembly is tested without it)."""
+    from ..predictor import load_wrapper_cached
+
+    return load_wrapper_cached(checkpoint_dir, device)
+
 
 # TIME's default quantile grid (experiments/chronos2.py) — identical to cascade's.
 QUANTILE_LEVELS = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
@@ -72,8 +87,8 @@ def _instance_quantiles(wrapper, target, horizon: int, num_samples: int) -> np.n
     """One TIME eval instance's forecast, shaped ``(num_q, num_variates, H)``.
 
     ``target`` is the instance's context: ``(variates, time)`` or ``(time,)``.
-    Each variate is forecast independently (cascade's per-channel convention).
-    CPM checkpoints hand back the quantile head directly on TIME's grid; older
+    Each variate is forecast independently (the pre-``observed_mask/3``
+    per-channel convention; the sample path of older checkpoints). CPM checkpoints hand back the quantile head directly on TIME's grid; older
     checkpoints draw sample paths and collapse them to the grid.
     """
     t = _contexts(wrapper, target)  # (V, L)
@@ -164,6 +179,54 @@ def _prepare_task(name: str, term: str, config) -> dict:
             "season": get_seasonality(dataset.freq), "eval_inputs": eval_inputs, "info": info}
 
 
+def forecast_array(wrapper, targets, pred_len: int, num_samples: int, batch_size: int = 64,
+                   *, joint: bool | None = None) -> np.ndarray:
+    """TIME's ``(N, num_q, V, H)`` forecast of ``N`` eval instances (contexts
+    ``(V, L)`` or ``(L,)``), the array timebench's own scorer
+    (``save_window_predictions``) scores over all V variates.
+
+    ``joint`` (default: the bench method's, ``observed.joint_multivariate``):
+    under ``observed_mask/3`` each multivariate instance is ONE joint forecast
+    of its V channels (``multivariate.forecast_windows``: at most 32 channels
+    per model input, wider instances in contiguous groups). A univariate
+    instance (V = 1) is forecast exactly as before. Older methods (an audit
+    re-sweep) keep the per-variate quantile head: every (instance, variate)
+    context flattened into one job list, ``batch_size`` per call."""
+    if joint is None:
+        joint = joint_multivariate()
+    if not _wrapper_quantile_grid_matches(wrapper):
+        return np.concatenate([
+            _instance_quantiles(wrapper, t, pred_len, num_samples)[np.newaxis, ...]
+            for t in targets], axis=0)
+    contexts = [_contexts(wrapper, t) for t in targets]      # each (V, L)
+    if joint and supports_joint(wrapper):
+        windows = [c[0] if c.shape[0] == 1 else c for c in contexts]
+        fc = forecast_windows(wrapper, windows, pred_len, QUANTILE_LEVELS, batch_size=batch_size)
+        # each (V, H, num_q) -> (1, num_q, V, H)
+        return np.concatenate([np.transpose(q, (2, 0, 1))[np.newaxis, ...] for q in fc], axis=0)
+    # Quantile head, batched across instances *and* variates: flatten every
+    # (instance, variate) context into one job list, chunk it through
+    # forecast_quantiles_batch, and reassemble TIME's (N, num_q, V, H).
+    from ..quantiles import forecast_on_grid
+
+    jobs: list[np.ndarray] = []
+    counts: list[int] = []
+    for t in contexts:
+        jobs.extend(t)
+        counts.append(t.shape[0])
+    chunks = [
+        forecast_on_grid(wrapper, jobs[i : i + batch_size], pred_len, QUANTILE_LEVELS)
+        for i in range(0, len(jobs), batch_size)
+    ]
+    q = np.concatenate(chunks, axis=0)  # (sum_V, H, num_q)
+    fc, i = [], 0
+    for n_var in counts:
+        per = q[i : i + n_var]
+        i += n_var
+        fc.append(np.transpose(per, (2, 0, 1))[np.newaxis, ...])  # (1, num_q, V, H)
+    return np.concatenate(fc, axis=0)  # (N, num_q, V, H)
+
+
 def _score_prepared(
     wrapper, prep: dict, out_dir: str, num_samples: int, batch_size: int = 64, *,
     normalize: bool = True, snaive_memo: dict | None = None,
@@ -183,34 +246,8 @@ def _score_prepared(
 
     name, term, dataset = prep["name"], prep["term"], prep["dataset"]
     pred_len, season, eval_inputs = prep["pred_len"], prep["season"], prep["eval_inputs"]
-    if _wrapper_quantile_grid_matches(wrapper):
-        # Quantile head, batched across instances *and* variates: flatten every
-        # (instance, variate) context into one job list, chunk it through
-        # forecast_quantiles_batch, and reassemble TIME's (N, num_q, V, H).
-        jobs: list[np.ndarray] = []
-        counts: list[int] = []
-        for d in eval_inputs:
-            t = _contexts(wrapper, d["target"])
-            jobs.extend(t)
-            counts.append(t.shape[0])
-        from ..quantiles import forecast_on_grid
-
-        chunks = [
-            forecast_on_grid(wrapper, jobs[i : i + batch_size], pred_len, QUANTILE_LEVELS)
-            for i in range(0, len(jobs), batch_size)
-        ]
-        q = np.concatenate(chunks, axis=0)  # (sum_V, H, num_q)
-        fc, i = [], 0
-        for n_var in counts:
-            per = q[i : i + n_var]
-            i += n_var
-            fc.append(np.transpose(per, (2, 0, 1))[np.newaxis, ...])  # (1, num_q, V, H)
-    else:
-        fc = [
-            _instance_quantiles(wrapper, d["target"], pred_len, num_samples)[np.newaxis, ...]
-            for d in eval_inputs
-        ]
-    fc_quantiles = np.concatenate(fc, axis=0)  # (N, num_q, V, H)
+    fc_quantiles = forecast_array(wrapper, [d["target"] for d in eval_inputs], pred_len,
+                                  num_samples, batch_size)
 
     ds_config = f"{name}/{term}"
     model_metrics = _metrics_from_quantiles(
