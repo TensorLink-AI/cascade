@@ -19,8 +19,8 @@ does not. You train a `cascade_pyramid` checkpoint anywhere, on your own
 hardware and data, and submit only the weights. The winner is published
 under MIT so everyone can build on it.
 
-Half the score is a live pool of recent real-world series. At least 20% of
-those windows are data nobody had when you submitted, so memorising public
+Half the score is a live pool of recent real-world series. Every one of
+those windows is data nobody had when you submitted, so memorising public
 data cannot win.
 
 **Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
@@ -166,22 +166,15 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   Every judged window counts equally (no balancing by frequency or band).
   Each window's ratio is clamped to [0.5, 2] and log-averaged. A paired cluster bootstrap over sources gives a
   one-sided lower confidence bound (LCB) at `alpha` = 0.05.
-- **Live windows.** Each settlement judges 5000 windows of the private live
-  pool, drawn over every series of the pool in the short / medium / long
-  horizon mix. They are of two kinds:
-  - **Unseen**, at least 20% of the 5000 (`min_unseen_window_share`). Nobody,
-    the operator included, had these targets when you submitted. A window is
-    *fresh* when all its target data arrived after your entry, or *embargo*
-    when it was held back up to `embargo_hours` and released after your
-    entry. The launch overlay sets `embargo_hours` to 24 h (the template is
-    48 h; a later overlay restores 48).
-  - **Seen**, the rest: recent windows of the same pool whose data existed
-    when you submitted, one window per series.
-
-  The signed report has no label for a seen window. `fresh_windows` and the
-  `fresh` sub-score count every judged window that is not embargo-held, seen
-  ones included, so the 20% `min_fresh_window_share` is always met; the
-  unseen guarantee is `min_unseen_window_share`.
+- **Live windows.** Each settlement judges up to 5000 windows of the private
+  live pool in the short / medium / long horizon mix, fewer while the pool
+  holds fewer (a late-November 2026 replay found about 1,400 to 2,300,
+  growing as data arrives). Every one is **unseen**: nobody, the operator included, had its
+  targets when you submitted. A window is *fresh* when all its target data
+  arrived after your entry, or *embargo* when it was held back up to
+  `embargo_hours` and released after your entry. The launch overlay sets
+  `embargo_hours` to 24 h (the template is 48 h; a later overlay restores 48).
+  At least 20% of the live windows are fresh (`min_fresh_window_share`).
 - **Public windows (on, weight 0.5).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source
@@ -196,9 +189,8 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
 - **Timing.** Judging starts at least 6 h after your entry is ready
-  (`eval_delay_hours`). Settlements are about 3 h apart. You are not made
-  to wait for slow series (daily, weekly) to produce new data: seen windows
-  fill the draw to 5000.
+  (`eval_delay_hours`). Settlements are about 3 h apart. Slow series (daily,
+  weekly) add windows only as new data arrives.
 - **Context.** You are scored at your declared context if it is armed,
   otherwise at the highest armed context below it. If none is armed below
   it, the entry waits (`context_below_armed`). You are never run above your
@@ -259,7 +251,7 @@ These are shares of the validators' weight vector, not TAO or dollars.
 
 ## Strategies worth trying
 
-- **Train for real forecasting.** At least 20% of the live windows are data
+- **Train for real forecasting.** Every live window is data
   nobody has seen, you must gain on the live half and the public half
   separately, and the gate checks a public suite every settlement. A model
   fitted to public benchmarks looks good locally and then loses.

@@ -128,7 +128,7 @@ HEADLINES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("lane_d", "public_weight", "weight of the public half in the score (the live half has the rest)"),
         ("lane_d", "max_source_share", "largest share of the judged live windows one source may hold"),
         ("lane_d", "min_fresh_window_share", "least share of judged live windows that are not embargo-held"),
-        ("lane_d", "min_unseen_window_share", "least share of judged live windows no miner could have seen (forward or embargo-held)"),
+        ("lane_d", "min_unseen_window_share", "least share of judged live windows no miner could have seen; 1 = unseen only (must stay 1 until every validator updates)"),
         ("lane_d", "gate_suites", "bench suites the regression gate draws from"),
         ("lane_d", "tau_public", "allowed bench regression per metric"),
         ("lane_d", "reward_prior_kings", "prior kings kept in the paid court"),
@@ -139,7 +139,7 @@ HEADLINES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("lane_d", "max_coldkey_unresolved_settlements", "settlements an unresolved coldkey may wait"),
         ("lane_d", "max_reveal_delay_days", "days an entry may stay pending"),
         ("lane_d", "ready_ttl_blocks", "blocks between ready and the on-chain commit"),
-        ("lane_d", "max_mirror_lag_hours", "largest data mirror lag for an unseen window (a slower feed is drawn as seen data)"),
+        ("lane_d", "max_mirror_lag_hours", "largest data mirror lag for an unseen window (a slower feed is never judged)"),
     ),
 }
 

@@ -65,7 +65,7 @@ one commitment, so replacing it can supersede another lane's queued entry.
 | A | `miner/cli.py` → `funding/intake.py` → `FundedQueue` | Settlement, private-pool comparison and applicable public benchmark gate |
 | B | `miner/lane_b.py` → lane-B intake/queue → `trainer/lane_b_driver.py` | Target qualification, then warm-start merge acceptance when enabled |
 | C | `miner/lane_c.py` → lane-C intake/queue → `trainer/lane_c_driver.py` | Forward judging, deferral or pending confirmation, then confirmed slot decision |
-| D | `miner/lane_d.py` → `lane_d/service.py` (`cascade-laned-intake`) → private vault | Miner-trained weights; judged by the main validator on live windows (at least 20% unseen) and public windows ([lane D flow](#lane-d-open-weights-flow)) |
+| D | `miner/lane_d.py` → `lane_d/service.py` (`cascade-laned-intake`) → private vault | Miner-trained weights; judged by the main validator on unseen live windows and public windows ([lane D flow](#lane-d-open-weights-flow)) |
 
 Paths in this map are relative to `cascade/`. Publication and funding are
 explicit actions. The lane-specific CLI workflow and output contract are in

@@ -123,6 +123,13 @@ def _seen_cands(n_series, sources=4, *, tag="z"):
     return out
 
 
+def _n_seen(got: dict) -> int:
+    """The draw's count of seen windows (an assertion, not a KeyError, on a
+    draw that has no seen fill)."""
+    assert "seen_windows" in got, "the draw reports no seen_windows (seen fill not built)"
+    return got["seen_windows"]
+
+
 def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
     """Like lane A, the live half judges windows over every series of the
     pool; the unseen ones (newer than the entry) are drawn first and are at
@@ -133,7 +140,7 @@ def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
     got = d.draw_band_windows([*unseen, *_seen_cands(80)], boundary_block_hash=HASH_A, cfg=cfg)
     ws = got["windows"]
     n_seen = sum(1 for w in ws if w.get("seen"))
-    assert got["seen_windows"] == n_seen == 32, "8 unseen windows carry at most 32 seen"
+    assert _n_seen(got) == n_seen == 32, "8 unseen windows carry at most 32 seen"
     assert len(ws) == 40 and got["fresh_windows"] == 8 and got["embargo_windows"] == 0
     assert {w["series_id"] for w in ws if not w.get("seen")} == {f"s{i}" for i in range(8)}
     assert {w["band"] for w in ws if w.get("seen")} == {"short", "medium", "long"}
@@ -142,7 +149,7 @@ def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
     full = d.draw_band_windows([*_cands(n_series=24), *_seen_cands(80)],
                                boundary_block_hash=HASH_A, cfg=cfg)
     assert len(full["windows"]) == cfg.max_windows_per_settlement == 60
-    assert full["seen_windows"] == 36 and full["fresh_windows"] == 24
+    assert _n_seen(full) == 36 and full["fresh_windows"] == 24
     again = d.draw_band_windows(list(reversed([*_cands(n_series=24), *_seen_cands(80)])),
                                 boundary_block_hash=HASH_A, cfg=cfg)
     assert [w["window_id"] for w in again["windows"]] == [w["window_id"] for w in full["windows"]]
@@ -165,11 +172,11 @@ def test_seen_windows_count_toward_the_signed_fresh_share():
     got = d.draw_band_windows([*fresh, *emb, *_seen_cands(80)],
                               boundary_block_hash=HASH_A, cfg=cfg)
     assert got["fresh_windows"] == 6 and got["embargo_windows"] == 30
-    assert got["seen_windows"] == 24 and len(got["windows"]) == 60
+    assert _n_seen(got) == 24 and len(got["windows"]) == 60
     # without enough seen windows the signed share still cuts the embargo ones
     few = d.draw_band_windows([*fresh, *emb, *_seen_cands(4)],
                               boundary_block_hash=HASH_A, cfg=cfg)
-    assert (few["fresh_windows"], few["seen_windows"], few["embargo_windows"]) == (6, 4, 10)
+    assert (few["fresh_windows"], _n_seen(few), few["embargo_windows"]) == (6, 4, 10)
 
 
 def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
@@ -177,7 +184,7 @@ def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
     cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2)
     unseen = _cands(n_series=12)
     alone = d.draw_band_windows(unseen, boundary_block_hash=HASH_A, cfg=cfg)
-    assert alone["seen_windows"] == 0
+    assert _n_seen(alone) == 0
     # seen candidates of the SAME series, overlapping the unseen targets
     same = [{**c, "window_id": c["window_id"] + ":seen", "seen": True, "embargo_window": False}
             for c in unseen]
@@ -188,18 +195,19 @@ def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
         "the unseen part of the draw changed when seen candidates joined"
     assert not any(w["window_id"].endswith(":seen") for w in got["windows"]), \
         "a series judged on an unseen window was drawn again as seen"
-    assert got["seen_windows"] == 30
+    assert _n_seen(got) == 30
 
 
 def test_without_the_unseen_share_no_seen_window_is_judged():
     """``min_unseen_window_share = 1`` (the default) is the rule as it was."""
     d = need(DRAW, "draw_band_windows")
     cfg = band_cfg(min_windows=3, min_clusters=2)
-    assert cfg.min_unseen_window_share == 1.0
+    assert getattr(cfg, "min_unseen_window_share", None) == 1.0, \
+        "[lane_d] min_unseen_window_share is not parsed"
     unseen = _cands(n_series=12)
     alone = d.draw_band_windows(unseen, boundary_block_hash=HASH_A, cfg=cfg)
     got = d.draw_band_windows([*unseen, *_seen_cands(30)], boundary_block_hash=HASH_A, cfg=cfg)
-    assert got["seen_windows"] == 0
+    assert _n_seen(got) == 0
     assert [w["window_id"] for w in got["windows"]] == [w["window_id"] for w in alone["windows"]]
 
 

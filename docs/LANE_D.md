@@ -3,10 +3,10 @@
 Lane D lets you train the cascade model **anywhere, on anything, with any
 recipe or compute** and submit **only the weights**. The operator only
 evaluates. A lane D entry wins by beating the current lane D king (KING_D)
-on a private live pool and a public pool, 5,000 windows each. At least 20%
-of the live windows are **unseen**: forecast targets that first reached our
-data after both models were committed, so neither side can have trained on
-them. Design record: [`docs/plans/LANE_D_PLAN.md`](plans/LANE_D_PLAN.md)
+on a private live pool and a public pool, up to 5,000 windows each. Every
+live window is **unseen**: forecast targets that first reached our data after
+both models were committed (or were held back by the embargo), so neither side
+can have trained on them. Design record: [`docs/plans/LANE_D_PLAN.md`](plans/LANE_D_PLAN.md)
 (DEC-CA-0070). The short CLI reference is
 [MINER.md §15](MINER.md#15-open-weights-lane-d-the-cascade-lane-d-cli).
 
@@ -226,34 +226,16 @@ and freezes at the first settlement that meets the floors, `min_windows`
 the frozen set (one target per series where candidates overlap, then the
 source cap and the fresh share).
 
-**Like lane A, with a guaranteed unseen part** (`min_unseen_window_share`,
-owner 2026-11-30). The live half judges `max_windows_per_settlement` (5,000)
-windows drawn over every series of the newest snapshot, in the short /
-medium / long mix. The unseen windows (fresh or embargo, above) are drawn
-first; the rest of the budget is filled with *seen* windows: one window per
-series of the newest snapshot (the band picked by a hash of the window id)
-that the forward / embargo rule turns away, from a listed feed with recorded
-clocks. A series judged on an unseen window is not drawn again. At least
-`min_unseen_window_share` (0.2) of the judged windows are unseen, so few
-unseen windows bound the fill. A seen window is public data a model could
-have trained on, and it counts in the live gain like any other window. A
-window from a feed over `max_mirror_lag_hours` is a seen window.
-
-The report keeps the released format, so no other validator has to update:
-a seen window carries no new label. It is signed like any window that is
-not held by embargo (`embargo_window: false`, `rule` by its feed's embargo),
-`fresh_windows` and the `fresh` sub-score count every judged window that is
-not an embargo window (the seen ones included), and `min_fresh_window_share`
-is counted the same way, so it asks no forward-only minimum of the unseen
-part. A seen window is told apart by its signed clocks: it fails the unseen
-rule at the cohort's bound (`min_first_seen_ts + e > bound` and
-`min_target_ts > bound - e`), or its `mirror_lag_hours` is over the limit.
-`min_unseen_window_share` is read by the main validator and by a checker of
-this release; it is not a signed parameter and not an overlay key. A
-validator on an older release re-derives a seen window as not eligible and
-logs an alert (`ld_embargo`, `ld_draw`, `ld_judged_set`); it still pays the
-signed court. With `min_unseen_window_share = 1` only unseen
-windows are judged (the rule before 2026-11-30). Five-minute and hourly feeds fill the
+**Live windows are unseen only** (owner 2026-11-30). The live half judges up
+to `max_windows_per_settlement` (5,000) unseen windows (fresh or embargo,
+above) in the short / medium / long mix, fewer while the pool holds fewer.
+`min_unseen_window_share` (code default 1; the shipped files leave it out)
+must stay 1. Below 1 the code fills the budget with *seen* windows (data that
+existed before the entry), but every released checker re-checks each cohort
+window against its signed clocks (`_cohort_problems`, fault `ld_cohort`, a
+burn): one seen window stops the lane D share on every validator that has
+not updated. Seen windows need a release every validator runs first.
+Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
 at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,
 48 h in the template and once a later overlay restores it) fills the live half
@@ -431,9 +413,9 @@ defaults; the deployed overlay can change them):
   closes unjudged (`reveal_delay_exceeded`) and frees its slots.
 - `ready_ttl_blocks = 7200`: blocks between `ready` and your on-chain reveal
   before the entry expires (`ready_expired`).
-- `max_mirror_lag_hours = 24.0` (6 before 2026-11-30): the most our mirror may
-  trail a feed's public source; windows from a slower feed are never unseen
-  windows (`mirror_lag_exceeded`).
+- `max_mirror_lag_hours = 6.0`: the most our mirror may trail a feed's public
+  source; windows from a slower feed are never unseen windows
+  (`mirror_lag_exceeded`).
 
 Coldkeys are free, so these caps limit casual flooding, not a determined
 Sybil.
@@ -441,7 +423,7 @@ Sybil.
 **Why was my entry skipped?** The signed report lists every skipped entry
 with one typed reason, and the queue shows it:
 
-- `pending_floor`: not yet enough unseen windows (20% of the draw) or clusters.
+- `pending_floor`: not yet enough unseen windows (`min_windows`) or clusters.
 - `coldkey_cap_settlement`: over a per-settlement cap; carried forward.
 - `coldkey_unresolved`: the coldkey recorded at `ready` could not be
   re-checked; alerted, closed after the cap above.
@@ -473,8 +455,8 @@ with one typed reason, and the queue shows it:
 **When will I be crowned?** At the first verdict that clears. There is no
 confirmation duel and no second clear: the first settlement whose draw from
 your entry's eligible windows meets the floors decides it, so the latency is
-the time the pool needs to hold enough unseen windows for your entry (20% of
-the draw; seen windows fill the rest), not a later settlement on top. Until then the entry shows `pending_floor` and its set keeps growing.
+the time the pool needs to hold enough unseen windows for your entry
+(`min_windows` from `min_clusters` sources), not a later settlement on top. Until then the entry shows `pending_floor` and its set keeps growing.
 A bench outage can hold the decision (`bench_hold`) for up to
 `max_bench_holds` settlements.
 
@@ -493,8 +475,8 @@ with `dtype_mismatch`. Convert with safetensors before `export`.
 
 **Do local scores predict a lane D win?** No. The public eval pool is a
 lagged reveal of old snapshots, so a model may have seen it. Local scores on
-the revealed pool overstate forward gains; at least 20% of the live windows
-are unseen data, and a gain is needed on each half.
+the revealed pool overstate forward gains; every live window is
+unseen data, and a gain is needed on each half.
 
 **Can I see a loser's rows?** Every verdict publishes `rows_sha256`, the
 sha256 of the exact scored rows. Losers' weights stay private and are removed

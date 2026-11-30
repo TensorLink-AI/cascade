@@ -1019,7 +1019,6 @@ bootstrap_B     = 10000
 embargo_hours   = 1.0            # TESTNET-FAST (2026-11-24): 48.0 (per-series embargo top-up)
 max_windows_per_settlement = 1000  # TESTNET-FAST (2026-11-24): 5000 (W-OV floor 1000; >= min_windows; one GPU in minutes)
 min_fresh_window_share = 0.2     # W2e rev6.12 (b): fresh share of a frozen set (1 = fresh only); owner 2026-11-23: 0.2 (first verdict ~6 h)
-min_unseen_window_share = 0.2    # owner 2026-11-30: at least this share of the judged live windows is unseen; the rest is drawn from seen windows (1 = unseen only)
 public_weight   = 0.5            # W2e rev6.18 A3: combined = (1 - w) live + w public (0 = public half off)
 window_ratio_floor = 0.5         # W2e rev6.18 A3: per-window ratio clamped to [floor, 1/floor]
 gate_suites     = ["gift", "boom", "time", "fev"]  # §16 names

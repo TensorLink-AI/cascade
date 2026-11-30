@@ -598,19 +598,8 @@ def test_a_report_with_seen_windows_passes_our_checkers(tmp_path):
     assert f.findings, "a seen window passed a checker that judges unseen windows only"
 
 
-@pytest.mark.parametrize("release", ["pre-band", "deployed"])
-def test_a_deployed_checker_pays_a_report_with_seen_windows(tmp_path, release):
-    """No other validator needs an update (owner 2026-11-30): the report
-    keeps the released format, so the pre-band checker and the one every
-    release carries today (blob pinned) do not burn on a settlement filled
-    with seen windows. What they re-derive differently (a seen window is not
-    eligible under their rule) is an alert: logged, the signed court paid."""
-    cfg = band_cfg(min_unseen_window_share=0.2)
-    out, _ = _mixed(tmp_path, cfg)
-    rep = out.report
-    assert len(_seen_ids(rep, cfg)) == 36, "fixture: seen windows are judged"
+def _old_checker(tmp_path, rep, release):
     signer = fixture_key("signer").ss58_address
-    alerts = {"ld_embargo", "ld_draw", "ld_judged_set", "ld_clock", "ld_chain", "ld_snapshot"}
     if release == "pre-band":
         tree, raw = old_tree(tmp_path), old_raw()
     else:
@@ -622,11 +611,49 @@ def test_a_deployed_checker_pays_a_report_with_seen_windows(tmp_path, release):
         from .helpers import BAND_RAW, LIVE_ONLY
 
         tree, raw = old_tree(tmp_path, rel), {**BAND_RAW, **LIVE_ONLY}
-    got = run_old_checker(tree, rep, raw, signer, tmp_path)
+    return run_old_checker(tree, rep, raw, signer, tmp_path)
+
+
+@pytest.mark.parametrize("release", ["pre-band", "deployed"])
+def test_a_deployed_checker_burns_a_report_with_seen_windows(tmp_path, release):
+    """Why ``min_unseen_window_share`` stays 1 (owner 2026-11-30, option 1):
+    the released checker re-checks every cohort window against its signed
+    clocks (``_cohort_problems``: forward-only at max(T) under its embargo)
+    and BURNS the lane D share (``ld_cohort``) on a seen window. Seen windows
+    therefore need every validator on a release that knows them; until then
+    the live half judges unseen windows only."""
+    cfg = band_cfg(min_unseen_window_share=0.2)
+    out, _ = _mixed(tmp_path, cfg)
+    assert len(_seen_ids(out.report, cfg)) == 36, "fixture: seen windows are judged"
+    got = _old_checker(tmp_path, out.report, release)
+    assert got["transient"] == "", got
+    assert got["burn"] is not None and got["burn"][0] == "ld_cohort", got
+
+
+@pytest.mark.parametrize("release", ["pre-band", "deployed"])
+def test_a_deployed_checker_pays_the_shipped_unseen_only_report(tmp_path, release):
+    """The shipped rule (``min_unseen_window_share`` absent = 1) on the same
+    pool with seen candidates: no seen window is judged and the released
+    checkers do not burn (owner 2026-11-30: no other validator updates)."""
+    cfg = band_cfg()
+    assert getattr(cfg, "min_unseen_window_share", None) == 1.0
+    out, _ = _mixed(tmp_path, cfg)
+    rep = out.report
+    assert _seen_ids(rep, band_cfg(min_unseen_window_share=0.2)) == set()
+    got = _old_checker(tmp_path, rep, release)
     assert got["transient"] == "", got
     assert got["burn"] is None, got
-    assert {code for code, _ in got["findings"]} <= alerts, got
     assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])
+
+
+def test_the_shipped_files_keep_seen_windows_off():
+    """No shipped config turns seen windows on (they burn on released
+    satellites, see above)."""
+    import tomllib
+
+    for name in ("chain.toml", "chain.testnet.toml"):
+        ld = tomllib.loads((REPO / name).read_text())["lane_d"]
+        assert float(ld.get("min_unseen_window_share", 1.0)) == 1.0, name
 
 
 def test_without_the_unseen_share_the_same_pool_judges_unseen_windows_only(tmp_path):
