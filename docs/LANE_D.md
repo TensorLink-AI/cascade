@@ -234,10 +234,24 @@ series of the newest snapshot (the band picked by a hash of the window id)
 that the forward / embargo rule turns away, from a listed feed with recorded
 clocks. A series judged on an unseen window is not drawn again. At least
 `min_unseen_window_share` (0.2) of the judged windows are unseen, so few
-unseen windows bound the fill. A seen window is signed with `rule: "seen"`;
-it is public data a model could have trained on, and it counts in the live
-gain like any other window. `max_mirror_lag_hours` and the fresh share apply
-to the unseen part only. With `min_unseen_window_share = 1` only unseen
+unseen windows bound the fill. A seen window is public data a model could
+have trained on, and it counts in the live gain like any other window. A
+window from a feed over `max_mirror_lag_hours` is a seen window.
+
+The report keeps the released format, so no other validator has to update:
+a seen window carries no new label. It is signed like any window that is
+not held by embargo (`embargo_window: false`, `rule` by its feed's embargo),
+`fresh_windows` and the `fresh` sub-score count every judged window that is
+not an embargo window (the seen ones included), and `min_fresh_window_share`
+is counted the same way, so it asks no forward-only minimum of the unseen
+part. A seen window is told apart by its signed clocks: it fails the unseen
+rule at the cohort's bound (`min_first_seen_ts + e > bound` and
+`min_target_ts > bound - e`), or its `mirror_lag_hours` is over the limit.
+`min_unseen_window_share` is read by the main validator and by a checker of
+this release; it is not a signed parameter and not an overlay key. A
+validator on an older release re-derives a seen window as not eligible and
+logs an alert (`ld_embargo`, `ld_draw`, `ld_judged_set`); it still pays the
+signed court. With `min_unseen_window_share = 1` only unseen
 windows are judged (the rule before 2026-11-30). Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
 at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,

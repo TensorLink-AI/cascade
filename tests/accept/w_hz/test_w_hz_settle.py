@@ -509,6 +509,13 @@ def _sid(w: dict) -> str:
     return w["window_id"].split(":")[0]
 
 
+def _seen_ids(rep: dict, cfg) -> set[str]:
+    """The judged windows the report's signed clocks call seen."""
+    from cascade.shared.lane_d_horizons import signed_seen_ids
+
+    return {wid for _, wid in signed_seen_ids(rep, cfg)}
+
+
 def test_the_live_half_fills_to_the_budget_with_a_guaranteed_unseen_share(tmp_path):
     """Owner 2026-11-30: like lane A the live half judges windows drawn over
     every series of the pool, in the short / medium / long mix, and at least
@@ -521,8 +528,9 @@ def test_the_live_half_fills_to_the_budget_with_a_guaranteed_unseen_share(tmp_pa
     (c,), (v,) = rep["cohorts"], rep["verdicts"]
     by_id = {w["window_id"]: w for w in rep["windows"]}
     judged = [by_id[x] for x in c["window_ids"]]
-    seen = [w for w in judged if w["rule"] == "seen"]
-    unseen = [w for w in judged if w["rule"] != "seen"]
+    sids = _seen_ids(rep, cfg)
+    seen = [w for w in judged if w["window_id"] in sids]
+    unseen = [w for w in judged if w["window_id"] not in sids]
     assert len(judged) == 60 and len(seen) == 36 and len(unseen) == 24
     assert {_sid(w) for w in unseen} == new
     assert not {_sid(w) for w in seen} & new
@@ -530,9 +538,12 @@ def test_the_live_half_fills_to_the_budget_with_a_guaranteed_unseen_share(tmp_pa
     assert {w["band"] for w in seen} == {"short", "medium", "long"}
     assert all(w["embargo_window"] is False for w in seen)
     assert len(unseen) >= 0.2 * len(judged)
-    assert c["fresh_windows"] == 24 and c["embargo_windows"] == 0
+    # the released report format: no new label, key or count. A seen window
+    # is signed as not an embargo window and counted with the fresh ones.
+    assert {w["rule"] for w in judged} <= {"embargo", "embargo0"}
+    assert c["fresh_windows"] == 60 and c["embargo_windows"] == 0
     assert v["halves"]["live"]["n"] == 60
-    assert rep["params"]["min_unseen_window_share"] == 0.2
+    assert "min_unseen_window_share" not in rep["params"]
     # every judged window has a row for the entry and the king
     rows = {(r["window_id"], r["digest"]) for r in rep["rows"]}
     assert {(w["window_id"], d) for w in judged for d in (c["king_digest"], v["digest"])} <= rows
@@ -546,8 +557,9 @@ def test_few_unseen_windows_bound_the_seen_fill(tmp_path):
     (c,) = out.report["cohorts"]
     by_id = {w["window_id"]: w for w in out.report["windows"]}
     judged = [by_id[x] for x in c["window_ids"]]
-    assert sum(1 for w in judged if w["rule"] != "seen") == 12
-    assert sum(1 for w in judged if w["rule"] == "seen") == 12
+    sids = _seen_ids(out.report, cfg)
+    assert sum(1 for w in judged if w["window_id"] not in sids) == 12
+    assert sum(1 for w in judged if w["window_id"] in sids) == 12
 
 
 def test_a_report_with_seen_windows_passes_our_checkers(tmp_path):
@@ -566,19 +578,55 @@ def test_a_report_with_seen_windows_passes_our_checkers(tmp_path):
     (res,) = replay_chain({BOUNDARY_1: out.report}, [out.receipt], cfg,
                           signer_ss58=signer.ss58_address)
     assert res.mismatches == () and res.status == MATCH, res.mismatches
-    # a report that calls unseen windows seen until the share is missed is refused
+    # a report judged under the unseen share is refused: the same report
+    # against a config asking a larger share
+    f = lane_d_findings(out.report, band_cfg(min_unseen_window_share=0.6),
+                        signer_hotkey=signer.ss58_address)
+    assert any("unseen_share_short" in why for _, why in f.findings), f.findings
+    (res,) = replay_chain({BOUNDARY_1: out.report}, [out.receipt],
+                          band_cfg(min_unseen_window_share=0.6),
+                          signer_ss58=signer.ss58_address)
+    assert res.mismatches, "a report under the unseen share passed the chain check"
+    # a seen window signed as an embargo window is refused
     bad = copy.deepcopy(out.report)
-    (c,) = bad["cohorts"]
-    ids = set(c["window_ids"])
-    flipped = 0
-    for w in bad["windows"]:
-        if w["window_id"] in ids and w["rule"] != "seen" and flipped < 20:
-            w["rule"], flipped = "seen", flipped + 1
+    wid = sorted(_seen_ids(bad, cfg))[0]
+    next(w for w in bad["windows"] if w["window_id"] == wid)["embargo_window"] = True
     f = lane_d_findings(sign_report(bad, signer), cfg, signer_hotkey=signer.ss58_address)
-    assert f.findings, "a report under the unseen share passed the audit"
+    assert f.findings, "a seen window signed as an embargo window passed the audit"
     # and a checker whose config has no seen rule refuses a seen window
     f = lane_d_findings(out.report, band_cfg(), signer_hotkey=signer.ss58_address)
     assert f.findings, "a seen window passed a checker that judges unseen windows only"
+
+
+@pytest.mark.parametrize("release", ["pre-band", "deployed"])
+def test_a_deployed_checker_pays_a_report_with_seen_windows(tmp_path, release):
+    """No other validator needs an update (owner 2026-11-30): the report
+    keeps the released format, so the pre-band checker and the one every
+    release carries today (blob pinned) do not burn on a settlement filled
+    with seen windows. What they re-derive differently (a seen window is not
+    eligible under their rule) is an alert: logged, the signed court paid."""
+    cfg = band_cfg(min_unseen_window_share=0.2)
+    out, _ = _mixed(tmp_path, cfg)
+    rep = out.report
+    assert len(_seen_ids(rep, cfg)) == 36, "fixture: seen windows are judged"
+    signer = fixture_key("signer").ss58_address
+    alerts = {"ld_embargo", "ld_draw", "ld_judged_set", "ld_clock", "ld_chain", "ld_snapshot"}
+    if release == "pre-band":
+        tree, raw = old_tree(tmp_path), old_raw()
+    else:
+        rel, blob = DEPLOYED_CHECKER
+        got = subprocess.run(["git", "-C", str(REPO), "rev-parse",
+                              f"{rel}:cascade/audit/lane_d.py"], capture_output=True, text=True)
+        assert got.returncode == 0 and got.stdout.strip() == blob, (
+            f"release {rel} does not carry the deployed checker: {got.stdout} {got.stderr}")
+        from .helpers import BAND_RAW, LIVE_ONLY
+
+        tree, raw = old_tree(tmp_path, rel), {**BAND_RAW, **LIVE_ONLY}
+    got = run_old_checker(tree, rep, raw, signer, tmp_path)
+    assert got["transient"] == "", got
+    assert got["burn"] is None, got
+    assert {code for code, _ in got["findings"]} <= alerts, got
+    assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])
 
 
 def test_without_the_unseen_share_the_same_pool_judges_unseen_windows_only(tmp_path):
@@ -589,7 +637,7 @@ def test_without_the_unseen_share_the_same_pool_judges_unseen_windows_only(tmp_p
     (c,) = rep["cohorts"]
     by_id = {w["window_id"]: w for w in rep["windows"]}
     assert {_sid(by_id[x]) for x in c["window_ids"]} == new
-    assert all(w["rule"] != "seen" for w in rep["windows"])
+    assert _seen_ids(rep, band_cfg(min_unseen_window_share=0.2)) == set()
     assert "min_unseen_window_share" not in rep["params"]
 
 

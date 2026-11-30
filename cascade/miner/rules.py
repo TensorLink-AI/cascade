@@ -122,7 +122,7 @@ HEADLINES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("lane_d", "min_windows", "fewest windows before a verdict"),
         ("lane_d", "min_clusters", "fewest source clusters before a verdict"),
         ("lane_d", "max_windows_per_settlement", "windows drawn per settlement"),
-        ("lane_d", "min_fresh_window_share", "least share of unseen live windows that are fresh (not embargo)"),
+        ("lane_d", "min_fresh_window_share", "least share of judged live windows that are not embargo-held"),
         ("lane_d", "min_unseen_window_share", "least share of judged live windows that are unseen (newer than the entry)"),
         ("lane_d", "gate_suites", "bench suites the regression gate draws from"),
         ("lane_d", "tau_public", "allowed bench regression per metric"),

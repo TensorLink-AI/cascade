@@ -72,9 +72,10 @@ quarterly, yearly.
   `seen_pick_ids`, and `pinned_windows` has them forecast) are drawn after
   the unseen ones for what is left of the budget, never from a series already
   drawn, and trimmed so the unseen windows are at least that share of the
-  judged set. A seen window is signed `rule: "seen"`; our three checkers
-  accept it only when `params.min_unseen_window_share` is below 1 and count
-  the fresh share over the unseen windows. Owner 2026-11-30: no cut to equal counts and no cell
+  judged set. The report keeps the released format (no new rule label or
+  params key): a seen window is signed `embargo_window: false`, counted in
+  `fresh_windows`, and told apart by its signed clocks (`signed_seen`); the
+  checkers of every release deployed today do not burn on it (alerts only). Owner 2026-11-30: no cut to equal counts and no cell
   left out. Every cell keeps what it drew, and `cells` is the judged count
   per cell (`balance_cells` is gone; `min_cell_windows` decides nothing and
   stays only in the signed `horizon_bands` record, which the schema

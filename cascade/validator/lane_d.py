@@ -1035,10 +1035,11 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
     band = {"band": str(w["band"])} if w.get("band") is not None else {}
     return {**band, "freq": freq, "embargo_hours": e,
             "min_release_ts": int(min(w["first_seen_ts"])) + int(round(3600.0 * e)),
-            # owner 2026-11-30: a seen window is admitted under no unseen
-            # rule; it names itself (``embargo_window`` False)
-            "rule": ("seen" if getattr(v, "seen", False)
-                     else "embargo" if e > 0.0 else "embargo0"),
+            # owner 2026-11-30: a seen window keeps the released record (no
+            # validator but the main one updates): its rule by e, and
+            # ``embargo_window`` False. It is told apart by its signed
+            # clocks (:func:`~cascade.validator.lane_d_forward.seen_window`).
+            "rule": "embargo" if e > 0.0 else "embargo0",
             "embargo_window": bool(v.embargo_window),
             "timeframe": freq, "bin": "forward", "kind": "forward",
             "freq_class": freq_class(freq), "h": int(h), "origin": int(w["target_ts"][0])}
@@ -1134,10 +1135,6 @@ def _params(cfg) -> dict:
             "embargo_hours": float(cfg.embargo_hours),
             "max_windows_per_settlement": int(cfg.max_windows_per_settlement),
             "min_fresh_window_share": float(cfg.min_fresh_window_share),
-            # owner 2026-11-30: present only below 1 (at 1 the report is the
-            # one signed before the key existed)
-            **({"min_unseen_window_share": float(cfg.min_unseen_window_share)}
-               if seen_on(cfg) else {}),
             # rev6.14 (a): the judging start j = T + eval_delay_hours.
             "eval_delay_hours": float(cfg.eval_delay_hours)}
 
@@ -1680,10 +1677,10 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                   "window_ids": [w["window_id"] for w in ws], "set_sha256": set_sha,
                   "first_seen_roots": [], "refused": refused,
                   # rev6.12 (b): the fresh / embargo split of the judged set.
-                  # owner 2026-11-30: seen windows are in neither count
-                  # (seen = the judged windows less both).
-                  "fresh_windows": sum(1 for _, _, v in picked
-                                       if not v.embargo_window and not v.seen),
+                  # owner 2026-11-30: ``fresh_windows`` is every judged window
+                  # that is not an embargo window, the seen ones included (the
+                  # released report format, which no other validator updates).
+                  "fresh_windows": sum(1 for _, _, v in picked if not v.embargo_window),
                   "embargo_windows": sum(1 for _, _, v in picked if v.embargo_window)}
         if len(bars) > 1:
             # Present only with a house bar (absent, not null, when the
@@ -1719,8 +1716,7 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                           "candidates_sha256": hashlib.sha256("\n".join(sorted(
                               w["window_id"] for w, _, _ in [*eligible, *seen_c]
                           )).encode()).hexdigest()})
-        fresh_idx = [i for i, (_, _, v) in enumerate(picked)
-                     if not v.embargo_window and not v.seen]
+        fresh_idx = [i for i, (_, _, v) in enumerate(picked) if not v.embargo_window]
         emb_idx = [i for i, (_, _, v) in enumerate(picked) if v.embargo_window]
         for m, r in zip(members, res, strict=True):
             rec = recs[m]

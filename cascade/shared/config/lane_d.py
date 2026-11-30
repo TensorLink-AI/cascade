@@ -140,8 +140,10 @@ class LaneDConfig:
     # data"): the least share of a judged live set that must be unseen windows
     # (fresh + embargo). Below 1 the rest of the set is drawn from the newest
     # snapshot's other windows ("seen": data a model could have trained on);
-    # 1 = unseen windows only (the rule before). The fresh share above is then
-    # counted within the unseen windows.
+    # 1 = unseen windows only (the rule before). Read by the main validator
+    # and this release's checkers only: not a signed parameter, not an
+    # overlay key (the report keeps the released format). The fresh share
+    # above counts every window that is not an embargo window, seen included.
     min_unseen_window_share: float = 1.0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its

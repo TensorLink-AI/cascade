@@ -236,19 +236,19 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
        candidate whose target does not overlap (in data time) a window already
        drawn from that series (any band): fresh first, the band and the cut
        of every window are thus the block hash's;
-    3. the SEEN pass (only with seen candidates; the fresh share of step 4
-       is first applied to the unseen picks, so the fill is sized on the
-       unseen windows that stay): what is left of the budget
+    3. the SEEN pass (only with seen candidates): what is left of the budget
        is split the same way over the seen candidates, one permutation per
        cell (cells in key order, after every unseen permutation), the same
        round-robin and the same per-series rule, so a series judged on an
        unseen window is not drawn again;
-    4. the source cap (:func:`cap_source_share`) over all picks, then the
-       minimum fresh share WITHIN the unseen windows (:func:`fresh_keep`, the
-       last-drawn embargo windows dropped first), then the minimum unseen
-       share ``u = min_unseen_window_share``: with ``U`` unseen windows left
-       at most ``U (1 - u) / u`` seen windows are kept, the last-drawn
-       dropped first;
+    4. the source cap (:func:`cap_source_share`) over all picks, then two
+       shares, the last-drawn windows dropped first, repeated until both
+       hold: the minimum unseen share ``u = min_unseen_window_share`` (with
+       ``U`` unseen windows at most ``U (1 - u) / u`` seen windows are kept)
+       and the signed ``min_fresh_window_share`` (:func:`fresh_keep`), which
+       the report counts over every window that is not an embargo window,
+       the seen ones included (the released report format; no forward-only
+       minimum is asked of the unseen part);
     5. the floors after.
 
     Without a seen candidate this is the draw as it was, byte for byte.
@@ -288,17 +288,6 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     picks: list[dict] = []
     _round_robin(queues, {k: int(quota[k]) for k in queues}, taken, picks)
     if seen_cell:
-        # The fresh share is settled on the unseen picks first, so the seen
-        # pass fills what the judged unseen windows really leave of the budget
-        # (a series whose embargo window goes here may still give a seen one).
-        u_emb = [w for w in picks if w["embargo_window"]]
-        k_u = fresh_keep(len(u_emb), len(picks) - len(u_emb), float(cfg.min_fresh_window_share))
-        if k_u < len(u_emb):
-            drop = {w["window_id"] for w in u_emb[k_u:]}
-            picks[:] = [w for w in picks if w["window_id"] not in drop]
-            taken.clear()
-            for w in picks:
-                taken.setdefault(w["series_id"], []).append((int(w["t0"]), int(w["t1"])))
         q_seen = split_quota({k: len(v) for k, v in sorted(seen_cell.items())},
                              total - len(picks))
         s_queues = {k: [seen_cell[k][i] for i in rng.permutation(len(seen_cell[k]))]
@@ -312,12 +301,17 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     kept = [w for w in picks if w["window_id"] in kept_ids]           # draw order
     seen = [w for w in kept if w.get("seen")]
     emb = [w for w in kept if w["embargo_window"] and not w.get("seen")]
-    n_unseen = len(kept) - len(seen)
-    k_emb = fresh_keep(len(emb), n_unseen - len(emb), float(cfg.min_fresh_window_share))
-    gone = {w["window_id"] for w in emb[k_emb:]}
-    k_seen = fresh_keep(len(seen), n_unseen - len(gone),
-                        float(getattr(cfg, "min_unseen_window_share", 1.0)))
-    gone |= {w["window_id"] for w in seen[k_seen:]}
+    n_fresh = len(kept) - len(seen) - len(emb)
+    share_f = float(cfg.min_fresh_window_share)
+    share_u = float(getattr(cfg, "min_unseen_window_share", 1.0))
+    k_emb, k_seen = len(emb), len(seen)
+    while True:
+        ks = min(k_seen, fresh_keep(len(seen), n_fresh + k_emb, share_u))
+        ke = min(k_emb, fresh_keep(len(emb), n_fresh + ks, share_f))
+        if (ke, ks) == (k_emb, k_seen):
+            break
+        k_emb, k_seen = ke, ks
+    gone = {w["window_id"] for w in emb[k_emb:]} | {w["window_id"] for w in seen[k_seen:]}
     ws = [w for w in kept if w["window_id"] not in gone]
     cells: dict[str, int] = {}
     for w in ws:

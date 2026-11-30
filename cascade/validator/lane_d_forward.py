@@ -63,7 +63,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ..shared.lane_d_horizons import seen_on
+from ..shared.lane_d_horizons import seen_on, signed_seen
 
 
 class RefusalReason(StrEnum):
@@ -91,6 +91,21 @@ REFUSAL_REASONS: tuple[RefusalReason, ...] = tuple(RefusalReason)
 SEEN_REASONS: frozenset[RefusalReason] = frozenset({
     RefusalReason.OVER_LAG, RefusalReason.BEFORE_MARGIN, RefusalReason.PUBLISH_AHEAD,
     RefusalReason.LATE_MIRROR, RefusalReason.ABSENT_FROM_S0, RefusalReason.BACKFILL})
+
+
+def seen_window(w: dict, feeds: dict, bound: float, cfg, reason) -> bool:
+    """Whether a window the forward rule turns away for ``reason`` may be
+    drawn as a SEEN window: the reason is one of :data:`SEEN_REASONS` and the
+    clocks its report record will sign call it seen
+    (:func:`~cascade.shared.lane_d_horizons.signed_seen`). The report keeps
+    the released format (no label for a seen window), so the signed clocks
+    are how every checker tells it apart."""
+    if reason not in SEEN_REASONS:
+        return False
+    feed = feeds[w.get("feed") or w["source"]]
+    return signed_seen(min(w["target_ts"]), min(w["first_seen_ts"]),
+                       feed_embargo_hours(feed, cfg) or 0.0, feed.get("mirror_lag_hours"),
+                       float(bound), cfg.max_mirror_lag_hours)
 
 
 def seen_pick_ids(pool: dict, among: set[str] | None = None) -> set[str]:
@@ -232,7 +247,7 @@ def eligible_windows(pool: dict, *, t_entry: int, t_king: int, cfg) -> Iterator[
     for w in pool["windows"]:
         reason = window_reason(w, feeds, bound, cfg, embargo=True)
         e, emb = 0.0, False
-        seen = with_seen and reason in SEEN_REASONS
+        seen = with_seen and seen_window(w, feeds, bound, cfg, reason)
         if reason is None or seen:
             e = feed_embargo_hours(feeds[w.get("feed") or w["source"]], cfg) or 0.0
         if reason is None:
@@ -243,4 +258,4 @@ def eligible_windows(pool: dict, *, t_entry: int, t_king: int, cfg) -> Iterator[
 
 
 __all__ = ["REFUSAL_REASONS", "SEEN_REASONS", "RefusalReason", "WindowVerdict",
-           "eligible_windows", "forward_bound", "seen_on", "seen_pick_ids", "window_horizon", "window_reason"]
+           "eligible_windows", "forward_bound", "seen_on", "seen_pick_ids", "seen_window", "window_horizon", "window_reason"]

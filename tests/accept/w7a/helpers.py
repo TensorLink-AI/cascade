@@ -169,7 +169,7 @@ WINDOW_FIELDS = ("window_id", "source", "feed", "min_target_ts", "min_first_seen
                  # class; rev6.10 (b) / rev6.9: the draw cell (names as W5j / W5i pin).
                  "freq", "embargo_hours", "min_release_ts", "rule", "embargo_window",
                  "timeframe", "bin", "kind", "freq_class", "h", "origin")
-WINDOW_RULES = ("embargo", "embargo0", "seen")   # seen: owner 2026-11-30 (W-HZ unseen share)
+WINDOW_RULES = ("embargo", "embargo0")
 # rev6.18 D24 (F4, owner 2026-11-24): forward windows only (no backtest).
 WINDOW_KINDS = ("forward",)
 WINDOW_BINS = ("forward",)

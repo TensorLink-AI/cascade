@@ -154,7 +154,46 @@ def seen_on(cfg) -> bool:
     return bands_on(cfg) and float(getattr(cfg, "min_unseen_window_share", 1.0)) < 1.0
 
 
+def signed_seen(min_target_ts, min_first_seen_ts, embargo_hours, lag_hours, bound: float,
+                max_lag_hours: float) -> bool:
+    """A judged window is SEEN for a cohort's ``bound`` by its signed clocks
+    (owner 2026-11-30): it fails the unseen rule there (released after the
+    bound, data time after the bound less its embargo e) or its feed's mirror
+    lag is over the limit. The report marks it no other way: the released
+    format is kept, so no other validator needs an update."""
+    e = 3600.0 * float(embargo_hours)
+    unseen = float(min_first_seen_ts) + e > bound and float(min_target_ts) > bound - e
+    return not unseen or (lag_hours is not None and float(lag_hours) > float(max_lag_hours))
+
+
+def signed_seen_ids(report: dict, cfg) -> frozenset:
+    """``(cohort index, window id)`` for each judged window of a report that
+    is SEEN for that cohort (:func:`signed_seen`); empty unless seen windows
+    are drawn (:func:`seen_on`). A malformed window or cohort is skipped (its
+    own check reports it)."""
+    if not seen_on(cfg) or not isinstance(report, dict):
+        return frozenset()
+    margin, lim = 3600.0 * float(cfg.forward_margin_hours), float(cfg.max_mirror_lag_hours)
+    by = {w.get("window_id"): w for w in report.get("windows") or [] if isinstance(w, dict)}
+    out = set()
+    for c in report.get("cohorts") or []:
+        try:
+            bound = float(int(c["t_max"])) + margin
+            wids, idx = list(c["window_ids"]), int(c["index"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        for wid in wids:
+            try:
+                w = by[wid]
+                if signed_seen(w["min_target_ts"], w["min_first_seen_ts"], w["embargo_hours"],
+                               w.get("mirror_lag_hours"), bound, lim):
+                    out.add((idx, wid))
+            except (KeyError, TypeError, ValueError):
+                continue
+    return frozenset(out)
+
+
 __all__ = ["BANDS", "CELL_CLASS", "GIFT_BASE_HORIZONS", "GIFT_SOURCE", "GIFT_TERM_MULTIPLIERS",
            "MAX_HORIZON_CAP", "PATCH_POINTS", "band_horizon", "band_slots", "band_table",
            "bands_for", "bands_on", "cell_class", "cell_key", "gift_base_freq",
-           "horizons_record", "seen_on"]
+           "horizons_record", "seen_on", "signed_seen", "signed_seen_ids"]

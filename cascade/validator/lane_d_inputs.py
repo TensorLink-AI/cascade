@@ -92,7 +92,7 @@ from ..eval.lane_d_forecasts import (
     encode_request,
 )
 from ..shared.lane_d_horizons import bands_on
-from .lane_d_forward import SEEN_REASONS, seen_on, seen_pick_ids, window_reason
+from .lane_d_forward import SEEN_REASONS, seen_on, seen_pick_ids, seen_window, window_reason
 from .lane_d_wiring import LaneDInputs
 
 log = logging.getLogger("cascade.validator.lane_d_inputs")
@@ -223,8 +223,9 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
     if bands and pools and seen_on(ld) and bound_lo is not None:
         feeds_new = pools[-1].get("feeds") or {}
         seen_ids = seen_pick_ids(pools[-1], {
-            w["window_id"] for w in pools[-1]["windows"] if "band" in w and window_reason(
-                w, feeds_new, float(bound_lo), ld, embargo=True) in SEEN_REASONS})
+            w["window_id"] for w in pools[-1]["windows"] if "band" in w and seen_window(
+                w, feeds_new, float(bound_lo), ld,
+                window_reason(w, feeds_new, float(bound_lo), ld, embargo=True))})
     for n, pool in enumerate(pools):
         feeds = pool.get("feeds") or {}
         newest = n == len(pools) - 1

@@ -86,7 +86,7 @@ from types import MappingProxyType
 import numpy as np
 
 from cascade.eval.bootstrap import _seed_to_int, clamped_log_ratios, log_gain, parts_maxt_lcbs
-from cascade.shared.lane_d_horizons import bands_for, bands_on, seen_on
+from cascade.shared.lane_d_horizons import bands_for, bands_on, seen_on, signed_seen
 from cascade.shared.sr25519 import SignatureVerifierUnavailable, verify_hotkey
 
 MATCH = "MATCH"
@@ -414,9 +414,6 @@ def expected_params(cfg) -> dict:
             "embargo_hours": float(cfg.embargo_hours),
             "max_windows_per_settlement": int(cfg.max_windows_per_settlement),
             "min_fresh_window_share": float(cfg.min_fresh_window_share),
-            # owner 2026-11-30: signed only below 1 (seen windows drawn)
-            **({"min_unseen_window_share": float(cfg.min_unseen_window_share)}
-               if seen_on(cfg) else {}),
             # rev6.14 (a): the judging start j = T + eval_delay_hours.
             "eval_delay_hours": float(cfg.eval_delay_hours)}
 
@@ -1107,10 +1104,10 @@ class _Settlement:
                 self.d.add(f"{at}.source")
                 continue
             lag = w["mirror_lag_hours"]
-            # owner 2026-11-30: a seen window is under no lag limit (the
-            # limit is part of the unseen rule)
+            # owner 2026-11-30: with seen windows drawn, a window over the lag
+            # limit is a seen one (the cohort check counts it)
             if lag is not None and (not _finite(lag) or (
-                    float(lag) > max_lag and not self._is_seen(w))):
+                    float(lag) > max_lag and not seen_on(self.cfg))):
                 self.d.add(f"{at}.mirror_lag_hours")
             if w["snapshot_sha256"] not in self.snapshot_shas:
                 self.d.add(f"{at}.snapshot_sha256")
@@ -1118,11 +1115,6 @@ class _Settlement:
             self.windows[w["window_id"]] = w
         if ids != sorted(ids):
             self.d.add("windows")
-
-    def _is_seen(self, w: dict) -> bool:
-        """A window signed as SEEN (owner 2026-11-30), which only a config
-        with ``min_unseen_window_share`` below 1 under the band rule allows."""
-        return w.get("rule") == "seen" and seen_on(self.cfg)
 
     def _window_record(self, at: str, w: dict) -> None:
         """rev6.10 (a) / rev6.12 / W5j: the window's own embargo record and
@@ -1139,10 +1131,7 @@ class _Settlement:
             d.add(f"{at}.embargo_hours")
             return
         e = float(e)
-        if self._is_seen(w):
-            if w["embargo_window"] is not False:
-                d.add(f"{at}.embargo_window")
-        elif w["rule"] != ("embargo" if e > 0.0 else "embargo0"):
+        if w["rule"] != ("embargo" if e > 0.0 else "embargo0"):
             d.add(f"{at}.rule")
         if not _same(w["min_release_ts"], int(w["min_first_seen_ts"]) + int(round(3600.0 * e))):
             d.add(f"{at}.min_release_ts")
@@ -1393,9 +1382,15 @@ class _Settlement:
             if w is None or not _finite(w.get("embargo_hours")):
                 ok = False
                 continue
-            if self._is_seen(w):
-                # owner 2026-11-30: a seen window claims nothing about the
-                # bound; it only counts against the unseen share below.
+            lag = w.get("mirror_lag_hours")
+            if seen_on(cfg) and signed_seen(
+                    w["min_target_ts"], w["min_first_seen_ts"], w["embargo_hours"],
+                    lag if _finite(lag) else None, bound, cfg.max_mirror_lag_hours):
+                # owner 2026-11-30: a seen window (by its signed clocks) is
+                # signed as not an embargo window and counts against the
+                # unseen share below.
+                if w["embargo_window"] is not False:
+                    d.add(f"{at}.window_ids")
                 n_seen += 1
                 continue
             # rev6.10 (a) / rev6.12 (a), every cadence: eligible at the feed
@@ -1411,14 +1406,14 @@ class _Settlement:
         # rev6.12 (b): the split is signed and the fresh share holds.
         if not _same(c.get("embargo_windows"), n_emb):
             d.add(f"{at}.embargo_windows")
-        n_unseen = len(wids) - n_seen
-        if not _same(c.get("fresh_windows"), n_unseen - n_emb):
+        if not _same(c.get("fresh_windows"), len(wids) - n_emb):
             d.add(f"{at}.fresh_windows")
-        if wids and (n_unseen - n_emb) < float(cfg.min_fresh_window_share) * n_unseen:
+        if wids and (len(wids) - n_emb) < float(cfg.min_fresh_window_share) * len(wids):
             d.add(f"{at}.embargo_windows")
         # owner 2026-11-30: at least the configured share of the judged set
         # is unseen (1 = all of it, the rule before).
-        if n_seen and n_unseen < float(getattr(cfg, "min_unseen_window_share", 1.0)) * len(wids):
+        if n_seen and len(wids) - n_seen < float(
+                getattr(cfg, "min_unseen_window_share", 1.0)) * len(wids):
             d.add(f"{at}.window_ids")
         for key in keys:
             if self.chain.used.get(key, set()) & set(wids):
@@ -1478,9 +1473,7 @@ class _Settlement:
             v = verdicts_of(self.r)[j]
             # rev6.12 (b): the fresh and embargo sub-scores from the rows.
             for name, emb in (("fresh", False), ("embargo", True)):
-                idx = [x for x, wid in enumerate(wids)
-                       if self.windows[wid]["embargo_window"] is emb
-                       and not self._is_seen(self.windows[wid])]
+                idx = [x for x, wid in enumerate(wids) if self.windows[wid]["embargo_window"] is emb]
                 if not _subscore_ok(v.get(name), scores[m], idx):
                     d.add(f"verdicts[{j}].{name}")
             self._verdict(j, v, key, stage, kd, i, jd,

@@ -151,9 +151,11 @@ def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
     assert {w["window_id"] for w in other["windows"]} != {w["window_id"] for w in full["windows"]}
 
 
-def test_the_seen_fill_is_sized_after_the_fresh_share_trim():
-    """Embargo windows the fresh share drops must not hold budget the seen
-    windows could fill (replay 2026-11-30: 3,978 judged instead of 5,000)."""
+def test_seen_windows_count_toward_the_signed_fresh_share():
+    """The signed ``min_fresh_window_share`` is counted over every window that
+    is not an embargo window, the seen ones included (the released report
+    format), so no forward-only minimum cuts the embargo windows and the
+    draw fills the budget (owner 2026-11-30)."""
     d = need(DRAW, "draw_band_windows")
     cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2,
                    min_fresh_window_share=0.5)
@@ -162,8 +164,12 @@ def test_the_seen_fill_is_sized_after_the_fresh_share_trim():
             "embargo_window": True} for c in _cands(n_series=30)]
     got = d.draw_band_windows([*fresh, *emb, *_seen_cands(80)],
                               boundary_block_hash=HASH_A, cfg=cfg)
-    assert got["fresh_windows"] == 6 and got["embargo_windows"] == 6
-    assert got["seen_windows"] == 48 and len(got["windows"]) == 60
+    assert got["fresh_windows"] == 6 and got["embargo_windows"] == 30
+    assert got["seen_windows"] == 24 and len(got["windows"]) == 60
+    # without enough seen windows the signed share still cuts the embargo ones
+    few = d.draw_band_windows([*fresh, *emb, *_seen_cands(4)],
+                              boundary_block_hash=HASH_A, cfg=cfg)
+    assert (few["fresh_windows"], few["seen_windows"], few["embargo_windows"]) == (6, 4, 10)
 
 
 def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
@@ -197,7 +203,7 @@ def test_without_the_unseen_share_no_seen_window_is_judged():
     assert [w["window_id"] for w in got["windows"]] == [w["window_id"] for w in alone["windows"]]
 
 
-def test_the_unseen_share_is_parsed_bounded_and_overlay_settable():
+def test_the_unseen_share_is_parsed_and_bounded_and_not_an_overlay_key():
     import pytest
 
     from cascade.shared.config.lane_d import parse_lane_d
@@ -216,4 +222,6 @@ def test_the_unseen_share_is_parsed_bounded_and_overlay_settable():
             parse(min_unseen_window_share=bad)
     from cascade.shared.netconfig_bounds import BOUNDS
 
-    assert ("lane_d", "min_unseen_window_share") in BOUNDS
+    # only the main validator reads it: it is in no signed overlay, so no
+    # other validator has to know the key
+    assert ("lane_d", "min_unseen_window_share") not in BOUNDS

@@ -167,12 +167,14 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   *fresh* when all its target data arrived after your entry, or *embargo*
   when it was held back up to `embargo_hours` and released after your entry.
   The launch overlay sets `embargo_hours` to 24 h (the template is 48 h; a
-  later overlay restores 48). At least 20% of those unseen windows are fresh (`min_fresh_window_share`).
+  later overlay restores 48). At least 20% of the judged windows are not embargo-held (`min_fresh_window_share`).
   Nobody, the operator included, had those targets when you submitted.
   Each settlement judges 5000 live windows drawn over every series of the
   pool, in the short / medium / long horizon mix. At least 20% of them are
   unseen as above (`min_unseen_window_share`); the rest are *seen* windows of
-  the same pool (recent public data, one window per series).
+  the same pool (recent public data, one window per series). The report has
+  no label for a seen window: `fresh_windows` and the `fresh` sub-score count
+  every judged window that is not held by embargo, seen ones included.
 - **Public windows (on, weight 0.5).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source

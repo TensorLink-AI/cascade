@@ -540,18 +540,6 @@ def _check_window_channels(report: dict) -> None:
                                     "not the sha256 of the channels list")
 
 
-def _seen_params(report: dict) -> bool:
-    """The report's params draw seen windows (owner 2026-11-30)."""
-    v = report["params"].get("min_unseen_window_share")
-    return v is not None and float(v) < 1.0
-
-
-def _split_flags(report: dict) -> dict:
-    """window id -> True (embargo), False (fresh) or None (seen: neither)."""
-    return {w["window_id"]: None if w["rule"] == "seen" else bool(w["embargo_window"])
-            for w in report["windows"]}
-
-
 def _check_windows_embargo(report: dict) -> None:
     """rev6.10 (a) / rev6.12 / W5j: each window's embargo record and draw cell
     agree with themselves, its id and the config echo."""
@@ -562,17 +550,7 @@ def _check_windows_embargo(report: dict) -> None:
         if e > cap:
             raise ReportSchemaError("bad_value", _join(at, "embargo_hours"),
                                     f"above params.embargo_hours {cap}")
-        if w["rule"] == "seen":
-            # owner 2026-11-30: only a report whose params draw seen windows
-            # (min_unseen_window_share below 1) may carry one; never an
-            # embargo window.
-            if not _seen_params(report):
-                raise ReportSchemaError("bad_value", _join(at, "rule"),
-                                        "a seen window without params.min_unseen_window_share")
-            if w["embargo_window"]:
-                raise ReportSchemaError("bad_value", _join(at, "embargo_window"),
-                                        "a seen window is not an embargo window")
-        elif w["rule"] != ("embargo" if e > 0.0 else "embargo0"):
+        if w["rule"] != ("embargo" if e > 0.0 else "embargo0"):
             raise ReportSchemaError("bad_value", _join(at, "rule"),
                                     f"rule {w['rule']!r} for an effective embargo of {e} h")
         if w["min_release_ts"] != int(w["min_first_seen_ts"]) + int(round(3600.0 * e)):
@@ -592,16 +570,11 @@ def _check_cohort_split(report: dict) -> None:
     """rev6.12 (b): each cohort's fresh / embargo counts match its windows'
     flags and the fresh share holds; W5j: the judged windows stay within
     ``params.max_windows_per_settlement``."""
-    flag = _split_flags(report)
+    flag = {w["window_id"]: bool(w["embargo_window"]) for w in report["windows"]}
     share = float(report["params"]["min_fresh_window_share"])
-    unseen = float(report["params"].get("min_unseen_window_share", 1.0))
     for i, c in enumerate(report["cohorts"]):
         at = _join("cohorts", i)
-        judged = [x for x in c["window_ids"] if x in flag]
-        ids = [x for x in judged if flag[x] is not None]       # the unseen windows
-        if len(ids) < unseen * len(judged):
-            raise ReportSchemaError("bad_value", _join(at, "window_ids"),
-                                    f"the unseen share is below {unseen}")
+        ids = [x for x in c["window_ids"] if x in flag]
         n_emb = sum(1 for x in ids if flag[x])
         if c["fresh_windows"] != len(ids) - n_emb:
             raise ReportSchemaError("bad_value", _join(at, "fresh_windows"),
@@ -629,7 +602,7 @@ def _geo(rows: list) -> float | None:
 def _check_subscores(report: dict) -> None:
     """rev6.12 (b): each verdict's fresh / embargo sub-score is its rows on
     its cohort's fresh / embargo windows (``geomean`` null iff n = 0)."""
-    flag = _split_flags(report)
+    flag = {w["window_id"]: bool(w["embargo_window"]) for w in report["windows"]}
     cohorts = report["cohorts"]
     for i, v in enumerate(report["verdicts"]):
         c = cohorts[v["cohort"]] if 0 <= v["cohort"] < len(cohorts) else None
