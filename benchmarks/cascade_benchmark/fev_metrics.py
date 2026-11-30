@@ -16,6 +16,15 @@ Conventions match the rest of the sidecar:
 * The **seasonal-naive** baseline is scored with the same two functions, its
   point forecast repeated across every quantile, so the suite headline is the
   Seasonal-Naive-normalised geometric mean like GIFT-Eval / BOOM / TIME.
+* **Multi-target tasks** (``observed_mask/3``, :class:`MultiTargetAccumulator`):
+  fev's own convention (fev 0.10.0 ``metrics.py``, ``Metric.compute``:
+  "Computed per target dim, then averaged across dims"; ``WQL`` / ``MASE``
+  reduce over (series, horizon) per dim, then ``np.mean`` over dims). Here
+  each target column gets its own pooled ``(CRPS, MASE)`` exactly as a
+  univariate task, then the task's value is the arithmetic mean over the
+  columns where it is defined (a column with ``Σ|y| = 0`` or no MASE scale
+  has none, the same columns for the model and the baseline). One column is
+  the univariate result, bit for bit.
 """
 
 from __future__ import annotations
@@ -93,6 +102,34 @@ class TaskAccumulator:
                 if self._abs > 0 else None)
         mase = float(np.mean(self._mase)) if self._mase else None
         return crps, mase
+
+
+class MultiTargetAccumulator:
+    """One :class:`TaskAccumulator` per target column of a multi-target task;
+    the result is the mean over columns (fev's per-dim-then-mean rule)."""
+
+    def __init__(self, n_targets: int, levels: Sequence[float] = QUANTILE_LEVELS):
+        if int(n_targets) < 1:
+            raise ValueError("a task has at least one target column")
+        self.columns = [TaskAccumulator(levels) for _ in range(int(n_targets))]
+
+    def add(self, column: int, history: np.ndarray, y_true: np.ndarray, q: np.ndarray,
+            m: int) -> None:
+        self.columns[column].add(history, y_true, q, m)
+
+    @property
+    def n_series(self) -> int:
+        """Forecast series (items × windows) with an observed target in any column."""
+        return max(c.n_series for c in self.columns)
+
+    def result(self) -> tuple[float | None, float | None]:
+        if len(self.columns) == 1:
+            return self.columns[0].result()
+        per = [c.result() for c in self.columns]
+        crps = [v for v, _ in per if v is not None]
+        mase = [v for _, v in per if v is not None]
+        return (float(np.mean(crps)) if crps else None,
+                float(np.mean(mase)) if mase else None)
 
 
 def point_as_quantiles(point: np.ndarray, num_q: int) -> np.ndarray:

@@ -33,3 +33,16 @@ cascade/trainer/lane_b_driver.py
 cascade/trainer/lane_b_offload.py
 cascade/audit/rederive.py
 tests/unit/test_private_gpu_eval.py
+# observed_mask/3 (owner 2026-11-30, "proper multivariate scoring"): a
+# multivariate series is forecast jointly (<= 32 channels per model input) and
+# scored over all its variates by each benchmark's own convention; FEV
+# multi-target tasks scored with fev's per-column-then-mean rule. bench_method
+# bumped; older methods keep their suite behaviour for audit re-sweeps.
+benchmarks/cascade_benchmark/multivariate.py
+benchmarks/cascade_benchmark/fev_metrics.py
+benchmarks/cascade_benchmark/suites/_common.py
+benchmarks/cascade_benchmark/suites/time_bench.py
+benchmarks/README.md
+benchmarks/tests/_fake_suites.py
+benchmarks/tests/test_parallel_sweep.py
+benchmarks/tests/test_multivariate.py
