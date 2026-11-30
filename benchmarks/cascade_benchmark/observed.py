@@ -47,7 +47,7 @@ loaded wrapper and replaces its private ``_prep`` / ``_parameters`` step:
 A full-length, all-finite history produces exactly what the wrapper
 produces: the mask is the same, so the forward pass is the same.
 
-Leading padding is never an attention key (``observed_mask/2``, owner
+Leading padding is never an attention key (``observed_mask/2`` and later, owner
 2026-11-27; TimesFM / Timestral / PatchTST-FM do the same). A patch that is
 ENTIRELY left padding (no real point; it sits before the first real point)
 is removed from the keys every other token attends to, on the time and the
@@ -135,12 +135,28 @@ ObservedMaskWrapper = _shared.ObservedMaskWrapper
 # report with the method it was swept with. LEGACY_METHOD is the pre-#972
 # behaviour (the pinned wrapper as loaded + ``impute_history``); a report
 # without a stamp was swept with it. OBSERVED_MASK_V1 is #972's observed mask
-# without the leading-pad attention rule (owner 2026-11-27): under METHOD a
-# patch that is entirely left padding is never an attention KEY.
-METHOD = "observed_mask/2"
+# without the leading-pad attention rule; OBSERVED_MASK_V2 (owner 2026-11-27)
+# adds it: a patch that is entirely left padding is never an attention KEY.
+# METHOD = observed_mask/3 (owner 2026-11-30, "proper multivariate scoring"):
+# observed_mask/2's contexts, and a multivariate series is forecast JOINTLY
+# (all its channels one (C, L) model input, :data:`MAX_JOINT_CHANNELS` per
+# input) and scored over all its variates by each benchmark's own metric
+# convention; FEV multi-target tasks are scored instead of skipped
+# (``multivariate.py``). Every older method keeps its own suite behaviour
+# (univariate split, per-variate TIME forecasts, FEV scope skips), so an old
+# report re-sweeps exactly as it was swept.
+METHOD = "observed_mask/3"
+OBSERVED_MASK_V2 = "observed_mask/2"
 OBSERVED_MASK_V1 = "observed_mask/1"
 LEGACY_METHOD = "impute/0"
-METHODS = (METHOD, OBSERVED_MASK_V1, LEGACY_METHOD)
+METHODS = (METHOD, OBSERVED_MASK_V2, OBSERVED_MASK_V1, LEGACY_METHOD)
+# The methods whose suites forecast a multivariate series jointly.
+JOINT_METHODS = (METHOD,)
+# The most channels one joint forecast takes: ``[generator] max_channels`` (32),
+# the widest series the model trains on. A wider series is cut into
+# ceil(V / 32) contiguous, near-equal channel groups in index order
+# (``multivariate.channel_groups``), each forecast jointly.
+MAX_JOINT_CHANNELS = 32
 # The CLI's ``--bench-method`` lands here, so spawned sweep workers inherit it.
 METHOD_ENV = "CASCADE_BENCH_METHOD"
 
@@ -156,10 +172,20 @@ def current_method() -> str:
     return method
 
 
+def joint_multivariate(method: str | None = None) -> bool:
+    """Whether ``method`` (default: this process's) forecasts a multivariate
+    series jointly and scores FEV multi-target tasks (:data:`JOINT_METHODS`)."""
+    method = current_method() if method is None else method
+    if method not in METHODS:
+        raise ValueError(f"bench method {method!r}: expected one of {METHODS}")
+    return method in JOINT_METHODS
+
+
 def adapt(wrapper, method: str | None = None):
-    """The wrapper every suite forecasts with. Under :data:`METHOD` a
-    ``cascade_pyramid`` wrapper gets the observed mask and the leading-pad
-    attention rule; under :data:`OBSERVED_MASK_V1` the observed mask only.
+    """The wrapper every suite forecasts with. Under :data:`METHOD` and
+    :data:`OBSERVED_MASK_V2` a ``cascade_pyramid`` wrapper gets the observed
+    mask and the leading-pad attention rule; under :data:`OBSERVED_MASK_V1`
+    the observed mask only.
     Under :data:`LEGACY_METHOD`, and for any other architecture, the wrapper
     is returned unchanged."""
     method = current_method() if method is None else method
@@ -169,4 +195,4 @@ def adapt(wrapper, method: str | None = None):
         return wrapper
     if not is_pyramid_wrapper(wrapper):
         return wrapper
-    return ObservedMaskWrapper(wrapper, pad_keys=method == METHOD)
+    return ObservedMaskWrapper(wrapper, pad_keys=method in (METHOD, OBSERVED_MASK_V2))

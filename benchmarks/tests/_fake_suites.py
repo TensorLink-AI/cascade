@@ -163,18 +163,19 @@ def _time_score(wrapper, prep, out_dir, num_samples, batch_size=64, *, normalize
 
 
 class FakeWindow:
-    def __init__(self, key: str, n: int, horizon: int) -> None:
-        self.key, self.n, self.horizon = key, n, horizon
+    def __init__(self, key: str, n: int, horizon: int, targets=("y",)) -> None:
+        self.key, self.n, self.horizon, self.targets = key, n, horizon, tuple(targets)
 
-    def _split(self):
-        s = _series(self.key, self.n, 30 + self.horizon)
+    def _split(self, col: str):
+        key = self.key if col == self.targets[0] else f"{self.key}/{col}"
+        s = _series(key, self.n, 30 + self.horizon)
         return [x[:-self.horizon] for x in s], [x[-self.horizon:] for x in s]
 
     def get_input_data(self):
-        return {"y": self._split()[0]}, None
+        return {c: self._split(c)[0] for c in self.targets}, None
 
     def get_ground_truth(self):
-        return {"y": self._split()[1]}
+        return {c: self._split(c)[1] for c in self.targets}
 
 
 class FakeTask:
@@ -186,7 +187,8 @@ class FakeTask:
 
     def iter_windows(self):
         for k in range(self._windows):
-            yield FakeWindow(f"fev/{self.task_name}/{k}", self._n, self.horizon)
+            yield FakeWindow(f"fev/{self.task_name}/{k}", self._n, self.horizon,
+                             self.target_columns)
 
 
 FEV_TASKS = [FakeTask("t1"), FakeTask("t2", horizon=3, windows=3),

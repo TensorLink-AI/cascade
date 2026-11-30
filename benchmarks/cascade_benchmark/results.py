@@ -34,6 +34,35 @@ METHODOLOGY = {
 }
 
 
+# observed_mask/3 (== observed.JOINT_METHODS; not imported: this module
+# stays import-free): how a multivariate series is forecast and scored.
+JOINT_METHODS = ("observed_mask/3",)
+MULTIVARIATE = {
+    "gift-eval": ("joint: a multivariate dataset stays multivariate (to_univariate=False); each "
+                  "series' channels are one model input (<= 32 per input, wider series in "
+                  "contiguous groups); gluonts evaluate_model over every variate, axis=None"),
+    "boom": ("joint: as gift-eval (to_univariate=False, one model input per series, <= 32 "
+             "channels per input); gluonts evaluate_model over every variate, axis=None"),
+    "time": ("joint: each instance's (V, L) context is one model input (<= 32 channels per "
+             "input); timebench's own scorer on the (N, q, V, H) array"),
+    "fev": ("joint: each item's target columns are one model input (<= 32 per input); "
+            "per-column pooled WQL / MASE, then the mean over columns (fev's per-dim rule)"),
+}
+JOINT_FEV_SCOPE = "every target (multi-target tasks scored jointly); covariates unused"
+
+
+def methodology(suite: str, bench_method: str) -> dict:
+    """The report's ``methodology`` entry of ``suite`` under ``bench_method``."""
+    if bench_method == "impute/0":
+        return {**METHODOLOGY[suite], "context": LEGACY_CONTEXT}
+    if bench_method in JOINT_METHODS:
+        out = {**METHODOLOGY[suite], "multivariate": MULTIVARIATE[suite]}
+        if suite == "fev":
+            out["scope"] = JOINT_FEV_SCOPE
+        return out
+    return dict(METHODOLOGY[suite])
+
+
 @dataclass
 class SuiteResult:
     """Aggregated metrics for one benchmark suite."""
@@ -62,9 +91,10 @@ class SuiteResult:
 
     @property
     def n_scope_skipped(self) -> int:
-        """FEV's declared univariate-only scope: multivariate-target tasks are
-        planned, reported (``stage == "scope"``) and never scored. They are
-        outside the suite's scope, not missing coverage."""
+        """FEV's univariate-only scope before ``observed_mask/3``: there,
+        multivariate-target tasks are planned, reported (``stage == "scope"``)
+        and never scored. They are outside the suite's scope, not missing
+        coverage. Under ``observed_mask/3`` they are scored, so there are none."""
         return sum(1 for k in self.skipped
                    if self.suite == "fev" and isinstance(k, dict) and k.get("stage") == "scope")
 
@@ -119,7 +149,6 @@ class BenchmarkReport:
     bench_method: str = ""
 
     def to_dict(self) -> dict:
-        legacy = self.bench_method == "impute/0"
         head = {"bench_method": self.bench_method} if self.bench_method else {}
         return {
             **head,
@@ -129,7 +158,6 @@ class BenchmarkReport:
                        for s in self.suites],
             "row_metric_floor": ROW_METRIC_FLOOR,
             "data_revisions": dict(self.data_revisions),
-            "methodology": {s.suite: ({**METHODOLOGY[s.suite], "context": LEGACY_CONTEXT}
-                                      if legacy else METHODOLOGY[s.suite])
+            "methodology": {s.suite: methodology(s.suite, self.bench_method)
                             for s in self.suites if s.suite in METHODOLOGY},
         }

@@ -112,9 +112,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="also sweep this checkpoint in the same pass (paired sweep; repeatable)",
     )
     p.add_argument("--bench-method", default=None,
-                   choices=("observed_mask/2", "observed_mask/1", "impute/0"),
-                   help="context convention (observed.py): observed_mask/2 (default: "
-                        "observed mask + leading padding never an attention key), "
+                   choices=("observed_mask/3", "observed_mask/2", "observed_mask/1", "impute/0"),
+                   help="context convention (observed.py): observed_mask/3 (default: "
+                        "observed_mask/2 + multivariate series forecast jointly and FEV "
+                        "multi-target tasks scored), observed_mask/2 (observed mask + "
+                        "leading padding never an attention key, univariate split), "
                         "observed_mask/1 (the observed mask only) or impute/0, the "
                         "pre-#972 behaviour, to reproduce an old report")
     p.add_argument("--timings-json", default=None,
