@@ -651,9 +651,15 @@ def test_the_shipped_files_keep_seen_windows_off():
     satellites, see above)."""
     import tomllib
 
+    from cascade.shared.config.lane_d import parse_lane_d
+
+    from .helpers import ERA
+
     for name in ("chain.toml", "chain.testnet.toml"):
         ld = tomllib.loads((REPO / name).read_text())["lane_d"]
-        assert float(ld.get("min_unseen_window_share", 1.0)) == 1.0, name
+        cfg = parse_lane_d(ld, era_blocks_at=lambda _b: ERA)
+        assert getattr(cfg, "min_unseen_window_share", None) == 1.0, (
+            f"{name}: the parsed shipped [lane_d] does not keep seen windows off")
 
 
 def test_without_the_unseen_share_the_same_pool_judges_unseen_windows_only(tmp_path):
