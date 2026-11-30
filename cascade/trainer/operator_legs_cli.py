@@ -43,7 +43,10 @@ rented (or its lane dispatched); a no-capacity / rent error keeps it, and a
 retry after the leg failed needs a new approval. ``deny`` records a single-use
 denial: the leg returns to the queue on the miner's own key, or fails
 unburned when it has none ("re-fund needed"). ``resume`` returns a paused
-entry to the queue with its operator-fault count reset — run it only once the
+entry to the queue with its operator-fault count reset — both the consecutive
+same-cause count (``operator_requeues``) and the operator-side losses
+(``operator_faults``) whose ``OPERATOR_FAULT_RETRIES`` cap otherwise keeps the
+rent refused (``operator_blocked``) after the resume — run it only once the
 cause is fixed.
 
 Pure file operations under the trainer's work root (flock'd, like the
@@ -194,6 +197,9 @@ def _parser() -> argparse.ArgumentParser:
         if cmd in ("list-operator-legs", "rent-status", "make-good-ledger"):
             s.add_argument("--json", action="store_true")
         if cmd == "resume-operator-leg":
+            s.description = ("Return a paused entry to the queue once its cause is fixed. "
+                             "An operator-fault pause also resets operator_faults to 0, so "
+                             "the rent gate (OPERATOR_FAULT_RETRIES) no longer refuses it.")
             s.add_argument("--reset-spend", action="store_true",
                            help="also reset the miner waste count (a waste-cap pause always does)")
         if cmd == "resume-rents":
@@ -284,7 +290,8 @@ def main(argv: list[str]) -> int:
                         reason="resumed by the operator after a fault pause"):
                 if getattr(args, "reset_spend", False):
                     _reset_spend(q, hk)
-                print(f"resumed {hk} in {q.path.name} (operator-fault count reset)")
+                print(f"resumed {hk} in {q.path.name} (operator-fault count and "
+                      "operator_faults reset)")
                 return 0
             if q.unpark(hk, expect_status=PAUSED_BUDGET_STATUS,
                         reason="resumed by the operator after the miner budget pause"):
