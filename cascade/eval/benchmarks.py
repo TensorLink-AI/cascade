@@ -295,10 +295,17 @@ def item_rows_from_report(report: dict | None) -> dict | None:
 # ``bench_method`` stamp were swept before it, with the legacy one.
 # observed_mask/2 (owner 2026-11-27): + leading-pad patches are never
 # attention keys; observed_mask/1 rows stay reproducible with their method.
-BENCH_METHOD = "observed_mask/2"
+# observed_mask/3 (owner 2026-11-30, "proper multivariate scoring"): + a
+# multivariate series is forecast jointly and scored over all its variates by
+# each benchmark's own convention, FEV multi-target tasks scored instead of
+# skipped. Rows of two methods never pair (public_guards._bench_method), the
+# validator re-sweeps a cached side of another method (validator_bench) and
+# lane B keys its row cache by method (lane_b_bench.rows_key).
+BENCH_METHOD = "observed_mask/3"
+OBSERVED_MASK_V2 = "observed_mask/2"
 OBSERVED_MASK_V1 = "observed_mask/1"
 LEGACY_BENCH_METHOD = "impute/0"
-BENCH_METHODS = (BENCH_METHOD, OBSERVED_MASK_V1, LEGACY_BENCH_METHOD)
+BENCH_METHODS = (BENCH_METHOD, OBSERVED_MASK_V2, OBSERVED_MASK_V1, LEGACY_BENCH_METHOD)
 
 
 def rows_bench_method(rows: dict | None) -> str | None:
@@ -437,8 +444,9 @@ def _pick_metric(metrics: dict, aliases: tuple[str, ...]) -> float | None:
 def suite_incomplete(s: dict) -> bool:
     """Whether a signed report's suite entry falls short of its declared
     coverage. Recomputed from the counts, never read from the report's own
-    ``partial`` flag. FEV's declared univariate-only scope (multivariate
-    targets reported with ``stage == "scope"``) is not a gap; any other skip,
+    ``partial`` flag. FEV's declared univariate-only scope before
+    ``observed_mask/3`` (multivariate targets reported with ``stage ==
+    "scope"``; since observed_mask/3 they are scored) is not a gap; any other skip,
     a ``max_series`` cap or fewer scored than expected is. The same rule as
     ``scripts/bench_timing.py`` and the sidecar's ``SuiteResult.partial``."""
     skipped = s.get("skipped") or []

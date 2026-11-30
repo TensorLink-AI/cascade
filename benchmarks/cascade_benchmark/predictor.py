@@ -19,9 +19,14 @@ Older checkpoints only expose the validator contract::
 
 for those we fall back to the original per-series ``SampleForecast`` path.
 
-Multivariate entries are forecast one variate at a time and stacked — mirroring
-cascade's per-channel scoring (both gluonts suites univariate-ize upstream, so
-this branch is rarely hit).
+Multivariate entries (``(V, T)`` targets): under the bench method
+``observed_mask/3`` (``observed.joint_multivariate``) the gluonts suites keep
+GIFT-Eval / BOOM's multivariate series whole (``suites/_common.py``) and each
+one is forecast JOINTLY, its V channels one ``(C, L)`` model input, at most
+32 per input (``multivariate.forecast_windows``). The forecast is gluonts'
+multivariate ``QuantileForecast`` ``(num_q, h, V)``. Under an older method
+(an audit re-sweep) the suites univariate-ize upstream and a multivariate
+entry, if one reaches here, is forecast one variate at a time and stacked.
 
 Missing values: 23 of GIFT-Eval's 97 configs (electricity, bitbrains,
 kdd_cup_2018, car_parts, restaurant, hierarchical_sales, temperature_rain,
@@ -51,32 +56,13 @@ from gluonts.dataset.field_names import FieldName
 from gluonts.model.forecast import Forecast, QuantileForecast, SampleForecast
 from gluonts.model.predictor import Predictor
 
-from .observed import adapt
+from .multivariate import forecast_windows, impute_history  # noqa: F401 — re-exported
+from .observed import adapt, joint_multivariate
 from .quantiles import forecast_on_grid, quantile_indices
 
 # The grid the gluonts metrics are configured with (suites/_common.py's
 # QUANTILE_LEVELS — kept local because the suites import this module).
 _METRIC_QUANTILE_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
-
-
-def impute_history(history: np.ndarray) -> np.ndarray:
-    """Fill missing values in a 1-D history before it reaches the wrapper:
-    forward-fill, then back-fill the leading gap, and an all-missing series
-    becomes zeros. ``±inf`` counts as missing. A gap-free history is returned
-    as-is (same object — the common case costs one ``isfinite`` pass).
-    """
-    x = np.asarray(history, dtype=np.float64)
-    finite = np.isfinite(x)
-    if finite.all():
-        return x
-    if not finite.any():
-        return np.zeros_like(x)
-    idx = np.where(finite, np.arange(x.size), -1)
-    np.maximum.accumulate(idx, out=idx)            # last finite index so far
-    out = np.where(idx >= 0, x[np.maximum(idx, 0)], np.nan)
-    first = int(np.argmax(finite))                  # back-fill the leading gap
-    out[:first] = x[first]
-    return out
 
 
 def _load_wrapper(checkpoint_dir: Path, device: str):
@@ -163,6 +149,8 @@ class CheckpointPredictor(Predictor):
             and quantile_indices(levels, _METRIC_QUANTILE_LEVELS) is not None)
         if self._use_quantiles:
             self._forecast_keys = [f"{float(v):g}" for v in _METRIC_QUANTILE_LEVELS]
+        # observed_mask/3: a multivariate entry is one joint forecast
+        self._joint = joint_multivariate()
 
     def predict(self, dataset: Dataset, **kwargs) -> Iterator[Forecast]:
         if self._use_quantiles:
@@ -192,8 +180,23 @@ class CheckpointPredictor(Predictor):
             yield from self._flush_quantiles(pending)
 
     def _flush_quantiles(self, pending: list[tuple]) -> Iterator[QuantileForecast]:
-        histories = [h for *_, hs in pending for h in hs]
         h = self.prediction_length
+        if self._joint and any(ndim != 1 for _, _, ndim, _, _ in pending):
+            # observed_mask/3: each multivariate entry is ONE (V, T) window
+            windows = [hs[0] if ndim == 1 else np.stack(hs) for _, _, ndim, _, hs in pending]
+            fc = forecast_windows(self._wrapper, windows, h, _METRIC_QUANTILE_LEVELS,
+                                  batch_size=self.batch_size)
+            for (start, item_id, ndim, n_time, _hs), q in zip(pending, fc, strict=True):
+                # q (V, h, num_q) -> univariate (num_q, h) / multivariate (num_q, h, V)
+                arrays = q[0].T if ndim == 1 else np.transpose(q, (2, 1, 0))
+                yield QuantileForecast(
+                    forecast_arrays=arrays,
+                    forecast_keys=self._forecast_keys,
+                    start_date=start + n_time,
+                    item_id=item_id,
+                )
+            return
+        histories = [h for *_, hs in pending for h in hs]
         q = forecast_on_grid(self._wrapper, histories, h, _METRIC_QUANTILE_LEVELS)
         i = 0
         for start, item_id, ndim, n_time, hs in pending:

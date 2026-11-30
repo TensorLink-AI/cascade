@@ -4,7 +4,7 @@ Real ``plan`` / ``run_unit`` / ``assemble`` code and real wrapper loading over
 fake data (``_fake_suites``): 1 worker vs 2-4 spawned workers, a paired pass vs
 solo sweeps, with failing units in every suite (a GIFT config that fails to
 load, one that fails to score, a TIME task that raises, one with a non-finite
-metric, an FEV multivariate task, and a checkpoint whose wrapper cannot load).
+metric, an FEV multivariate task (scored jointly), and a checkpoint whose wrapper cannot load).
 """
 
 from __future__ import annotations
@@ -49,7 +49,9 @@ def test_parallel_reports_are_byte_identical_to_sequential(fake_env):
     assert boom.status == "ok" and boom.n_series == boom.n_expected == 6
     assert gift.status == "ok" and [s["stage"] for s in gift.skipped] == ["score", "load"]
     assert time_.status == "ok" and {s["stage"] for s in time_.skipped} == {"score", "metric"}
-    assert fev.status == "ok" and fev.skipped[0]["stage"] == "scope"
+    # observed_mask/3: the multivariate FEV task is scored (older methods: a scope skip)
+    assert fev.status == "ok" and not fev.skipped and fev.n_series == fev.n_expected == 4
+    assert "mv" in [r["full"] for r in fev.rows]
     for n in (2, 3, 4):
         assert _texts([a], _sweep([a], n)) == seq, f"workers={n}"
 
