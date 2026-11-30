@@ -65,9 +65,21 @@ quarterly, yearly.
   `"<class>|<band>"`, quota = the live draw's even split, one permutation of
   each cell's fresh then embargo candidates, picks round-robin over the cells,
   never a target overlapping (in data time) a window already drawn from that
-  series; then the source cap, then `balance_cells` (cells below
-  `min_cell_windows` left out, the rest to equal counts) and the fresh share,
-  repeated until stable.
+  series; then the source cap, then the fresh share (the last-drawn embargo
+  windows go first). Owner 2026-11-30, `min_unseen_window_share` below 1:
+  seen candidates (`"seen": True`; the settlement passes one window per
+  series of the newest snapshot that the forward rule turns away,
+  `seen_pick_ids`, and `pinned_windows` has them forecast) are drawn after
+  the unseen ones for what is left of the budget, never from a series already
+  drawn, and trimmed so the unseen windows are at least that share of the
+  judged set. The report keeps the released format (no new rule label or
+  params key): a seen window is signed `embargo_window: false`, counted in
+  `fresh_windows`, and told apart by its signed clocks (`signed_seen`); the
+  checkers of every release deployed today do not burn on it (alerts only). Owner 2026-11-30: no cut to equal counts and no cell
+  left out. Every cell keeps what it drew, and `cells` is the judged count
+  per cell (`balance_cells` is gone; `min_cell_windows` decides nothing and
+  stays only in the signed `horizon_bands` record, which the schema
+  requires).
 - Forecasts: one eval host call per (digest, h); the eval host's horizon cap
   is 2048 (`MAX_HORIZON`, 64 patches).
 
@@ -86,9 +98,14 @@ reason `public_cell_balance` (the reason the deployed checkers know).
 
 `params` is unchanged (the deployed checker compares it to its own config);
 the band rule is the optional top-level `horizon_bands`; windows carry
-`band`, cohorts `cells` / `cells_dropped`, verdicts `cells` (point gain per
-`"<half>|<class>|<band>"`). Equal counts per cell make the unweighted mean
-every checker re-derives from the rows the equal-weight-per-cell statistic.
+`band`, verdicts `cells` (judged windows `n` and point gain per
+`"<half>|<class>|<band>"`). Owner 2026-11-30: a cohort carries no `cells` /
+`cells_dropped` any more. The deployed checkers read a cohort `cells` as
+equal counts and would refuse the unequal counts the draw now gives, so the
+keys are left out (both are optional in the schema); our audit still checks
+a `cells` an older report carries against the judged windows. Each half's
+gain is the unweighted mean over its judged windows, which every checker
+re-derives from the rows.
 `test_the_old_checker_pays_a_band_report` runs the deployed checker
 (`git archive 09f19baa`; the checkers of 09f19baa / a4600dfe / 00f3139c are
 one blob) on a new band report: no burn-class finding (its only finding is
