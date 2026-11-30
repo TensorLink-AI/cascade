@@ -34,3 +34,9 @@ docs/LANE_D.md
 docs/MINER_LANE_D.md
 # The miner-facing rule texts for the fresh / unseen window shares.
 cascade/miner/rules.py
+# Lane D summaries in the general docs follow the live-half rule.
+README.md
+docs/README.md
+docs/MINER.md
+docs/AGENT_MINING.md
+docs/ARCHITECTURE.md

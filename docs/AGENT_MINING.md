@@ -315,8 +315,9 @@ entry locally. The full guide is [LANE_D.md](LANE_D.md).
    a skip carries a typed reason (FAQ in [LANE_D.md](LANE_D.md#lane-d-faq)).
 
 Local scores on the revealed public pool overstate forward gains. Lane D
-judges only forward-only windows whose targets reached our data after both
-models were committed, and a model trained or tuned on revealed snapshots can
+judges 5000 live windows per settlement, at least 20% of them unseen (targets
+that reached our data after both models were committed), plus 5000 public
+windows, and a model trained or tuned on revealed snapshots can
 look better locally than it will forward. Treat a local gain as directional,
 never as a predicted crown, and never tune on the eval pool.
 

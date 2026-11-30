@@ -9,7 +9,7 @@ on your compute account. Local training experiments need suitable compute too.
 | A | A deterministic Python generator of synthetic time series | **Closed to new challengers from block 9586800**; the king (uid 164) is frozen as the reference for lanes B and D | [Steps 1–7](#1-install) |
 | B | A generator and up to the allowed number of targets | Improve selected experts, then pass merge acceptance when enabled | [Lane B](#13-cascade-v2-and-domain-experts-lane-b) |
 | C | An eligible MarketCast fine-tuning recipe, optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
-| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat both the lane D king and the lane A king on forward-only private windows; crowned at the first verdict. Until the first crown, D's 50% stays with the lane A king | [Lane D](LANE_D.md) |
+| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat both the lane D king and the lane A king on 5000 private live windows (at least 20% unseen data) and 5000 public windows; crowned at the first verdict. Until the first crown, D's 50% stays with the lane A king | [Lane D](LANE_D.md) |
 
 **One competition brief per lane** (intent, scoring and pay numbers with a
 worked example, strategies, costs, refusals, FAQ):

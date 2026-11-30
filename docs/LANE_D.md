@@ -3,7 +3,8 @@
 Lane D lets you train the cascade model **anywhere, on anything, with any
 recipe or compute** and submit **only the weights**. The operator only
 evaluates. A lane D entry wins by beating the current lane D king (KING_D)
-on **forward-only private windows**: forecast targets that first reached our
+on a private live pool and a public pool, 5,000 windows each. At least 20%
+of the live windows are **unseen**: forecast targets that first reached our
 data after both models were committed, so neither side can have trained on
 them. Design record: [`docs/plans/LANE_D_PLAN.md`](plans/LANE_D_PLAN.md)
 (DEC-CA-0070). The short CLI reference is
@@ -256,8 +257,8 @@ windows are judged (the rule before 2026-11-30). Five-minute and hourly feeds fi
 floors in days; daily and slower series rarely reach a forward-only set even
 at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,
 48 h in the template and once a later overlay restores it) fills the live half
-sooner: at least `min_fresh_window_share` (0.2) of the live windows are fresh,
-and the rest may be embargo windows. Judging starts no earlier than
+sooner: embargo windows count as unseen, and at least `min_fresh_window_share`
+(0.2) of the live windows are not embargo-held. Judging starts no earlier than
 `eval_delay_hours` (6 h) after max(T_E, T_K), and the crown is decided at the
 first verdict (FAQ).
 
@@ -440,7 +441,7 @@ Sybil.
 **Why was my entry skipped?** The signed report lists every skipped entry
 with one typed reason, and the queue shows it:
 
-- `pending_floor`: not yet enough eligible forward windows or clusters.
+- `pending_floor`: not yet enough unseen windows (20% of the draw) or clusters.
 - `coldkey_cap_settlement`: over a per-settlement cap; carried forward.
 - `coldkey_unresolved`: the coldkey recorded at `ready` could not be
   re-checked; alerted, closed after the cap above.
@@ -472,8 +473,8 @@ with one typed reason, and the queue shows it:
 **When will I be crowned?** At the first verdict that clears. There is no
 confirmation duel and no second clear: the first settlement whose draw from
 your entry's eligible windows meets the floors decides it, so the latency is
-the time your data frequency needs to fill the floors, not a later settlement
-on top. Until then the entry shows `pending_floor` and its set keeps growing.
+the time the pool needs to hold enough unseen windows for your entry (20% of
+the draw; seen windows fill the rest), not a later settlement on top. Until then the entry shows `pending_floor` and its set keeps growing.
 A bench outage can hold the decision (`bench_hold`) for up to
 `max_bench_holds` settlements.
 
@@ -492,7 +493,8 @@ with `dtype_mismatch`. Convert with safetensors before `export`.
 
 **Do local scores predict a lane D win?** No. The public eval pool is a
 lagged reveal of old snapshots, so a model may have seen it. Local scores on
-the revealed pool overstate forward gains; only forward-only windows count.
+the revealed pool overstate forward gains; at least 20% of the live windows
+are unseen data, and a gain is needed on each half.
 
 **Can I see a loser's rows?** Every verdict publishes `rows_sha256`, the
 sha256 of the exact scored rows. Losers' weights stay private and are removed

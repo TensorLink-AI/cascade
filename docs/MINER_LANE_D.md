@@ -19,8 +19,9 @@ does not. You train a `cascade_pyramid` checkpoint anywhere, on your own
 hardware and data, and submit only the weights. The winner is published
 under MIT so everyone can build on it.
 
-Your model is judged on data that did not exist when you submitted it, so
-memorising public benchmarks cannot win.
+Half the score is a live pool of recent real-world series. At least 20% of
+those windows are data nobody had when you submitted, so memorising public
+data cannot win.
 
 **Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
 22:28 UTC), set by the signed launch overlay. It launched on live windows
@@ -128,8 +129,10 @@ python /path/to/example-round/score_round.py \
 Either way it prints your gain over the house on each half, the combined
 lower bound, the bar, and whether you would clear. You do not need the house weights: the
 round stores the house's score for every window. It is an unsigned example,
-not a settlement. The live pool validators judge on is newer and private, so
-treat the result as directional.
+not a settlement. The live pool validators judge on is newer and private, and a
+settlement now judges 5000 windows on each half in the horizon mix (this
+round has 5,503 live windows at horizon 64 and 496 public ones), so treat
+the result as directional.
 
 **Scoring environments.** Validators score lane D only on an environment
 listed as `qualified` in `deploy/laned/scoring_envs.toml` and past its
@@ -160,21 +163,25 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   736, daily 32 / 320 / 480; the table is in `docs/LANE_D.md`). Your model
   predicts the whole horizon in one pass after its declared context, so a
   model that only forecasts well 64 steps ahead loses on the long cells.
-  Every (frequency class, band) cell counts equally. Each window's ratio is
-  clamped to [0.5, 2] and log-averaged. A paired cluster bootstrap over sources gives a
+  Every judged window counts equally (no balancing by frequency or band).
+  Each window's ratio is clamped to [0.5, 2] and log-averaged. A paired cluster bootstrap over sources gives a
   one-sided lower confidence bound (LCB) at `alpha` = 0.05.
-- **Live windows.** Forward windows from the private live pool. A window is
-  *fresh* when all its target data arrived after your entry, or *embargo*
-  when it was held back up to `embargo_hours` and released after your entry.
-  The launch overlay sets `embargo_hours` to 24 h (the template is 48 h; a
-  later overlay restores 48). At least 20% of the judged windows are not embargo-held (`min_fresh_window_share`).
-  Nobody, the operator included, had those targets when you submitted.
-  Each settlement judges 5000 live windows drawn over every series of the
-  pool, in the short / medium / long horizon mix. At least 20% of them are
-  unseen as above (`min_unseen_window_share`); the rest are *seen* windows of
-  the same pool (recent public data, one window per series). The report has
-  no label for a seen window: `fresh_windows` and the `fresh` sub-score count
-  every judged window that is not held by embargo, seen ones included.
+- **Live windows.** Each settlement judges 5000 windows of the private live
+  pool, drawn over every series of the pool in the short / medium / long
+  horizon mix. They are of two kinds:
+  - **Unseen**, at least 20% of the 5000 (`min_unseen_window_share`). Nobody,
+    the operator included, had these targets when you submitted. A window is
+    *fresh* when all its target data arrived after your entry, or *embargo*
+    when it was held back up to `embargo_hours` and released after your
+    entry. The launch overlay sets `embargo_hours` to 24 h (the template is
+    48 h; a later overlay restores 48).
+  - **Seen**, the rest: recent windows of the same pool whose data existed
+    when you submitted, one window per series.
+
+  The signed report has no label for a seen window. `fresh_windows` and the
+  `fresh` sub-score count every judged window that is not embargo-held, seen
+  ones included, so the 20% `min_fresh_window_share` is always met; the
+  unseen guarantee is `min_unseen_window_share`.
 - **Public windows (on, weight 0.5).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source
@@ -185,12 +192,13 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   `public_weight` = 0.5, and you must gain on each half separately. (The
   example round predates this rule: settlement 9,615,600 judged 496 public
   windows.)
-- **Volume.** Up to `max_windows_per_settlement` (5000) windows per
-  settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
+- **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
+  about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
 - **Timing.** Judging starts at least 6 h after your entry is ready
-  (`eval_delay_hours`). Settlements are about 3 h apart. Slow series (daily,
-  weekly) take days to fill forward windows.
+  (`eval_delay_hours`). Settlements are about 3 h apart. You are not made
+  to wait for slow series (daily, weekly) to produce new data: seen windows
+  fill the draw to 5000.
 - **Context.** You are scored at your declared context if it is armed,
   otherwise at the highest armed context below it. If none is armed below
   it, the entry waits (`context_below_armed`). You are never run above your
@@ -251,9 +259,10 @@ These are shares of the validators' weight vector, not TAO or dollars.
 
 ## Strategies worth trying
 
-- **Train for real forecasting.** Live windows are data nobody has seen, and
-  the gate checks a public suite every settlement. A model fitted to public
-  benchmarks looks good locally and then loses.
+- **Train for real forecasting.** At least 20% of the live windows are data
+  nobody has seen, you must gain on the live half and the public half
+  separately, and the gate checks a public suite every settlement. A model
+  fitted to public benchmarks looks good locally and then loses.
 - **Use long context.** You may declare up to 131072. A model that uses
   32k–128k of history well can beat a 4k king on long-seasonality series.
   Declare only what the model supports: an over-declared entry gains nothing
@@ -383,7 +392,7 @@ combined lower bound at or above the bar.
 [example round](#example-round).
 
 **Why was my entry not judged this settlement?** Read the skip reason in
-`cascade lane-d status`. Common ones: `pending_floor` (not enough fresh
+`cascade lane-d status`. Common ones: `pending_floor` (not enough unseen
 windows yet), `context_below_armed`, `coldkey_cap_settlement`, `bench_hold`.
 
 **What bar will I face?** 3% against a fresh king, down to 1% after 32
