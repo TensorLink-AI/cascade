@@ -223,3 +223,8 @@ tests/accept/wb27/test_wb27_permanent_fault_paging.py
 # leg contract before any rent. pyramid_model.py (byte-pinned) is untouched.
 cascade/eval/checkpoint_guard.py
 tests/accept/wb27/test_wb27_context_lever_model.py
+# 2026-11-30 (live, lane B 5HovCzms): resume-operator-leg of an operator-fault
+# pause also resets operator_faults, so the rent gate (OPERATOR_FAULT_RETRIES)
+# stops refusing the resumed leg (queue.py, operator_legs_cli.py and
+# docs/OPERATOR.md are listed above).
+tests/accept/wb27/test_wb27_resume_operator_faults.py

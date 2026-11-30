@@ -997,7 +997,14 @@ class FundedQueue:
         to the queue. ``deny`` additionally clears ``operator_billed`` and
         stamps :data:`DENIED_CLASS` — the leg then runs on the miner's own key
         or, without one, fails unburned. A resumed (paused) entry restarts its
-        operator-fault count. False when the entry is not in that state."""
+        operator-fault count: ``operator_requeues`` / ``operator_fault_cause``
+        and, for the operator-fault pause (:data:`PAUSED_STATUS`) only, the
+        ``operator_faults`` losses the rent gate caps at
+        ``OPERATOR_FAULT_RETRIES`` — the owner's resume IS the "cause fixed"
+        signal that gate waits for (2026-11-30: a resumed lane B entry still
+        skipped ``operator_blocked`` at 3 faults). The timed auto-resume
+        (:meth:`resume_expired_pauses`) keeps the losses: nobody fixed
+        anything. False when the entry is not in that state."""
         if expect_status not in _PARKED:
             raise ValueError(f"not a parked status: {expect_status!r}")
         with self._locked() as entries:
@@ -1011,6 +1018,7 @@ class FundedQueue:
                                                           PAUSED_BUDGET_STATUS)
                                    else e.operator_requeues),
                 operator_fault_cause="" if expect_status == PAUSED_STATUS else e.operator_fault_cause,
+                operator_faults=0 if expect_status == PAUSED_STATUS else e.operator_faults,
                 operator_billed=(False if deny else e.operator_billed
                                  if operator_billed is None else bool(operator_billed)),
                 last_error=(reason or e.last_error)[:500],
