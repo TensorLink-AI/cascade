@@ -72,6 +72,8 @@ __all__ = [
     "leg_length_contract",
     "lane_b_scored_weights_for",
     "levers_from_dict",
+    "model_contract",
+    "model_contract_refusal",
     "levers_tag",
     "parse_levers",
     "valid_stage_name",
@@ -305,6 +307,48 @@ def leg_context_contract(contract, levers: dict | None):
     tokens-per-step of a leg are re-derived against."""
     c = int((levers or {}).get("context_length", DEFAULT_CONTEXT) or DEFAULT_CONTEXT)
     return contract if c == int(contract.context_length) else replace(contract, context_length=c)
+
+
+# The pinned pyramid model's context lock: ``CascadeMoEConfig.from_contract``
+# (pyramid_model.py, byte-pinned, folded into base_arch_digest) refuses any
+# contract whose context_length is not 4096, and the fields it checks. No
+# weight shape depends on the context (xPos per forward pass), so a lane B
+# leg at a longer context builds, checks and ships the 4096 model config.
+MODEL_CONTEXT = DEFAULT_CONTEXT
+MODEL_LOCKED_FIELDS = ("arch_preset", "d_model", "num_layers", "num_heads", "head_dim",
+                       "patch_size", "num_quantiles", "context_length", "d_ff",
+                       "cpm_c_max", "cpm_p_max", "horizon")
+
+
+def model_contract(contract):
+    """``contract`` as the pinned pyramid model config and the checkpoint
+    guard see it: a cascade_pyramid contract carrying a lane B context lever
+    (a power of two in ``(4096, MAX_CONTEXT]``) at the model's 4096 lock; any
+    other contract (lane A, other arches, an off-lever context, which
+    ``from_contract`` keeps refusing) is returned unchanged. The training
+    window of the leg is the caller's ``contract.context_length``."""
+    if str(getattr(contract, "base_arch", "") or "") != "cascade_pyramid":
+        return contract
+    c = int(getattr(contract, "context_length", MODEL_CONTEXT) or 0)
+    if c == MODEL_CONTEXT or not MODEL_CONTEXT < c <= MAX_CONTEXT or c & (c - 1):
+        return contract
+    return replace(contract, context_length=MODEL_CONTEXT)
+
+
+def model_contract_refusal(base, leg) -> str | None:
+    """Pre-rent check (torch-free) that a lane B leg contract builds the
+    pinned model: on every field ``from_contract`` locks, :func:`model_contract`
+    of ``leg`` must equal that of ``base`` (the era contract, which the
+    validators build). ``None`` = buildable; else the reason."""
+    if str(getattr(leg, "base_arch", "") or "") != "cascade_pyramid":
+        return None
+    m, b = model_contract(leg), model_contract(base)
+    diff = [f for f in MODEL_LOCKED_FIELDS if getattr(m, f, None) != getattr(b, f, None)]
+    if not diff:
+        return None
+    return ("the leg contract cannot build the pinned pyramid model: "
+            + ", ".join(f"{f}={getattr(leg, f, None)!r} (model needs {getattr(b, f, None)!r})"
+                        for f in diff))
 
 
 def context_fits(rate, context_length: int) -> bool:

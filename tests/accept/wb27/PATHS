@@ -121,3 +121,102 @@ cascade/trainer/pyramid_fast.py
 cascade/trainer/expert_training.py
 tests/accept/wb27/test_wb27_expert_fast_path.py
 tests/accept/wb27/test_wb27_expert_mm_autocast.py
+# 2026-11-27 (owner: "should we have that safeguard?"): a slow / stalled ssh
+# harvest of a FINISHED leg switches to pod -> R2 (harvest_ssh_probe_seconds),
+# keeps the pod unburned if R2 fails; a ledgered operator leg re-attaches.
+cascade/trainer/harvest_guard.py
+tests/accept/wb27/test_wb27_harvest_r2_fallback.py
+tests/unit/test_fix_trainer_infra_harvest.py
+# 2026-11-27 owner ("fix lane B now"): a no-spec lane B leg's expected receipt
+# digest is the worker's (no default levers); a re-uploaded pending harvest is
+# recorded with its dispatch's selection / contract block / exclude.
+cascade/trainer/runner_common.py
+tests/accept/wb27/test_wb27_lane_b_receipt_contract.py
+# 2026-11-27: a FINISHED lane B expert run was "not found" by the restart
+# re-attach (its run tag's identity hash folds the era's contract block; the
+# re-attach used the CURRENT era) and its pod removed. The re-attach finds a
+# leg's run by its stable name and re-derives the dispatch era; a pod holding
+# a finished, unharvested run is never removed on a failure. Lane B / eval
+# pod cache dirs go on the largest data mount (/workspace); disk-short names it.
+cascade/shared/pod_data_root.py
+cascade/validator/eval_offload.py
+deploy/bench_pod_bootstrap.sh
+tests/accept/wb27/test_wb27_reattach_finished_and_cache_disk.py
+tests/accept/wb27/fixtures/reattach_5gmzsp/
+tests/accept/wb27/test_wb27_pod_reply_json.py
+# 2026-11-27 owner ("have the lane B verdict prepared as soon as a leg
+# finishes"): a background worker rebases (no push), benches the candidate and
+# merge-checks it on the eval pod right after the leg finishes, with fast
+# bounded retries and lane_b.prepare in status/v2.json; the settlement reuses
+# the caches. The bench method (#973) is in the row-cache key and pairing.
+cascade/trainer/lane_b_prepare.py
+cascade/eval/public_guards.py
+tests/accept/wb27/test_wb27_lane_b_prepare_ahead.py
+# 2026-11-27 owner ("if they become king it should be published, probably in
+# the repo"): a lane B slot winner (experts accepted into the king's init)
+# publishes its generator through the lane A ChampionPublisher and policy
+# (no WP owns the publisher: DEC-CA-0036, tests/unit/test_direct_submissions.py);
+# the king-sync workflow copies it into champions/lane_b/ with the lane A scan
+# gate and provenance writer, plus the hashed champions/lane_b/index.json.
+cascade/funding/champion.py
+scripts/sync_king.py
+scripts/sync_lane_b_champions.py
+.github/workflows/king-sync.yml
+champions/README.md
+docs/MINER_LANE_B.md
+tests/unit/test_direct_submissions.py
+tests/accept/wb27/test_wb27_lane_b_champions.py
+# 2026-11-28 owner ("a failed lane settlement retries quickly within the same
+# window, so a mistake costs minutes instead of 3 hours ... must NOT require a
+# satellite validator update"): a failed lane B / lane C settlement step
+# retries for THE SAME settlement (2 -> 5 -> 10 min) inside the lane-A hold
+# bound (LANE_B_SETTLE_MAX_SECONDS) and before the next boundary; the lane B
+# driver pins the first attempt's legs; the main validator's MarketCast
+# report run retries in-window. Lane D already retries every poll (W19).
+cascade/trainer/rolling.py
+cascade/validator/marketcast.py
+tests/unit/test_lane_b_publish_order.py
+tests/accept/wb27/test_wb27_in_window_settlement_retry.py
+tests/unit/test_lane_c_trainer_rolling.py
+# a Protocol method body stub_scan flagged (#991 put the file in W-CMP PATHS)
+cascade/eval/timestral_adapter.py
+# 2026-11-28 owner ("can miners see that in the CLI and the leaderboard on
+# the dashboard? yes please do that"): a sanitized one-line public reason per
+# queue entry (whitelisted templates, never raw error text) and the settled
+# entry's verdict (outcome, round, per-target LCB / bar / point gain) on the
+# public lane queues, the trainer's status docs, the miner CLI and the
+# website. Display only: no signed manifest, receipt or scoring path reads it.
+cascade/funding/public_reason.py
+cascade/miner/submission_status.py
+cascade/website/index.html
+scripts/publish_website.py
+tests/accept/wb27/test_wb27_miner_visible_reasons.py
+# 2026-11-28: a chunked-v2 Hub object (hippius_hub >= 0.6 push) is reassembled and
+# verified on fetch; a marker over a chunk index is incomplete; every push is
+# forced to the single-blob layout (HIPPIUS_CHUNKED_WRITE=0). hippius.py and
+# lane_b_offload.py (pod cache completeness) are listed above.
+# Retro 2026-11-28 #5: one pre-rent feasibility check for every paid leg (GPU
+# arch vs the pinned torch's recorded arch list, memory, data geometry, image
+# qualified + walls measured, target disk), at fund time (the GPU header and
+# the lane C / lane B memory and geometry checks call through it) and again
+# right before each rent (runner_funded_pods, marketcast_runner) and on the
+# lane B judge pod before any fetch (lane_b_offload). intake.py,
+# public_reason.py, runner_funded_pods.py, marketcast_runner.py,
+# lane_b_offload.py and docs/MINER.md are listed above.
+cascade/funding/feasibility.py
+cascade/funding/gpu_choice.py
+tests/accept/wb27/test_wb27_feasibility.py
+# 2026-11-28 retro #6: permanent-fault paging. A fault a retry cannot fix (missing
+# library, GPU arch the pinned torch lacks, contract/image mismatch) stops the
+# in-window settlement retries and logs PERMANENT FAULT (cascade-ops pages on it);
+# the same error over N settlements pages; MarketCast deferrals page (log-only).
+cascade/shared/permanent_fault.py
+tests/accept/wb27/test_wb27_permanent_fault_paging.py
+# 2026-11-30 (5HovCzms, context_length 8192 on 8xH100): every lane B leg with a
+# context lever above 4096 failed on the pod — the base checkpoint (and the
+# harvest) was verified against the LEG contract and from_contract's 4096 lock
+# refused it. The guard and the base check build the 4096 model config
+# (lane_b_levers.model_contract); the lane B dispatch refuses an unbuildable
+# leg contract before any rent. pyramid_model.py (byte-pinned) is untouched.
+cascade/eval/checkpoint_guard.py
+tests/accept/wb27/test_wb27_context_lever_model.py
