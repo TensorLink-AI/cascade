@@ -555,18 +555,22 @@ class LaneBQueue:
                 out.setdefault(int(li), set()).update(rows)
         return out
 
-    def next_dispatchable(self, cfg, eligible=None) -> list[LaneBSubmission]:
+    def next_dispatchable(self, cfg, eligible=None, last=()) -> list[LaneBSubmission]:
         """FIFO by commit block; a leg holds ``legs_per_domain`` capacity on
         EVERY target it declared (DEC-CA-0059), so it waits until all of
         them have room. ``eligible(sub)`` (DEC-CA-0059 item 8: funded, its
         hotkey free) filters BEFORE capacity is reserved, so an unfunded
-        senior never holds a target's slot."""
+        senior never holds a target's slot. Hotkeys in ``last`` (entries
+        waiting for their miner-chosen GPU, ``row_claims.waits_for_gpu``)
+        reserve only after every other submission, FIFO among themselves."""
         busy: dict[str, int] = {}
         for leg in self.open:
             for t in leg.sub.declared:
                 busy[t] = busy.get(t, 0) + 1
+        last = frozenset(last or ())
         out = []
-        for sub in sorted(self.pending, key=lambda s: (s.commit_block, s.hotkey)):
+        for sub in sorted(self.pending,
+                          key=lambda s: (s.hotkey in last, s.commit_block, s.hotkey)):
             if eligible is not None and not eligible(sub):
                 continue
             if all(busy.get(t, 0) < cfg.legs_per_domain for t in sub.declared):
