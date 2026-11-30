@@ -102,7 +102,15 @@ from pathlib import Path
 import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain, parts_maxt_lcbs
-from ..shared.lane_d_horizons import band_slots, bands_for, bands_on, cell_class
+from ..shared.lane_d_horizons import (
+    band_slots,
+    bands_for,
+    bands_on,
+    cell_class,
+    seen_on,
+    signed_seen,
+    signed_seen_ids,
+)
 from .checks import CheckResult, _fail, _ok, _warn
 
 NAME = "lane_d"
@@ -381,6 +389,8 @@ def _cohort_problems(report: dict, cfg, cohort: dict, rows_by: dict, windows: di
             continue
         # rev6.10 (a) / rev6.12 (a), every cadence: eligible at the feed bound
         # b - e with the window's signed effective embargo e.
+        if (int(idx), wid) in signed_seen_ids(report, cfg):
+            continue        # owner 2026-11-30: a seen window claims no bound
         e = 3600.0 * float(w["embargo_hours"]) if _finite(w.get("embargo_hours")) else None
         if e is None or not (int(w["min_target_ts"]) > bound - e
                              and int(w["min_first_seen_ts"]) + e > bound):
@@ -918,10 +928,15 @@ def _clock_problems(report: dict, cfg, windows: dict) -> list[str]:
     out = []
     lim = float(cfg.max_mirror_lag_hours)
     named = [report["king_before"], report["house"]]
+    seen_ids = signed_seen_ids(report, cfg)
     for c in report.get("cohorts") or []:
         idx = c["index"]
         for wid in c["window_ids"]:
             lag = windows[wid].get("mirror_lag_hours")
+            if (int(idx), wid) in seen_ids:                   # the limit is an unseen rule
+                if lag is not None and not _finite(lag):
+                    out.append(f"cohort {idx}: window {wid} mirror_lag_hours {lag!r}")
+                continue
             if lag is not None and not (_finite(lag) and float(lag) <= lim):
                 out.append(f"cohort {idx}: window {wid} mirror_lag_hours {lag!r} > "
                            f"max_mirror_lag_hours {lim}")
@@ -970,12 +985,17 @@ def _embargo_problems(report: dict, cfg, windows: dict, rows_by: dict) -> list[s
     out: list[str] = []
     cap, h = float(cfg.embargo_hours), int(cfg.horizon)
     margin = 3600.0 * float(cfg.forward_margin_hours)
+    seen_ids = signed_seen_ids(report, cfg)
+    seen_any = {x for _, x in seen_ids}
     for wid, w in windows.items():
         e = w.get("embargo_hours")
         if not _finite(e) or isinstance(e, bool) or float(e) < 0 or float(e) > cap:
             out.append(f"window {wid}: embargo_hours {e!r} is not in [0, {cap}]")
             continue
         e = float(e)
+        if wid in seen_any and w.get("embargo_window") is not False:
+            out.append(f"window {wid}: a seen window with embargo_window "
+                       f"{w.get('embargo_window')!r}")
         if w.get("rule") != ("embargo" if e > 0 else "embargo0"):
             out.append(f"window {wid}: rule {w.get('rule')!r} for e = {e}")
         if not isinstance(w.get("min_release_ts"), int) or isinstance(w.get("min_release_ts"), bool):
@@ -998,22 +1018,34 @@ def _embargo_problems(report: dict, cfg, windows: dict, rows_by: dict) -> list[s
         idx, wids = c["index"], [x for x in c["window_ids"] if x in windows]
         judged.update(wids)
         bound = float(int(c["t_max"])) + margin
-        n_emb = 0
+        n_emb = n_seen = 0
         flag = {}
         for wid in wids:
             w = windows[wid]
+            if (int(idx), wid) in seen_ids:
+                # owner 2026-11-30: seen by its signed clocks; signed as not
+                # an embargo window and counted with the fresh ones (the
+                # released report format)
+                flag[wid] = False
+                n_seen += 1
+                continue
             fresh = int(w["min_target_ts"]) > bound and int(w["min_first_seen_ts"]) > bound
             flag[wid] = not fresh
             if w.get("embargo_window") is fresh:
                 out.append(f"cohort {idx}: window {wid} embargo_window "
                            f"{w.get('embargo_window')!r}; re-derived {not fresh}")
             n_emb += 0 if fresh else 1
+        n_un = len(wids) - n_seen
         if c.get("embargo_windows") != n_emb or c.get("fresh_windows") != len(wids) - n_emb:
             out.append(f"cohort {idx}: fresh/embargo {c.get('fresh_windows')!r}/"
                        f"{c.get('embargo_windows')!r}; re-derived {len(wids) - n_emb}/{n_emb}")
         if wids and (len(wids) - n_emb) < share * len(wids):
             out.append(f"cohort {idx}: fresh_share_short: {len(wids) - n_emb} fresh of "
                        f"{len(wids)} < {share}")
+        unseen_share = float(getattr(cfg, "min_unseen_window_share", 1.0))
+        if n_seen and n_un < unseen_share * len(wids):
+            out.append(f"cohort {idx}: unseen_share_short: {n_un} unseen of "
+                       f"{len(wids)} < {unseen_share}")
         for v in report.get("verdicts") or []:
             if int(v["cohort"]) != int(idx):
                 continue
@@ -1073,19 +1105,20 @@ def _draw_problems(report: dict, cfg, windows: dict) -> list[str]:
                 out.append(f"draw cohort {c['index']}: quota {k} {quota.get(k)!r} is not its "
                            f"{count.get(k, 0)} judged windows (capacity {capacity.get(k)!r})")
         if "cells" in c:
-            # owner 2026-11-27: equal weight per (frequency class, band) cell
-            # = equal judged counts, each at least min_cell_windows.
+            # A cohort's ``cells`` (a report signed before 2026-11-30, when
+            # the live cells were cut to equal counts) are its judged windows
+            # per (frequency class, band) cell. Since then the cells keep what
+            # they drew and a cohort carries no ``cells``; one that does is
+            # still bound to its judged set.
             got: dict[str, int] = {}
             for x in c["window_ids"]:
                 w = windows.get(x)
                 if w is not None:
                     k = f"{cell_class(w.get('freq'))}|{w.get('band')}"
                     got[k] = got.get(k, 0) + 1
-            n = set(got.values())
-            if got != c["cells"] or len(n) > 1 or (bands_on(cfg) and n and min(n) < int(
-                    cfg.min_cell_windows)):
-                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not equal judged "
-                           f"counts >= min_cell_windows (re-derived {got!r})")
+            if got != c["cells"]:
+                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not its judged "
+                           f"windows per cell (re-derived {got!r})")
     return out
 
 
@@ -1199,6 +1232,12 @@ def _feed_embargo(feed: dict, cfg) -> float | None:
     if isinstance(v, bool) or not _finite(v) or float(v) < 0:
         return None
     return min(float(v), float(cfg.embargo_hours))
+
+
+# owner 2026-11-30: the rules a SEEN window may fail (it is not provably
+# unseen); a missing clock, an unlisted feed or a forecast product never is.
+SEEN_REFUSALS = frozenset({"over_lag", "before_margin", "publish_ahead", "late_mirror",
+                           "absent_from_s0", "backfill"})
 
 
 def window_refusal(series: dict, feeds: dict, bound: float, cfg) -> str | None:
@@ -1446,7 +1485,13 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
             if s is None:
                 return f"window {wid} is not a series of snapshot {sha[:12]}"
             why = window_refusal(s, feeds, bound, cfg)
-            if why is not None:
+            seen = seen_on(cfg) and signed_seen(
+                w["min_target_ts"], w["min_first_seen_ts"], w["embargo_hours"],
+                w.get("mirror_lag_hours"), bound, cfg.max_mirror_lag_hours)
+            if seen and why not in SEEN_REFUSALS:
+                return (f"window {wid} is signed as seen but its snapshot at bound {bound} "
+                        f"says {why or 'unseen'}")
+            if why is not None and not seen:
                 return f"window {wid} is refused on its snapshot at bound {bound}: {why}"
             # rev6.10 (a): the snapshot's pinned e is at most the config's, a
             # publish-ahead series (a point seen before its data time) is
@@ -1456,7 +1501,7 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
                 return (f"window {wid}: its feed pins embargo_hours {pinned!r} above "
                         f"[lane_d] embargo_hours {cfg.embargo_hours}")
             e = _feed_embargo(feeds[_feed_key(s)], cfg)
-            if e > 0.0 and any(float(t) > float(f) for t, f in zip(s["target_ts"],
+            if not seen and e > 0.0 and any(float(t) > float(f) for t, f in zip(s["target_ts"],
                                                                   s["first_seen_ts"],
                                                                   strict=False)):
                 return (f"window {wid}: a publish-ahead series (a point first seen before its "
