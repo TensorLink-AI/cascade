@@ -15,7 +15,12 @@ A funded lane B entry may declare the expert rows its leg trains (WB14,
 * **sentinel targets** (WB18, §12b.5 LB5, D35) — a suite-target entry on the
   era's sentinel waits, uncharged, as ``deferred: sentinel_target``, in at
   most ``sentinel_max_defer_eras`` distinct eras; after that it is judged on
-  its target regardless.
+  its target regardless;
+* **GPU waits** (2026-11-30) — an entry whose last attempt found no
+  capacity for its miner-chosen GPU type (no fallback) is planned AFTER the
+  other entries of a tick, so it cannot hold targets or rows that an entry
+  able to rent now needs; it keeps its claim order among the waiting ones
+  and starts the first tick it is the only claim left on its targets/rows.
 
 Torch-free: the driver calls it under its lock with plain data.
 """
@@ -47,6 +52,23 @@ def row_cells(rows) -> set[tuple[int, int]]:
 def claim_key(reveal_block: int, hotkey: str) -> tuple[int, str]:
     """Seniority of a claim: earliest reveal, then the lower hotkey."""
     return int(reveal_block), str(hotkey)
+
+
+NO_CAPACITY = "no_capacity"
+
+
+def waits_for_gpu(entry) -> bool:
+    """Whether a funded entry is waiting for its miner-chosen GPU type: it
+    chose one (``gpu``), allowed no fallback, and its last attempt was
+    requeued ``no_capacity``. Such a leg is dispatched, finds no pod and
+    requeues seconds later, every tick; planned first it would reserve its
+    targets and rows for that whole tick and block every later claim on them
+    (lane B head-of-line block, 2026-11-30: a 4xA100 entry with ~1000
+    capacity requeues held ``transport`` against an 8xH100 entry that could
+    rent). The driver plans these entries last (``LaneBDriver.tick``)."""
+    return (bool(str(getattr(entry, "gpu", "") or ""))
+            and not bool(getattr(entry, "gpu_allow_fallback", False))
+            and str(getattr(entry, "last_error_class", "") or "") == NO_CAPACITY)
 
 
 @dataclass(frozen=True)
