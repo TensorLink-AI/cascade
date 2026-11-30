@@ -562,15 +562,21 @@ class LaneBQueue:
         hotkey free) filters BEFORE capacity is reserved, so an unfunded
         senior never holds a target's slot. Hotkeys in ``last`` (entries
         waiting for their miner-chosen GPU, ``row_claims.waits_for_gpu``)
-        reserve only after every other submission, FIFO among themselves."""
+        reserve only after every other submission: in ``last``'s order when
+        it is a sequence (``row_claims.wait_order``, least recently tried
+        first), FIFO among themselves when it is a set."""
         busy: dict[str, int] = {}
         for leg in self.open:
             for t in leg.sub.declared:
                 busy[t] = busy.get(t, 0) + 1
-        last = frozenset(last or ())
+        if isinstance(last, (set, frozenset)):
+            rank = dict.fromkeys(last, 0)
+        else:
+            rank = {hk: i for i, hk in enumerate(last or ())}
         out = []
         for sub in sorted(self.pending,
-                          key=lambda s: (s.hotkey in last, s.commit_block, s.hotkey)):
+                          key=lambda s: (s.hotkey in rank, rank.get(s.hotkey, 0),
+                                         s.commit_block, s.hotkey)):
             if eligible is not None and not eligible(sub):
                 continue
             if all(busy.get(t, 0) < cfg.legs_per_domain for t in sub.declared):

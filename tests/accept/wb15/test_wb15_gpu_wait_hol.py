@@ -27,7 +27,7 @@ from types import SimpleNamespace
 import pytest
 
 from . import helpers as h
-from .helpers import HK_A, HK_B, HK_C, ROWS_A, ROWS_B, ROWS_C
+from .helpers import HK_A, HK_B, HK_C, HK_E, HK_F, ROWS_A, ROWS_B, ROWS_C
 
 
 @pytest.fixture(autouse=True)
@@ -209,3 +209,88 @@ def test_only_a_gpu_wait_moves_back_a_fallback_senior_keeps_claim_order(tmp_path
     _no_gpu(sc, HK_A)
     assert [leg.sub.hotkey for leg in sc.tick()] == [HK_B], (
         "without fallback the senior waits for its GPU behind the junior")
+
+
+# ── waiting entries take turns (2026-11-30 23:25 follow-up) ──────────────────
+#
+# Live: BOTH funded entries waited for their GPU (5DqkC6mW 4xA100, 5HovCzms
+# 8xH100, sharing ``transport`` at legs_per_domain 1). Claim order among the
+# waiting put 5DqkC6mW first every tick; it reserved ``transport``, requeued
+# no_capacity seconds later, and 5HovCzms was never tried. Among waiting
+# entries the least recently tried now goes first (``row_claims.wait_order``).
+
+
+def _both_waiting(sc, *, esft: bool = False) -> None:
+    """A (senior) and C (junior) share the only ``energy`` slot, both on a
+    chosen GPU without fallback; A tried at t, C tried later at t+60."""
+    _one_leg_per_domain(sc)
+    _fund(sc, HK_A, 10, None if esft else ROWS_A, gpu="4xA100")
+    _fund(sc, HK_C, 30, None if esft else ROWS_C, gpu="8xH100")
+    assert [leg.sub.hotkey for leg in sc.open_gate()] == [HK_A]
+    sc.clock.t += 60.0
+    _no_gpu(sc, HK_A)
+    assert [leg.sub.hotkey for leg in sc.tick()] == [HK_C], "C not yet waiting: it goes first"
+    sc.clock.t += 60.0
+    _no_gpu(sc, HK_C)
+
+
+def test_wait_order_least_recently_tried_first_then_claim_order():
+    from cascade.trainer.row_claims import wait_order
+
+    def e(reveal, phase_at, last_active=0.0):
+        return SimpleNamespace(reveal_block=reveal, phase_at=phase_at,
+                               last_active=last_active, funded_at=1.0)
+
+    funded = {HK_A: e(10, 500.0), HK_B: e(20, 100.0), HK_C: e(30, 100.0)}
+    assert wait_order(funded, {HK_A, HK_B, HK_C}) == (HK_B, HK_C, HK_A), (
+        "least recently tried first, claim order on a tie")
+    assert wait_order(funded, {HK_A}) == (HK_A,)
+    assert wait_order(funded, set()) == ()
+    # a rows-held touch moves last_active, never the last-tried stamp
+    funded[HK_B] = e(20, 100.0, last_active=900.0)
+    assert wait_order(funded, {HK_A, HK_B}) == (HK_B, HK_A)
+
+
+def test_next_dispatchable_orders_last_by_the_given_sequence():
+    from cascade.trainer.expert_lane import LaneBQueue, LaneBSubmission
+
+    lb1 = dataclasses.replace(h.lane_b_cfg(), legs_per_domain=1)
+    q = LaneBQueue()
+    for hk, cb in ((HK_A, 10), (HK_B, 20), (HK_C, 30)):
+        q.submit(LaneBSubmission(hotkey=hk, uid=1, gen_ref=h.ref_of(hk), domain="energy",
+                                 commit_block=cb), lb1)
+    assert [s.hotkey for s in q.next_dispatchable(lb1, last=(HK_B, HK_A))] == [HK_C]
+    assert [s.hotkey for s in q.next_dispatchable(lb1, last=(HK_B, HK_A, HK_C))] == [HK_B], (
+        "the waiting entries reserve in the given (least recently tried) order")
+    assert [s.hotkey for s in q.next_dispatchable(lb1, last={HK_B, HK_A, HK_C})] == [HK_A], (
+        "a set keeps FIFO among the waiting (unchanged)")
+
+
+@pytest.mark.parametrize("esft", [False, True], ids=["declared", "esft"])
+def test_two_waiting_entries_sharing_a_target_take_turns(tmp_path, esft):
+    sc = h.Scenario(tmp_path)
+    _both_waiting(sc, esft=esft)
+    # A was tried longer ago than C: A's turn
+    assert [leg.sub.hotkey for leg in sc.tick()] == [HK_A], "the least recently tried first"
+    sc.clock.t += 60.0
+    _no_gpu(sc, HK_A)
+    started = sc.tick()
+    assert [leg.sub.hotkey for leg in started] == [HK_C], (
+        "after the senior is tried, the junior waiting on the same target gets the next "
+        f"tick (alternation), got {[leg.sub.hotkey[:9] for leg in started]}")
+    sc.clock.t += 60.0
+    _no_gpu(sc, HK_C)
+    assert [leg.sub.hotkey for leg in sc.tick()] == [HK_A], "and back to the senior"
+    _assert_waiting_uncharged(sc, HK_C)
+
+
+def test_non_waiting_entries_still_first_in_claim_order(tmp_path):
+    sc = h.Scenario(tmp_path)
+    _both_waiting(sc)
+    # two non-waiting entries on the same target: the senior of them wins the
+    # slot over both waiting entries, exactly as before
+    _fund(sc, HK_E, 40)
+    _fund(sc, HK_F, 50)
+    assert [leg.sub.hotkey for leg in sc.tick()] == [HK_E]
+    sc.return_leg(HK_E, pointer="miner/leg-e@sha256:" + "e" * 64)
+    assert [leg.sub.hotkey for leg in sc.tick()] == [HK_F]
