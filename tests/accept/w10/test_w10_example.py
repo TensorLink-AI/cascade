@@ -318,3 +318,33 @@ def test_the_downloaded_script_is_never_run(run, tmp_path):
     assert "SystemExit" in (out / "score_round.py").read_text()
     src = ex.__loader__.get_source(ex.__name__)
     assert "runpy" not in src and "subprocess" not in src and "exec(" not in src
+
+
+def test_the_v2_live_layout_loads_per_window_horizons(tmp_path):
+    """2026-11-30 example: the live half carries per-window horizons in the
+    public layout (flat target + target_offsets); both schemas are accepted
+    and the pinned manifest is the replaced one."""
+    import numpy as np
+
+    from cascade.miner import lane_d_example as ex
+
+    assert ex.ROUNDS.get("9615600") == "874c37af89522bb0d2af895791da932c74d2354d3ccc14ba61f99b8c5cef1a62", \
+        "the CLI does not pin the replaced example manifest"
+    assert {"lane-d-example-round/1", "lane-d-example-round/2"} <= getattr(ex, "SCHEMAS", frozenset())
+    hs = [64, 320, 32]
+    hist = [np.arange(100.0 + i) for i in range(3)]
+    tgt = [np.full(h, float(i)) for i, h in enumerate(hs)]
+    ho = np.concatenate([[0], np.cumsum([len(x) for x in hist])])
+    to = np.concatenate([[0], np.cumsum(hs)])
+    np.savez(tmp_path / "live_windows.npz", window_id=np.array(["a", "b", "c"]),
+             series_id=np.array(["a", "b", "c"]), source=np.array(["s0", "s1", "s1"]),
+             freq=np.array(["h", "D", "W"]), band=np.array(["short", "medium", "short"]),
+             h=np.array(hs), seasonal_period=np.array([24, 7, 1]),
+             n_channels=np.array([1, 1, 1]), history_len=np.array([len(x) for x in hist]),
+             history=np.concatenate(hist), history_offsets=ho,
+             target=np.concatenate(tgt), target_offsets=to,
+             house_crps=np.array([0.1, 0.2, 0.3]), house_mase=np.array([1.0, 2.0, 3.0]))
+    ws = ex.load_live(tmp_path / "live_windows.npz")
+    assert [w["window_id"] for w in ws] == ["a", "b", "c"]
+    assert [len(w["target"]) for w in ws] == hs and [len(w["history"]) for w in ws] == [100, 101, 102]
+    assert ws[1]["house"] == (0.2, 2.0) and ws[1]["seasonal_period"] == 7

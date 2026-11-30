@@ -90,7 +90,7 @@ Real lane D evaluation windows, each with the score of the current king (the
 house, the best lane A checkpoint), and a script that judges your checkpoint
 against it by the settlement rule (both halves, 50/50, the crown bar).
 
-One command downloads it (about 190 MB, every file checked against a sha256
+One command downloads it (about 860 MB, every file checked against a sha256
 pinned in the CLI) and scores your checkpoint:
 
 ```bash
@@ -108,10 +108,10 @@ What is in it
 
 | File | What |
 |---|---|
-| [`live_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/live_windows.npz) | 5,503 windows of a retired live pool (832 sources, horizon 64), with the house's forecast, CRPS and MASE per window |
-| [`public_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/public_windows.npz) | The 496 public-benchmark windows settlement 9,615,600 judged (GiftEvalPretrain and RMISC, horizons 32 to 928), with the house's CRPS and MASE per window |
+| [`live_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/live_windows.npz) | 4,064 windows of a retired live pool (697 sources, one per series) drawn with the settlement's live draw in the horizon mix (1,499 short, 1,297 medium, 1,268 long), with the house's CRPS and MASE per window |
+| [`public_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/public_windows.npz) | 5,000 public-benchmark windows cut by the size rule from settlement 9,617,400's draw (4,327 GiftEvalPretrain, 673 RMISC; horizons 32 to 928, up to 32 channels), with the house's CRPS and MASE per window (about 820 MB) |
 | [`score_round.py`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/score_round.py) | Scores your checkpoint on both files and prints the verdict |
-| [`manifest.json`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/manifest.json) | sha256 of each file, the settlement's parameters and bar |
+| [`manifest.json`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/manifest.json) | sha256 of each file, the parameters and the bar |
 
 Without the CLI (an older checkout), fetch the files and run the script that
 ships with the round:
@@ -129,10 +129,12 @@ python /path/to/example-round/score_round.py \
 Either way it prints your gain over the house on each half, the combined
 lower bound, the bar, and whether you would clear. You do not need the house weights: the
 round stores the house's score for every window. It is an unsigned example,
-not a settlement. The live pool validators judge on is newer and private, and a
-settlement now judges 5000 windows on each half in the horizon mix (this
-round has 5,503 live windows at horizon 64 and 496 public ones), so treat
-the result as directional.
+not a settlement. The live pool validators judge on is newer and private,
+and a settlement judges only the live windows that are unseen for your entry
+(this retired pool has no entry to be unseen for, so its 4,064 windows are not
+cut by those clocks), so treat the result as directional. The files were
+replaced on 2026-11-30 (the folder keeps its old name); an older checkout's
+CLI refuses the new manifest, so update the repo or use the script.
 
 **Scoring environments.** Validators score lane D only on an environment
 listed as `qualified` in `deploy/laned/scoring_envs.toml` and past its
@@ -182,9 +184,7 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   masked; a history of 32 clean points or more is used at its own length.
   The score is
   `L = (1 − public_weight) · L_live + public_weight · L_public` with
-  `public_weight` = 0.5, and you must gain on each half separately. (The
-  example round predates this rule: settlement 9,615,600 judged 496 public
-  windows.)
+  `public_weight` = 0.5, and you must gain on each half separately.
 - **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
   about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).

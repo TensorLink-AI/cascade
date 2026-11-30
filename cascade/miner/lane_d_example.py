@@ -44,12 +44,14 @@ BASE_URL = "https://s3.hippius.com/cascade-manifests/lane-d/example-round"
 DEFAULT_ROUND = "9615600"
 # round -> sha256 of its manifest.json; the manifest pins every other file.
 ROUNDS = {
-    "9615600": "cd380859cd47fda16eefebfcea41547232438b6ff8199478d9b4dc37ba78afbb",
+    "9615600": "874c37af89522bb0d2af895791da932c74d2354d3ccc14ba61f99b8c5cef1a62",  # replaced 2026-11-30
 }
 MANIFEST = "manifest.json"
 README = "README.md"                    # prose only: fetched best-effort, not pinned
 LIVE, PUBLIC = "live_windows.npz", "public_windows.npz"
-SCHEMA = "lane-d-example-round/1"
+SCHEMA = "lane-d-example-round/2"
+# /1: live half at horizon 64 (target (n, 64)); /2: per-window horizons (target_offsets)
+SCHEMAS = frozenset({"lane-d-example-round/1", SCHEMA})
 DEFAULT_OUT = Path("lane-d-example-round")
 TIMEOUT_S = 60
 _CHUNK = 1 << 20
@@ -196,7 +198,7 @@ def load_manifest(round_dir: Path) -> dict:
     except (OSError, ValueError) as e:
         raise ExampleError("example_manifest_invalid",
                            f"{round_dir / MANIFEST} is not a readable manifest: {e}") from e
-    if man.get("schema") != SCHEMA or not isinstance(man.get("files"), dict):
+    if man.get("schema") not in SCHEMAS or not isinstance(man.get("files"), dict):
         raise ExampleError("example_manifest_invalid",
                            f"{round_dir / MANIFEST} is not a {SCHEMA} manifest")
     return man
@@ -206,9 +208,13 @@ def load_manifest(round_dir: Path) -> dict:
 
 
 def load_live(path: Path) -> list[dict]:
-    """The retired live pool's windows that carry a house score (the spent
-    pool preview layout: flat ``history`` + ``history_offsets``)."""
+    """The retired live pool's windows that carry a house score: the /2
+    layout (per-window horizons, as :func:`load_public` reads them) or the
+    /1 spent pool preview layout (flat ``history`` + ``history_offsets``,
+    target ``(n, 64)``, ``has_house``)."""
     z = np.load(path, allow_pickle=False)
+    if "target_offsets" in z.files:
+        return [{k: v for k, v in w.items() if k != "family"} for w in _load_flat(z)]
     hist, off, tgt = z["history"], z["history_offsets"], z["target"]
     wid, src, sp = z["window_id"], z["source"], z["seasonal_period"]
     crps, mase, has = z["house_crps"], z["house_mase"], z["has_house"]
@@ -223,9 +229,13 @@ def load_live(path: Path) -> list[dict]:
 def load_public(path: Path) -> list[dict]:
     """The public half: per window ``n_channels`` series, each history
     ``history_len`` long and each target ``h`` long, flat row-major."""
-    z = np.load(path, allow_pickle=False)
+    return _load_flat(np.load(path, allow_pickle=False))
+
+
+def _load_flat(z) -> list[dict]:
     hist, ho, tgt, to = z["history"], z["history_offsets"], z["target"], z["target_offsets"]
-    wid, src, fam, freq = z["window_id"], z["source"], z["family"], z["freq"]
+    wid, src, freq = z["window_id"], z["source"], z["freq"]
+    fam = z["family"] if "family" in z.files else np.array([""] * len(wid))
     sp, hh, nc, hl = z["seasonal_period"], z["h"], z["n_channels"], z["history_len"]
     crps, mase = z["house_crps"], z["house_mase"]
     out = []
