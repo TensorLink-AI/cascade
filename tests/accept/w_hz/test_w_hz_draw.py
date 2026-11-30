@@ -151,6 +151,21 @@ def test_seen_windows_fill_the_draw_and_the_unseen_share_holds():
     assert {w["window_id"] for w in other["windows"]} != {w["window_id"] for w in full["windows"]}
 
 
+def test_the_seen_fill_is_sized_after_the_fresh_share_trim():
+    """Embargo windows the fresh share drops must not hold budget the seen
+    windows could fill (replay 2026-11-30: 3,978 judged instead of 5,000)."""
+    d = need(DRAW, "draw_band_windows")
+    cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2,
+                   min_fresh_window_share=0.5)
+    fresh = _cands(n_series=6)
+    emb = [{**c, "window_id": "e" + c["window_id"], "series_id": "e" + c["series_id"],
+            "embargo_window": True} for c in _cands(n_series=30)]
+    got = d.draw_band_windows([*fresh, *emb, *_seen_cands(80)],
+                              boundary_block_hash=HASH_A, cfg=cfg)
+    assert got["fresh_windows"] == 6 and got["embargo_windows"] == 6
+    assert got["seen_windows"] == 48 and len(got["windows"]) == 60
+
+
 def test_seen_candidates_never_displace_or_repeat_an_unseen_series():
     d = need(DRAW, "draw_band_windows")
     cfg = band_cfg(min_windows=3, min_clusters=2, min_unseen_window_share=0.2)

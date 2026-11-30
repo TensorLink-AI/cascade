@@ -236,7 +236,9 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
        candidate whose target does not overlap (in data time) a window already
        drawn from that series (any band): fresh first, the band and the cut
        of every window are thus the block hash's;
-    3. the SEEN pass (only with seen candidates): what is left of the budget
+    3. the SEEN pass (only with seen candidates; the fresh share of step 4
+       is first applied to the unseen picks, so the fill is sized on the
+       unseen windows that stay): what is left of the budget
        is split the same way over the seen candidates, one permutation per
        cell (cells in key order, after every unseen permutation), the same
        round-robin and the same per-series rule, so a series judged on an
@@ -286,6 +288,17 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     picks: list[dict] = []
     _round_robin(queues, {k: int(quota[k]) for k in queues}, taken, picks)
     if seen_cell:
+        # The fresh share is settled on the unseen picks first, so the seen
+        # pass fills what the judged unseen windows really leave of the budget
+        # (a series whose embargo window goes here may still give a seen one).
+        u_emb = [w for w in picks if w["embargo_window"]]
+        k_u = fresh_keep(len(u_emb), len(picks) - len(u_emb), float(cfg.min_fresh_window_share))
+        if k_u < len(u_emb):
+            drop = {w["window_id"] for w in u_emb[k_u:]}
+            picks[:] = [w for w in picks if w["window_id"] not in drop]
+            taken.clear()
+            for w in picks:
+                taken.setdefault(w["series_id"], []).append((int(w["t0"]), int(w["t1"])))
         q_seen = split_quota({k: len(v) for k, v in sorted(seen_cell.items())},
                              total - len(picks))
         s_queues = {k: [seen_cell[k][i] for i in rng.permutation(len(seen_cell[k]))]

@@ -93,10 +93,12 @@ SEEN_REASONS: frozenset[RefusalReason] = frozenset({
     RefusalReason.LATE_MIRROR, RefusalReason.ABSENT_FROM_S0, RefusalReason.BACKFILL})
 
 
-def seen_pick_ids(pool: dict) -> set[str]:
+def seen_pick_ids(pool: dict, among: set[str] | None = None) -> set[str]:
     """The windows of ``pool`` (the newest snapshot) that may be drawn as SEEN
     windows: one per series, the window whose ``sha256("lane-d/seen\n" + id)``
-    is lowest. A series' bands all end at its newest point, so the draw takes
+    is lowest, among the ids in ``among`` when given (the windows the forward
+    rule turns away, so a series with one unseen band still gives a seen
+    window from another band). A series' bands all end at its newest point, so the draw takes
     one window of a series at most; picking it here keeps the forecast work to
     one window per series (owner 2026-11-30: the eval has to be quick) and
     spreads the series over their short / medium / long bands. The pick reads
@@ -104,7 +106,7 @@ def seen_pick_ids(pool: dict) -> set[str]:
     best: dict[str, tuple[str, str]] = {}
     for w in pool["windows"]:
         wid = str(w["window_id"])
-        if not wid:
+        if not wid or (among is not None and wid not in among):
             continue
         rank = hashlib.sha256(f"lane-d/seen\n{wid}".encode()).hexdigest()
         sid = str(w["series_id"])

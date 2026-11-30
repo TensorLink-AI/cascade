@@ -613,6 +613,13 @@ def test_the_eval_host_forecasts_the_seen_candidates(tmp_path):
             by_series[w["series_id"]] = by_series.get(w["series_id"], 0) + 1
     assert set(by_series.values()) == {1} and len(by_series) == len(fleet)
     assert fwd.seen_pick_ids(pool) == picked, "the pick is not a function of the pool"
+    # among: the pick is made over the given ids only, so a series whose
+    # first-ranked band is unseen still gives a seen window from another band.
+    rest = {w["window_id"] for w in pool["windows"]} - picked
+    second = fwd.seen_pick_ids(pool, rest)
+    assert second <= rest and second
+    assert len({w["series_id"] for w in pool["windows"] if w["window_id"] in second}) == len(second)
+    assert fwd.seen_pick_ids(pool, set()) == set()
     new_ids = {s["rec"]["series_id"] for s in new}
     unseen = {w["window_id"] for w in pool["windows"] if w["series_id"] in new_ids}
     seen = {w["window_id"] for w in pool["windows"]

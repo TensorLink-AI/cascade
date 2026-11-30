@@ -275,10 +275,12 @@ def _seen_triples(pools: list[dict], ld, as_of: int | None, patch: int | None,
     if as_of is None or not pools or not seen_on(ld):
         return []
     pool = pools[-1]
-    ids = seen_pick_ids(pool)
     by_id = {w["window_id"]: w for w in pool["windows"]}
+    verdicts = list(eligible_windows(pool, t_entry=int(as_of), t_king=int(as_of), cfg=ld))
+    ids = seen_pick_ids(pool, {v.window_id for v in verdicts
+                               if v.seen and "band" in by_id.get(v.window_id, {})})
     out = []
-    for v in eligible_windows(pool, t_entry=int(as_of), t_king=int(as_of), cfg=ld):
+    for v in verdicts:
         w = by_id.get(v.window_id)
         if (w is None or not v.seen or v.window_id not in ids or v.window_id in unseen
                 or "band" not in w or not _usable(w, window_horizon(w, ld))):

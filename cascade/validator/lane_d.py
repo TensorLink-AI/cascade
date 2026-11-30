@@ -926,12 +926,13 @@ def _seen_set(pools: list[dict], members: list[str], bars: list[str], king_ts: i
     pool = pools[-1]
     t_entry = max(int(recs[m]["reveal_ts"]) for m in members)
     admitted, _ = _admitted_versions(pools, t_entry, int(king_ts), cfg)
-    keep = seen_pick_ids(pool)
+    verdicts = list(eligible_windows(pool, t_entry=t_entry, t_king=int(king_ts), cfg=cfg))
+    keep = seen_pick_ids(pool, {w["window_id"] for w, v in zip(
+        pool["windows"], verdicts, strict=True) if v.seen and "band" in w})
     picks = picks or {}
     taken = {w["window_id"] for w, _, _ in unseen}
     out = []
-    for w, v in zip(pool["windows"], eligible_windows(
-            pool, t_entry=t_entry, t_king=int(king_ts), cfg=cfg), strict=True):
+    for w, v in zip(pool["windows"], verdicts, strict=True):
         wid = w["window_id"]
         if not wid or not v.seen or wid not in keep or wid in admitted or wid in taken \
                 or "band" not in w:

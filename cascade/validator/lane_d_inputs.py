@@ -219,7 +219,12 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
     # owner 2026-11-30: with ``min_unseen_window_share`` below 1 the newest
     # pin's seen windows (one per series, :func:`seen_pick_ids`) are forecast
     # too: the draw fills the judged set from them.
-    seen_ids = seen_pick_ids(pools[-1]) if bands and pools and seen_on(ld) else set()
+    seen_ids: set[str] = set()
+    if bands and pools and seen_on(ld) and bound_lo is not None:
+        feeds_new = pools[-1].get("feeds") or {}
+        seen_ids = seen_pick_ids(pools[-1], {
+            w["window_id"] for w in pools[-1]["windows"] if "band" in w and window_reason(
+                w, feeds_new, float(bound_lo), ld, embargo=True) in SEEN_REASONS})
     for n, pool in enumerate(pools):
         feeds = pool.get("feeds") or {}
         newest = n == len(pools) - 1
