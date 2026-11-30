@@ -26,6 +26,13 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    the frozen members, judged on the intersection of their frozen sets that
    is eligible for ``max(T over cohort ∪ king)`` and has forecasts; the
    latest-T members are deferred until that intersection meets the floors.
+   A deferred member whose own frozen set cannot give a draw that meets
+   the floors (:func:`_own_draw_meets_floors`: forecasts, the other members
+   and the settlement's window budget aside) has its unjudged set opened
+   again (:func:`~cascade.validator.lane_d_frozen.reopen_frozen_set`, owner
+   2026-11-30), so it keeps growing instead of waiting on a set that can
+   never be judged; a member deferred for any other reason keeps its frozen
+   set.
    Each judged window is scored, and its report row taken, from ONE
    snapshot: the earliest loaded one admitting it for that bound (RV4); the
    report names it (``windows[].snapshot_sha256``, ``pool.snapshots``).
@@ -170,7 +177,7 @@ from ..shared.lane_d_horizons import bands_on, cell_class
 from .lane_d_bench import paired_gate, sweep_record_text
 from .lane_d_draw import draw_band_windows, draw_windows, freq_class
 from .lane_d_forward import eligible_windows, window_horizon
-from .lane_d_frozen import advance_frozen_set
+from .lane_d_frozen import advance_frozen_set, reopen_frozen_set
 from .lane_d_gate import gate_record
 from .lane_d_house import check_house
 from .lane_d_queue import select_queue
@@ -468,10 +475,10 @@ def judge_cohort(king: tuple, members: list[tuple], *, clusters: list, cfg, seed
     ``"<frequency class>|<band>"`` label; ``public["cells"]`` the public
     windows'. Given, each result also carries ``cells``, the point gain per
     ``"<half>|<class>|<band>"`` (an optional report extra). The statistic
-    itself is unchanged: the live draw balances its cells to equal counts, so
-    the unweighted mean already weights every live cell equally; the public
-    half is the unweighted mean of the windows its size rule keeps (owner
-    2026-11-30: no balance by cell there)."""
+    itself is unchanged: each half is the unweighted mean of its judged
+    windows (owner 2026-11-30: no balance by cell on either half; the live
+    cells keep what the draw gave them, the public half what its size rule
+    keeps)."""
     bar = float(cfg.d_margin) if bar is None else float(bar)
     floor = float(cfg.window_ratio_floor)
     w = float(cfg.public_weight)
@@ -958,6 +965,24 @@ def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
     by_id = {w["window_id"]: (w, pool, v) for w, pool, v in picked}
     ws = [by_id[x["window_id"]] for x in d["windows"]]
     return ws, d, bool(d["meets_floors"])
+
+
+def _own_draw_meets_floors(pools: list[dict], rec: dict, king_ts: int, cfg,
+                           block_hash: str) -> bool:
+    """Whether the seeded draw from one entry's own frozen set meets the
+    floors: over every window of the set that is admitted for its bound, has
+    a usable target and was not judged before, with the whole
+    ``max_windows_per_settlement`` as budget. Forecasts, the other cohort
+    members and what earlier cohorts left of the budget are left aside, so a
+    False is the set's own shortfall (owner 2026-11-30: such a set reopens),
+    never the eval host's or the cohort's."""
+    admitted, _ = _admitted_versions(pools, int(rec["reveal_ts"]), int(king_ts), cfg)
+    used = set(rec["used_windows"])
+    picked = [admitted[wid] for wid in sorted(rec["frozen_set"]["window_ids"])
+              if wid in admitted and wid not in used
+              and _usable(admitted[wid][0], window_horizon(admitted[wid][0], cfg))]
+    _, _, ok = _drawn(picked, cfg, block_hash, int(cfg.max_windows_per_settlement))
+    return bool(ok)
 
 
 def _band_cand(w: dict, v) -> dict:
@@ -1541,6 +1566,15 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         while members and not ok:
             m = members.pop()
             skip(m, "pending_floor", recs[m])
+            if boundary_block_hash is not None and not _own_draw_meets_floors(
+                    pools, recs[m], king_ts, cfg, boundary_block_hash):
+                # owner 2026-11-30: the set froze on its count before the
+                # draw's own rules (no two overlapping targets of a series,
+                # the source cap, the fresh share), and no draw from it meets
+                # the floors: unjudged, it reopens and keeps growing. A member
+                # deferred for another reason (the cohort's intersection, a
+                # missing forecast, the window budget) keeps its frozen set.
+                recs[m]["frozen_set"] = reopen_frozen_set(recs[m]["frozen_set"])
             if members:
                 eligible, refused = _cohort_set(pools, members, bars, king_ts, recs,
                                                 forecasts, cfg, pinned, picks)
@@ -1621,12 +1655,11 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             # Present only with a house bar (absent, not null, when the
             # house holds KING_D: one bar, today's shape).
             cohort["house_digest"] = hd
-        if drawn is not None and "cells" in drawn:
-            # owner 2026-11-27 (optional extras): the judged windows per
-            # (frequency class, band) cell, equal by construction, and the
-            # cells left out below min_cell_windows.
-            cohort["cells"] = dict(drawn["cells"])
-            cohort["cells_dropped"] = dict(drawn["cells_dropped"])
+        # owner 2026-11-30: the live cells keep what they drew (no cut to
+        # equal counts), so the cohort carries no ``cells`` /
+        # ``cells_dropped``: a checker released before this reads a cohort
+        # ``cells`` as equal counts and would refuse unequal ones. The judged
+        # count per cell is each verdict's ``cells`` (``n``).
         cohorts.append(cohort)
         if drawn is not None:
             # quota: the windows the draw kept per "<timeframe>|<bin>" cell
@@ -1637,7 +1670,7 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                 # band draw: the signed per-"<timeframe>|<bin>" record stays the
                 # pre-band shape (every band of a freq is its "forward" bin), so
                 # the deployed checker binds it unchanged; the per-cell counts
-                # are the cohort's ``cells``.
+                # are the verdicts' ``cells``.
                 capacity = {}
                 for w, _, _ in eligible:
                     k = f"{str(w.get('freq') or '')}|forward"

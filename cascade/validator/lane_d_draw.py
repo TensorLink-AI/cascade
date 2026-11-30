@@ -191,26 +191,6 @@ def draw_windows(cells, *, boundary_block_hash: str, cfg, budget: int | None = N
 # ── per-window horizon bands (owner 2026-11-27) ─────────────────────────────
 
 
-def balance_cells(ws: list[dict], min_cell: int) -> tuple[list[dict], dict, dict]:
-    """Equal weight per ``(frequency class, band)`` cell by equal counts:
-    a cell with fewer than ``min_cell`` windows is left out, every other cell
-    keeps its first ``m`` windows in draw order (``m`` = the smallest kept
-    cell's count). ``(kept in draw order, {cell: n kept}, {cell: n dropped
-    cell})``. Equal counts make the unweighted per-window mean (the statistic
-    every checker re-derives from the rows) the equal-weight-per-cell mean."""
-    by: dict[str, list[dict]] = {}
-    for w in ws:
-        by.setdefault(w["cell"], []).append(w)
-    small = {k: len(v) for k, v in by.items() if len(v) < int(min_cell)}
-    big = {k: v for k, v in by.items() if k not in small}
-    if not big:
-        return [], {}, dict(sorted(small.items()))
-    m = min(len(v) for v in big.values())
-    keep = {w["window_id"] for v in big.values() for w in v[:m]}
-    return ([w for w in ws if w["window_id"] in keep], {k: m for k in sorted(big)},
-            dict(sorted(small.items())))
-
-
 def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
                       budget: int | None = None) -> dict:
     """The seeded draw of a cohort's band candidates (owner 2026-11-27).
@@ -229,10 +209,14 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
        not overlap (in data time) a window already drawn from that series
        (any band): fresh first, the band and the cut of every window are thus
        the block hash's;
-    4. the source cap (:func:`cap_source_share`), then :func:`balance_cells`
-       and the minimum fresh share (:func:`fresh_keep`, the last-drawn embargo
-       windows dropped first), repeated until neither changes the set;
+    4. the source cap (:func:`cap_source_share`), then the minimum fresh
+       share (:func:`fresh_keep`, the last-drawn embargo windows dropped
+       first);
     5. the floors after.
+
+    Every cell keeps what it drew (owner 2026-11-30: the cells are no longer
+    cut to equal counts and no cell is left out, as on the public half);
+    ``cells`` is the judged count per cell.
     """
     from ..shared.lane_d_horizons import cell_class
 
@@ -249,7 +233,7 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     if total < int(cfg.min_windows):
         return {**out, "quota": {k: 0 for k in caps}, "windows": [], "fresh_windows": 0,
                 "embargo_windows": 0, "meets_floors": False, "short_reason": None,
-                "deferred": DEFERRED_BUDGET, "cells": {}, "cells_dropped": {}}
+                "deferred": DEFERRED_BUDGET, "cells": {}}
     quota = split_quota(caps, total)
     rng = np.random.default_rng(_seed_to_int(seed))
     queues = {}
@@ -285,18 +269,13 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
         [{"window_id": w["window_id"], "source": w["source"]} for w in picks],
         max_share=float(cfg.max_source_share), seed=seed)}
     kept = [w for w in picks if w["window_id"] in kept_ids]           # draw order
-    share = float(cfg.min_fresh_window_share)
-    ws, cells, dropped = kept, {}, {}
-    while True:
-        ws, cells, dropped_now = balance_cells(ws, int(cfg.min_cell_windows))
-        dropped.update({k: max(v, dropped.get(k, 0)) for k, v in dropped_now.items()})
-        emb = [w for w in ws if w["embargo_window"]]
-        fresh_w = [w for w in ws if not w["embargo_window"]]
-        k_emb = fresh_keep(len(emb), len(fresh_w), share)
-        if k_emb == len(emb):
-            break
-        gone = {w["window_id"] for w in emb[k_emb:]}
-        ws = [w for w in ws if w["window_id"] not in gone]
+    emb = [w for w in kept if w["embargo_window"]]
+    k_emb = fresh_keep(len(emb), len(kept) - len(emb), float(cfg.min_fresh_window_share))
+    gone = {w["window_id"] for w in emb[k_emb:]}
+    ws = [w for w in kept if w["window_id"] not in gone]
+    cells: dict[str, int] = {}
+    for w in ws:
+        cells[w["cell"]] = cells.get(w["cell"], 0) + 1
     final = sorted(ws, key=lambda w: w["window_id"])
     meets = _floors(final, cfg)
     short = SHORT_FRESH if not meets and _floors(kept, cfg) else None
@@ -304,8 +283,8 @@ def draw_band_windows(cands: list[dict], *, boundary_block_hash: str, cfg,
     return {**out, "quota": quota, "windows": [{k: v for k, v in w.items()} for w in final],
             "fresh_windows": len(final) - n_emb, "embargo_windows": n_emb,
             "meets_floors": meets, "short_reason": short, "deferred": None,
-            "cells": cells, "cells_dropped": dict(sorted(dropped.items()))}
+            "cells": dict(sorted(cells.items()))}
 
 
-__all__ = ["DEFERRED_BUDGET", "SHORT_FRESH", "balance_cells", "cell_capacity", "cell_key",
+__all__ = ["DEFERRED_BUDGET", "SHORT_FRESH", "cell_capacity", "cell_key",
            "draw_band_windows", "draw_seed", "draw_windows", "fresh_keep", "split_quota"]

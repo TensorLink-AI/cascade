@@ -7,9 +7,18 @@ admits for ``max(T_E, T_K)``, deduplicated by window id. At every check the
 union is capped so that no single source holds more than
 ``[lane_d] max_source_share`` of it (:func:`cap_source_share`, the fewest
 windows dropped, the drop seeded by the settlement). If the capped set meets
-``min_windows`` and ``min_clusters`` the set freezes; once frozen it never
-changes. If the capped set misses a floor the entry keeps its uncapped union
-and the cap runs again at the next check with that settlement's seed.
+``min_windows`` and ``min_clusters`` the set freezes;
+:func:`advance_frozen_set` never changes a frozen set. If the capped set
+misses a floor the entry keeps its uncapped union and the cap runs again at
+the next check with that settlement's seed.
+
+One exception, the settlement's (owner 2026-11-30, :func:`reopen_frozen_set`):
+a set froze on its count, but the draw from it (no two overlapping targets of
+a series, the source cap, the fresh share) is below the floors, so the entry
+cannot be judged on it. Unjudged, the set opens again and keeps growing with
+every later snapshot until a draw from it meets the floors. A set an entry
+was judged on is never reopened, nor the set of an entry deferred for another
+reason (the cohort's intersection, a missing forecast, the window budget).
 
 The progress record (:func:`advance_frozen_set`) is plain JSON so it can live
 in ``lane_d_state.json``::
@@ -126,4 +135,19 @@ def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed:
             "set_sha256": None, "seed": None}
 
 
-__all__ = ["advance_frozen_set", "cap_source_share", "set_sha256"]
+def reopen_frozen_set(progress: dict) -> dict:
+    """A frozen ``progress`` whose own draw misses the floors, open again
+    (owner 2026-11-30). The freeze counts the capped union; the settlement's
+    draw then takes no two overlapping targets of one series and applies the
+    source cap and the fresh share to what it drew, so a set can freeze at
+    ``min_windows`` and never yield ``min_windows`` judged windows. Such a set
+    was not judged: it keeps its windows and accumulates again, and the next
+    :func:`advance_frozen_set` freezes the larger union. ``progress`` is never
+    mutated; every other key (the caller's bound) is kept. A set an entry was
+    judged on is never reopened (the caller's rule)."""
+    out = copy.deepcopy(progress)
+    out.update(frozen=False, set_sha256=None, seed=None)
+    return out
+
+
+__all__ = ["advance_frozen_set", "cap_source_share", "reopen_frozen_set", "set_sha256"]

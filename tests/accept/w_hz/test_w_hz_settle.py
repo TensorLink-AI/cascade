@@ -15,11 +15,15 @@ from .helpers import (
     BOUNDARY_1,
     CHALLENGER_UID,
     HASH_A,
+    HASH_B,
     HOUR,
+    MINUTE,
     OLD_RELEASES,
     REPO,
+    SETTLEMENT,
     T0,
     band_cfg,
+    band_series,
     entry,
     feeds_for,
     fixture_key,
@@ -62,32 +66,77 @@ def test_a_band_report_judges_windows_at_their_band_horizons(tmp_path):
     for w in rep["windows"]:
         assert w["h"] == table["T"][w["band"]] and w["window_id"].endswith(f":h{w['h']}")
     (c,) = rep["cohorts"]
-    assert set(c["cells"]) == {"subdaily|short", "subdaily|medium", "subdaily|long"}
-    assert len(set(c["cells"].values())) == 1 and sum(c["cells"].values()) == len(
-        c["window_ids"])
     (v,) = rep["verdicts"]
-    assert set(v["cells"]) == {f"live|{k}" for k in c["cells"]}
-    assert all(x["n"] == next(iter(c["cells"].values())) for x in v["cells"].values())
+    assert {k: x["n"] for k, x in v["cells"].items()} == _live_cells(rep, c)
+    assert set(v["cells"]) == {f"live|subdaily|{b}" for b in ("short", "medium", "long")}
+    assert sum(x["n"] for x in v["cells"].values()) == len(c["window_ids"])
     # the config echo is the pre-band one: no band key in params
     assert rep["params"]["horizon"] == 64 and rep["params"]["horizons"] == [64]
     assert not {"horizon_bands", "max_horizon", "band_slots", "min_cell_windows"} & set(
         rep["params"])
 
 
-def test_equal_cells_make_the_unweighted_statistic_the_equal_weight_one(tmp_path):
+def _live_cells(rep, cohort) -> dict:
+    """The cohort's judged windows per ``live|<class>|<band>`` cell, counted
+    from the report's window rows (the fixtures are minutely: subdaily)."""
+    band = {w["window_id"]: w["band"] for w in rep["windows"]}
+    out: dict[str, int] = {}
+    for x in cohort["window_ids"]:
+        k = f"live|subdaily|{band[x]}"
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
+def _short_only(tag: str, n: int, *, sources: int = 4) -> list[dict]:
+    """``n`` minutely series whose region (100 points) holds the short band
+    only."""
+    return [band_series(f"hz-{tag}-s{i % sources}-{i}", f"src{i % sources}", freq="min",
+                        step=MINUTE, region=100, start=BOUND + HOUR + i * 7, bound=BOUND)
+            for i in range(n)]
+
+
+def _unequal(tmp_path, cfg, **kw):
+    """A settlement whose live cells are unequal: 12 series with every band
+    and 8 with the short band only (5 per source). Every candidate of a
+    series ends at its newest point, so a series gives one judged window."""
+    lane_d = need("cascade.validator.lane_d", "load_pool_for")
+    fleet = [*minute_fleet(bound=BOUND, sources=4, per_source=3), *_short_only("sh", 8)]
+    d = write_band_pool(tmp_path / "pool", fleet, feeds=feeds_for(fleet))
+    e, h = entry("alice"), house()
+    fc = forecasts([lane_d.load_pool_for(d, cfg)], [e["digest"]], h["digest"])
+    out = settle(cfg, BOUNDARY_1, d, [e], h, fc, {e["hotkey"]: CHALLENGER_UID},
+                 tmp_path / "state.json", HASH_A, **kw)
+    assert out.report is not None
+    return out.report, len(fleet)
+
+
+def test_every_live_cell_keeps_what_it_drew(tmp_path):
+    """Owner 2026-11-30: no cut to equal counts and no cell left out on the
+    live half. One window per series is judged (no source is over its share,
+    no embargo window), whatever its cell."""
+    rep, n_series = _unequal(tmp_path, band_cfg())
+    (c,), (v,) = rep["cohorts"], rep["verdicts"]
+    assert len(c["window_ids"]) == n_series == 20
+    cells = _live_cells(rep, c)
+    assert len(set(cells.values())) > 1, "fixture: the cells are unequal"
+    assert {k: x["n"] for k, x in v["cells"].items()} == cells
+    assert v["halves"]["live"]["n"] == n_series
+    # a pre-2026-11-30 checker reads a cohort ``cells`` as equal counts: the
+    # cohort carries none (the count per cell is the verdict's)
+    assert "cells" not in c and "cells_dropped" not in c
+
+
+def test_the_live_gain_is_the_unweighted_mean_over_the_judged_windows(tmp_path):
     from cascade.eval.bootstrap import clamped_log_ratios, log_gain
 
-    cfg = band_cfg()
-    rep = _settled(tmp_path, cfg)
+    rep, _ = _unequal(tmp_path, band_cfg())
     (c,), (v,) = rep["cohorts"], rep["verdicts"]
     rows = {(r["window_id"], r["digest"]): r for r in rep["rows"]}
     kd, m = c["king_digest"], v["digest"]
-    cell = {w["window_id"]: w["band"] for w in rep["windows"]}
     x = clamped_log_ratios(*[np.asarray([rows[(w, d)][k] for w in c["window_ids"]])
                              for d in (kd, m) for k in ("crps", "mase")], floor=1e-9)
-    per = {b: float(np.mean([xi for xi, w in zip(x, c["window_ids"], strict=True)
-                             if cell[w] == b])) for b in set(cell.values())}
-    assert np.isclose(v["halves"]["live"]["gain"], log_gain(float(np.mean(list(per.values())))))
+    assert len(set(_live_cells(rep, c).values())) > 1, "fixture: the cells are unequal"
+    assert np.isclose(v["halves"]["live"]["gain"], log_gain(float(np.mean(x))))
 
 
 def test_our_audit_passes_a_band_report_clean(tmp_path):
@@ -252,9 +301,9 @@ def test_the_public_half_judges_exactly_the_total_split_by_series(tmp_path, monk
     assert v["halves"]["public"]["n"] == KEEP_TOTAL
     pub_cells = {k: x["n"] for k, x in v["cells"].items() if k.startswith("public|")}
     assert sum(pub_cells.values()) == KEEP_TOTAL, "no equal-count cut on the public half"
-    # the live half keeps its equal-count cells
+    # nor on the live half: the cohort carries no equal-count cells
     (c,) = rep["cohorts"]
-    assert len(set(c["cells"].values())) == 1
+    assert "cells" not in c and "cells_dropped" not in c
     # the signed public block carries no field the deployed schema lacks
     assert all("n_series" not in s for s in srcs.values())
 
@@ -370,3 +419,138 @@ def test_a_deployed_checker_pays_a_report_under_the_size_rule(tmp_path, monkeypa
     assert got["burn"] is None, got
     assert {code for code, _ in got["findings"]} <= allowed, got
     assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])
+
+
+# ── the live half: no cut to equal counts, and a set that reopens ───────────
+# (owner 2026-11-30)
+
+
+@pytest.mark.parametrize("release", ["pre-band", "deployed"])
+def test_a_deployed_checker_pays_a_report_with_unequal_live_cells(tmp_path, release):
+    """No other validator needs an update: the pre-band checker and the one
+    every release carries today (blob pinned) both follow a report whose live
+    cells are unequal. The deployed one reads a cohort ``cells`` as equal
+    counts, so the report carries none."""
+    rep, _ = _unequal(tmp_path, band_cfg())
+    (c,) = rep["cohorts"]
+    assert len(set(_live_cells(rep, c).values())) > 1, "fixture: the cells are unequal"
+    signer = fixture_key("signer").ss58_address
+    if release == "pre-band":
+        tree, raw, allowed = old_tree(tmp_path), old_raw(), {"ld_embargo"}
+    else:
+        rel, blob = DEPLOYED_CHECKER
+        got = subprocess.run(["git", "-C", str(REPO), "rev-parse",
+                              f"{rel}:cascade/audit/lane_d.py"], capture_output=True, text=True)
+        assert got.returncode == 0 and got.stdout.strip() == blob, (
+            f"release {rel} does not carry the deployed checker: {got.stdout} {got.stderr}")
+        from .helpers import BAND_RAW, LIVE_ONLY
+
+        tree, raw, allowed = old_tree(tmp_path, rel), {**BAND_RAW, **LIVE_ONLY}, set()
+    got = run_old_checker(tree, rep, raw, signer, tmp_path)
+    assert got["transient"] == "", got
+    assert got["burn"] is None, got
+    assert {code for code, _ in got["findings"]} <= allowed, got
+    assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])
+
+
+def test_our_audit_binds_a_cohorts_cells_to_its_judged_windows(tmp_path):
+    """Our audit passes a report with unequal live cells, and a cohort
+    ``cells`` (a report signed before 2026-11-30 carries one) must be the
+    judged windows per cell, equal or not."""
+    import copy
+
+    from cascade.audit.lane_d import lane_d_findings
+    from cascade.validator.lane_d_report import sign_report
+
+    cfg = band_cfg()
+    rep, _ = _unequal(tmp_path, cfg)
+    signer = fixture_key("signer")
+    f = lane_d_findings(rep, cfg, signer_hotkey=signer.ss58_address)
+    assert f.findings == [] and not f.transient, f.findings
+    (c,) = rep["cohorts"]
+    counts = {k.removeprefix("live|"): n for k, n in _live_cells(rep, c).items()}
+
+    def with_cells(cells):
+        out = copy.deepcopy(rep)
+        out["cohorts"][0]["cells"] = cells
+        return lane_d_findings(sign_report(out, signer), cfg, signer_hotkey=signer.ss58_address)
+
+    assert with_cells(counts).findings == []
+    low = min(counts.values())
+    f = with_cells({k: low for k in counts})          # the retired equal-count claim
+    assert [code for code, _ in f.findings] == ["ld_draw"], f.findings
+    assert "cells" in f.findings[0][1]
+
+
+def _reopen_fixture(tmp_path, cfg):
+    """Two snapshots of 24 minutely series each (every band, different
+    series). A series' three candidates end at its newest point, so a frozen
+    set of 72 window ids gives a draw of 24 windows."""
+    lane_d = need("cascade.validator.lane_d", "load_pool_for")
+    a = minute_fleet(bound=BOUND, sources=4, per_source=6)
+    b = [band_series(f"hz-later-s{s}-{k}", f"src{s}", freq="min", step=MINUTE, region=736,
+                     start=BOUND + 14 * HOUR + (s * 6 + k) * 7, bound=BOUND)
+         for s in range(4) for k in range(6)]
+    da = write_band_pool(tmp_path / "pool_a", a, feeds=feeds_for(a), snapshot="hz-a")
+    db = write_band_pool(tmp_path / "pool_b", b, feeds=feeds_for(b), snapshot="hz-b")
+    e, h = entry("alice"), house()
+    fc = forecasts([lane_d.load_pool_for(da, cfg), lane_d.load_pool_for(db, cfg)],
+                   [e["digest"]], h["digest"])
+    return da, db, e, h, fc
+
+
+def _frozen_set(state_path, e) -> dict:
+    import json
+
+    return json.loads(state_path.read_text())["entries"][e["digest"]]["frozen_set"]
+
+
+def test_a_frozen_set_whose_draw_misses_the_floors_reopens_and_is_judged(tmp_path):
+    """Found on mainnet (2026-11-30): a set froze on its count (1,142 to
+    1,432 window ids), the draw from it (one target per series where they
+    overlap, then the source cap and the fresh share) stayed under
+    ``min_windows``, and a frozen set never grows, so no entry was ever
+    judged. Unjudged, the set now opens again and grows until a draw from it
+    meets the floors. A set an entry was judged on stays frozen, and so does
+    the set of an entry deferred for another reason (here the eval host has
+    none of its forecasts): only the set's own shortfall reopens it."""
+    import hashlib
+
+    cfg = band_cfg(min_windows=30)
+    da, db, e, h, fc = _reopen_fixture(tmp_path, cfg)
+    state, uid = tmp_path / "state.json", {e["hotkey"]: CHALLENGER_UID}
+    first = settle(cfg, BOUNDARY_1, da, [e], h, fc, uid, state, HASH_A)
+    assert first.report["cohorts"] == [] and first.report["rows"] == []
+    (row,) = first.report["entries"]
+    assert (row["status"], row["reason"]) == ("pending", "pending_floor")
+    fs = _frozen_set(state, e)
+    assert len(fs["window_ids"]) == 72 >= cfg.min_windows, "fixture: the count met the floor"
+    assert fs["frozen"] is False and fs["set_sha256"] is None, \
+        "a set that cannot be judged stayed frozen: it can never grow"
+    second = settle(cfg, BOUNDARY_1 + SETTLEMENT, db, [e], h, fc, uid, state, HASH_B,
+                    prior_pool_dirs=[da])
+    (c,) = second.report["cohorts"]
+    assert len(c["window_ids"]) == 48 >= cfg.min_windows, "one judged window per series"
+    assert {r["digest"] for r in second.report["rows"]} == {e["digest"], h["digest"]}
+    fs2 = _frozen_set(state, e)
+    assert fs2["frozen"] is True and set(fs["window_ids"]) < set(fs2["window_ids"])
+    assert len(fs2["window_ids"]) == 144 and set(c["window_ids"]) <= set(fs2["window_ids"])
+    assert fs2["set_sha256"] == hashlib.sha256(
+        "\n".join(sorted(fs2["window_ids"])).encode()).hexdigest()
+    # the report of the settlement that judged it is clean under our audit
+    from cascade.audit.lane_d import lane_d_findings
+
+    f = lane_d_findings(second.report, cfg, signer_hotkey=fixture_key("signer").ss58_address)
+    assert f.findings == [] and not f.transient, f.findings
+    # the eval host has no forecast of the entry: its set could be judged
+    # (24 windows against a floor of 9), so it stays frozen as it was
+    lane_d = need("cascade.validator.lane_d", "load_pool_for")
+    low = band_cfg()
+    other = tmp_path / "no_forecasts.json"
+    house_only = forecasts([lane_d.load_pool_for(da, low)], [], h["digest"])
+    out = settle(low, BOUNDARY_1, da, [e], h, house_only, uid, other, HASH_A)
+    assert out.report["cohorts"] == []
+    (row,) = out.report["entries"]
+    assert (row["status"], row["reason"]) == ("pending", "pending_floor")
+    fs3 = _frozen_set(other, e)
+    assert fs3["frozen"] is True and len(fs3["window_ids"]) == 72 and fs3["set_sha256"]

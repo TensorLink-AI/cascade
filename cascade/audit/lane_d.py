@@ -1073,19 +1073,20 @@ def _draw_problems(report: dict, cfg, windows: dict) -> list[str]:
                 out.append(f"draw cohort {c['index']}: quota {k} {quota.get(k)!r} is not its "
                            f"{count.get(k, 0)} judged windows (capacity {capacity.get(k)!r})")
         if "cells" in c:
-            # owner 2026-11-27: equal weight per (frequency class, band) cell
-            # = equal judged counts, each at least min_cell_windows.
+            # A cohort's ``cells`` (a report signed before 2026-11-30, when
+            # the live cells were cut to equal counts) are its judged windows
+            # per (frequency class, band) cell. Since then the cells keep what
+            # they drew and a cohort carries no ``cells``; one that does is
+            # still bound to its judged set.
             got: dict[str, int] = {}
             for x in c["window_ids"]:
                 w = windows.get(x)
                 if w is not None:
                     k = f"{cell_class(w.get('freq'))}|{w.get('band')}"
                     got[k] = got.get(k, 0) + 1
-            n = set(got.values())
-            if got != c["cells"] or len(n) > 1 or (bands_on(cfg) and n and min(n) < int(
-                    cfg.min_cell_windows)):
-                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not equal judged "
-                           f"counts >= min_cell_windows (re-derived {got!r})")
+            if got != c["cells"]:
+                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not its judged "
+                           f"windows per cell (re-derived {got!r})")
     return out
 
 

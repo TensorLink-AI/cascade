@@ -1,7 +1,8 @@
 """W-HZ: the band draw (owner 2026-11-27): one seeded draw per cohort from
 the boundary block hash, the band and cut of every window the hash's, no
-target overlap inside a series across bands, and equal counts per
-(frequency class, band) cell. Contract: README.md."""
+target overlap inside a series across bands, and every (frequency class,
+band) cell keeping what it drew (owner 2026-11-30: no cut to equal counts,
+no cell left out). Contract: README.md."""
 
 from __future__ import annotations
 
@@ -50,22 +51,42 @@ def test_no_two_windows_of_a_series_overlap_across_bands():
         by.setdefault(w["series_id"], []).append((w["t0"], w["t1"]))
 
 
-def test_cells_are_balanced_to_equal_counts_and_small_cells_left_out():
-    d = need(DRAW, "draw_band_windows", "balance_cells")
+def _one_band(first, n, band, h, sources=4):
+    """``n`` series that have a candidate in one band only."""
+    out = []
+    for i in range(first, first + n):
+        end = 1_800_000_000 + i * 7
+        out.append({"window_id": f"s{i}:{end - (h - 1) * 60}:h{h}", "series_id": f"s{i}",
+                    "source": f"src{i % sources}", "freq": "min", "band": band, "h": h,
+                    "t0": end - (h - 1) * 60, "t1": end, "embargo_window": False})
+    return out
+
+
+def test_every_cell_keeps_what_it_drew():
+    """Owner 2026-11-30: the live cells are not cut to equal counts and no
+    cell is left out. Ten series with a short candidate only, five with a
+    medium one, two with a long one (below ``min_cell_windows``): no two
+    candidates overlap, no source is over its share and none is an embargo
+    window, so all 17 are judged."""
+    d = need(DRAW, "draw_band_windows")
     cfg = band_cfg(min_windows=3, min_clusters=2, min_cell_windows=3)
+    cands = [*_one_band(0, 10, "short", 64), *_one_band(10, 5, "medium", 480),
+             *_one_band(15, 2, "long", 736)]
+    got = d.draw_band_windows(cands, boundary_block_hash=HASH_A, cfg=cfg)
+    assert sorted(w["window_id"] for w in got["windows"]) == sorted(
+        c["window_id"] for c in cands), "a drawn window was left out"
+    assert got["cells"] == {"subdaily|long": 2, "subdaily|medium": 5, "subdaily|short": 10}
+    assert not got.get("cells_dropped") and got["meets_floors"] is True
+    assert got["deferred"] is None and got["short_reason"] is None
+    # where every candidate of a series overlaps its others, a series gives
+    # one window, and the cells count the judged windows
     got = d.draw_band_windows(_cands(n_series=15), boundary_block_hash=HASH_A, cfg=cfg)
     counts = {}
     for w in got["windows"]:
         counts[w["cell"]] = counts.get(w["cell"], 0) + 1
-    assert counts == got["cells"] and len(set(counts.values())) == 1
+    assert counts == got["cells"]
     assert set(counts) == {"subdaily|short", "subdaily|medium", "subdaily|long"}
-    # a cell below min_cell_windows is left out; the rest stay equal
-    ws = [{"window_id": f"x{i}", "cell": "subdaily|short"} for i in range(5)]
-    ws += [{"window_id": f"y{i}", "cell": "daily|short"} for i in range(4)]
-    ws += [{"window_id": f"z{i}", "cell": "daily|long"} for i in range(2)]
-    kept, cells, dropped = d.balance_cells(ws, 3)
-    assert cells == {"daily|short": 4, "subdaily|short": 4} and dropped == {"daily|long": 2}
-    assert [w["window_id"] for w in kept] == ["x0", "x1", "x2", "x3", "y0", "y1", "y2", "y3"]
+    assert len(got["windows"]) == 15 == len({w["series_id"] for w in got["windows"]})
 
 
 def test_fresh_windows_are_drawn_first_and_the_fresh_share_holds():
@@ -76,7 +97,7 @@ def test_fresh_windows_are_drawn_first_and_the_fresh_share_holds():
     n = len(got["windows"])
     assert n and got["fresh_windows"] >= 0.75 * n
     assert len({w["cell"] for w in got["windows"]}) == len(got["cells"])
-    assert len(set(got["cells"].values())) == 1
+    assert sum(got["cells"].values()) == n
 
 
 def test_a_budget_below_the_floor_draws_nothing():

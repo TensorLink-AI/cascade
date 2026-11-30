@@ -96,13 +96,14 @@ class LaneDConfig:
     # window from these GIFT-Eval bands of its frequency (short = 1x,
     # medium = 10x, long = 15x the base horizon, patch-aligned, capped at
     # ``max_horizon``); ``band_slots`` candidate targets per band per series
-    # per snapshot; a (frequency class, band) cell with fewer than
-    # ``min_cell_windows`` judged windows is left out and the rest are
-    # balanced to equal counts (equal weight per cell). That balance is the
-    # live half's alone (owner 2026-11-30): the public half keeps exactly
-    # 5000 of its scorable windows, split between the sources by their
-    # number of series. ``horizon_bands = []`` is the fixed ``horizon``
-    # rule (byte for byte the pre-band behaviour).
+    # per snapshot. Owner 2026-11-30: neither half is balanced by cell. The
+    # live (frequency class, band) cells keep what the settlement's draw
+    # gives them; the public half keeps exactly 5000 of its scorable
+    # windows, split between the sources by their number of series.
+    # ``min_cell_windows`` (the retired equal-count cut's floor) decides
+    # nothing now: it stays a field of the signed ``horizon_bands`` record,
+    # which the report schema requires. ``horizon_bands = []`` is the fixed
+    # ``horizon`` rule (byte for byte the pre-band behaviour).
     horizon_bands: tuple[str, ...] = LANE_D_HORIZON_BANDS
     max_horizon: int = LANE_D_MAX_BAND_HORIZON
     band_slots: int = 1

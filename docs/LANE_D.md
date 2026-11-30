@@ -221,7 +221,14 @@ is drawn, frozen or judged before max(T_E, T_K) plus `eval_delay_hours`
 The forward-only rule sets the expected latency, and latency depends on data
 frequency. Evidence accumulates over every daily `pool_d` snapshot since T
 and freezes at the first settlement that meets the floors, `min_windows`
-(1000) and `min_clusters` (20 sources). Five-minute and hourly feeds fill the
+(1000) and `min_clusters` (20 sources). The judged windows are a draw from
+the frozen set (one target per series where candidates overlap, then the
+source cap and the fresh share), so a draw can come out under the floors
+although the set met them: the entry then stays `pending_floor`, its set
+opens again and keeps growing with every snapshot, and it freezes again at
+the next settlement, until a draw from it meets the floors (since
+2026-11-30; a set an entry was judged on never changes, nor one that waits
+only on the eval host's forecasts or on the other entries of its cohort). Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
 at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,
 48 h in the template and once a later overlay restores it) fills the live half
@@ -261,11 +268,12 @@ fresh). A feed public at its source has no embargo, so no credit. Public
 windows: each series draws one band among those its length fits, then its
 cut. The settlement's seeded draw (the boundary block hash, the same for
 the king and every entry) picks the live windows round-robin over the
-(frequency class, band) cells, never two overlapping targets of one series,
-and keeps the same number of live windows in every cell (a cell below
-`min_cell_windows`, 50, is left out). Equal counts make the per-window mean
-weight every live cell equally. The public half is not balanced by cell: it
-judges whatever its draw gives (see below). The verdict's `cells` lists the
+(frequency class, band) cells, never two overlapping targets of one series.
+Neither half is balanced by cell: every live cell keeps what the draw gave
+it, and the public half judges whatever its draw gives (see below), so each
+half's gain is the plain mean over its judged windows (`min_cell_windows`
+decides nothing since 2026-11-30). The verdict's `cells` lists the judged
+windows (`n`) and the
 point gain per cell of both halves. `horizon_bands = []` is the fixed `horizon` (64) rule.
 
 At the first settlement an entry can be judged (6 h after it), the unseen
@@ -438,9 +446,10 @@ with one typed reason, and the queue shows it:
   judged and every open entry closes.
 
 **When will I be crowned?** At the first verdict that clears. There is no
-confirmation duel and no second clear: the settlement that first freezes
-enough eligible windows for your entry decides it, so the latency is the time
-your data frequency needs to fill the floors, not a later settlement on top.
+confirmation duel and no second clear: the first settlement whose draw from
+your entry's eligible windows meets the floors decides it, so the latency is
+the time your data frequency needs to fill the floors, not a later settlement
+on top. Until then the entry shows `pending_floor` and its set keeps growing.
 A bench outage can hold the decision (`bench_hold`) for up to
 `max_bench_holds` settlements.
 

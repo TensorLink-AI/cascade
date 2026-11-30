@@ -111,6 +111,34 @@ def test_frozen_set_never_changes_after_freeze(tmp_path):
     assert json.dumps(frozen, sort_keys=True) == before, "advance mutated its input"
 
 
+def test_an_unjudged_frozen_set_reopens_and_grows(tmp_path):
+    """Owner 2026-11-30: `reopen_frozen_set` is the one way a frozen set
+    opens again (the settlement calls it when the cohort's draw from the set
+    missed the floors). The ids and sources are kept, the freeze is undone,
+    the input is not mutated, and the next advance adds the newly eligible
+    windows and freezes again under that settlement's seed."""
+    from cascade.validator.lane_d_frozen import reopen_frozen_set
+
+    cfg = lane_d_cfg()
+    a, b = snapshot_records("a", FOUR, 0), snapshot_records("b", FOUR, 2)
+    c = snapshot_records("c", FOUR, 4)
+    frozen = _advance(None, [_pool(tmp_path, "a", a), _pool(tmp_path, "b", b)], cfg)
+    assert frozen["frozen"] is True and frozen["set_sha256"]
+    before = json.dumps(frozen, sort_keys=True)
+    opened = reopen_frozen_set(frozen)
+    assert json.dumps(frozen, sort_keys=True) == before, "reopen mutated its input"
+    assert _core(opened) == (False, frozen["window_ids"], None)
+    assert {k: v for k, v in opened.items() if k not in ("frozen", "set_sha256", "seed")} == {
+        k: v for k, v in frozen.items() if k not in ("frozen", "set_sha256", "seed")}
+    assert opened.get("seed") is None
+    json.dumps(opened, allow_nan=False)
+    later = _advance(json.loads(json.dumps(opened)), [_pool(tmp_path, "c", c)], cfg,
+                     seed="lane-d/1:later")
+    assert later["frozen"] is True
+    assert later["window_ids"] == sorted(wids(a) | wids(b) | wids(c))
+    assert later["set_sha256"] == set_sha(later["window_ids"]) != frozen["set_sha256"]
+
+
 def test_union_skips_excluded_windows(tmp_path):
     """The confirmation set is disjoint (§1.3): windows a member was already
     judged on are passed as `exclude` and never re-enter its union."""
