@@ -98,8 +98,11 @@ class LaneDConfig:
     # ``max_horizon``); ``band_slots`` candidate targets per band per series
     # per snapshot; a (frequency class, band) cell with fewer than
     # ``min_cell_windows`` judged windows is left out and the rest are
-    # balanced to equal counts (equal weight per cell). ``horizon_bands = []``
-    # is the fixed ``horizon`` rule (byte for byte the pre-band behaviour).
+    # balanced to equal counts (equal weight per cell). That balance is the
+    # live half's alone (owner 2026-11-30): the public half keeps exactly
+    # 5000 of its scorable windows, split between the sources by their
+    # number of series. ``horizon_bands = []`` is the fixed ``horizon``
+    # rule (byte for byte the pre-band behaviour).
     horizon_bands: tuple[str, ...] = LANE_D_HORIZON_BANDS
     max_horizon: int = LANE_D_MAX_BAND_HORIZON
     band_slots: int = 1

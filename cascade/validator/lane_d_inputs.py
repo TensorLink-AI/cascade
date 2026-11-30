@@ -827,6 +827,16 @@ class LaneDInputsSource:
         except Exception as e:  # noqa: BLE001 — an unreadable index is infrastructure
             raise LaneDInputsError("public_unavailable", f"public draw failed ({e})") from e
         cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
+        # owner 2026-11-30: the eval host forecasts only the judged set (an
+        # older host ignores the field and scores every surviving window; the
+        # settlement re-derives the set either way).
+        from .lane_d_public import PUBLIC_KEEP_SCHEMA, PUBLIC_KEEP_TOTAL, draw_series
+
+        series = draw_series(draws)
+        if series is None:
+            raise LaneDInputsError("public_unavailable",
+                                   "a public draw carries no series count")
+        keep = {"schema": PUBLIC_KEEP_SCHEMA, "total": PUBLIC_KEEP_TOTAL, "series": series}
         # Public replies are cached like the live forecasts (same host + code
         # namespace, B6), keyed by the draw: a retry never redoes the pass.
         cache, ns = self._score_cache, getattr(self, "_score_ns", None)
@@ -846,7 +856,7 @@ class LaneDInputsSource:
             try:
                 got = hit if hit is not None else ask(
                     dg, context=need[dg], horizon=horizon, draws=draws,
-                    block_hash=block_hash, max_channels=cap)
+                    block_hash=block_hash, max_channels=cap, keep=keep)
             except LaneDForecastError as e:
                 if dg in bars or e.code not in MINER_FAULT_CODES:
                     raise LaneDInputsError("public_unavailable", f"{dg[:16]}: {e}") from e
@@ -1333,7 +1343,7 @@ class SSHEvalHost:
         return json.loads(self._ssh(host, args, payload, timeout_s=limit))
 
     def public_scores(self, digest: str, *, context: int, horizon: int, draws,
-                      block_hash: str, max_channels: int) -> dict:
+                      block_hash: str, max_channels: int, keep: dict | None = None) -> dict:
         """rev6.18 A3 (F4): ``digest``'s per-window scores on the public
         ``draws``, read and scored on the eval host (``public`` request, JSON;
         the drawn window list only): from the Hippius mirror by default, from
@@ -1352,7 +1362,10 @@ class SSHEvalHost:
         meta = {"schema": PUBLIC_REQUEST_SCHEMA, "digest": digest, "context": int(context),
                 "horizon": int(horizon), "contexts": list(self.contexts),
                 "max_channels": int(max_channels), "block_hash": block_hash,
-                "draws": list(draws), "pinned": dict(self._pinned), "grant": grant}
+                "draws": list(draws), "pinned": dict(self._pinned), "grant": grant,
+                # owner 2026-11-30: the size rule (the host forecasts only the
+                # judged set; an older host ignores the field)
+                **({"keep": dict(keep)} if keep is not None else {})}
         args = ["public", "--cache-dir", self.cache_dir, "--budget-bytes",
                 str(self.budget_bytes), "--device", self.device]
         if self.public_root:

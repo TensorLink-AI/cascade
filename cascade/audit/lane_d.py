@@ -1499,6 +1499,14 @@ PUBLIC_PINS = {
 }
 PUBLIC_N_WINDOWS = 5000
 PUBLIC_MIN_HISTORY = 128
+# Owner 2026-11-30: the public half judges exactly 5000 of the windows that
+# survive the data rules, split between the sources by their number of
+# series; the windows left out are drops with reason ``public_cell_balance``
+# and the rule is recorded under ``extensions.public_keep``.
+PUBLIC_KEEP_EXTENSION = "public_keep"
+PUBLIC_KEEP_SCHEMA = "lane-d-public-keep/1"
+PUBLIC_KEEP_TOTAL = 5000
+PUBLIC_KEEP_DROP = "public_cell_balance"
 
 
 def _pub_canon(obj) -> bytes:
@@ -1717,6 +1725,94 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
             diff = sorted(mine ^ theirs)[:3] or ["(same ids, other fields)"]
             out.append(f"public {src}: the drawn windows are not the re-derived draw "
                        f"(first differences {diff})")
+    return out
+
+
+def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL) -> dict:
+    """``total`` split between the sources in proportion to their number of
+    series (largest remainder, ties by source name)."""
+    whole = sum(series.values())
+    quota = {k: total * v // whole for k, v in series.items()}
+    left = total - sum(quota.values())
+    for k in sorted(series, key=lambda k: (-(total * series[k] % whole), k))[:left]:
+        quota[k] += 1
+    return dict(sorted(quota.items()))
+
+
+def public_rekeep(alive: dict, *, block_hash: str, series: dict,
+                  total: int = PUBLIC_KEEP_TOTAL) -> set:
+    """The judged public windows, re-derived: ``alive`` is ``{source: [window
+    id]}`` of the drawn windows that survive the data rules. Each source keeps
+    its quota by ``sha256(<block hash>:lane_d_public:keep:<window id>)``; a
+    short source is filled from the other sources' next windows in the same
+    order."""
+    seed = f"{block_hash}:{PUBLIC_SEED_TAG}:keep"
+
+    def rank(wid: str) -> tuple[str, str]:
+        return hashlib.sha256(f"{seed}:{wid}".encode()).hexdigest(), wid
+
+    quota = public_keep_quotas(series, total)
+    keep: set = set()
+    spare: list = []
+    for src in sorted(alive):
+        ranked = sorted(alive[src], key=rank)
+        keep.update(ranked[:quota[src]])
+        spare += ranked[quota[src]:]
+    short = total - len(keep)
+    if short > 0:
+        keep.update(sorted(spare, key=rank)[:short])
+    return keep
+
+
+def _public_keep_problems(report: dict, public_indexes) -> list[str]:
+    """``ld_draw`` for the public half's size rule (owner 2026-11-30). A
+    report that records the rule (``extensions.public_keep``) must have left
+    out exactly the windows the rule leaves out: the judged set is re-derived
+    from the drawn windows, the data drops, the block hash and the recorded
+    series counts, which with ``public_indexes`` must be the index's. A
+    report without the record predates the rule (the cell balance of
+    2026-11-27) and is not checked here."""
+    if "public" not in report:
+        return []
+    rec = (report.get("extensions") or {}).get(PUBLIC_KEEP_EXTENSION)
+    if rec is None:
+        return []
+    sources = report["public"]["sources"]
+    names = sorted(str(s["source"]) for s in sources)
+    bh = _public_block_hash(report)
+    series = rec.get("series") if isinstance(rec, dict) else None
+    if (not isinstance(rec, dict) or rec.get("schema") != PUBLIC_KEEP_SCHEMA
+            or rec.get("total") != PUBLIC_KEEP_TOTAL or bh is None
+            or rec.get("seed") != f"{bh}:{PUBLIC_SEED_TAG}:keep"
+            or not isinstance(series, dict) or sorted(series) != names
+            or any(type(v) is not int or v < 0 for v in series.values())
+            or sum(series.values()) < 1):
+        return [f"public keep: the record is not the {PUBLIC_KEEP_SCHEMA} rule (total "
+                f"{PUBLIC_KEEP_TOTAL}, seed <boundary_block_hash>:{PUBLIC_SEED_TAG}:keep, "
+                f"series for {names})"]
+    out = []
+    alive, left = {}, {}
+    for s in sources:
+        src = str(s["source"])
+        data = {d["window_id"] for d in s["dropped"] if d["reason"] != PUBLIC_KEEP_DROP}
+        left[src] = {d["window_id"] for d in s["dropped"] if d["reason"] == PUBLIC_KEEP_DROP}
+        alive[src] = [w["window_id"] for w in s["windows"] if w["window_id"] not in data]
+        if public_indexes is not None and src in public_indexes:
+            try:
+                m = json.loads((Path(public_indexes[src]) / "manifest.json")
+                               .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue      # ld_public_index names it
+            if m.get("index_sha256") == s["index_sha256"] and m.get("n_series") != series[src]:
+                out.append(f"public keep: {src} has {m.get('n_series')} series in the index, "
+                           f"the record says {series[src]}")
+    keep = public_rekeep(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL)
+    for src in names:
+        want = set(alive[src]) - keep
+        if left[src] != want:
+            diff = sorted(left[src] ^ want)[:3]
+            out.append(f"public keep: {src} leaves out {len(left[src])} windows, the rule "
+                       f"{len(want)} (first differences {diff})")
     return out
 
 
@@ -2017,6 +2113,9 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         # and the index / file-list hashes. Both alert class.
         alert("ld_public_index", lambda: _public_index_problems(report, public_indexes))
         alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes))
+        # owner 2026-11-30: the public half's judged set (exactly 5000, split
+        # by series count), re-derived when the report records the rule.
+        alert("ld_draw", lambda: _public_keep_problems(report, public_indexes))
         # The §1.3b gate decides every crowning candidate; the crowning and
         # the paid court follow from it.
         crown, problems = _crown_problems(report, cfg, boundary, confirms, entries)
