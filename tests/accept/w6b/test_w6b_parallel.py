@@ -38,8 +38,14 @@ def world(tmp_path_factory):
     return build_world(tmp_path_factory.mktemp("w6b_par"))
 
 
+def _workers(b) -> None:
+    """The build has a per-feed worker step: without it there is no `jobs`."""
+    assert hasattr(b, "_build_feed"), "the pool_d build has no per-feed worker step (no --jobs)"
+
+
 def _build(world, out, *, jobs, as_of=AS1, **kw):
     b, _sel, _fs = mods()
+    _workers(b)
     return b.build_pool_d(forge_dir=world["root"], selection=world["selection"],
                           first_seen_dir=world["root"] / "first_seen", as_of_ts=as_of,
                           out_dir=out, jobs=jobs, **kw)
@@ -82,6 +88,7 @@ def test_unreadable_and_quarantined_partitions_merge_the_same(tmp_path, capfd):
     worker's writes never reach a `capsys` buffer) and the metadata lists
     them as serial does."""
     b, sel, fs = mods()
+    _workers(b)
     root = forge_mirror(tmp_path / "forge")
     (root / "data" / "air_temp" / "2026-11-20.parquet").write_bytes(CORRUPT)
     log = fs.FirstSeenLog(root / "first_seen")
@@ -163,6 +170,7 @@ def test_a_dead_worker_fails_the_build_closed(world, tmp_path, monkeypatch):
 def test_cli_jobs(world, tmp_path, capsys):
     """`--jobs 3` writes the bytes of the default (1); 0 is refused."""
     b, _sel, _fs = mods()
+    _workers(b)
     lane_a = _lane_a_snapshot(world, tmp_path)
     rc, _ev = _cli(world, tmp_path, lane_a)
     assert rc == 0
