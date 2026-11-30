@@ -32,3 +32,5 @@ cascade/audit/lane_d_chain.py
 cascade/miner/lane_d_preview.py
 docs/LANE_D.md
 docs/MINER_LANE_D.md
+# The miner-facing rule texts for the fresh / unseen window shares.
+cascade/miner/rules.py
