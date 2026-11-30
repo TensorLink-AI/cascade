@@ -11,6 +11,18 @@ windows dropped, the drop seeded by the settlement). If the capped set meets
 changes. If the capped set misses a floor the entry keeps its uncapped union
 and the cap runs again at the next check with that settlement's seed.
 
+The fresh share (owner 2026-11-30, settlement 9620100): a set also freezes
+only when the W5j draw can meet ``min_fresh_window_share`` on it
+(:func:`fresh_feasible`): with ``F`` fresh and ``E`` embargo windows
+(``WindowVerdict.embargo_window``, each window's verdict taken from the
+earliest snapshot admitting it, as the draw takes it) at most
+``K = fresh_keep(E, F, s)`` embargo windows are kept, so ``F + K`` must reach
+``min_windows``. A set of embargo windows only would otherwise freeze, fail
+every draw ``fresh_share_short`` and never gain the fresh windows it needs.
+A frozen record that fails this check (one written by code without it)
+reopens: it keeps its windows as its union and grows. The record lists its
+embargo windows in ``embargo_ids`` (only when there are any).
+
 The progress record (:func:`advance_frozen_set`) is plain JSON so it can live
 in ``lane_d_state.json``::
 
@@ -89,6 +101,31 @@ def _meets_floors(windows: list[dict], cfg) -> bool:
             and len({str(w["source"]) for w in windows}) >= int(cfg.min_clusters))
 
 
+def fresh_keep(n_embargo: int, n_fresh: int, share: float) -> int:
+    """The most embargo windows ``k <= n_embargo`` with
+    ``n_fresh >= share * (n_fresh + k)`` (``share = 1``: none; 0: all); the
+    W5j draw's step 7 (:mod:`~cascade.validator.lane_d_draw`)."""
+    for k in range(int(n_embargo), -1, -1):
+        if n_fresh >= share * (n_fresh + k):
+            return k
+    return 0
+
+
+def fresh_feasible(window_ids: Iterable[str], embargo: Iterable[str], cfg) -> bool:
+    """Can the W5j draw meet ``min_fresh_window_share`` on this set? Of the
+    ``window_ids``, ``E`` are embargo windows (in ``embargo``) and ``F`` fresh;
+    the draw keeps at most ``F + fresh_keep(E, F, s)`` windows, which must
+    reach ``min_windows``. ``s = 0`` (no fresh share) always holds."""
+    share = float(getattr(cfg, "min_fresh_window_share", 0.0))
+    if share <= 0.0:
+        return True
+    emb = {str(k) for k in embargo}
+    ids = {str(k) for k in window_ids}
+    n_emb = len(ids & emb)
+    n_fresh = len(ids) - n_emb
+    return n_fresh + fresh_keep(n_emb, n_fresh, share) >= int(cfg.min_windows)
+
+
 def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed: str,
                        exclude=()) -> dict:
     """One check of an entry's set (see the module docstring).
@@ -96,34 +133,62 @@ def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed:
     ``progress`` is ``None`` (a new entry) or an earlier return value, possibly
     reloaded from JSON; it is never mutated. ``pools`` are ``load_pool``
     snapshots; ids in ``exclude`` (windows the entry was already judged on)
-    never join. A frozen ``progress`` is returned unchanged."""
-    if progress is not None and progress.get("frozen"):
+    never join. A frozen ``progress`` is returned unchanged unless the draw
+    cannot meet the fresh share on it (:func:`fresh_feasible`): it then
+    reopens and grows like an unfrozen set.
+
+    The record's ``embargo_ids`` (present only when non-empty, so a set with
+    no embargo window keeps the record as before) lists its embargo windows.
+    A window's class is its verdict in the earliest of ``pools`` admitting it
+    (the version the draw judges, ``lane_d._admitted_versions``), else the
+    class recorded when it joined; a window of a record written before the
+    key existed and absent from ``pools`` counts as fresh (as before)."""
+    frozen = progress is not None and bool(progress.get("frozen"))
+    if frozen and float(getattr(cfg, "min_fresh_window_share", 0.0)) <= 0.0:
         return copy.deepcopy(progress)
+    klass: dict[str, bool] = {}
+    admitted: dict[str, str] = {}
+    for pool in pools:
+        verdicts = eligible_windows(pool, t_entry=int(t_entry), t_king=int(t_king), cfg=cfg)
+        for w, v in zip(pool["windows"], verdicts, strict=True):
+            wid = str(w["window_id"])
+            if not wid or not v.eligible:
+                continue
+            klass.setdefault(wid, bool(v.embargo_window))
+            src = str(w["source"])
+            if wid not in admitted or src < admitted[wid]:
+                admitted[wid] = src
+    recorded = {str(k) for k in ((progress or {}).get("embargo_ids") or ())}
+
+    def embargo_of(ids) -> list[str]:
+        return sorted(k for k in ids if klass.get(k, k in recorded))
+
+    if frozen:
+        ids = [str(k) for k in progress.get("window_ids") or ()]
+        if fresh_feasible(ids, embargo_of(ids), cfg):
+            return copy.deepcopy(progress)
     skip = {str(x) for x in exclude}
     sources: dict[str, str] = {}
     if progress is not None:
         sources = {str(k): str(v) for k, v in (progress.get("sources") or {}).items()
                    if str(k) not in skip}
-    fresh: dict[str, str] = {}
-    for pool in pools:
-        verdicts = eligible_windows(pool, t_entry=int(t_entry), t_king=int(t_king), cfg=cfg)
-        for w, v in zip(pool["windows"], verdicts, strict=True):
-            wid = str(w["window_id"])
-            if not wid or not v.eligible or wid in skip or wid in sources:
-                continue
-            src = str(w["source"])
-            if wid not in fresh or src < fresh[wid]:
-                fresh[wid] = src
-    sources.update(fresh)
+    sources.update({k: v for k, v in admitted.items() if k not in skip and k not in sources})
     union = [{"window_id": k, "source": sources[k]} for k in sorted(sources)]
     capped = cap_source_share(union, max_share=float(cfg.max_source_share), seed=str(seed))
-    if _meets_floors(capped, cfg):
-        ids = [w["window_id"] for w in capped]
-        return {"frozen": True, "window_ids": ids,
-                "sources": {k: sources[k] for k in ids},
-                "set_sha256": set_sha256(ids), "seed": str(seed)}
-    return {"frozen": False, "window_ids": sorted(sources), "sources": dict(sorted(sources.items())),
-            "set_sha256": None, "seed": None}
+    ids = [w["window_id"] for w in capped]
+    emb = embargo_of(ids)
+    if _meets_floors(capped, cfg) and fresh_feasible(ids, emb, cfg):
+        out = {"frozen": True, "window_ids": ids,
+               "sources": {k: sources[k] for k in ids},
+               "set_sha256": set_sha256(ids), "seed": str(seed)}
+    else:
+        emb = embargo_of(sources)
+        out = {"frozen": False, "window_ids": sorted(sources),
+               "sources": dict(sorted(sources.items())), "set_sha256": None, "seed": None}
+    if emb:
+        out["embargo_ids"] = emb
+    return out
 
 
-__all__ = ["advance_frozen_set", "cap_source_share", "set_sha256"]
+__all__ = ["advance_frozen_set", "cap_source_share", "fresh_feasible", "fresh_keep",
+           "set_sha256"]
