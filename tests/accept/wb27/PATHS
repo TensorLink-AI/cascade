@@ -215,3 +215,11 @@ tests/accept/wb27/test_wb27_feasibility.py
 # the same error over N settlements pages; MarketCast deferrals page (log-only).
 cascade/shared/permanent_fault.py
 tests/accept/wb27/test_wb27_permanent_fault_paging.py
+# 2026-11-30 (5HovCzms, context_length 8192 on 8xH100): every lane B leg with a
+# context lever above 4096 failed on the pod — the base checkpoint (and the
+# harvest) was verified against the LEG contract and from_contract's 4096 lock
+# refused it. The guard and the base check build the 4096 model config
+# (lane_b_levers.model_contract); the lane B dispatch refuses an unbuildable
+# leg contract before any rent. pyramid_model.py (byte-pinned) is untouched.
+cascade/eval/checkpoint_guard.py
+tests/accept/wb27/test_wb27_context_lever_model.py
