@@ -15,3 +15,7 @@ cascade/miner/cli.py
 # `cascade rules a|b|c|d` (owner 2026-11-24 miner CLI refresh): prints each
 # lane's live rule values from chain.toml; registered in build_parser.
 cascade/miner/rules.py
+# The miner kit's lane D pages describe these commands (plan §10.2): the guide
+# and the agent guide change with the CLI in the same PR.
+docs/MINER_LANE_D.md
+AGENTS.md
