@@ -837,7 +837,7 @@ The trainer rents miner-funded pods on Lium, Shadeform, Vast.ai or Runpod
   cascade-trainer list-operator-legs                 # pending + paused + rent halt
   cascade-trainer approve-operator-leg <hotkey> [--max-cost 120] [--kind KIND]
   cascade-trainer deny-operator-leg <hotkey>
-  cascade-trainer resume-operator-leg <hotkey>       # a paused entry, cause fixed
+  cascade-trainer resume-operator-leg <hotkey>       # a paused entry, cause fixed (resets operator_faults)
   cascade-trainer rent-status                        # the box-health rent halt
   cascade-trainer resume-rents --reason "disk freed" # owner override of the halt
   ```
@@ -890,7 +890,7 @@ The trainer rents miner-funded pods on Lium, Shadeform, Vast.ai or Runpod
   At `[round] operator_fault_cap` (3) the entry is `paused`: not failed, not
   burned, one `entry_paused` alert. It resumes by itself after
   `operator_pause_resume_seconds` (21600 = 6 h; 0 = manual only) or via
-  `resume-operator-leg`. The count is mirrored in every phase event, so a
+  `resume-operator-leg`, which also resets `operator_faults` (below). The count is mirrored in every phase event, so a
   rewrite by older code keeps it, and the pause lives in the status itself.
 * **Money gates before any rent.** These run before every rent:
   * **The box-health halt.** See [Disk space and harvest safety](#disk-space-and-harvest-safety-2026-11-02).
@@ -1358,10 +1358,11 @@ policy below is configured, the retrain runs there (B/C keep their role, base
 and recipe/selection). Otherwise the flag is cleared and the leg rents a new pod
 on the payer's key; a pod whose release is unconfirmed still blocks that rent.
 After `OPERATOR_FAULT_RETRIES` (3) losses the entry pauses with an `operator`
-failure instead of billing the miner again. Fix the cause, then (with the
-trainer stopped) remove `operator_faults` from that queue entry to resume it.
-That is separate from the `operator_fault_cap` pause above, which
-`resume-operator-leg` clears.
+failure instead of billing the miner again. Fix the cause, then run
+`resume-operator-leg <hotkey>`: resuming a `paused` entry also resets
+`operator_faults` to 0 (the resume is the "cause fixed" signal), so the leg
+rents again. The timed auto-resume (`operator_pause_resume_seconds`) does not
+reset it. No hand edit of the queue file is needed.
 The flag is a recovery billing restriction,
 not a refund of already consumed GPU time. No-capacity failures before an
 allocation remain ordinary retries without an attempt burn.
