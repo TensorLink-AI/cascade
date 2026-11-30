@@ -116,8 +116,11 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   later overlay restores 48). At least 20% of live windows are fresh (`min_fresh_window_share`).
   Nobody, the operator included, had those targets when you submitted.
 - **Public windows (off at launch).** When an overlay raises
-  `public_weight` above 0, each settlement also draws 5000 windows from each
-  of `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`. The score becomes
+  `public_weight` above 0, each settlement also judges 5000 windows drawn
+  from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, split between
+  them by their number of series (about 4664 / 336; a source that falls
+  short is filled from the other). Missing target points are masked; a
+  history of 32 clean points or more is used at its own length. The score becomes
   `L = (1 − public_weight) · L_live + public_weight · L_public`, and you must
   gain on each half separately. The template value is 0.5.
 - **Volume.** Up to `max_windows_per_settlement` (5000) windows per

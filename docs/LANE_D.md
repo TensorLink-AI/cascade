@@ -260,12 +260,13 @@ back by the feed's embargo (a target may be part embargo-held and part
 fresh). A feed public at its source has no embargo, so no credit. Public
 windows: each series draws one band among those its length fits, then its
 cut. The settlement's seeded draw (the boundary block hash, the same for
-the king and every entry) picks the windows round-robin over the
+the king and every entry) picks the live windows round-robin over the
 (frequency class, band) cells, never two overlapping targets of one series,
-and keeps the same number of windows in every cell (a cell below
+and keeps the same number of live windows in every cell (a cell below
 `min_cell_windows`, 50, is left out). Equal counts make the per-window mean
-weight every cell equally, in both halves; the verdict's `cells` lists the
-point gain per cell. `horizon_bands = []` is the fixed `horizon` (64) rule.
+weight every live cell equally. The public half is not balanced by cell: it
+judges whatever its draw gives (see below). The verdict's `cells` lists the
+point gain per cell of both halves. `horizon_bands = []` is the fixed `horizon` (64) rule.
 
 At the first settlement an entry can be judged (6 h after it), the unseen
 span is about the embargo plus 3 to 6 h. With `embargo_hours` 24 (launch
@@ -277,10 +278,20 @@ and 15-minutely (short); 30-minutely and slower have none yet. At 48 h
 hourly short band). Later settlements add the rest as data arrives.
 
 **Live half and public half.** The score has a live half (the forward
-windows above) and an optional public half: 5000 windows each from
-`Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC` per settlement, drawn by
+windows above) and an optional public half: 5000 windows per settlement from
+`Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, drawn by
 the settlement block hash from the whole dataset (multivariate sets are scored
-as `(C, L)` panels). Each window's score ratio is clamped to [0.5, 2]
+as `(C, L)` panels). The draw takes 5000 windows from each source; a window
+leaves only when nothing can be scored on it (no target point at all, an
+all-zero target, fewer than 32 clean history points, or no usable channel).
+Missing target points are masked and the window is scored on the points it
+has; a short history is used at its own length. Of the windows that remain,
+exactly 5000 are judged, picked by the block hash and split between the two
+sources in proportion to their number of series (4664 / 336 on the indexes
+of 2026-11-30); a source that cannot fill its share is filled from the
+other. The windows left out are listed as drops with reason
+`public_cell_balance`, and the report states the rule under
+`extensions.public_keep`. Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.

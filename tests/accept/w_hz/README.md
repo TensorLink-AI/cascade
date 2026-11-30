@@ -75,9 +75,12 @@ quarterly, yearly.
 
 `draw_public(..., bands=)`: each series draws its band, uniform over the bands
 its length fits, by `H(":band:", ordinal, 0)`; slots and cuts use that `h`
-(the full range of historical data is allowed). The box balances the kept
-public windows to equal counts per cell (`balance_public`); the windows left
-out are drops with reason `public_cell_balance`.
+(the full range of historical data is allowed). The public half is not
+balanced by cell (owner 2026-11-30): the box keeps exactly 5000 of the
+scorable public windows by the block hash, split between the sources by their
+number of series (`keep_public`; W5k README "Size rule"), and states the
+rule under `extensions.public_keep`; the windows left out are drops with
+reason `public_cell_balance` (the reason the deployed checkers know).
 
 ## Report (backward compatible)
 

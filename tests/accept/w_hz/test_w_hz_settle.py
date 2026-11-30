@@ -176,3 +176,197 @@ def _public_inputs(monkeypatch) -> dict:
                       for d in draws}
     return {"public_indexes": {src: src for src in PUBLIC_SOURCES},
             "public_scores": {"scores": scores, "dropped": {d["source"]: [] for d in draws}}}
+
+
+# ── the public half's size rule (owner 2026-11-30) ──────────────────────────
+
+KEEP_TOTAL = 20
+# The checker every deployed validator release carries today (release
+# d88c55db's cascade/audit/lane_d.py; unchanged on main since #981).
+DEPLOYED_CHECKER = ("75310262", "b944dc276f337638d4ed3403586060e44213a0cf")
+
+
+def _keep_inputs(tmp_path, monkeypatch, *, host_applies_rule: bool = False):
+    """``(cfg, settle kwargs, draws)`` of a public half whose size rule cuts:
+    the two W6p index-only sources (22 and 9 series) at a total of 20. The
+    eval host's scores name every surviving window (a host on the release
+    before the rule) or, with ``host_applies_rule``, the kept windows only."""
+    import hashlib
+
+    import cascade.validator.lane_d_public as lp
+
+    assert hasattr(lp, "keep_public"), "the public half has no size rule (owner 2026-11-30)"
+    from tests.accept.w7a.pub import index_only
+
+    monkeypatch.setattr(lp, "PUBLIC_KEEP_TOTAL", KEEP_TOTAL)
+    indexes = index_only(tmp_path / "public")
+    cfg = band_cfg(public_weight=0.5, window_ratio_floor=0.5)
+    draws = [lp.draw_public(indexes[src], source=src, boundary_block_hash=HASH_A, horizon=64,
+                            bands=cfg.horizon_bands, max_horizon=cfg.max_horizon)
+             for src in sorted(indexes)]
+    ids = None
+    if host_applies_rule:
+        kept, _ = lp.keep_public([{"window_id": w["window_id"]} for d in draws
+                                  for w in d["windows"]], boundary_block_hash=HASH_A,
+                                 series=lp.draw_series(draws), total=KEEP_TOTAL)
+        ids = {w["window_id"] for w in kept}
+
+    def unit(*parts) -> float:
+        h = hashlib.sha256("|".join(str(p) for p in parts).encode()).hexdigest()
+        return int(h[:8], 16) / 2 ** 32
+
+    scores = {}
+    for dg, level in ((entry("alice")["digest"], 1.0), (house()["digest"], 1.3)):
+        scores[dg] = {d["source"]: [
+            {"window_id": w["window_id"], "family": w["family"],
+             "crps": level * (0.5 + unit(w["window_id"])) * (1.0 + 0.1 * unit(dg, w["window_id"])),
+             "mase": level * (0.5 + unit("m", w["window_id"]))}
+            for w in d["windows"] if ids is None or w["window_id"] in ids] for d in draws}
+    kw = {"public_indexes": indexes,
+          "public_scores": {"scores": scores, "dropped": {d["source"]: [] for d in draws}}}
+    return cfg, kw, draws
+
+
+def test_the_public_half_judges_exactly_the_total_split_by_series(tmp_path, monkeypatch):
+    cfg, kw, draws = _keep_inputs(tmp_path, monkeypatch)
+    rep = _settled(tmp_path, cfg, **kw)
+    srcs = {s["source"]: s for s in rep["public"]["sources"]}
+    drawn = {k: len(s["windows"]) for k, s in srcs.items()}
+    assert sum(drawn.values()) > KEEP_TOTAL, "fixture: the size rule cuts"
+    left = [d for s in srcs.values() for d in s["dropped"]]
+    assert left and {d["reason"] for d in left} == {"public_cell_balance"}, \
+        "a window the size rule leaves out is a drop the deployed schema knows"
+    judged = {k: drawn[k] - len(srcs[k]["dropped"]) for k in srcs}
+    assert sum(judged.values()) == KEEP_TOTAL
+    rec = rep["extensions"]["public_keep"]
+    series = {d["source"]: d["n_series"] for d in draws}
+    assert series == {"gift_eval_pretrain": 22, "rmisc": 9}
+    assert rec["schema"] == "lane-d-public-keep/1" and rec["total"] == KEEP_TOTAL
+    assert rec["series"] == series and rec["seed"] == f"{HASH_A}:lane_d_public:keep"
+    assert rec["quota"] == {"gift_eval_pretrain": 14, "rmisc": 6}
+    assert rec["kept"] == judged and rec["reason"] == "public_cell_balance"
+    for k in srcs:                                   # a source short of its share is filled
+        assert judged[k] == min(drawn[k], rec["quota"][k]) or sum(
+            min(drawn[x], rec["quota"][x]) for x in srcs) < KEEP_TOTAL
+    (v,) = rep["verdicts"]
+    assert v["halves"]["public"]["n"] == KEEP_TOTAL
+    pub_cells = {k: x["n"] for k, x in v["cells"].items() if k.startswith("public|")}
+    assert sum(pub_cells.values()) == KEEP_TOTAL, "no equal-count cut on the public half"
+    # the live half keeps its equal-count cells
+    (c,) = rep["cohorts"]
+    assert len(set(c["cells"].values())) == 1
+    # the signed public block carries no field the deployed schema lacks
+    assert all("n_series" not in s for s in srcs.values())
+
+
+def test_a_host_that_applied_the_size_rule_gives_the_same_settlement(tmp_path, monkeypatch):
+    """Two-way compatible rollout: an eval host on the release before the
+    rule scores every surviving window and the box skips the ones left out;
+    a host that applies the rule scores the kept windows only."""
+    cfg, old_host, _ = _keep_inputs(tmp_path / "a", monkeypatch)
+    _, new_host, _ = _keep_inputs(tmp_path / "b", monkeypatch, host_applies_rule=True)
+    n_old = sum(len(r) for per in old_host["public_scores"]["scores"].values()
+                for r in per.values())
+    n_new = sum(len(r) for per in new_host["public_scores"]["scores"].values()
+                for r in per.values())
+    assert n_new == 2 * KEEP_TOTAL < n_old
+    a = _settled(tmp_path / "a", cfg, **{**old_host, "public_indexes": new_host["public_indexes"]})
+    b = _settled(tmp_path / "b", cfg, **new_host)
+    assert a["public"] == b["public"] and a["verdicts"] == b["verdicts"]
+    assert a["extensions"]["public_keep"] == b["extensions"]["public_keep"]
+
+
+def _keep_findings(rep, cfg, indexes=None) -> list[str]:
+    from cascade.audit.lane_d import lane_d_findings
+
+    f = lane_d_findings(rep, cfg, signer_hotkey=fixture_key("signer").ss58_address,
+                        public_indexes=indexes)
+    return [why for code, why in f.findings if code == "ld_draw" and "public keep" in why]
+
+
+def test_our_audit_rederives_the_public_judged_set(tmp_path, monkeypatch):
+    import copy
+
+    import cascade.audit.lane_d as audit
+
+    cfg, kw, _ = _keep_inputs(tmp_path, monkeypatch)
+    assert hasattr(audit, "public_rekeep"), "the audit does not re-derive the size rule"
+    monkeypatch.setattr(audit, "PUBLIC_KEEP_TOTAL", KEEP_TOTAL)
+    rep = _settled(tmp_path, cfg, **kw)
+    f = audit.lane_d_findings(rep, cfg, signer_hotkey=fixture_key("signer").ss58_address,
+                              public_indexes=kw["public_indexes"])
+    assert f.findings == [] and not f.transient, f.findings
+
+    def tampered(fn):
+        from cascade.validator.lane_d_report import sign_report
+
+        out = copy.deepcopy(rep)
+        fn(out)
+        return sign_report(out, fixture_key("signer"))     # only the size rule is off
+
+    def series(r):                   # a share computed from other series counts
+        r["extensions"]["public_keep"]["series"]["rmisc"] += 500
+
+    def seed(r):
+        r["extensions"]["public_keep"]["seed"] = "0x" + "11" * 32 + ":lane_d_public:keep"
+
+    def total(r):
+        r["extensions"]["public_keep"]["total"] = KEEP_TOTAL + 1
+
+    for fn in (series, seed, total):
+        assert _keep_findings(tampered(fn), cfg, kw["public_indexes"]), fn.__name__
+    # the series counts are the index's (checked when the auditor holds it)
+    assert _keep_findings(tampered(lambda r: r["extensions"]["public_keep"]["series"].update(
+        gift_eval_pretrain=23)), cfg, kw["public_indexes"])
+    # a report from before the rule records none and is not checked against it
+    assert _keep_findings(tampered(lambda r: r["extensions"].pop("public_keep")), cfg) == []
+
+    # A signer that judges another set of the same size (rows, verdicts and
+    # signature all consistent with it) is named: nothing else in the report
+    # is wrong, so only the re-derivation can see it.
+    import cascade.validator.lane_d_public as lp
+
+    honest = lp.keep_public
+
+    def other_set(windows, *, boundary_block_hash, series, total):
+        return honest(windows, boundary_block_hash="0x" + "b2" * 32, series=series, total=total)
+
+    monkeypatch.setattr(lp, "keep_public", other_set)
+    bent = _settled(tmp_path / "bent", cfg, **kw)
+    monkeypatch.setattr(lp, "keep_public", honest)
+    assert bent["public"]["sources"] != rep["public"]["sources"], "fixture: another set"
+    assert bent["extensions"]["public_keep"]["kept"] == rep["extensions"]["public_keep"]["kept"]
+    f = audit.lane_d_findings(bent, cfg, signer_hotkey=fixture_key("signer").ss58_address,
+                              public_indexes=kw["public_indexes"])
+    assert f.burn is None and [c for c, _ in f.findings] == ["ld_draw"], f.findings
+    assert "public keep" in f.findings[0][1]
+
+
+@pytest.mark.parametrize("release", ["pre-band", "deployed"])
+def test_a_deployed_checker_pays_a_report_under_the_size_rule(tmp_path, monkeypatch, release):
+    """No other validator needs an update: the checker of the pre-band
+    release and the one every release carries today (blob pinned) both follow
+    a report whose public half was cut by the size rule. They take the judged
+    public windows as drawn minus dropped, which is the kept set."""
+    cfg, kw, _ = _keep_inputs(tmp_path, monkeypatch)
+    rep = _settled(tmp_path, cfg, **kw)
+    assert any(d["reason"] == "public_cell_balance" for s in rep["public"]["sources"]
+               for d in s["dropped"]), "fixture: the size rule cuts"
+    over = {"public_weight": 0.5, "window_ratio_floor": 0.5}
+    signer = fixture_key("signer").ss58_address
+    if release == "pre-band":
+        tree, raw, allowed = old_tree(tmp_path), old_raw(**over), {"ld_embargo"}
+    else:
+        rel, blob = DEPLOYED_CHECKER
+        got = subprocess.run(["git", "-C", str(REPO), "rev-parse",
+                              f"{rel}:cascade/audit/lane_d.py"], capture_output=True, text=True)
+        assert got.returncode == 0 and got.stdout.strip() == blob, (
+            f"release {rel} does not carry the deployed checker: {got.stdout} {got.stderr}")
+        from .helpers import BAND_RAW, LIVE_ONLY
+
+        tree, raw, allowed = old_tree(tmp_path, rel), {**BAND_RAW, **LIVE_ONLY, **over}, set()
+    got = run_old_checker(tree, rep, raw, signer, tmp_path)
+    assert got["transient"] == "", got
+    assert got["burn"] is None, got
+    assert {code for code, _ in got["findings"]} <= allowed, got
+    assert got["n_rows"] == len(rep["rows"]) and got["n_cohorts"] == len(rep["cohorts"])

@@ -214,29 +214,82 @@ def test_multichannel_windows_follow_the_f2_channel_rule(tmp_path):
 
 
 def test_unscorable_windows_are_dropped_for_every_model(tmp_path):
+    """Owner 2026-11-30: a missing target point is masked and a short history
+    is used at its own length; only a window nothing can be scored on leaves."""
     pub = _pub()
     base = {"window_id": "gift_eval_pretrain:x/y#0:200:h64", "series_id": "x/y#0",
             "family": "x", "freq": "H", "cut": 200, "h": H}
     good = np.arange(1.0, 401.0)
-    win, why = pub.build_window(good, base, block_hash=fx.BLOCK_HASH, max_channels=32)
+
+    def build(a):
+        return pub.build_window(a, base, block_hash=fx.BLOCK_HASH, max_channels=32)
+
+    win, why = build(good)
     assert why is None and win["history"].shape == (200,) and win["target"].shape == (H,)
     a = good.copy()
-    a[210] = np.nan
-    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
-                            max_channels=32) == (None, "public_nonfinite_target")
+    a[210] = np.nan                                       # one missing target point: masked
+    win, why = build(a)
+    assert why is None, "a target with a missing point is judged on the points it has"
+    assert np.isnan(win["target"][10]) and np.isfinite(win["target"]).sum() == H - 1
     a = good.copy()
-    a[150] = np.nan                                       # finite suffix 49 < 128
-    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
-                            max_channels=32) == (None, "public_short_history")
+    a[150] = np.nan                                       # finite suffix 49: used as it is
+    win, why = build(a)
+    assert why is None and win["history"].shape == (49,), "a short history is used"
+    assert pub.PUBLIC_MIN_FINITE_HISTORY == 32, "the floor is one model patch"
+    a = good.copy()
+    a[180] = np.nan                                       # finite suffix 19 < one patch
+    assert build(a) == (None, "public_short_history")
+    a = good.copy()
+    a[200:264] = np.nan                                   # no target point at all
+    assert build(a) == (None, "public_nonfinite_target")
+    assert build(good[:230]) == (None, "public_nonfinite_target")      # the series ends early
     a = good.copy()
     a[200:264] = 0.0
-    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
-                            max_channels=32) == (None, "public_no_scale")
+    assert build(a) == (None, "public_no_scale")
+    a[205] = np.nan                                       # zeros and a gap: still no scale
+    assert build(a) == (None, "public_no_scale")
     a = np.full((3, 400), np.nan)
-    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
-                            max_channels=32) == (None, "public_no_channel")
+    assert build(a) == (None, "public_no_channel")
     assert set(pub.DROP_REASONS) == {"public_nonfinite_target", "public_short_history",
                                      "public_no_channel", "public_no_scale"}
+
+
+def test_a_channel_with_no_target_point_leaves_the_window(tmp_path):
+    """A multichannel window keeps the channels that have a target; one whose
+    target is entirely missing leaves with the empty channels."""
+    pub = _pub()
+    base = {"window_id": "rmisc:x/y#0:200:h64", "series_id": "x/y#0",
+            "family": "x", "freq": "H", "cut": 200, "h": H}
+    a = np.vstack([np.arange(1.0, 401.0), np.arange(2.0, 402.0), np.arange(3.0, 403.0)])
+    a[1, 200:264] = np.nan
+    a[2, 230] = np.nan
+    win, why = pub.build_window(a, base, block_hash=fx.BLOCK_HASH, max_channels=32)
+    assert why is None, "the window is judged on the channels that have a target"
+    assert win["channels"]["channels"] == [0, 2] and win["channels"]["empty_channels"] == [1]
+    assert win["history"].shape == (2, 200) and win["target"].shape == (2, H)
+    assert np.isfinite(win["history"]).all() and np.isnan(win["target"]).sum() == 1
+    a[0, 200:264] = np.nan
+    a[2, 200:264] = np.nan
+    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
+                            max_channels=32) == (None, "public_nonfinite_target")
+
+
+def test_a_masked_target_scores_on_the_points_it_has(tmp_path):
+    pub = _pub()
+    from cascade.eval.lane_d_scorer import score_window
+
+    base = {"window_id": "gift_eval_pretrain:x/y#0:200:h64", "series_id": "x/y#0",
+            "family": "x", "freq": "H", "cut": 200, "h": H}
+    a = 50.0 + np.sin(np.arange(400) / 5.0)
+    a[[205, 206, 240]] = np.nan
+    win, why = pub.build_window(a, base, block_hash=fx.BLOCK_HASH, max_channels=32)
+    assert why is None, "a target with missing points is kept"
+    seen = np.isfinite(win["target"])
+    q = _quantiles(np.where(seen, win["target"], 0.0) + 0.2, 0.5)
+    (row,) = pub.score_public_windows([win], {"m": {win["window_id"]: q}})["m"][GIFT]
+    want = score_window(q[seen], win["target"][seen], win["history"], win["seasonal_period"])
+    assert np.isfinite([row["crps"], row["mase"]]).all()
+    assert np.allclose((row["crps"], row["mase"]), want)
 
 
 def _quantiles(target, spread):

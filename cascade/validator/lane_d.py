@@ -208,6 +208,7 @@ POOL_SCHEMA = "pool_d/1"
 CLOCKS_FILE = "clk.npz"
 # W-IMG (plan rev6.24 (e)): the eval host code identity a settlement ran on
 EVAL_IMAGE_EXTENSION = "eval_image"
+PUBLIC_KEEP_EXTENSION = "public_keep"   # == lane_d_public.PUBLIC_KEEP_EXTENSION
 OPEN_STATUSES = ("pending", "hold")
 
 
@@ -467,8 +468,10 @@ def judge_cohort(king: tuple, members: list[tuple], *, clusters: list, cfg, seed
     ``"<frequency class>|<band>"`` label; ``public["cells"]`` the public
     windows'. Given, each result also carries ``cells``, the point gain per
     ``"<half>|<class>|<band>"`` (an optional report extra). The statistic
-    itself is unchanged: the draws balance the cells to equal counts, so the
-    unweighted mean already weights every cell equally."""
+    itself is unchanged: the live draw balances its cells to equal counts, so
+    the unweighted mean already weights every live cell equally; the public
+    half is the unweighted mean of the windows its size rule keeps (owner
+    2026-11-30: no balance by cell there)."""
     bar = float(cfg.d_margin) if bar is None else float(bar)
     floor = float(cfg.window_ratio_floor)
     w = float(cfg.public_weight)
@@ -1138,8 +1141,11 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     mase}]}}, "dropped": {source: [{window_id, reason}]}}`` (the inputs
     source's; every digest of ``digests`` — the settlement's forecasts — has
     a score set). The kept windows are the drawn ones minus the dropped
-    ones, in ``window_id`` order; a digest's scores must name exactly them
-    (else ``public_mismatch``, the eval host's fault). Its values are checked
+    ones, cut to the size rule's judged set
+    (:func:`~cascade.validator.lane_d_public.keep_public`; the windows it
+    leaves out join the drops), in ``window_id`` order; a digest's scores
+    must name exactly them, the left-out ones aside (else
+    ``public_mismatch``, the eval host's fault). Its values are checked
     per digest by :func:`_public_arrays` (a non-finite score is the
     checkpoint's)."""
     if float(cfg.public_weight) <= 0.0:
@@ -1148,7 +1154,14 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
         raise LaneDPublicError("public_missing", "public_weight > 0 needs the public indexes, "
                                "the eval host's public scores and the boundary block hash")
     from ..eval.lane_d_public_index import PUBLIC_SOURCES
-    from .lane_d_public import DROP_REASONS, balance_public, public_record
+    from . import lane_d_public
+    from .lane_d_public import (
+        DROP_REASONS,
+        draw_series,
+        keep_public,
+        keep_record,
+        public_record,
+    )
 
     if sorted(public_indexes) != sorted(PUBLIC_SOURCES):
         raise LaneDPublicError("public_sources", f"indexes for {sorted(public_indexes)}, not "
@@ -1178,29 +1191,37 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
                      "freq": str(w["freq"]), **({"band": w["band"]} if "band" in w else {})}
                     for w in kept]
     windows.sort(key=lambda w: w["window_id"])
-    balanced: set[str] = set()
-    cells = None
-    if bands_on(cfg):
-        # owner 2026-11-27: equal counts per (frequency class, band) cell; the
-        # windows left out are recorded as drops (the deployed checker's kept
-        # set = drawn minus dropped, so it scores exactly these windows)
-        windows, gone = balance_public(windows, boundary_block_hash=str(block_hash),
-                                       min_cell=int(cfg.min_cell_windows))
-        if not windows:
-            raise LaneDPublicError("public_empty", "no public (frequency class, band) cell "
-                                   f"holds min_cell_windows={cfg.min_cell_windows}")
-        balanced = {x["window_id"] for x in gone}
-        src_of = {x["window_id"]: x["window_id"].split(":", 1)[0] for x in gone}
-        for x in gone:
-            dropped[src_of[x["window_id"]]].append(dict(x))
-        for src in dropped:
-            dropped[src].sort(key=lambda x: x["window_id"])
-        cells = [f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
+    # owner 2026-11-30: the judged set is exactly PUBLIC_KEEP_TOTAL of the
+    # surviving windows, split between the sources by their number of series
+    # and picked by the block hash (it replaces the 2026-11-27 equal-count
+    # cell balance on this half). The windows left out are recorded as drops
+    # (the deployed checker's kept set = drawn minus dropped, so it scores
+    # exactly these windows); an eval host that already applied the rule
+    # sends scores for the kept windows only, an older one for every
+    # surviving window (the extra rows are skipped by id).
+    series = draw_series(draws)
+    if series is None:
+        raise LaneDPublicError("public_missing", "a public draw carries no series count")
+    total = int(lane_d_public.PUBLIC_KEEP_TOTAL)
+    windows, gone = keep_public(windows, boundary_block_hash=str(block_hash), series=series,
+                                total=total)
+    if not windows:
+        raise LaneDPublicError("public_empty", "no public window is kept")
+    balanced = {x["window_id"] for x in gone}
+    for x in gone:
+        dropped[x["window_id"].split(":", 1)[0]].append(dict(x))
+    for src in dropped:
+        dropped[src].sort(key=lambda x: x["window_id"])
+    keep = keep_record(boundary_block_hash=str(block_hash), series=series, kept=windows,
+                       total=total)
+    # the per-cell breakdown of a verdict (never a weight)
+    cells = ([f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
+             if bands_on(cfg) else None)
     missing = sorted(dg for dg in digests if dg not in scores_in)
     if missing:
         raise LaneDPublicError("public_mismatch", f"no public scores for {missing[:3]}")
     return {"draws": draws, "dropped": dropped, "windows": windows, "scores": scores_in,
-            "record": public_record, "balanced": balanced, "cells": cells,
+            "record": public_record, "balanced": balanced, "cells": cells, "keep": keep,
             "_pos": {w["window_id"]: i for i, w in enumerate(windows)}}
 
 
@@ -1726,7 +1747,8 @@ def _pub_record(pub: dict | None) -> dict | None:
         return None
     return plain_json({"draws": pub["draws"], "dropped": pub["dropped"],
                        "windows": pub["windows"], "scores": pub["scores"],
-                       "balanced": sorted(pub.get("balanced") or ()), "cells": pub.get("cells")},
+                       "balanced": sorted(pub.get("balanced") or ()), "cells": pub.get("cells"),
+                       "keep": pub.get("keep")},
                       "pub")
 
 
@@ -2120,7 +2142,12 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        # W-IMG: the eval image the forecasts ran on (logged)
                        **({EVAL_IMAGE_EXTENSION: {k: str(v) for k, v in
                                                   sorted(dict(eval_identity).items())}}
-                          if eval_identity else {})},
+                          if eval_identity else {}),
+                       # owner 2026-11-30: the public half's size rule as
+                       # applied (logged; the judged set is the signed
+                       # drawn-minus-dropped window list)
+                       **({PUBLIC_KEEP_EXTENSION: dict(pub["keep"])}
+                          if pub is not None and pub.get("keep") else {})},
     }
     if bands_on(cfg):
         # owner 2026-11-27: the per-window horizon rule, signed (an optional
