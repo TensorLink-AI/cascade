@@ -252,11 +252,10 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
   entry goes back to the queue unjudged, never charged.
 - **Crown order: held first.** A held entry was scored on an earlier
-  settlement's windows, so it is gated before any entry that first clears now.
-  If a held entry passes, it is crowned. The new clears are not gated or
-  charged: they go back to `pending` (`pending_floor`) and are duelled at the
-  next settlement against the new king. Only if no held entry passes are the
-  new clears gated, and the highest LCB crowns.
+  settlement's windows, so a settlement with a held entry only re-gates it:
+  no new entry is duelled there. New entries wait in `pending`
+  (`pending_floor`), unjudged and never charged, and are duelled at the next
+  settlement against whoever is king then (the held entry if it passed).
 
 ## How you are paid
 
