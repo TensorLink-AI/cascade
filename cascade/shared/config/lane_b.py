@@ -60,6 +60,11 @@ LANE_B_TRACK_DEFAULTS: dict[str, object] = {
     # a suite slot clears.
     "tau_anchor_public": 0.0,
     "tau_anchor_domain": 0.0,
+    # owner 2026-12-01 (TRAINER-ONLY, release-only): lane B funded legs' OWN
+    # worker image, decoupled from lane A's seed-epoch pins. Both or neither;
+    # "" = the epoch image (today's behaviour, byte for byte).
+    "pod_image": "",
+    "worker_code_fingerprint": "",
 }
 
 # Lane B EMA, no cooldown (plan rev6.20, owner 2026-11-24: "let's just do EMA,
@@ -223,6 +228,29 @@ def _skus(v: object) -> tuple[str, ...]:
     return tuple(v)
 
 
+def _pod_pins(lb: dict) -> dict[str, str]:
+    """``[lane_b] pod_image`` / ``worker_code_fingerprint`` (owner 2026-12-01,
+    trainer-only): a digest-pinned ``<repo>:<tag>@sha256:<64 hex>`` ref and its
+    64-hex worker code fingerprint (``scripts/worker_code_fingerprint.py``),
+    both or neither. No validator reads them (lane B entries record the image a
+    leg ran; they never enforce it)."""
+    image = lb.get("pod_image", LANE_B_TRACK_DEFAULTS["pod_image"])
+    fp = lb.get("worker_code_fingerprint", LANE_B_TRACK_DEFAULTS["worker_code_fingerprint"])
+    for key, v in (("pod_image", image), ("worker_code_fingerprint", fp)):
+        if not isinstance(v, str):
+            raise ValueError(f"[lane_b] {key} must be a string; got {v!r}")
+    image, fp = image.strip(), fp.strip().lower()
+    if bool(image) != bool(fp):
+        raise ValueError("[lane_b] pod_image and worker_code_fingerprint are set together "
+                         "(both or neither)")
+    if image and not re.fullmatch(r"[^\s@]+:[^\s@/]+@sha256:[0-9a-f]{64}", image):
+        raise ValueError(f"[lane_b] pod_image must be pinned by digest "
+                         f"('<repo>:<tag>@sha256:<64 hex>'); got {image!r}")
+    if fp and not re.fullmatch(r"[0-9a-f]{64}", fp):
+        raise ValueError(f"[lane_b] worker_code_fingerprint must be 64 hex; got {fp!r}")
+    return {"pod_image": image, "worker_code_fingerprint": fp}
+
+
 def parse_lane_b_track(lb: dict, *,
                        round_funded_pod_skus: tuple[str, ...] | None = None,
                        generator_max_repo_mb: int | None = None) -> dict[str, object]:
@@ -277,6 +305,7 @@ def parse_lane_b_track(lb: dict, *,
         "tau_anchor_domain": _float("tau_anchor_domain",
                                     lb.get("tau_anchor_domain", d["tau_anchor_domain"])),
         "contamination_hashset_key": _hashset_key(lb.get("contamination_hashset_key", "")),
+        **_pod_pins(lb),
     }
     from ..rules_menu import parse_lane_menu
 

@@ -1909,12 +1909,15 @@ class _FundedPodMixin:
                         from .leg_pins import (
                             WRONG_IMAGE_BAD_SECONDS,
                             contract_runs_after,
+                            contract_runs_lane_b_image,
                             leg_contract,
                         )
 
                         if (why and not blocked and result.machine_id
                                 and why.startswith(STALE_CODE_PREFIX)
-                                and contract_runs_after(self.cfg, leg_contract(self))):
+                                and (contract_runs_after(self.cfg, leg_contract(self))
+                                     or contract_runs_lane_b_image(self.cfg,
+                                                                   leg_contract(self)))):
                             # owner rule 2026-11-02 (never the wrong image), post-
                             # switch legs only: the pod's code was MEASURED as
                             # another release — the executor and its learned
