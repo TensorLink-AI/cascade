@@ -66,6 +66,15 @@ CHECKERS = {"deployed": ("75310262", "b944dc276f337638d4ed3403586060e44213a0cf")
 NO_HELD_REPORT_SHA256 = "06ace23dfc4ac7dc8d8c353a1f9471d387187189a8dd371cbf0181e97d4a0ab2"
 
 
+def _need_held_first() -> None:
+    """The held-first helpers exist (so every test fails on the code before
+    this rule by assertion, not an import error)."""
+    import cascade.validator.lane_d as lane_d
+
+    for name in ("_held_crowns", "_held_ranked"):
+        assert callable(getattr(lane_d, name, None)), f"lane_d.{name} missing (held first not built)"
+
+
 def _flow(tmp_path: Path) -> tuple[Flow, dict]:
     """X held at boundary 2 (a lower-quality clear); Y readied after it."""
     f = Flow(tmp_path, mode2="host_down", x_quality="good")
@@ -110,6 +119,7 @@ def _new_clear_outranks_held(f: Flow, y: dict, report: dict) -> None:
 
 
 def test_held_candidate_crowns_before_a_higher_lcb_new_clear(tmp_path):
+    _need_held_first()
     f, y = _flow(tmp_path)
     x, h = f.x["digest"], f.h0["digest"]
     report, host = _settle(f, 3, 3, [f.x, y], {x: 0.9, y["digest"]: 0.85, h: 1.0})
@@ -122,6 +132,7 @@ def test_held_candidate_crowns_before_a_higher_lcb_new_clear(tmp_path):
 
 
 def test_the_new_clear_is_requeued_unjudged_and_uncharged(tmp_path):
+    _need_held_first()
     f, y = _flow(tmp_path)
     x, h, yd = f.x["digest"], f.h0["digest"], y["digest"]
     report, host = _settle(f, 3, 3, [f.x, y], {x: 0.9, yd: 0.85, h: 1.0})
@@ -145,6 +156,7 @@ def test_the_new_clear_is_requeued_unjudged_and_uncharged(tmp_path):
 
 @pytest.mark.parametrize("held_mode", ["regress", "fault", "hold_again"])
 def test_held_fails_then_new_clears_rank_as_today(tmp_path, held_mode):
+    _need_held_first()
     f, y = _flow(tmp_path)
     x, h, yd = f.x["digest"], f.h0["digest"], y["digest"]
     spec = {"regress": {x: 1.10}, "fault": {x: "nan"}, "hold_again": {x: 0.9}}[held_mode]
@@ -162,6 +174,7 @@ def test_held_fails_then_new_clears_rank_as_today(tmp_path, held_mode):
 def test_no_held_candidate_keeps_max_t_order(tmp_path):
     """No held candidate: every clear is swept and the highest LCB crowns
     (the order before this rule; its report bytes are unchanged)."""
+    _need_held_first()
     from cascade.validator.lane_d import _ranked
 
     f = Flow(tmp_path, mode2="regress")
@@ -238,6 +251,7 @@ def _old_findings(tmp: Path, which: str, report: dict) -> dict:
 @pytest.mark.parametrize("which", sorted(CHECKERS))
 @pytest.mark.parametrize("case", ["held_crowns", "held_fails_new_crowns"])
 def test_the_released_satellite_checker_accepts_held_first(tmp_path, which, case):
+    _need_held_first()
     f, y = _flow(tmp_path / "flow")
     x, h, yd = f.x["digest"], f.h0["digest"], y["digest"]
     spec = {x: 0.9 if case == "held_crowns" else 1.10, yd: 0.85, h: 1.0}
