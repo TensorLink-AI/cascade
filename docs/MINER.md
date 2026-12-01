@@ -1479,6 +1479,11 @@ before upload or commitment; do not construct the chain payload by hand.
 [Lane A funding](#choosing-your-gpu-dec-ca-0060). The configured B budget is
 `[lane_b] leg_hours`; it is not an extra budget for each declared target.
 
+Operator image keys (trainer-only, not overlay-settable):
+- `[lane_b] pod_image = ""`: the worker image funded lane B legs rent.
+- `[lane_b] worker_code_fingerprint = ""`: the code fingerprint those pods must have.
+Both set or both empty; empty keeps lane B on the seed epoch's image.
+
 A hotkey holds one chain commitment. Committing B replaces its A/C commitment
 and can supersede queued work. Each revealed B commitment funds one leg;
 re-funding a spent commitment returns `spent`. To make a new attempt, commit

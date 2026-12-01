@@ -823,6 +823,14 @@ class LaneBConfig:
     # clears): the anchor-king guard tolerances
     tau_anchor_public: float = 0.0
     tau_anchor_domain: float = 0.0
+    # owner 2026-12-01 (TRAINER-ONLY, release-only; no validator reads them):
+    # lane B funded legs' own worker image, a "<repo>:<tag>@sha256:<64 hex>"
+    # ref with its worker code fingerprint, both or neither. Set, every lane
+    # B funded leg rents, code-checks and declares this image (its leg
+    # contract's runtime pin) while lane A / king / lane C / MarketCast legs
+    # keep their pins (cascade.trainer.leg_pins); "" = the epoch image.
+    pod_image: str = ""
+    worker_code_fingerprint: str = ""
 
     def active(self, block: int | None) -> bool:
         return (self.from_block > 0 and block is not None and int(block) >= self.from_block

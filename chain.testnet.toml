@@ -822,6 +822,11 @@ max_leg_seconds          = 4500    # TESTNET-FAST (2026-11-24): 54000 (1 h x 1.2
 guard_factor             = 1.25
 tau_anchor_public        = 0.0
 tau_anchor_domain        = 0.0
+# Owner 2026-12-01 (trainer-only, release-only): lane B funded legs' own
+# worker image + its code fingerprint, both or neither; absent = the epoch
+# image. See chain.toml [lane_b] pod_image for the full rule.
+# pod_image                = ""
+# worker_code_fingerprint  = ""
 
 
 [lane_c]
