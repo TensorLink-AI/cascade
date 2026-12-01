@@ -10,6 +10,10 @@ cascade/miner/lane_d_preview.py
 # `lane-d example` (owner 2026-11-29): download the public example round
 # (pinned manifest) and score a checkpoint on it against the stored king scores.
 cascade/miner/lane_d_example.py
+# `lane-d pull-king` (owner 2026-12-01): the current (or a prior) lane D king
+# from the Hippius registry, verified against the signed index; loaded at call
+# time by cascade/miner/lane_d.py.
+cascade/miner/lane_d_pull_king.py
 # build_parser registers add_lane_d; the module docstring lists the group.
 cascade/miner/cli.py
 # `cascade rules a|b|c|d` (owner 2026-11-24 miner CLI refresh): prints each
@@ -18,4 +22,6 @@ cascade/miner/rules.py
 # The miner kit's lane D pages describe these commands (plan §10.2): the guide
 # and the agent guide change with the CLI in the same PR.
 docs/MINER_LANE_D.md
+docs/LANE_D.md
 AGENTS.md
+llms.txt

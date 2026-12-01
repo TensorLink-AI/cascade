@@ -31,6 +31,11 @@ D14) and the repo's own ``model.py`` / ``forecast_wrapper.py`` bytes.
   every file checked against a pinned sha256) and judge a checkpoint on it
   by the settlement rule; needs no king checkpoint, submits nothing
   (``cascade.miner.lane_d_example``, loaded at call time).
+* ``pull-king [--digest D] [--out DIR]`` — download the current lane D king
+  (or a prior one) from the Hippius registry, anonymously, after verifying
+  the signed ``champions/lane_d/index.json`` against ``[manifest]
+  validator_hotkey`` and every file against the signed digest; read-only
+  (``cascade.miner.lane_d_pull_king``, loaded at call time).
 
 No flag takes a credential or a URL to a grant (§1.2). The hotkey signs; the
 coldkey is never opened. The lane D intake and ingest helpers are loaded at
@@ -127,7 +132,8 @@ def _chain_args(p: argparse.ArgumentParser) -> None:
 LANE_D_EPILOG = """\
 examples (one dedicated hotkey; BF16 weights; MIT is the only licence):
   cascade lane-d example-round --out ./example-round --candidate ./trained-ckpt --context 4096 --device cuda
-  cascade lane-d test ./trained-ckpt --king ./king --context 16384 --pool-dir ./pool_d --device cuda
+  cascade lane-d pull-king --out ./king
+  cascade lane-d test ./trained-ckpt --king ./king --king-context 16384 --context 16384 --pool-dir ./pool_d --device cuda
   cascade lane-d export ./trained-ckpt --out ./entry
   cascade lane-d verify ./entry
   cascade lane-d submit https://submissions.cascadesub.net ./entry --context 16384 --wallet-name W --wallet-hotkey H
@@ -199,6 +205,9 @@ def add_lane_d(sub: argparse._SubParsersAction) -> None:
     # `lane-d example-round`: the public example round (download, verify, score),
     # loaded at call time for the same reason.
     importlib.import_module("cascade.miner.lane_d_example").add_lane_d_example(lsub)
+    # `lane-d pull-king`: the current (or a prior) king from the Hippius
+    # registry, checked against the signed index; loaded at call time too.
+    importlib.import_module("cascade.miner.lane_d_pull_king").add_lane_d_pull_king(lsub)
 
 
 def _run(args: argparse.Namespace, body) -> int:
