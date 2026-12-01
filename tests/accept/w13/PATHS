@@ -29,3 +29,11 @@ docs/LANE_D.md
 docs/MINER_LANE_D.md
 docs/OPERATOR.md
 docs/ARCHITECTURE.md
+# Live 2026-12-01 (first king publish 401): hub_repo lowercases hotkey8 (the
+# Hippius registry 401s any uppercase repository name); the regression test.
+tests/unit/test_lane_d_hub_repo_lowercase.py
+# Live 2026-12-01 (registry API refuses model pushes: "Push models with
+# huggingface_hub"): the Hub mirror writes via HfApi on hub.hippius.com with
+# HIPPIUS_HF_TOKEN, reads anonymously, 401/403-as-missing on reads only; the
+# miner's pull-king (W10) reads the same endpoint. The regression test.
+tests/unit/test_lane_d_hub_hf_migration.py

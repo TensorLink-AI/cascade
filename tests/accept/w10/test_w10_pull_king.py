@@ -11,7 +11,7 @@ against the signed digest before ``--out`` is written. Contract: README.md
 
 The fakes: the index is a ``file://`` URL; the Hippius registry is
 :class:`FakeHub` (``hf_hub_download`` over an in-memory repo map, every call
-recorded), monkeypatched in for the anonymous ``HippiusApi``; the pinned
+recorded), monkeypatched in for the anonymous ``HfApi``; the pinned
 signer is a ``//w10-…`` test key written into a copy of chain.toml. No
 network, no torch. Every test asserts the command exists first, so on a base
 without it each fails by assertion."""
@@ -272,18 +272,27 @@ def test_the_default_index_url_is_the_public_manifest_store():
 
 def test_the_hub_is_pulled_anonymously(monkeypatch):
     mod = _mod()
+    assert callable(getattr(mod, "hub_endpoint", None)), (
+        "pull-king has no hub_endpoint(): it must pull from the Hippius Hub's "
+        "huggingface_hub API (https://hub.hippius.com), not the registry API")
     seen = {}
 
     class Api:
-        def __init__(self, token=None, **_):
-            seen["token"] = token
+        def __init__(self, endpoint=None, token=None, **_):
+            seen["endpoint"], seen["token"] = endpoint, token
 
+    import os
     import types
 
-    monkeypatch.setitem(__import__("sys").modules, "hippius_hub",
-                        types.SimpleNamespace(HippiusApi=Api))
+    monkeypatch.delenv("HIPPIUS_HF_ENDPOINT", raising=False)
+    monkeypatch.setenv("HF_ENDPOINT", "https://huggingface.co")
+    monkeypatch.setitem(__import__("sys").modules, "huggingface_hub",
+                        types.SimpleNamespace(HfApi=Api))
     mod.anonymous_hub_api()
-    assert seen["token"] is False
+    # The Hippius Hub's huggingface_hub API, per instance, anonymous; the
+    # global HF endpoint is neither used nor changed.
+    assert seen == {"endpoint": "https://hub.hippius.com", "token": False}
+    assert os.environ["HF_ENDPOINT"] == "https://huggingface.co"
 
 
 def test_the_module_is_loaded_by_name_only_and_never_imports_torch():

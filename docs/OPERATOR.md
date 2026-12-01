@@ -4405,7 +4405,30 @@ is blocked on an owner step.
 | `cascade-laned-evidence` | 3 h | `ops_jobs evidence` | `LANED_CHAIN_TOML`, `LANED_EVIDENCE_STAGE`, `LANED_PINNED_READINESS` / `LANED_PINNED_T7` (the inputs TOML `readiness` / `t7`) | **T7 is an owner step.** On the eval host pod run `python -P -m cascade.eval.lane_d_t7_pod --checkpoint-dir <a lane D entry> --histories <pool_d windows .npz> (or --synthetic-seed N) --host <eval_host> --gpu <model> --mem-gb <GB> --out t7.json` (CUDA, `source = "pod"`; every variant at 1000 and 5000 windows, the 5000 row gates, both under `window_sweep`), stage `t7.json`, then add `--t7`. A non-pod T7, an unparseable document, or one that disarms an armed context is refused (`--allow-disarm` overrides the last). |
 | `cascade-laned-vault-sweep` | daily 04:30 UTC | `ops_jobs vault-ledger`, then `python -P -m cascade.laned.vault_sweeper --dry-run` | `LANED_STATE`, `LANED_LEDGER`, `LANED_VAULT_DIR` / `LANED_ARCHIVE_DIR` (fs mode, testnet), `LANED_SWEEP_LOG_DIR` | A `--live` sweep needs the standing approval **D16** and a drop-in. S3 mode (`--s3 --archive-bucket`) takes its credentials from the owner's own mode-600 env file, never this one. |
 | `cascade-laned-king-check` | hourly | `ops_jobs king-check` | `LANED_STATE` (its persisted reports), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_PUBLISH_PATH_UNIT` (`--path-unit`: the installed `cascade-laned-king-publish.path`); optional `--vault-dir` and `--mirror hub=… r2=… hf=…` local copies for the full re-hash (files are hashed as they stream) | A red check after `cascade-laned-king-publish` ran is an owner look. `path_unit_mismatch` / `path_unit_unreadable` under `problems.path_unit`: the installed path unit does not watch the validator's request folder (below); fix its `PathChanged=`. |
-| `cascade-laned-king-publish` (+ `.path`) | on each publish request, hourly backstop; **runs on the validator host, the 7 GB box included** (bounded memory, `MemoryMax=1G`) | `ops_jobs king-publish` | `LANED_STATE` (its reports and `lane_d_publish_requests/`), `LANED_INTAKE_STATE` (ready licences), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*`, `HIPPIUS_HUB_TOKEN`, `HF_TOKEN`, `BACKUP_S3_*` | The validator's settlement step writes `lane_d_publish_requests/<boundary>.json` for each crowning (with the era's sentinel record). The job copies the king vault → the king mirrors of `[lane_d_ops] king_mirrors` (default the Hub only: `{hub_namespace}/laned-king-c{context}-{hotkey8}`; opt-in R2 `[storage] backup_bucket`, else `manifest_bucket`, under `lane-d-kings/`, and HF `tensorlink-dev/cascade-lane-d-kings`), re-signs the index, puts it on the manifest store and writes `LANED_INDEX`. Exit 3 without a ready licence record or a missing armed sentinel record. Live drop-in. Memory, spool and trigger folder: below. **Takedown** (B13) is a one-shot: `ops_jobs takedown --digest D --reason licence\|rights --block B --index … --signer-ss58 … --chain-toml …` (`--dry-run` first). |
+| `cascade-laned-king-publish` (+ `.path`) | on each publish request, hourly backstop; **runs on the validator host, the 7 GB box included** (bounded memory, `MemoryMax=1G`) | `ops_jobs king-publish` | `LANED_STATE` (its reports and `lane_d_publish_requests/`), `LANED_INTAKE_STATE` (ready licences), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*`, `HIPPIUS_HF_TOKEN` (the Hub `hip_` key; optional `HIPPIUS_HF_ENDPOINT`), `HF_TOKEN` (the opt-in HF mirror only), `BACKUP_S3_*` | The validator's settlement step writes `lane_d_publish_requests/<boundary>.json` for each crowning (with the era's sentinel record). The job copies the king vault → the king mirrors of `[lane_d_ops] king_mirrors` (default the Hub only: `{hub_namespace}/laned-king-c{context}-{hotkey8}` (hotkey8 lowercased); opt-in R2 `[storage] backup_bucket`, else `manifest_bucket`, under `lane-d-kings/`, and HF `tensorlink-dev/cascade-lane-d-kings`), re-signs the index, puts it on the manifest store and writes `LANED_INDEX`. Exit 3 without a ready licence record or a missing armed sentinel record. Live drop-in. Memory, spool and trigger folder: below. **Takedown** (B13) is a one-shot: `ops_jobs takedown --digest D --reason licence\|rights --block B --index … --signer-ss58 … --chain-toml …` (`--dry-run` first). |
+
+**Hub credentials for king publication (`HIPPIUS_HF_TOKEN`).** Since
+2026-12-01 the Hippius registry API refuses model pushes ("the registry API
+takes container images, not models … Push models with huggingface_hub: set
+HF_ENDPOINT=https://hub.hippius.com and use a hip_ key"). `king-publish` and
+`takedown` therefore write the king repo through `huggingface_hub.HfApi` on
+<https://hub.hippius.com> with the `hip_` key in `HIPPIUS_HF_TOKEN`, of the
+form `hip_<Hippius S3 master access key id>:<secret>`; `HIPPIUS_HF_ENDPOINT`
+overrides the endpoint (default `https://hub.hippius.com`). Put it in the
+job's mode-600 environment file by name; never in a unit, `chain.toml` or a
+log. The endpoint and key are set on that client only. The job never sets
+`HF_ENDPOINT` or `HF_TOKEN`, which keep pointing at the real Hugging Face
+for the HF mirror, the manifest fallback and datasets. Reads (the post-upload
+read-back re-hash, listings, sizes) are anonymous, as the miners'
+`pull-king` is; a read answered 401/403 counts as "not there" (the Hub
+answers so for a repo that does not exist), so a read-back that cannot see
+the bytes fails the publish with the index unchanged. A write answered
+401/403 is an error. `HIPPIUS_HUB_TOKEN` is no longer used by lane D. Repo ids
+are unchanged apart from the lowercase hotkey prefix, and the revision is
+`main`. Lane A/B/C checkpoint pushes and pulls (`upload_dir_to_hub`,
+`fetch_from_hub`, `@sha256:` pointers on the OCI registry) are not changed by
+this; moving them is an owner decision (a new push yields a git commit sha,
+not an OCI digest, which the released validators cannot resolve).
 
 **`king-publish` on the box.** The job signs the index with the validator
 hotkey, so it runs on the validator host. It holds no checkpoint in memory:

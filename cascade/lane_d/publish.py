@@ -119,9 +119,25 @@ class PublishError(ValueError):
         self.detail = detail
 
 
+# An OCI distribution repository name: lowercase path components only. The
+# Hippius registry (Harbor) answers 401 "un-recognized request" for ANY call on
+# a name with an uppercase letter (live 2026-12-01: the first king publish
+# failed on ``cascade/laned-king-c4096-5HpKLEju/manifests/main``), so a king's
+# repo carries the lowercased hotkey prefix.
+OCI_REPO_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+                         r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+$")
+
+
 def hub_repo(ns: str, context: int, hotkey: str) -> str:
-    """§11.1: the public Hub repository of a king."""
-    return f"{ns}/laned-king-c{int(context)}-{str(hotkey)[:8]}"
+    """§11.1: the public Hub repository of a king,
+    ``{ns}/laned-king-c{context}-{hotkey8}`` with ``hotkey8`` the LOWERCASED
+    first 8 characters of the ss58 hotkey (an OCI repository name is lowercase).
+    ``ValueError`` when the result is still not a valid OCI repository name."""
+    repo = f"{ns}/laned-king-c{int(context)}-{str(hotkey)[:8].lower()}"
+    if not OCI_REPO_RE.match(repo):
+        raise ValueError(f"{repo!r} is not a valid OCI repository name (lowercase "
+                         f"[a-z0-9] components separated by '.', '_', '__' or '-')")
+    return repo
 
 
 def king_mirror_names(names=None) -> tuple[str, ...]:

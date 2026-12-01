@@ -181,7 +181,7 @@ def test_hub_repo_and_hf_mirror_names():
     """§11.1: ``{ns}/laned-king-c{context}-{hotkey8}`` and the HF dataset."""
     pub = h.publish()
     hotkey = h.fixture_key("king").ss58_address
-    assert pub.hub_repo("tensorlink", 8192, hotkey) == f"tensorlink/laned-king-c8192-{hotkey[:8]}"
-    assert pub.hub_repo("ns", 4096, hotkey) == f"ns/laned-king-c4096-{hotkey[:8]}"
+    assert pub.hub_repo("tensorlink", 8192, hotkey) == f"tensorlink/laned-king-c8192-{hotkey[:8].lower()}"
+    assert pub.hub_repo("ns", 4096, hotkey) == f"ns/laned-king-c4096-{hotkey[:8].lower()}"
     assert pub.HF_MIRROR_REPO == h.HF_REPO
     assert tuple(pub.MIRRORS) == h.MIRRORS
