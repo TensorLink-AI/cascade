@@ -36,7 +36,8 @@ step, in order:
 11. with a ``king_bench`` wired (the main validator), a miner KING_D without
     a stored full bench is handed to
     :meth:`~cascade.validator.lane_d_king_bench.KingBench.schedule`: one
-    display-only sweep on all four public suites on its own thread, ending
+    display-only sweep of its next missing public suite (gift, boom, time,
+    fev; one per settlement, each stored at once) on its own thread, ending
     an hour before the next boundary; never gating, never pay, never in the
     signed report, retried at the next settlement after a failure.
 
