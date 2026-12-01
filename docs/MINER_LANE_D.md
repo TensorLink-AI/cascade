@@ -231,6 +231,12 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   outage or a sweep past its time limit (`[eval] bench_hold_max_hours`, 9 h)
   holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
   entry goes back to the queue unjudged, never charged.
+- **Crown order: held first.** A held entry was scored on an earlier
+  settlement's windows, so it is gated before any entry that first clears now.
+  If a held entry passes, it is crowned. The new clears are not gated or
+  charged: they go back to `pending` (`pending_floor`) and are duelled at the
+  next settlement against the new king. Only if no held entry passes are the
+  new clears gated, and the highest LCB crowns.
 
 ## How you are paid
 
