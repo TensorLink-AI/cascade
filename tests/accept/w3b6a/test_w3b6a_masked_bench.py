@@ -68,6 +68,8 @@ def test_the_sidecar_pass_is_pinned_to_the_masked_method(monkeypatch):
 
 def test_a_report_of_another_method_fails_the_sweep(tmp_path):
     m = h.sweep_mod()
+    assert callable(getattr(m, "canonical_code", None)), (
+        "the lane D sweep runs the release's canonical code and checks the bench method")
     e = h.Entry(41)
     cache = h.cache(tmp_path, e)
     rep = dict(h.report_for(41), bench_method="impute/0")
