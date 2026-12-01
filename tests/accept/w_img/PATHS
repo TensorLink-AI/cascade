@@ -86,3 +86,16 @@ deploy/qualify/worker_image_job.toml
 tests/unit/test_image_qualification.py
 tests/unit/test_marketcast_pod_image.py
 tests/unit/test_worker_config_push.py
+# Owner 2026-12-01 ("a code change so it uses a different image"): lane B
+# funded legs' OWN worker image, decoupled from the seed-epoch pins —
+# [lane_b] pod_image + worker_code_fingerprint (trainer-only, release-only:
+# never an overlay), the lane B leg scope / pins / declared contract image /
+# rendered pod config (leg_pins), the dispatch-hook install, the
+# never-the-wrong-image protections, the shipped-config docs and the tests.
+cascade/shared/config/lane_b.py
+cascade/shared/netconfig_bounds.py
+cascade/trainer/runner_funded_legs.py
+cascade/trainer/runner_rolling.py
+chain.toml
+chain.testnet.toml
+tests/unit/test_lane_b_pod_image.py

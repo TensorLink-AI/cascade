@@ -21,6 +21,13 @@ file and dispatch is byte-identical to the release without it.
 
 A MarketCast leg (:func:`mkt_leg_scope`) with ``[marketcast] pod_image`` set
 rents and code-checks on that image instead — lane A never sees it.
+
+A lane B funded leg (:func:`lane_b_leg_scope`) with ``[lane_b] pod_image`` set
+(owner 2026-12-01) rents, code-checks and DECLARES that image: its leg contract
+carries the image as its runtime pin (:func:`lane_b_leg_contract_image`) and
+the pod gets a deployed chain.toml whose every image pin is it
+(:func:`render_lane_b_toml`), so the worker's FINAL image check and the receipt
+digest agree. Lane A's seed-epoch image, contract and W-IMG pins never move.
 """
 
 from __future__ import annotations
@@ -83,6 +90,11 @@ def leg_round(runner):
     is ever rented on an unqualified image (and never on the old one for a
     post-switch leg)."""
     cfg = runner.cfg
+    if lane_b_own_image_leg(runner):
+        # owner 2026-12-01: a lane B leg on its own release ([lane_b]
+        # pod_image) — checked by its own pin (digest ref + code fingerprint),
+        # never refused for differing from the [v2] *_after release
+        return _lane_b_round(cfg)
     mc = getattr(cfg, "marketcast", None)
     if getattr(_local(runner), "mkt_leg", False) and getattr(mc, "pod_image", ""):
         # a MarketCast leg on its own release ([marketcast] pod_image): the SKU
@@ -109,6 +121,8 @@ def leg_round_view(runner):
     pins, without the qualification refusal (no log, never raises for it —
     the rent itself still goes through :func:`leg_round`)."""
     cfg = runner.cfg
+    if lane_b_own_image_leg(runner):
+        return _lane_b_round(cfg)
     mc = getattr(cfg, "marketcast", None)
     if getattr(_local(runner), "mkt_leg", False) and getattr(mc, "pod_image", ""):
         return _mkt_round(cfg, mc)
@@ -212,6 +226,72 @@ def mkt_leg_scope(runner):
         yield
     finally:
         loc.mkt_leg = saved
+
+
+# ── lane B's own worker image (owner 2026-12-01) ────────────────────────────
+
+
+def lane_b_image(cfg) -> str:
+    """The bare ``sha256:<64 hex>`` of ``[lane_b] pod_image``, or "" (unset:
+    lane B legs run the epoch image, exactly as before)."""
+    lb = getattr(cfg, "lane_b", None)
+    ref = str(getattr(lb, "pod_image", "") or "")
+    fp = str(getattr(lb, "worker_code_fingerprint", "") or "")
+    return image_digest(ref) if ref and fp else ""
+
+
+def lane_b_own_image_leg(runner) -> bool:
+    """Whether the leg on this thread is a lane B funded leg
+    (:func:`lane_b_leg_scope`) AND ``[lane_b] pod_image`` is set."""
+    return bool(getattr(_local(runner), "lane_b_leg", False) and lane_b_image(runner.cfg))
+
+
+def contract_runs_lane_b_image(cfg, contract) -> bool:
+    """Whether ``contract`` (a leg's contract) declares ``[lane_b] pod_image``
+    — only a lane B leg's contract does (:func:`lane_b_leg_contract_image`)."""
+    img = lane_b_image(cfg)
+    return bool(img and contract is not None
+                and image_digest(str(getattr(contract, "train_image_digest", "") or "")) == img)
+
+
+def lane_b_leg_contract_image(cfg, contract):
+    """A lane B leg's contract with ``[lane_b] pod_image`` as its runtime pin
+    (``train_image_digest``, a DEC-CA-0067 runtime-only field: the numerics
+    digest is unchanged), or ``contract`` itself (same object) when unset.
+    The pod's worker refuses FINAL unless the contract's image IS the image it
+    runs (``contract.assert_train_image``), so the leg must declare it; no
+    validator checks a lane B leg's contract or image (expert entries record
+    ``train_image_digest`` and never enforce it)."""
+    img = lane_b_image(cfg)
+    if not img:
+        return contract
+    from dataclasses import replace
+
+    return replace(contract, train_image_digest=img)
+
+
+def _lane_b_round(cfg):
+    from dataclasses import replace
+
+    lb = cfg.lane_b
+    # the [round] SKU-wall gate is unchanged: it still names the image the
+    # walls were measured on (an unmeasured image rents under the cap)
+    return replace(cfg.round, funded_pod_image=str(lb.pod_image),
+                   worker_code_fingerprint=str(lb.worker_code_fingerprint).lower())
+
+
+@contextlib.contextmanager
+def lane_b_leg_scope(runner):
+    """Mark the leg on this thread as a lane B funded leg for
+    :func:`leg_round` and the dispatch hook (its ``[lane_b] pod_image`` pins,
+    when set)."""
+    loc = runner.__dict__.setdefault("_leg_local_obj", threading.local())
+    saved = getattr(loc, "lane_b_leg", False)
+    loc.lane_b_leg = True
+    try:
+        yield
+    finally:
+        loc.lane_b_leg = saved
 
 
 @contextlib.contextmanager
@@ -333,6 +413,67 @@ def render_after_toml(text: str, cfg) -> str:
             raise ValueError(f"rendered post-switch chain.toml: {'.'.join(path)} = {node!r}, "
                              f"expected {value!r}")
     return out
+
+
+LANE_B_TOML_NAME = "chain.deployed.laneb.toml"
+
+
+def render_lane_b_toml(text: str, cfg) -> str:
+    """The deployed chain.toml a lane B own-image leg's worker loads: every
+    image pin it resolves IS ``[lane_b] pod_image`` — ``[v2.training]
+    train_image_digest``, ``[round] funded_pod_image`` /
+    ``worker_code_fingerprint`` (+ ``ops_continuation_image_digest`` when
+    continuation is armed: the worker refuses a continuation root on any
+    other image) and, while a ``[v2] *_after`` release is configured, the
+    three ``*_after`` pins — so ``training.at_block(b).train_image_digest`` is
+    the lane B image at every block (the contract the trainer expects,
+    :func:`lane_b_leg_contract_image`). Nothing else changes. Verified by
+    re-parsing."""
+    lb = cfg.lane_b
+    img = lane_b_image(cfg)
+    if not img:
+        raise ValueError("[lane_b] pod_image is not set")
+    raw = tomllib.loads(text)
+    fp = str(lb.worker_code_fingerprint).lower()
+    want: dict[tuple, object] = {("v2", "training", "train_image_digest"): img}
+    out = _set_keys(text, "v2.training", {"train_image_digest": img})
+    round_vals = {"funded_pod_image": str(lb.pod_image), "worker_code_fingerprint": fp}
+    if str(raw.get("round", {}).get("ops_continuation_image_digest", "") or ""):
+        round_vals["ops_continuation_image_digest"] = img
+    out = _set_keys(out, "round", round_vals)
+    want.update({("round", k): v for k, v in round_vals.items()})
+    if str(raw.get("v2", {}).get("train_image_digest_after", "") or "").strip():
+        v2_vals = {"train_image_digest_after": img,
+                   "funded_pod_image_after": str(lb.pod_image),
+                   "worker_code_fingerprint_after": fp}
+        out = _set_keys(out, "v2", v2_vals)
+        want.update({("v2", k): v for k, v in v2_vals.items()})
+    parsed = tomllib.loads(out)
+    for path, value in want.items():
+        node = parsed
+        for part in path:
+            node = node.get(part, {}) if isinstance(node, dict) else {}
+        if node != value:
+            raise ValueError(f"rendered lane B chain.toml: {'.'.join(path)} = {node!r}, "
+                             f"expected {value!r}")
+    return out
+
+
+def _push_lane_b_toml(runner, host):
+    from dataclasses import replace as dc_replace
+
+    from ..shared.atomic import write_text_atomic
+
+    src = getattr(runner, "deployed_chain_toml", None)
+    if not src:
+        raise LegImageMismatch("lane B own-image leg needs the trainer's deployed_chain_toml "
+                               "(--chain-toml) to render its lane B config")
+    text = render_lane_b_toml(Path(src).read_text(encoding="utf-8"), runner.cfg)
+    local = Path(getattr(runner, "work_root", ".")) / "_deployed" / LANE_B_TOML_NAME
+    local.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(local, text)
+    pushed = runner._push_deployed_chain_toml(host, src=local, dest_name=LANE_B_TOML_NAME)
+    return dc_replace(pushed, chain_toml=f"{host.workdir}/{LANE_B_TOML_NAME}")
 
 
 def _push_after_toml(runner, host):
@@ -484,11 +625,15 @@ class _HostHook:
 
     def filters(self, block) -> bool:
         cfg = self.runner.cfg
+        if lane_b_own_image_leg(self.runner):
+            return True           # owner 2026-12-01: lane B's own image, any era
         return bool(image_after_armed(cfg) and block is not None
                     and image_decoupled_era(cfg, int(block)))
 
     def _want(self, block) -> tuple[str, str]:
         cfg = self.runner.cfg
+        if lane_b_own_image_leg(self.runner):
+            return str(cfg.lane_b.worker_code_fingerprint).lower(), lane_b_image(cfg)
         fp = str(round_pins_at(cfg, int(block)).worker_code_fingerprint or "").lower()
         img = image_digest(str(cfg.training.at_block(int(block)).train_image_digest or ""))
         return fp, img
@@ -504,8 +649,9 @@ class _HostHook:
 
     def require_qualified(self, block) -> None:
         """Raise :class:`ImageAfterUnqualified` for a post-switch leg whose
-        after release is not qualified (before any lane is taken)."""
-        if self.filters(block):
+        after release is not qualified (before any lane is taken). A lane B
+        own-image leg is checked by its own pin only."""
+        if self.filters(block) and not lane_b_own_image_leg(self.runner):
             require_after_qualified(self.runner.cfg, f"dispatch (contract block {int(block)})")
 
     def match_state(self, host, block):
@@ -555,6 +701,8 @@ class _HostHook:
                 f"{getattr(host, 'name', host)} reports runtime image "
                 f"{got[1][:19] or '<unset>'} but this leg's era (start {block}) pins "
                 f"{want_img[:19]} — its worker would refuse FINAL; not dispatched here")
+        if lane_b_own_image_leg(self.runner):
+            return _push_lane_b_toml(self.runner, host)
         return _push_after_toml(self.runner, host)
 
 

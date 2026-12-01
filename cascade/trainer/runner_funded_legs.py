@@ -354,12 +354,17 @@ class _FundedLegMixin:
             ImageRetryCapped,
             after_image_refusal,
             contract_runs_after,
+            contract_runs_lane_b_image,
             image_retry_exhausted,
             leg_key,
         )
 
         key = leg_key(gen.hotkey, role, getattr(seeds, "base_seed", ""))
-        if contract_runs_after(self.cfg, contract) and image_retry_exhausted(self, key):
+        # owner 2026-12-01: a lane B own-image leg gets the same never-the-
+        # wrong-image protections (never the after-release qualification)
+        pinned_release = (contract_runs_after(self.cfg, contract)
+                          or contract_runs_lane_b_image(self.cfg, contract))
+        if pinned_release and image_retry_exhausted(self, key):
             # owner rule: never the wrong image — and a miner is never billed
             # over and over for OUR image skew: the leg WAITS (unburned,
             # no_capacity, requeued), it is not dropped
@@ -637,9 +642,11 @@ class _FundedLegMixin:
             rc = getattr(e, "returncode", None)
             text = str(e)
             from .leg_pins import contract_runs_after as _runs_after
+            from .leg_pins import contract_runs_lane_b_image as _runs_lane_b
             from .leg_pins import worker_refused_image
 
-            if worker_refused_image(e) and _runs_after(self.cfg, contract):
+            if worker_refused_image(e) and (_runs_after(self.cfg, contract)
+                                            or _runs_lane_b(self.cfg, contract)):
                 # A post-switch leg's worker refused FINAL (exit 2 + its own
                 # stdout sentinel, before any corpus streaming or training).
                 # Released (finally below), unburned, billing unchanged,

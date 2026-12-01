@@ -1494,6 +1494,23 @@ guard_factor             = 1.25
 # worse than the anchor king (the era's promotion member) at these tolerances.
 tau_anchor_public        = 0.0
 tau_anchor_domain        = 0.0
+# Owner 2026-12-01 (TRAINER-ONLY, release-only — never an overlay; no
+# validator reads them): lane B funded legs' OWN worker image, decoupled from
+# lane A's seed-epoch pins. Both or neither; absent/"" = lane B runs the
+# epoch image (today's behaviour, byte for byte).
+#   pod_image               = "<repo>:<tag>@sha256:<64 hex>"
+#   worker_code_fingerprint = "<64 hex>"   # scripts/worker_code_fingerprint.py
+# Set, ONLY lane B funded legs (never lane A / king / lane C / MarketCast /
+# bench) rent this image, pass the pod code-fingerprint check on this
+# fingerprint, declare it as their leg contract's runtime pin
+# (train_image_digest; the numerics digest is unchanged) and get a pushed
+# chain.deployed.laneb.toml whose image pins (incl. [v2] *_after and an armed
+# ops_continuation_image_digest) all name it. Checked by its own pin, never by
+# the [v2] *_after qualification. Lane B's WB19 step-rate table stays keyed
+# on the epoch image. Flip only with no lane B leg in flight (a re-attached
+# leg re-derives its contract with the current pins).
+# pod_image                = ""
+# worker_code_fingerprint  = ""
 
 
 [lane_c]
