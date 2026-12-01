@@ -89,6 +89,7 @@ from .row_claims import (
     merge_holder,
     normalise_rows,
     target_load,
+    wait_order,
     waits_for_gpu,
 )
 from .runner_generation import leg_corpus
@@ -955,18 +956,22 @@ class LaneBDriver:
                 **({"funded_levers": dict(e.levers)} if getattr(e, "levers", None) else {})}
 
     def _start_declared(self, fq, funded: dict, declared: dict, eligible, *, block: int,
-                        era_index: int, king_pointer: str) -> tuple[list[OpenLeg], list[dict]]:
+                        era_index: int, king_pointer: str,
+                        wait_rank: tuple = ()) -> tuple[list[OpenLeg], list[dict]]:
         """Plan the declared claims FIRST, in claim order (funded entry's
         reveal block, then hotkey): each trains exactly its declared rows
         unless a holder (open leg, finished-but-unsettled leg, pending merge —
         either mode) owns one of them, in which case it is deferred: left
         pending and queued, uncharged, and reported ``rows_held``. A deferred
-        claim holds nothing. Returns ``(started, deferred rows)``. Caller
-        holds the lock."""
+        claim holds nothing. GPU-waiting claims (``wait_rank``, least
+        recently tried first) go in that order ahead of claim order. Returns
+        ``(started, deferred rows)``. Caller holds the lock."""
+        rank = {hk: i for i, hk in enumerate(wait_rank)}
         lb = self.cfg.lane_b
         subs = sorted((s for s in self.queue.pending
                        if s.hotkey in declared and (eligible is None or eligible(s))),
-                      key=lambda s: claim_key(funded[s.hotkey].reveal_block, s.hotkey))
+                      key=lambda s: (rank.get(s.hotkey, -1),
+                                     claim_key(funded[s.hotkey].reveal_block, s.hotkey)))
         busy = target_load(self.queue.open)
         started: list[OpenLeg] = []
         deferred: list[dict] = []
@@ -1002,13 +1007,14 @@ class LaneBDriver:
         return started, deferred
 
     def _start_esft(self, fq, funded: dict, eligible, probes: dict, *, miner: bool,
-                    block: int, era_index: int, king_pointer: str) -> list[OpenLeg]:
+                    block: int, era_index: int, king_pointer: str,
+                    wait_rank: tuple = ()) -> list[OpenLeg]:
         """Start every dispatchable ESFT entry ``eligible`` admits, FIFO, each
         on the union of its targets' ESFT selections excluding every held
         row. Returns the started legs. Caller holds the lock."""
         lb = self.cfg.lane_b
         started: list[OpenLeg] = []
-        for sub in self.queue.next_dispatchable(lb, eligible):
+        for sub in self.queue.next_dispatchable(lb, eligible, last=wait_rank):
             tprobes = [probes.get(t) for t in sub.declared]
             if any(pr is None for pr in tprobes):   # dispatchable mid-tick: next tick
                 continue
@@ -1228,9 +1234,12 @@ class LaneBDriver:
             # miner-chosen GPU (no fallback, last attempt no_capacity) is
             # planned after every other entry, so it never holds a target or
             # rows another entry could rent for now; it keeps its claim order
-            # among the waiting ones
+            # among the waiting ones. Among them the least recently tried
+            # goes first (``row_claims.wait_order``), so waiting entries
+            # sharing a target take turns instead of one starving another
             waiting = frozenset(hk for hk, e in funded.items() if waits_for_gpu(e))
-            want = {t for s in self.queue.next_dispatchable(lb, esft_eligible, last=waiting)
+            wait_rank = wait_order(funded, waiting)
+            want = {t for s in self.queue.next_dispatchable(lb, esft_eligible, last=wait_rank)
                     for t in s.declared}
             self.save()
         self._dispatch_reattach()
@@ -1310,12 +1319,13 @@ class LaneBDriver:
                 if declared:
                     s_, d_ = self._start_declared(
                         fq, funded, declared, g_eligible, block=int(block),
-                        era_index=int(era_index), king_pointer=king_pointer)
+                        era_index=int(era_index), king_pointer=king_pointer,
+                        wait_rank=wait_rank)
                     started += s_
                     deferred_rows += d_
                 started += self._start_esft(fq, funded, g_esft, probes, miner=miner,
                                             block=int(block), era_index=int(era_index),
-                                            king_pointer=king_pointer)
+                                            king_pointer=king_pointer, wait_rank=wait_rank)
             self._deferred = sentinel_rows + deferred_rows + length_rows
             if fq is not None:
                 # RV6 B4 (§12b.5 LB5): a deferral (``sentinel_target`` or
