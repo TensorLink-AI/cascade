@@ -19,8 +19,10 @@ earliest snapshot admitting it, as the draw takes it) at most
 ``K = fresh_keep(E, F, s)`` embargo windows are kept, so ``F + K`` must reach
 ``min_windows``. A set of embargo windows only would otherwise freeze, fail
 every draw ``fresh_share_short`` and never gain the fresh windows it needs.
-A frozen record that fails this check (one written by code without it)
-reopens: it keeps its windows as its union and grows. The record lists its
+A frozen record that fails this check (one written by code without it, or,
+owner 2026-12-01, one whose fresh windows were spent on an earlier duel: the
+check counts only the windows not yet judged) reopens: it keeps its windows
+not yet judged as its union and grows. The record lists its
 embargo windows in ``embargo_ids`` (only when there are any).
 
 The progress record (:func:`advance_frozen_set`) is plain JSON so it can live
@@ -163,11 +165,16 @@ def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed:
     def embargo_of(ids) -> list[str]:
         return sorted(k for k in ids if klass.get(k, k in recorded))
 
+    skip = {str(x) for x in exclude}
     if frozen:
-        ids = [str(k) for k in progress.get("window_ids") or ()]
+        # owner 2026-12-01 (live 9626400): feasible on the windows the entry
+        # can still be judged on, i.e. without those in ``exclude``. A set
+        # whose fresh windows were spent on an earlier duel (7b11d440: 84 of
+        # 360 left) reopens and grows from its own T instead of staying
+        # frozen and failing every draw.
+        ids = [str(k) for k in progress.get("window_ids") or () if str(k) not in skip]
         if fresh_feasible(ids, embargo_of(ids), cfg):
             return copy.deepcopy(progress)
-    skip = {str(x) for x in exclude}
     sources: dict[str, str] = {}
     if progress is not None:
         sources = {str(k): str(v) for k, v in (progress.get("sources") or {}).items()

@@ -233,7 +233,7 @@ def test_house_report_rows_are_king_d_and_members_only(chains, scenario):
 
 def _house_king_reports(chains, tmp_path):
     """Reports where the house holds KING_D: BOUNDARY_1 (K1 vs H0) of the
-    house chain, and a W5c three-member cohort vs the genesis house."""
+    house chain, and three W5c member cohorts vs the genesis house."""
     c = chains("bad", "good")
     a = group("bandA", 2, band_start(T_A))
     b = group("bandB", 2, band_start(T_B))
@@ -248,7 +248,9 @@ def _house_king_reports(chains, tmp_path):
     pool = write_pool(tmp_path / "pool", recs, "w5c-cohort")
     s = settle(lane_d_cfg(), BOUNDARY_1, pool, list(members), h, fc, uids(*members),
                tmp_path / "state" / "lane_d_state.json")
-    assert s.report["cohorts"] and set(s.report["cohorts"][0]["window_ids"]) == set(wids(cc))
+    # owner 2026-12-01: one cohort per member, each on its own-T set
+    assert [set(c["window_ids"]) for c in s.report["cohorts"]] == \
+        [set(wids(a + b + cc)), set(wids(b + cc)), set(wids(cc))]
     # BOUNDARY_2: K1 is judged while the house holds KING_D (BOUNDARY_1
     # lists no entry, rev6.11 (b)).
     return [("house-chain-b2", c["reports"][1]), ("cohort", s.report)]

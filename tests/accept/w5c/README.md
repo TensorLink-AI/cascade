@@ -13,49 +13,56 @@ behaviour is change 3, and those tests fail on main.
 
 ## Contract (`settle_lane_d`, `cascade/validator/lane_d.py`)
 
-### Cohort formation
+### Cohort formation (owner 2026-12-01: one cohort per member, own T)
 
-- A cohort is every open entry, judged against the same KING_D at the same
-  stage, whose `frozen_set` is frozen at this settlement. That includes an
-  entry frozen and deferred at an earlier settlement.
-- An entry that is still unfrozen is not a member. Its T does not enter the
-  cohort's max-T, and it does not shrink the intersection. It stays
+- Each open entry whose `frozen_set` is frozen at this settlement is its own
+  miner cohort, judged against KING_D. That includes an entry frozen and
+  deferred at an earlier settlement. ("It shouldn't reset the window, it
+  should only be from when they submitted.") Until 2026-12-01 the frozen
+  entries formed ONE joint cohort judged forward of the latest member's T.
+- An entry that is still unfrozen is not judged and stays
   `pending` / `pending_floor`.
-- `cohorts[].members` is ordered by T (`reveal_ts`) ascending, with ties
-  broken by digest. It is not digest order and not input order.
-- `cohorts[].t_max` is max(T over the members and the king).
+- Cohorts are indexed in T (`reveal_ts`) order, ties by digest. It is not
+  digest order and not input order.
+- `cohorts[].t_max` is max(the member's T, the king's T).
 
 ### The judged set
 
-- The set is the intersection of the members' frozen sets that is eligible
-  (§1.3, W5a) for the cohort's `t_max`. It also needs a usable target and a
-  usable forecast from the king and every member.
-- A window that is eligible for a member's own T but not for `t_max` is
-  excluded, even though it is in that member's frozen set.
-- Every member and the king are scored on exactly this set
+- A member's set is its frozen set that is eligible (§1.3, W5a) for its own
+  `t_max`, with a usable target and a usable forecast from the king and the
+  member, minus the windows it was already judged on. No other member's T
+  or frozen set shrinks it.
+- The settlement's `max_windows_per_settlement` budget is shared across the
+  cohorts, earliest reveal first (a window judged in two cohorts counts once).
+- A window an earlier cohort of the settlement judged under a different
+  `windows[]` record (another snapshot, or another fresh / embargo class at
+  that cohort's bound) is left out (one record per window, fail closed).
+- The member and the king are scored on exactly this set
   (`rows`, `cohorts[].window_ids`, `set_sha256 = sha256("\n".join(sorted ids))`).
 
-### Floors after the intersection: latest-T deferral
+### Floors per member
 
-- If the set misses `min_windows` or `min_clusters`, the member with the
-  latest T is deferred. Then `t_max` and the set are recomputed for the
-  remaining members, and this repeats until the set meets the floors or no
-  member is left.
-- A deferred entry is not judged: no rows, no verdict, not in `judged`, and
-  no cohort if every member is deferred. It gets one `skipped` record with
-  the typed reason `pending_floor` (in `ENTRY_REASONS`), and its state stays
-  `pending` / `pending_floor` with `used_windows == []`. Its `frozen_set`
-  stays frozen and unchanged.
-- At the next settlement it is a cohort member again, judged on its
-  unchanged frozen set: the cohort's `set_sha256` equals the frozen set's.
+- If a member's draw misses `min_windows` or `min_clusters` (or the minimum
+  fresh share, or the budget left), that member is deferred alone. No other
+  member is affected.
+- A deferred entry is not judged: no rows, no verdict, not in `judged`. It
+  gets one `skipped` record with the typed reason `pending_floor` (in
+  `ENTRY_REASONS`), and its state stays `pending` / `pending_floor` with
+  `used_windows` unchanged. Its `frozen_set` stays frozen and unchanged,
+  unless the windows it was not yet judged on can no longer meet the fresh
+  share: then it reopens and grows (W5b).
+- At the next settlement it is judged on its frozen set: the cohort's
+  `set_sha256` equals the frozen set's.
+- The released satellite checkers (890fe6d1, 0445a442) pay a report with
+  several miner cohorts (`test_w5c_own_t.py`).
 
 ### Verdict: max-T against KING_D
 
 - Each verdict's `lcb`, `gain` and `cleared` equal
   `judge_cohort(king_scores, member_scores, clusters=sources, cfg, seed=report["seed"])`.
-  This is computed from the report's own rows over `cohorts[].window_ids` in
-  order, with the members in cohort order. It is the joint `cohort_maxt_lcbs`
-  over the cohort against KING_D (`verdicts[].king_digest`).
+  This is computed from the report's own rows of that cohort over
+  `cohorts[].window_ids` in order. It is `cohort_maxt_lcbs` over the cohort
+  against KING_D (`verdicts[].king_digest`).
 
 ### Proposed change 3 (accepted): the house bar
 

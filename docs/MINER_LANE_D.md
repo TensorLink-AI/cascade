@@ -237,6 +237,16 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   charged: they go back to `pending` (`pending_floor`) and are duelled at the
   next settlement against the new king. Only if no held entry passes are the
   new clears gated, and the highest LCB crowns.
+- **Your windows start at your own reveal.** Every entry is judged in a
+  cohort of its own, on the windows that are unseen from its own reveal
+  time T (and the king's, if the king is newer). A later entry never
+  shrinks your set, and an earlier entry that cannot meet the floors yet
+  never blocks yours. Entries are judged in reveal order, earliest first,
+  sharing the settlement's `max_windows_per_settlement` budget. If the
+  budget runs short of `min_windows`, the later entries wait
+  (`pending_floor`) for the next settlement. Windows you were already
+  judged on are never used again. If that leaves too few fresh windows,
+  your set reopens and grows with the newer windows.
 
 ## How you are paid
 
