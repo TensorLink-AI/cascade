@@ -11,11 +11,18 @@ that a checkpoint is uploaded from a file on disk and read back in chunks of
 :data:`~cascade.lane_d.storage.STREAM_CHUNK_BYTES`, never held in memory:
 
 * **hub**: the public Hippius Hub repo ``{[storage] hub_namespace}/laned-king-
-  c{context}-{hotkey8}`` (``hotkey8`` lowercased: an OCI repo name is
-  lowercase; :func:`cascade.lane_d.publish.hub_repo`; one repo per king),
-  through ``hippius_hub.HippiusApi``; the token is the existing
-  ``HIPPIUS_HUB_TOKEN`` / ``HIPPIUS_TOKEN`` (or the username/password pair),
-  resolved by :mod:`cascade.shared.hippius`. A file is ``<file>`` in the repo.
+  c{context}-{hotkey8}`` (``hotkey8`` lowercased: the Hub refuses an
+  uppercase repo name; :func:`cascade.lane_d.publish.hub_repo`; one repo per
+  king), through ``huggingface_hub.HfApi`` pointed at the Hippius Hub
+  (``HIPPIUS_HF_ENDPOINT``, default :data:`HIPPIUS_HF_ENDPOINT_DEFAULT`). Live
+  2026-12-01 the Hippius registry API refused model pushes ("Push models with
+  huggingface_hub: set HF_ENDPOINT=https://hub.hippius.com and use a hip_
+  key"). Writes (create, upload, takedown delete) carry the ``hip_`` key
+  ``HIPPIUS_HF_TOKEN``; reads (the read-back re-hash, listing, sizes) are
+  ANONYMOUS (``token=False``), as the miners' ``pull-king`` is: a king repo is
+  public. Endpoint and token are per ``HfApi`` instance, NEVER the global
+  ``HF_ENDPOINT`` / ``HF_TOKEN``: the validator and trainer use the real
+  Hugging Face in the same process. A file is ``<file>`` in the repo.
 * **hf**: the HF dataset :data:`cascade.lane_d.publish.HF_MIRROR_REPO` through
   ``huggingface_hub.HfApi`` with ``HF_TOKEN`` / ``HUGGINGFACE_API_KEY``; the
   file path in the dataset is the full key.
@@ -52,6 +59,16 @@ HF_REPO_TYPE = "dataset"
 R2_ACCESS_KEY_ENV = "BACKUP_S3_ACCESS_KEY"
 R2_SECRET_KEY_ENV = "BACKUP_S3_SECRET_KEY"
 HF_TOKEN_ENVS = ("HF_TOKEN", "HUGGINGFACE_API_KEY")
+# The Hippius Hub's huggingface_hub API (2026-12-01): the hip_ key
+# (``hip_<S3 access key id>:<secret>``) and an optional endpoint override.
+HIPPIUS_HF_TOKEN_ENV = "HIPPIUS_HF_TOKEN"
+HIPPIUS_HF_ENDPOINT_ENV = "HIPPIUS_HF_ENDPOINT"
+HIPPIUS_HF_ENDPOINT_DEFAULT = "https://hub.hippius.com"
+# HTTP answers a READ treats as "not there": a Hub (Hippius or Hugging Face)
+# answers an anonymous read of a repo that does not exist with 401, and the
+# Hippius Hub has answered 403. Reads only: an upload or a takedown delete
+# that answers 401/403 is an error, never "already gone".
+_READ_ABSENT_HTTP = frozenset((401, 403))
 # Parts of one R2 upload in flight at once: with STREAM_CHUNK_BYTES parts this
 # is the most of a checkpoint an upload holds in memory.
 TRANSFER_THREADS = 2
@@ -79,17 +96,33 @@ def _missing(exc: BaseException) -> bool:
     return status == 404
 
 
+def _read_missing(exc: BaseException) -> bool:
+    """:func:`_missing`, or a 401/403 answer: what a READ treats as absent."""
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return _missing(exc) or status in _READ_ABSENT_HTTP
+
+
+def hippius_hf_endpoint(environ: Mapping[str, str] | None = None) -> str:
+    """The Hippius Hub's huggingface_hub endpoint: ``HIPPIUS_HF_ENDPOINT`` or
+    :data:`HIPPIUS_HF_ENDPOINT_DEFAULT`. Never ``HF_ENDPOINT`` (real HF)."""
+    env = os.environ if environ is None else environ
+    return str(env.get(HIPPIUS_HF_ENDPOINT_ENV) or HIPPIUS_HF_ENDPOINT_DEFAULT).rstrip("/")
+
+
 class RepoMirror:
-    """A mirror over one HF-shaped repo (``hippius_hub.HippiusApi`` or
-    ``huggingface_hub.HfApi``). ``path_of(key)`` maps a mirror key to the
-    file path in the repo (``None``: the key is outside this mirror). A
-    download lands in a fresh directory under ``tmp_dir`` (default: the system
-    temp directory) that is removed before the call returns."""
+    """A mirror over one HF-shaped repo (``huggingface_hub.HfApi``, on the
+    Hippius Hub or Hugging Face). ``path_of(key)`` maps a mirror key to the
+    file path in the repo (``None``: the key is outside this mirror). Writes
+    go through ``api``; reads through ``read_api`` (default ``api``), the
+    Hub's anonymous client. A download lands in a fresh directory under
+    ``tmp_dir`` (default: the system temp directory) that is removed before
+    the call returns."""
 
     def __init__(self, api, *, repo_id: str, repo_type: str,
                  path_of: Callable[[str], str | None], key_of: Callable[[str], str | None],
-                 tmp_dir: str | os.PathLike | None = None):
+                 tmp_dir: str | os.PathLike | None = None, read_api=None):
         self.api = api
+        self.read_api = api if read_api is None else read_api
         self.repo_id = str(repo_id)
         self.repo_type = str(repo_type)
         self.tmp_dir = tmp_dir
@@ -123,10 +156,13 @@ class RepoMirror:
     def _download(self, key: str, tmp: str) -> Path:
         path = self._path(key)
         try:
-            return Path(self.api.hf_hub_download(repo_id=self.repo_id, filename=path,
-                                                 repo_type=self.repo_type, local_dir=tmp))
+            return Path(self.read_api.hf_hub_download(repo_id=self.repo_id, filename=path,
+                                                      repo_type=self.repo_type, local_dir=tmp))
         except Exception as e:
-            if _missing(e):
+            # A missing repo answers a read 401/403 (2026-12-01). Missing is
+            # safe here: the post-upload read-back must return the bytes, or
+            # the publish fails with the index unchanged.
+            if _read_missing(e):
                 raise KeyError(key) from None
             raise
 
@@ -149,9 +185,9 @@ class RepoMirror:
 
     def _files(self) -> list[str]:
         try:
-            return list(self.api.list_repo_files(self.repo_id, repo_type=self.repo_type))
+            return list(self.read_api.list_repo_files(self.repo_id, repo_type=self.repo_type))
         except Exception as e:
-            if _missing(e):
+            if _read_missing(e):
                 return []
             raise
 
@@ -162,9 +198,10 @@ class RepoMirror:
     def size(self, key: str) -> int:
         path = self._path(key)
         try:
-            infos = list(self.api.get_paths_info(self.repo_id, [path], repo_type=self.repo_type))
+            infos = list(self.read_api.get_paths_info(self.repo_id, [path],
+                                                      repo_type=self.repo_type))
         except Exception as e:
-            if _missing(e):
+            if _read_missing(e):
                 raise KeyError(key) from None
             raise
         for info in infos:
@@ -184,9 +221,10 @@ class RepoMirror:
 
 
 def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str,
-               tmp_dir: str | os.PathLike | None = None) -> RepoMirror:
+               tmp_dir: str | os.PathLike | None = None, read_api=None) -> RepoMirror:
     """The Hub mirror of ONE king: its repo holds ``<file>`` for the key
-    ``lane-d-kings/<digest>/<file>``; any other key is outside it."""
+    ``lane-d-kings/<digest>/<file>``; any other key is outside it. ``api``
+    writes, ``read_api`` (default ``api``) reads."""
     prefix = mirror_prefix(digest)
 
     def path_of(key: str) -> str | None:
@@ -194,7 +232,7 @@ def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str,
 
     return RepoMirror(api, repo_id=hub_repo(namespace, context, hotkey),
                       repo_type=HUB_REPO_TYPE, path_of=path_of, key_of=lambda p: prefix + p,
-                      tmp_dir=tmp_dir)
+                      tmp_dir=tmp_dir, read_api=read_api)
 
 
 def hf_mirror(api, *, repo_id: str = HF_MIRROR_REPO,
@@ -314,12 +352,24 @@ def _lazy(build: Callable[[], object]) -> Callable[[], object]:
 
 
 def _hub_api(environ: Mapping[str, str]):
-    from hippius_hub import HippiusApi
+    """The Hub WRITER: ``HfApi`` on the Hippius Hub endpoint with the ``hip_``
+    key ``HIPPIUS_HF_TOKEN``, both per instance (no global env is read or set
+    beyond ``environ``)."""
+    from huggingface_hub import HfApi
 
-    from ..shared.hippius import _resolve_hub_token
+    token = str(environ.get(HIPPIUS_HF_TOKEN_ENV) or "").strip()
+    if not token:
+        raise MirrorError(f"publishing a lane D king to the Hippius Hub needs "
+                          f"{HIPPIUS_HF_TOKEN_ENV} (a hip_ key) in the job environment")
+    return HfApi(endpoint=hippius_hf_endpoint(environ), token=token)
 
-    del environ                     # the shared resolver reads os.environ itself
-    return HippiusApi(token=_resolve_hub_token("Publishing a lane D king"))
+
+def _hub_read_api(environ: Mapping[str, str]):
+    """The Hub READER: ``HfApi`` on the same endpoint, anonymous
+    (``token=False``: no env token or cached login is sent)."""
+    from huggingface_hub import HfApi
+
+    return HfApi(endpoint=hippius_hf_endpoint(environ), token=False)
 
 
 def _hf_api(environ: Mapping[str, str]):
@@ -360,13 +410,14 @@ def _r2_client(storage, environ: Mapping[str, str]):
 
 def open_live_mirrors(cfg, *, context: int, hotkey: str, digest: str,
                       environ: Mapping[str, str] | None = None,
-                      hub_api=None, hf_api=None, r2_client=None,
+                      hub_api=None, hf_api=None, r2_client=None, hub_read_api=None,
                       tmp_dir: str | os.PathLike | None = None, names=None) -> dict:
     """The mirror clients of ``names`` (the king mirrors,
     :func:`cascade.lane_d.publish.king_mirror_names`: the Hub only by
     default) for one king from the loaded ``ChainConfig`` (``[storage]``); no
     other mirror's client is built. The ``*_api`` / ``r2_client`` arguments
-    replace the live backends (tests). ``tmp_dir`` is where the Hub and HF
+    replace the live backends (tests); a ``hub_api`` given without
+    ``hub_read_api`` also reads. ``tmp_dir`` is where the Hub and HF
     mirrors download a file for a read-back (default: the system temp
     directory)."""
     from .publish import king_mirror_names
@@ -376,11 +427,16 @@ def open_live_mirrors(cfg, *, context: int, hotkey: str, digest: str,
     out: dict = {}
     for name in king_mirror_names(names):
         if name == "hub":
-            hub = hub_api if hub_api is not None else _LazyApi(lambda: _hub_api(env))
+            if hub_api is not None:
+                hub, reader = hub_api, hub_read_api
+            else:
+                hub = _LazyApi(lambda: _hub_api(env))
+                reader = (hub_read_api if hub_read_api is not None
+                          else _LazyApi(lambda: _hub_read_api(env)))
             out[name] = hub_mirror(hub, namespace=str(getattr(storage, "hub_namespace",
                                                               "cascade")),
                                    context=context, hotkey=hotkey, digest=digest,
-                                   tmp_dir=tmp_dir)
+                                   tmp_dir=tmp_dir, read_api=reader)
         elif name == "r2":
             r2 = ((lambda: r2_client) if r2_client is not None
                   else _lazy(lambda: _r2_client(storage, env)))
@@ -419,6 +475,7 @@ def open_index_store(cfg) -> PublicStore:
     return PublicStore(open_manifest_store(cfg.storage))
 
 
-__all__ = ["HF_REPO_TYPE", "HUB_REPO_TYPE", "MirrorError", "PublicStore", "RepoMirror",
-           "S3Mirror", "hf_mirror", "hub_mirror", "open_index_store", "open_live_mirrors",
-           "open_live_vault", "r2_bucket"]
+__all__ = ["HF_REPO_TYPE", "HIPPIUS_HF_ENDPOINT_DEFAULT", "HIPPIUS_HF_ENDPOINT_ENV",
+           "HIPPIUS_HF_TOKEN_ENV", "HUB_REPO_TYPE", "MirrorError", "PublicStore", "RepoMirror",
+           "S3Mirror", "hf_mirror", "hippius_hf_endpoint", "hub_mirror", "open_index_store",
+           "open_live_mirrors", "open_live_vault", "r2_bucket"]

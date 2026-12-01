@@ -1,5 +1,5 @@
 """``cascade lane-d pull-king``: download the current lane D king (or a prior
-one) from the Hippius registry and check every byte (owner 2026-12-01).
+one) from the Hippius Hub and check every byte (owner 2026-12-01).
 
 A crowned lane D king is published to the Hippius Hub only (``[lane_d_ops]
 king_mirrors``, default ``["hub"]``): one public model repo per king,
@@ -16,8 +16,11 @@ The command:
    signer of the lane D reports and the index (``LANED_SIGNER_SS58``); an
    index that does not verify is refused and nothing is downloaded;
 2. picks the newest crowned king (the current KING_D) or ``--digest``;
-3. pulls the king's ``manifest.json`` from its Hub repo ANONYMOUSLY
-   (``hippius_hub`` with ``token=False``: no ambient credential is read) and
+3. pulls the king's ``manifest.json`` from its Hub repo ANONYMOUSLY through
+   ``huggingface_hub.HfApi(endpoint=https://hub.hippius.com, token=False)``
+   (the Hippius Hub serves models over the huggingface_hub API since
+   2026-12-01; the endpoint is per instance, ``HF_ENDPOINT`` / ``HF_TOKEN``
+   are never read or set, and no ambient credential is sent) and
    requires it to hash to the signed digest (the canonical-manifest sha256,
    :func:`cascade.lane_d.intake.manifest_digest`) and to list exactly the four
    lane D files;
@@ -82,7 +85,7 @@ def _intake():
 def add_lane_d_pull_king(lsub) -> None:
     p = lsub.add_parser(
         "pull-king", help="Download the current lane D king (or --digest) from the Hippius "
-                          "registry, checked against the signed index; read-only.")
+                          "Hub, checked against the signed index; read-only.")
     p.add_argument("--digest", default=None,
                    help="A crowned king's digest (64 hex) from the signed index; default the "
                         "current king (the newest crown).")
@@ -217,16 +220,28 @@ def pick_king(index: dict, digest: str | None = None) -> dict:
 # ── the Hub pull ────────────────────────────────────────────────────────────
 
 
+HIPPIUS_HUB_ENDPOINT = "https://hub.hippius.com"
+HIPPIUS_HUB_ENDPOINT_ENV = "HIPPIUS_HF_ENDPOINT"
+
+
+def hub_endpoint() -> str:
+    """The Hippius Hub endpoint: ``HIPPIUS_HF_ENDPOINT`` (an override for a
+    mirror or testnet) or :data:`HIPPIUS_HUB_ENDPOINT`. Never ``HF_ENDPOINT``."""
+    return str(os.environ.get(HIPPIUS_HUB_ENDPOINT_ENV) or HIPPIUS_HUB_ENDPOINT).rstrip("/")
+
+
 def anonymous_hub_api():
-    """``hippius_hub.HippiusApi`` with the anonymous sentinel ``token=False``:
-    no env token, cached login or docker credential is consulted."""
+    """``huggingface_hub.HfApi`` on the Hippius Hub endpoint with the anonymous
+    sentinel ``token=False``: no env token or cached login is consulted, and
+    the endpoint is this instance's only (the global ``HF_ENDPOINT`` is not
+    touched)."""
     try:
-        from hippius_hub import HippiusApi
+        from huggingface_hub import HfApi
     except ImportError as e:
-        raise PullError("hippius_hub_missing",
-                        f"pulling from the Hippius registry needs hippius-hub: pip install -e "
+        raise PullError("huggingface_hub_missing",
+                        f"pulling from the Hippius Hub needs huggingface_hub: pip install -e "
                         f"'.[hippius]' ({e})", USAGE) from None
-    return HippiusApi(token=False)
+    return HfApi(endpoint=hub_endpoint(), token=False)
 
 
 def _sha256_file(path: Path) -> tuple[str, int]:
@@ -260,10 +275,10 @@ def _download(api, repo: str, name: str, work: Path) -> Path:
     except Exception as e:  # noqa: BLE001 — the Hub client's own error types
         if _missing(e):
             raise PullError("king_files_missing",
-                            f"{name} is not in the Hippius registry repo {repo}") from None
+                            f"{name} is not in the Hippius Hub repo {repo}") from None
         if _denied(e):
             raise PullError("hub_auth_required",
-                            f"the Hippius registry refused an anonymous pull of {repo}/{name} "
+                            f"the Hippius Hub refused an anonymous pull of {repo}/{name} "
                             f"({type(e).__name__}: {e}). Lane D king repos are published public "
                             "and pull-king takes no credential: report this to the subnet "
                             "operator", NETWORK) from None
@@ -271,7 +286,7 @@ def _download(api, repo: str, name: str, work: Path) -> Path:
                         f"pulling {repo}/{name} failed ({type(e).__name__}: {e})",
                         NETWORK) from None
     if not got.is_file():
-        raise PullError("king_files_missing", f"the registry returned no file for {repo}/{name}")
+        raise PullError("king_files_missing", f"the Hub returned no file for {repo}/{name}")
     return got
 
 
@@ -298,7 +313,7 @@ def pull_king(king: dict, dest: Path, *, namespace: str, king_mirrors=None, api=
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir()
     try:
-        log(f"pulling lane D king {digest[:12]} from the Hippius registry repo {repo} "
+        log(f"pulling lane D king {digest[:12]} from the Hippius Hub repo {repo} "
             "(anonymous)")
         mpath = _download(api, repo, intake.MANIFEST_OBJECT, stage)
         if mpath.stat().st_size > MAX_MANIFEST_BYTES:
@@ -346,6 +361,7 @@ def pull_king(king: dict, dest: Path, *, namespace: str, king_mirrors=None, api=
             "crown_block": int(king["crown_block"]), "hub_repo": repo, "files": written}
 
 
-__all__ = ["PullError", "add_lane_d_pull_king", "anonymous_hub_api", "cmd_lane_d_pull_king",
+__all__ = ["HIPPIUS_HUB_ENDPOINT", "PullError", "add_lane_d_pull_king", "anonymous_hub_api",
+           "cmd_lane_d_pull_king", "hub_endpoint",
            "default_index_url", "fetch_index_bytes", "load_index", "next_command",
            "pick_king", "pull_king"]

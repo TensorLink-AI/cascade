@@ -75,7 +75,7 @@ The result is directional. Your local windows are not the private live
 pool, and the bench gate, caps and queue run only live.
 
 **Where `--king` and `--pool-dir` come from.** After a lane D crown, download
-the king from the Hippius registry (no account or credential needed):
+the king from the Hippius Hub (no account or credential needed):
 
 ```bash
 cascade lane-d pull-king --out ./king                  # the current king
@@ -86,8 +86,13 @@ It reads the signed index `champions/lane_d/index.json` from the public
 manifest store (<https://s3.hippius.com/cascade-manifests/champions/lane_d/index.json>,
 `--index-url` to override) and checks its signature against the main
 validator hotkey pinned in `chain.toml` (`[manifest] validator_hotkey`). It
-then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>` (`hotkey8`: the first 8 characters of the hotkey, lowercased — OCI repo names are lowercase)
-anonymously and checks `manifest.json` against the signed digest and every
+then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>`
+(`hotkey8`: the first 8 characters of the hotkey, lowercased; the Hub refuses
+uppercase repo names) anonymously from <https://hub.hippius.com> through
+`huggingface_hub` (the Hub's model API; the endpoint is set per call, so your
+own `HF_ENDPOINT` / `HF_TOKEN` are neither read nor changed;
+`HIPPIUS_HF_ENDPOINT` overrides the endpoint). The first king is
+<https://hub.hippius.com/cascade/laned-king-c4096-5hpkleju>. It checks `manifest.json` against the signed digest and every
 file against its sha256. Nothing is written unless every check passes.
 `--out` then holds `config.json`, `weights.safetensors`, `model.py`,
 `forecast_wrapper.py`, `manifest.json`, `PROVENANCE.json` and `MODEL_CARD.md`,
