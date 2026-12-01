@@ -86,7 +86,7 @@ It reads the signed index `champions/lane_d/index.json` from the public
 manifest store (<https://s3.hippius.com/cascade-manifests/champions/lane_d/index.json>,
 `--index-url` to override) and checks its signature against the main
 validator hotkey pinned in `chain.toml` (`[manifest] validator_hotkey`). It
-then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>`
+then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>` (`hotkey8`: the first 8 characters of the hotkey, lowercased — OCI repo names are lowercase)
 anonymously and checks `manifest.json` against the signed digest and every
 file against its sha256. Nothing is written unless every check passes.
 `--out` then holds `config.json`, `weights.safetensors`, `model.py`,

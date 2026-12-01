@@ -11,8 +11,9 @@ that a checkpoint is uploaded from a file on disk and read back in chunks of
 :data:`~cascade.lane_d.storage.STREAM_CHUNK_BYTES`, never held in memory:
 
 * **hub**: the public Hippius Hub repo ``{[storage] hub_namespace}/laned-king-
-  c{context}-{hotkey8}`` (:func:`cascade.lane_d.publish.hub_repo`; one repo per
-  king), through ``hippius_hub.HippiusApi``; the token is the existing
+  c{context}-{hotkey8}`` (``hotkey8`` lowercased: an OCI repo name is
+  lowercase; :func:`cascade.lane_d.publish.hub_repo`; one repo per king),
+  through ``hippius_hub.HippiusApi``; the token is the existing
   ``HIPPIUS_HUB_TOKEN`` / ``HIPPIUS_TOKEN`` (or the username/password pair),
   resolved by :mod:`cascade.shared.hippius`. A file is ``<file>`` in the repo.
 * **hf**: the HF dataset :data:`cascade.lane_d.publish.HF_MIRROR_REPO` through
