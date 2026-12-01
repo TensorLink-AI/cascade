@@ -87,7 +87,12 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    clear is not swept (``bench_hold`` in ``gate.results``) and re-queued
    unjudged and uncharged (``pending``/``pending_floor``, as a hold whose
    KING_D changed), judged afresh against the new king. Only when no held
-   candidate passes are the new clears gated and ranked;
+   candidate passes are the new clears gated and ranked. Held defers duels
+   (owner 2026-12-01, "we don't need that"): a settlement with a held
+   candidate duels no new entry at all; the queue's selection is skipped
+   ``pending_floor`` (unjudged, uncharged, no forecast asked) and duelled at
+   the next settlement against whoever is king then, so a held-only
+   settlement is the gate alone (no cohort, row or verdict);
 6. writes the signed ``lane-d-report/1`` (W7a: the schema file
    ``schemas/lane_d_report_1.json``; every entry considered and not judged is
    a typed skip, court slots that burn name a ``burn_reason``; ``pool.snapshots``
@@ -162,6 +167,7 @@ validator package's import path.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -603,6 +609,13 @@ def _king_reveal_ts(state: dict, digest: str) -> int | None:
 # ── the §1.3b gate (W5e) ────────────────────────────────────────────────────
 
 
+# Owner 2026-12-01 ("we don't need that"): the typed skip of a new entry a
+# settlement with a held gate candidate does not duel (deferred to the next
+# settlement, unjudged and uncharged). An existing reason: the released
+# satellite checkers accept it.
+HELD_DEFER_REASON = "pending_floor"
+
+
 def _held_candidates(state: dict) -> list[str]:
     """The open entries holding a first clear the gate could not decide
     (``gate_hold``, a ``bench_hold``). They are re-gated without a new duel.
@@ -649,6 +662,44 @@ def held_gate_digests(state: dict, cfg, boundary: int) -> list[str]:
     if house_rec is not None and held(house_rec):
         out.append(str(state["house"]["digest"]))
     return out
+
+
+def judged_digests(*, cfg, boundary: int, boundary_ts, state: dict, house: dict,
+                   entries: list[dict], uid_of: dict, armed: dict | None) -> dict | None:
+    """Owner 2026-12-01 ("it doesn't need live and public benchmark again"):
+    which digests a settlement at ``boundary`` duels, decided BEFORE any
+    forecast is asked, so the eval host forecasts those and nothing else.
+
+    Runs the settlement's own selection (:func:`_choose`: registration, the
+    held gate candidates, the queue, the armed context and the judging
+    start) on a deep copy of ``state`` after the settlement's own
+    :func:`~cascade.validator.lane_d_state.migrate_confirm_pending` and
+    :func:`~cascade.validator.lane_d_state.refresh_house`; ``state`` is
+    never changed. No forecast exists yet, so no member is a
+    ``checkpoint_fault`` here: the duelled set is a superset of what the
+    settlement duels (a member it closes on its forecasts was forecast, as
+    before), never a subset.
+
+    Returns ``{"duel": [digest...], "king_d": digest}``: the duelled miner
+    members plus the house challenger when its cohort runs, and the KING_D
+    the cohorts are judged against (a duel needs its forecasts too).
+    ``duel`` empty: nobody is duelled (only held candidates re-gate, from
+    the bench), so no live forecast is read. ``None`` when lane D does not
+    settle at ``boundary`` or it is already settled (the caller then asks
+    as before)."""
+    if not cfg.active(boundary) or int(state["boundary"]) >= int(boundary):
+        return None
+    st = copy.deepcopy(state)
+    migrate_confirm_pending(st)
+    refresh_house(st, check_house(dict(house)))
+    armed_fields = None if armed is None else check_armed(armed, cfg)
+    sel = _choose(st, cfg, int(boundary), boundary_ts, copy.deepcopy(list(entries)),
+                  dict(uid_of), armed_fields, lambda _dg: False)
+    duel = list(sel["chosen"])
+    # the house challenger's cohort runs under exactly _judge_pools' condition
+    if sel["house_open"] and not sel["house_held"] and not st["king"].get("house"):
+        duel.append(sel["hd"])
+    return {"duel": sorted(set(duel)), "king_d": str(st["king"]["digest"])}
 
 
 def _ranked(cands: list[dict]) -> list[dict]:
@@ -1630,43 +1681,20 @@ def check_armed(armed, cfg) -> dict:
             "armed_evidence": json.loads(json.dumps(ev, allow_nan=False))}
 
 
-def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
-                 armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
-                 pools: list[dict], pub, crown_bar: float) -> dict:
-    """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
-    step that reads a ``pool_d`` window (the channel pick, the forecast
-    checks, the frozen sets, the cohort draws, the per-window scores), from
-    the registration through the last cohort's verdicts. Mutates ``state``
-    and returns the judged record (plain JSON types only, :func:`remote_judge`
-    carries it): ``state``, ``skipped``, ``held``, ``house_held``, ``seed``,
-    ``rows``, ``windows_out``, ``cohorts``, ``verdicts``, ``draws``,
-    ``candidates``, ``pub_scored`` and ``pool_rec``.
-
-    The validator box runs it in-process only on budget-sized pools
-    (:data:`~cascade.validator.lane_d_inputs.BOX_POOL_BUDGET_BYTES`); the lane D
-    eval host runs it for the live settlement
-    (:func:`cascade.eval.lane_d_settle.serve_settle`), where the pools and
-    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged."""
-    pub_arr: dict[str, object] = {}
-
-    def pub_of(dg: str):
-        if pub is None:
-            return True
-        if dg not in pub_arr:
-            pub_arr[dg] = _public_arrays(pub, dg)
-        return pub_arr[dg]
-
-    # rev6.18 A4 (F2): multichannel windows reduced to their scored channels
-    # (a no-op on a univariate pool).
-    picks = _pick_channels(pools, boundary_block_hash, max_channels)
-    pool = pools[-1]
-    pool_ids = _pool_window_ids(pools)
-    # owner 2026-11-27: each pool window's own horizon (the fixed one off bands)
-    pool_h = {w["window_id"]: window_horizon(w, cfg) for p in pools for w in p["windows"]
-              if w["window_id"]}
-    seed = f"lane-d/1:{boundary}:{pool['sha256']}"
-    # T18e: the max_source_share drop is seeded by the settlement alone.
-    cap_seed = f"lane-d/1:cap:{boundary}"
+def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], uid_of: dict,
+            armed_fields, faulty) -> dict:
+    """The selection step of :func:`_judge_pools`: registration, the held gate
+    candidates, the queue, the forecast checks (``faulty(digest)``: the
+    member's forecasts are malformed on a pool window or its public half is
+    not finite), the armed context and the judging start. Mutates ``state``
+    and returns ``skipped``, ``held``, ``house_held``, ``chosen`` (the miner
+    members duelled), ``house_open``, ``house_rec`` and ``hd``. With a held
+    gate candidate ``chosen`` is empty and the house challenger closed for
+    the settlement: the queue's selection waits ``pending_floor`` (held
+    defers duels, owner 2026-12-01).
+    :func:`judged_digests` runs it on a copy of the state, before any
+    forecast exists, to know which digests the settlement duels (owner
+    2026-12-01)."""
     # Every entry considered and not judged is a typed skip, including the
     # entries voided this settlement (invariant 11).
     skipped = _register(state, entries, cfg, uid_of)
@@ -1711,13 +1739,17 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         chosen, queued = select_queue(state, cfg, boundary, entries, frozenset(held))
         skipped += queued
         house_held = house_open and _keeps_hold(house_rec, state)
+    # Owner 2026-12-01 ("we don't need that"): with a held gate candidate
+    # this settlement duels NO new entry (held first: none could crown). The
+    # queue's selection is deferred, unjudged and uncharged, to the next
+    # settlement (``pending`` / ``pending_floor``, a reason the released
+    # checkers accept): no forecast check, no frozen set, no cohort.
+    defer = bool(held) or house_held
 
     # A member whose forecasts are malformed on any pool window is the miner's fault
     # (the house's own: its entry closes, fail closed).
     for dg in list(chosen):
-        fc = forecasts.get(dg)
-        if (fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
-                                   for wid in sorted(pool_ids))) or pub_of(dg) is False:
+        if not defer and faulty(dg):
             state["entries"][dg]["status"] = "closed"
             skip(dg, "checkpoint_fault")
             chosen.remove(dg)
@@ -1747,13 +1779,77 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         if why is not None:
             skip(hd, why, house_rec)
             house_open = False
-    if house_open and not house_held:
-        fc = forecasts.get(hd)
-        if (fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
-                                   for wid in sorted(pool_ids))) or pub_of(hd) is False:
-            house_rec["status"] = "closed"
-            skip(hd, "checkpoint_fault", house_rec)
+    if defer:
+        for dg in chosen:
+            skip(dg, HELD_DEFER_REASON)
+        chosen = []
+        if house_open and not house_held:
+            skip(hd, HELD_DEFER_REASON, house_rec)
             house_open = False
+    if house_open and not house_held and faulty(hd):
+        house_rec["status"] = "closed"
+        skip(hd, "checkpoint_fault", house_rec)
+        house_open = False
+    return {"skipped": skipped, "held": held, "house_held": house_held, "chosen": chosen,
+            "house_open": house_open, "house_rec": house_rec, "hd": hd}
+
+
+def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
+                 armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
+                 pools: list[dict], pub, crown_bar: float) -> dict:
+    """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
+    step that reads a ``pool_d`` window (the channel pick, the forecast
+    checks, the frozen sets, the cohort draws, the per-window scores), from
+    the registration through the last cohort's verdicts. Mutates ``state``
+    and returns the judged record (plain JSON types only, :func:`remote_judge`
+    carries it): ``state``, ``skipped``, ``held``, ``house_held``, ``seed``,
+    ``rows``, ``windows_out``, ``cohorts``, ``verdicts``, ``draws``,
+    ``candidates``, ``pub_scored`` and ``pool_rec``.
+
+    The validator box runs it in-process only on budget-sized pools
+    (:data:`~cascade.validator.lane_d_inputs.BOX_POOL_BUDGET_BYTES`); the lane D
+    eval host runs it for the live settlement
+    (:func:`cascade.eval.lane_d_settle.serve_settle`), where the pools and
+    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged."""
+    pub_arr: dict[str, object] = {}
+
+    def pub_of(dg: str):
+        if pub is None:
+            return True
+        if dg not in pub_arr:
+            pub_arr[dg] = _public_arrays(pub, dg)
+        return pub_arr[dg]
+
+    # rev6.18 A4 (F2): multichannel windows reduced to their scored channels
+    # (a no-op on a univariate pool).
+    picks = _pick_channels(pools, boundary_block_hash, max_channels)
+    pool = pools[-1]
+    pool_ids = _pool_window_ids(pools)
+    # owner 2026-11-27: each pool window's own horizon (the fixed one off bands)
+    pool_h = {w["window_id"]: window_horizon(w, cfg) for p in pools for w in p["windows"]
+              if w["window_id"]}
+    seed = f"lane-d/1:{boundary}:{pool['sha256']}"
+    # T18e: the max_source_share drop is seeded by the settlement alone.
+    cap_seed = f"lane-d/1:cap:{boundary}"
+
+    def faulty(dg: str) -> bool:
+        fc = forecasts.get(dg)
+        return bool((fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
+                                            for wid in sorted(pool_ids)))
+                    or pub_of(dg) is False)
+
+    sel = _choose(state, cfg, boundary, boundary_ts, entries, uid_of, armed_fields, faulty)
+    skipped, held, house_held = sel["skipped"], sel["held"], sel["house_held"]
+    chosen, house_open, house_rec, hd = (sel["chosen"], sel["house_open"], sel["house_rec"],
+                                         sel["hd"])
+
+    def skip(dg: str, reason: str, rec: dict | None = None) -> None:
+        (state["entries"][dg] if rec is None else rec)["reason"] = reason
+        if rec is not None and rec is house_rec:
+            # The house entry is not a listed entry: its reason is kept in
+            # state, never a typed ``skipped`` record (which names entries).
+            return
+        skipped.append({"digest": dg, "reason": reason})
 
     # rev6.11 (b): every member is judged at its first (and only) verdict
     # against the current KING_D: the miner cohorts, then the house challenger
@@ -2573,5 +2669,5 @@ def absent_settlement(*, cfg, boundary: int, state_path, house: dict, reason: st
                            receipt=receipt)
 
 
-__all__ = ["LaneDSettlement", "absent_settlement", "held_gate_digests", "judge_cohort",
-           "load_pool", "settle_lane_d", "window_id"]
+__all__ = ["HELD_DEFER_REASON", "LaneDSettlement", "absent_settlement", "held_gate_digests",
+           "judge_cohort", "load_pool", "settle_lane_d", "window_id"]

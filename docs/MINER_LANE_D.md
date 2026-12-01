@@ -65,7 +65,7 @@ tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
 ```bash
-cascade lane-d test ./my-trained-ckpt --king ./king --context 16384 \
+cascade lane-d test ./my-trained-ckpt --king ./king --king-context 16384 --context 16384 \
     --pool-dir ./pool_d --device cuda          # a pool_d/1 snapshot
 cascade lane-d test ./my-trained-ckpt --king ./king --context 4096 \
     --series ./my-series.npz --windows-per-series 20   # your own series
@@ -74,15 +74,35 @@ cascade lane-d test ./my-trained-ckpt --king ./king --context 4096 \
 The result is directional. Your local windows are not the private live
 pool, and the bench gate, caps and queue run only live.
 
-**Where `--king` and `--pool-dir` come from.** No `cascade` command downloads either
-yet. Before the first lane D crown the bar is the house, a BF16 cast of the
-frozen lane A king (uid 164) that the operator builds and does not publish.
-After a crown, each king's checkpoint is published (Hippius Hub repo
-`cascade/laned-king-c<context>-<hotkey8>`, indexed in the signed
-`champions/lane_d/index.json`). Spent `pool_d` snapshots are public (see
-[Past evaluations](#past-evaluations)): every window of a snapshot no entry
-can still be judged on, with the house's forecasts and scores. Preview on
-those (`windows.npz`) or on your own data with `--series S.npz`.
+**Where `--king` and `--pool-dir` come from.** After a lane D crown, download
+the king from the Hippius registry (no account or credential needed):
+
+```bash
+cascade lane-d pull-king --out ./king                  # the current king
+cascade lane-d pull-king --digest D --out ./king-old   # a prior king
+```
+
+It reads the signed index `champions/lane_d/index.json` from the public
+manifest store (<https://s3.hippius.com/cascade-manifests/champions/lane_d/index.json>,
+`--index-url` to override) and checks its signature against the main
+validator hotkey pinned in `chain.toml` (`[manifest] validator_hotkey`). It
+then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>`
+anonymously and checks `manifest.json` against the signed digest and every
+file against its sha256. Nothing is written unless every check passes.
+`--out` then holds `config.json`, `weights.safetensors`, `model.py`,
+`forecast_wrapper.py`, `manifest.json`, `PROVENANCE.json` and `MODEL_CARD.md`,
+and the command prints the `cascade lane-d test ... --king DIR --king-context N`
+line to run next. Use the king's own context as `--king-context`. It is
+read-only and needs no GPU or torch.
+
+Before the first lane D crown, `pull-king` reports `no_king`. The bar is then
+the house, a BF16 cast of the frozen lane A king (uid 164), which the
+operator builds and does not publish. Use the [example round](#example-round)
+instead: it stores the house's score on every window. Spent `pool_d`
+snapshots are public (see [Past evaluations](#past-evaluations)): every window
+of a snapshot no entry can still be judged on, with the house's forecasts and
+scores. Preview on those (`windows.npz`) or on your own data with
+`--series S.npz`.
 
 ### Example round
 
@@ -232,11 +252,10 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
   entry goes back to the queue unjudged, never charged.
 - **Crown order: held first.** A held entry was scored on an earlier
-  settlement's windows, so it is gated before any entry that first clears now.
-  If a held entry passes, it is crowned. The new clears are not gated or
-  charged: they go back to `pending` (`pending_floor`) and are duelled at the
-  next settlement against the new king. Only if no held entry passes are the
-  new clears gated, and the highest LCB crowns.
+  settlement's windows, so a settlement with a held entry only re-gates it:
+  no new entry is duelled there. New entries wait in `pending`
+  (`pending_floor`), unjudged and never charged, and are duelled at the next
+  settlement against whoever is king then (the held entry if it passed).
 - **Your windows start at your own reveal.** Every entry is judged in a
   cohort of its own, on the windows that are unseen from its own reveal
   time T (and the king's, if the king is newer). A later entry never
