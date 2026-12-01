@@ -10,6 +10,16 @@ effective context (set per settlement by the W8c source) and its presigned
 GET grant (never weights, histories or targets: D12, §10.2), and runs
 ``python -m cascade.eval.lane_d_bench_sweep sweep`` there over SSH.
 
+The house (KING_D at genesis) is not in the vault, so it has no grant: the
+eval host holds it because the owner's ``house_source build --cache-dir``
+step cast it there. The bench host gets the same build instead: for a digest
+without a grant that the house pointer's ``.source.json`` sidecar names
+(:class:`HouseSidecarSource`), the request carries ``house_sources[digest] =
+{"digest", "king_pointer"}`` and the bench host fetches lane A's king from
+the Hub, casts it (D47) and admits it only if it hashes to the digest (live
+bug 2026-12-01: without it every gate sweep held on
+``checkpoint_unavailable``). A digest with neither still holds.
+
 Every failure raises (no host, a digest without a context, a non-zero exit,
 a malformed or unexpected reply): ``lane_d._run_gate`` turns it into
 ``bench_hold``. A row is never guessed.
@@ -51,13 +61,43 @@ class LaneDBenchHostError(RuntimeError):
     """The bench host cannot answer this sweep (the gate holds)."""
 
 
+class HouseSidecarSource:
+    """``source(digest)``: ``{"digest", "king_pointer"}`` when the house
+    pointer's ``laned_house_source/1`` sidecar (``<pointer>.source.json``,
+    written by ``ops_jobs house-pointer`` beside the signed pointer) names
+    ``digest``, else ``None``. Unsigned, and need not be: the bench host
+    admits the build only when it hashes to ``digest``."""
+
+    def __init__(self, house_pointer):
+        from ..lane_d.ops_jobs import SIDECAR_SUFFIX
+
+        p = Path(house_pointer)
+        self.path = p.with_name(p.name + SIDECAR_SUFFIX)
+
+    def __call__(self, digest: str) -> dict | None:
+        from ..lane_d.ops_jobs import HOUSE_SOURCE_SCHEMA
+
+        try:
+            doc = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(doc, dict) or doc.get("schema") != HOUSE_SOURCE_SCHEMA \
+                or doc.get("digest") != digest:
+            return None
+        kp = doc.get("king_pointer")
+        return {"digest": digest, "king_pointer": kp} if isinstance(kp, str) and kp else None
+
+
 class SSHBenchHost:
     """``host(digests, suites)``: one sweep on the bench host (module
     docstring). ``grants(digest)`` gives a presigned GET grant or ``None``;
-    ``run`` is the ``subprocess.run``-shaped runner."""
+    ``house_sources(digest)`` gives ``{"digest", "king_pointer"}`` for a
+    digest without a grant that the bench host builds as the house (or
+    ``None``); ``run`` is the ``subprocess.run``-shaped runner."""
 
     def __init__(self, hosts_path, *, cache_dir: str, budget_bytes: int, settings: Mapping,
                  grants: Callable[[str], Mapping | None] | None = None,
+                 house_sources: Callable[[str], Mapping | None] | None = None,
                  run: Callable | None = None):
         self.hosts_path = Path(hosts_path)
         self.cache_dir = str(cache_dir)
@@ -69,6 +109,7 @@ class SSHBenchHost:
         self.timeout_per_checkpoint_s = float(
             self.settings.get("timeout_s_per_checkpoint", DEFAULT_TIMEOUT_S))
         self._grants = grants
+        self._house_sources = house_sources
         self._run = run or subprocess.run
         self._contexts: dict[str, int] = {}
 
@@ -103,9 +144,19 @@ class SSHBenchHost:
         for d in digests:
             g = None if self._grants is None else self._grants(d)
             grants[d] = None if g is None else dict(g)
-        return {"schema": REQUEST_SCHEMA, "digests": digests, "suites": suites,
-                "contexts": {d: ctx[d] for d in digests}, "grants": grants,
-                "settings": {k: self.settings[k] for k in SETTINGS_KEYS}}
+        houses = {}
+        for d in digests:
+            src = None if grants[d] is not None or self._house_sources is None \
+                else self._house_sources(d)
+            if src is not None and src.get("digest") == d and src.get("king_pointer"):
+                houses[d] = {"digest": d, "king_pointer": str(src["king_pointer"])}
+        request = {"schema": REQUEST_SCHEMA, "digests": digests, "suites": suites,
+                   "contexts": {d: ctx[d] for d in digests}, "grants": grants,
+                   "settings": {k: self.settings[k] for k in SETTINGS_KEYS}}
+        if houses:
+            # optional key: a request without a house is byte-identical to before
+            request["house_sources"] = houses
+        return request
 
     @staticmethod
     def _checked(reply, digests: list[str]) -> dict:
@@ -197,5 +248,5 @@ class SSHBenchHost:
         return reply
 
 
-__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "SETTINGS_KEYS", "LaneDBenchHostError", "SSHBenchHost",
-           "bench_settings"]
+__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "SETTINGS_KEYS", "HouseSidecarSource",
+           "LaneDBenchHostError", "SSHBenchHost", "bench_settings"]
