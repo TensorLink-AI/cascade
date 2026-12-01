@@ -132,6 +132,7 @@ def entry(tmp_path_factory):
 
 @torch_mark
 def test_the_observed_mask_reaches_the_model_call(entry, monkeypatch):
+    _observed_rows()  # the seam exists (fails on base by assertion)
     from cascade.eval.lane_d_scorer import forecast_quantiles
     from cascade.trainer import pyramid_model as pm
 
@@ -156,6 +157,7 @@ def test_the_observed_mask_reaches_the_model_call(entry, monkeypatch):
 
 @torch_mark
 def test_an_all_finite_forecast_is_unchanged_and_the_fill_value_is_inert(entry):
+    _observed_rows()  # the seam exists (fails on base by assertion)
     from cascade.eval.lane_d_scorer import forecast_quantiles
 
     h = series(4 * PATCH, seed=6)
