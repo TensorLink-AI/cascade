@@ -56,6 +56,17 @@ Owner 2026-11-30 (the data rules, the same for every model): a missing
 (non-finite) target point is MASKED, never a reason to drop: the scorers
 average over the points that exist (:func:`~cascade.eval.crps.pinball_components`,
 :func:`~cascade.eval.mase.mase`). A short history is used at its own length.
+
+Owner 2026-12-01 ("it's meant to mask NaN"): a kept window's history is the
+WHOLE history before the cut (at most :data:`PUBLIC_MAX_HISTORY` points,
+leading columns with no finite value trimmed), its missing points left in as
+NaN: the scorer fills them and passes them to the model as unobserved
+(:func:`cascade.eval.lane_d_scorer.observed_rows`). The drop decisions below
+are unchanged, byte for byte: they still read the finite suffix (so
+``public.dropped``, and the judged set the checker re-derives from it, are
+what they were), and the MASE scale is still the finite suffix's
+(:func:`scale_history`). Only what the model receives inside a kept window
+changed.
 A window is dropped only when it cannot be scored at all: its target has no
 finite point (``public_nonfinite_target``), its finite history suffix is
 shorter than one model patch (:data:`PUBLIC_MIN_FINITE_HISTORY` points,
@@ -353,6 +364,21 @@ def _finite_suffix(hist: np.ndarray) -> int:
     return int(bad[-1]) + 1 if bad.size else 0
 
 
+def _first_observed(hist: np.ndarray) -> int:
+    """Index of the first column holding a finite value (in any channel)."""
+    seen = np.flatnonzero(np.isfinite(hist).any(axis=0))
+    return int(seen[0]) if seen.size else int(hist.shape[1])
+
+
+def scale_history(history) -> np.ndarray:
+    """The finite suffix of a window history: what the MASE scale is
+    computed on (the pre-2026-12-01 window history, so MASE is unchanged)."""
+    h = np.asarray(history, dtype=np.float64)
+    h2 = h.reshape(1, -1) if h.ndim == 1 else h
+    out = h2[:, _finite_suffix(h2):]
+    return out[0] if h.ndim == 1 else out
+
+
 def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_channels: int,
                  min_history: int = PUBLIC_MIN_FINITE_HISTORY) -> tuple[dict | None, str | None]:
     """One drawn window from its ``(C, L)`` series: ``(window, None)`` or
@@ -360,7 +386,11 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
 
     Owner 2026-11-30: the target keeps its missing points (the scorers mask
     them) and the history is its finite suffix at whatever length it has, as
-    long as it holds ``min_history`` points (one model patch)."""
+    long as it holds ``min_history`` points (one model patch).
+
+    Owner 2026-12-01: that rule still decides the drop, but a kept window
+    carries its whole history (NaN included, leading all-missing columns
+    trimmed); the scorer masks the missing points."""
     a = np.asarray(series, dtype=np.float64)
     a = a.reshape(1, -1) if a.ndim == 1 else a
     cut, h = int(w["cut"]), int(w["h"])
@@ -392,9 +422,9 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
     seen = np.isfinite(tgt)
     if not seen.any():
         return None, "public_nonfinite_target"
-    hist = hist[:, _finite_suffix(hist):]
-    if hist.shape[1] < int(min_history):
+    if hist.shape[1] - _finite_suffix(hist) < int(min_history):
         return None, "public_short_history"
+    hist = hist[:, _first_observed(hist):]
     if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
         return None, "public_no_scale"
     uni = hist.shape[0] == 1
@@ -501,7 +531,8 @@ def score_public_windows(windows: list[dict], forecasts: Mapping[str, Mapping]) 
             if w["window_id"] not in fc:
                 raise ValueError(f"{dg}: no forecast for public window {w['window_id']}")
             crps, mase = score_window(np.asarray(fc[w["window_id"]], dtype=np.float64),
-                                      w["target"], w["history"], int(w["seasonal_period"]))
+                                      w["target"], scale_history(w["history"]),
+                                      int(w["seasonal_period"]))
             per.setdefault(w["source"], []).append(
                 {"window_id": w["window_id"], "family": w["family"], "crps": float(crps),
                  "mase": float(mase)})
@@ -514,5 +545,5 @@ __all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_KEEP_EXTENSION",
            "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
            "PUBLIC_SEED_TAG", "PUBLIC_WINDOWS_PER_SOURCE", "build_window", "cell_of",
            "draw_public", "draw_series", "keep_public", "keep_quotas", "keep_record",
-           "pick_cut", "public_record", "public_seed", "read_public_windows", "series_band",
-           "score_public_windows", "seasonal_period", "series_slots"]
+           "pick_cut", "public_record", "public_seed", "read_public_windows", "scale_history",
+           "series_band", "score_public_windows", "seasonal_period", "series_slots"]

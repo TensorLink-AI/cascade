@@ -29,3 +29,5 @@ docs/OPERATOR.md
 # live 2026-12-01 (public half cut once per settlement): the eval host's cut
 # public window cache, used by lane_d_forecasts public_scores_entry.
 cascade/eval/lane_d_public_cut.py
+# Owner 2026-12-01: CUT_SCHEMA lane-d-public-cut/2 (a cut window now holds its
+# whole masked history; a finite-suffix cut file is never served).
