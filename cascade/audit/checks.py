@@ -3121,13 +3121,40 @@ def lane_d_court_payees(lane_d) -> dict[int, str]:
     return {u: h for u, h in out.items() if u not in clash}
 
 
+def lane_d_court_boundary(receipt: RoundReceipt, cfg: ChainConfig) -> tuple[int, str | None]:
+    """Owner 2026-12-01: the boundary whose lane D court the receipt's vector
+    paid — the settlement's own, or the earlier one it names in
+    ``lane_d_court_boundary`` (the settlement's report was not yet known
+    when the vector was set). ``(boundary, None)``, or ``(named, why)`` when
+    the named boundary is not one of the ``[lane_d]
+    court_carry_max_settlements`` settlements before it
+    (:func:`~cascade.shared.config.lane_d.court_carry_boundaries`)."""
+    from ..shared.config.lane_d import court_carry_boundaries
+
+    boundary = int(receipt.epoch_start_block)
+    named = int(getattr(receipt, "lane_d_court_boundary", 0) or 0)
+    if not named:
+        return boundary, None
+    n = int(getattr(cfg.lane_d, "court_carry_max_settlements", 0) or 0)
+    allowed = court_carry_boundaries(cfg.round, boundary, n)
+    if named not in allowed:
+        return named, (f"the receipt's carried lane D court boundary {named} is not one of the "
+                       f"{n} settlement(s) before {boundary} ({allowed}; [lane_d] "
+                       f"court_carry_max_settlements)")
+    return named, None
+
+
 def lane_d_pay(receipt: RoundReceipt, cfg: ChainConfig, lane_d) -> LaneDPay:
     """rev6.18 B1/B3: lane D's pay at the settlement ``receipt`` closes, from
     the lane D record (the signed report and its W7c receipt record;
     ``None`` = no record). Record-level failures and every ``burn``-class
     :func:`cascade.audit.lane_d.lane_d_findings` code burn lane D's share
     only; ``alert``-class codes keep the signed court paid. The codes are
-    :data:`cascade.audit.lane_d.REFUSAL_CODES`."""
+    :data:`cascade.audit.lane_d.REFUSAL_CODES`.
+
+    Owner 2026-12-01: a receipt naming ``lane_d_court_boundary`` paid the
+    court of that earlier published settlement (:func:`lane_d_court_boundary`
+    bounds it); the record is then the one published at that boundary."""
     import hashlib
 
     from .lane_d import (
@@ -3138,7 +3165,9 @@ def lane_d_pay(receipt: RoundReceipt, cfg: ChainConfig, lane_d) -> LaneDPay:
         lane_d_findings,
     )
 
-    boundary = int(receipt.epoch_start_block)
+    boundary, carry_why = lane_d_court_boundary(receipt, cfg)
+    if carry_why is not None:
+        return LaneDPay(code="lane_d_boundary_mismatch", detail=carry_why)
     if lane_d is None:
         return LaneDPay(code="lane_d_record_missing",
                         detail=f"lane D pays at the settlement {boundary} but no lane D record "
@@ -3164,7 +3193,10 @@ def lane_d_pay(receipt: RoundReceipt, cfg: ChainConfig, lane_d) -> LaneDPay:
         if isinstance(b, bool) or not isinstance(b, int) or b != boundary:
             return LaneDPay(code="lane_d_boundary_mismatch",
                             detail=f"the lane D {what}'s boundary {b!r} is not the "
-                                   f"settlement's {boundary}")
+                                   f"settlement's {boundary}"
+                                   + (f" (the court it carried; the settlement is "
+                                      f"{int(receipt.epoch_start_block)})"
+                                      if boundary != int(receipt.epoch_start_block) else ""))
     try:
         body = hashlib.sha256(_canon({k: v for k, v in report.items() if k != "signature"})
                               ).hexdigest()

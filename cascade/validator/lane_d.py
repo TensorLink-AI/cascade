@@ -1902,12 +1902,21 @@ def plain_json(obj, where: str = "$"):
     raise TypeError(f"{where}: {type(obj).__name__} is not plain JSON")
 
 
+# Weight-side ``[lane_d]`` knobs the judge never reads: left out of the judge
+# request, so an eval host on a release without them still parses it.
+_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements"})
+
+
 def lane_d_config_record(cfg) -> dict:
     """The ``[lane_d]`` config as plain JSON (:func:`lane_d_config_from_record`
-    inverts it exactly)."""
+    inverts it exactly), without the weight-side knobs
+    (:data:`_JUDGE_SKIP_FIELDS`, the release default on the other side)."""
     import dataclasses
 
-    return plain_json(dataclasses.asdict(cfg), "lane_d")
+    rec = dataclasses.asdict(cfg)
+    for k in _JUDGE_SKIP_FIELDS:
+        rec.pop(k, None)
+    return plain_json(rec, "lane_d")
 
 
 def _tuples(v):
@@ -1921,7 +1930,8 @@ def lane_d_config_from_record(rec: dict):
 
     from ..shared.config.lane_d import LaneDConfig
 
-    names = {f.name: f for f in dataclasses.fields(LaneDConfig)}
+    names = {f.name: f for f in dataclasses.fields(LaneDConfig)
+             if f.name not in _JUDGE_SKIP_FIELDS}
     if not isinstance(rec, dict) or set(rec) != set(names):
         raise ValueError("lane D judge request: the [lane_d] record names other fields")
     kw = {k: (_tuples(v) if isinstance(v, list) else v) for k, v in rec.items()}

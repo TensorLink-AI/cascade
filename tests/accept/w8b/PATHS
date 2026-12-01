@@ -39,3 +39,19 @@ docs/VALIDATOR.md
 # (lane A's BenchScores keys, the ones cascade/website reads). Never gate,
 # crown, pay, signed report or any consensus value; main validator only.
 cascade/validator/lane_d_king_bench.py
+# Owner 2026-12-01 ("miners only stop getting paid when someone beats them"):
+# while a settlement's lane D report is not yet known, the weight fold
+# (weights.py, above) pays the newest published court at most [lane_d]
+# court_carry_max_settlements settlements back and the round receipt names it
+# (lane_d_court_boundary, drop-when-default); the audit reads the record at
+# that boundary and bounds it; a satellite carries the same way and switches
+# to the own court once published (satellite.py, above). The signed lane D
+# report format is unchanged; the knob stays out of the eval host's judge
+# request.
+cascade/shared/config/lane_d.py
+cascade/shared/receipt.py
+cascade/validator/receipts.py
+cascade/validator/lane_d.py
+cascade/audit/checks.py
+cascade/audit/main.py
+docs/MINER_LANE_D.md
