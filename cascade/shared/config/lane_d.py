@@ -168,6 +168,12 @@ class LaneDConfig:
     # A weight-side knob only: not a signed report parameter, not part of the
     # eval host's judge request (lane_d_config_record leaves it out).
     court_carry_max_settlements: int = 2
+    # Owner 2026-12-01 (display only): the main validator's full public bench
+    # of a lane D king sweeps one suite per settlement; with less allowance
+    # left before the pre-settlement guard than this estimate of one suite's
+    # sweep (seconds), it is not started (retried next settlement). Never a
+    # signed report parameter; left out of the judge request.
+    king_bench_suite_estimate_s: float = 1800.0
     # Rate limits, queue and TTLs (D3, D8, A1, A8, A9, B10).
     max_entries_per_settlement: int = 8
     max_open_per_coldkey: int = 2
@@ -212,6 +218,15 @@ def _float(raw: object, name: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"[lane_d] {name} must be a number; got {raw!r}")
     return float(raw)
+
+
+def _king_bench_estimate(raw: object) -> float:
+    """``[lane_d] king_bench_suite_estimate_s``: seconds in [60, 86400]."""
+    v = _float(raw, "king_bench_suite_estimate_s")
+    if not (math.isfinite(v) and 60.0 <= v <= 86400.0):
+        raise ValueError(f"[lane_d] king_bench_suite_estimate_s must be in [60, 86400]; "
+                         f"got {raw!r}")
+    return v
 
 
 def _open_unit(raw: object, name: str) -> float:
@@ -439,6 +454,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         reward_prior_kings=rpk, court_weights=court_w,
         court_carry_max_settlements=_int(ld.get("court_carry_max_settlements", 2),
                                          "court_carry_max_settlements", lo=0, hi=64),
+        king_bench_suite_estimate_s=_king_bench_estimate(
+            ld.get("king_bench_suite_estimate_s", 1800.0)),
         max_entries_per_settlement=_int(ld.get("max_entries_per_settlement", 8),
                                         "max_entries_per_settlement", lo=1),
         max_open_per_coldkey=_int(ld.get("max_open_per_coldkey", 2),
