@@ -1939,7 +1939,7 @@ def plain_json(obj, where: str = "$"):
 
 # Weight-side ``[lane_d]`` knobs the judge never reads: left out of the judge
 # request, so an eval host on a release without them still parses it.
-_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements"})
+_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite_estimate_s"})
 
 
 def lane_d_config_record(cfg) -> dict:
