@@ -369,3 +369,20 @@ drops, order); a reader error fails the read. `public_scores_entry` passes the
 mirror's `workers` (`read_workers`, `public --public-workers`). The draw is
 untouched. `test_w8c_public_parallel.py`. Runbook: docs/OPERATOR.md "Lane D
 public half: warm the mirror before raising public_weight".
+
+## Public half: cut once per settlement (live 2026-12-01)
+
+Every digest of a settlement is scored on the same public windows, so the
+eval host cuts them once: `public_scores_entry(..., cut_cache=)` loads the
+judged windows and data drops from a `CutCache`
+(`cascade/eval/lane_d_public_cut.py`, one file per `cut_key`: the draws, the
+boundary block hash, `max_channels`, `context` / `horizon` / `contexts`, the
+`keep` rule and `CUT_SCHEMA`), else reads and cuts them and writes the file
+(atomic `os.replace`, sha256-checked payload). A later digest, or a retry
+after a restart, reads nothing; its reply (scores, `dropped`) is byte-identical
+to an uncached one. A corrupt or partial file is deleted and the windows are
+cut again; the cache keeps its byte budget (oldest use first out) and a
+volume free-space floor; a write that fails or does not round-trip exactly is
+skipped (served uncached). The `public` command puts it at
+`<public cache dir>/cut` (`--cut-cache-dir`, `--cut-cache-budget-bytes`, 0
+disables). The box's request is unchanged. `test_w8c_public_cut.py`.

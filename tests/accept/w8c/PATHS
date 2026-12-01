@@ -26,3 +26,6 @@ cascade/validator/lane_d_public.py
 # eval host's warm-public / --public-workers; docs/OPERATOR.md ONLY the
 # "Lane D public half: warm the mirror before raising public_weight" section.
 docs/OPERATOR.md
+# live 2026-12-01 (public half cut once per settlement): the eval host's cut
+# public window cache, used by lane_d_forecasts public_scores_entry.
+cascade/eval/lane_d_public_cut.py
