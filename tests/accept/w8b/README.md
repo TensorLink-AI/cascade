@@ -317,3 +317,20 @@ started with the shared-ladder rule decided on chain writes the `lad-`
 segment, locks in with the stake majority, persists
 `activation_shared_ladder_state.json` and restores it with the chain down; a
 typed block writes no note. The ladder values are untouched.
+
+## King full bench (owner 2026-12-01)
+
+"If someone is crowned [on lane D] we score them": when a settlement leaves a
+miner KING_D without a stored full bench, the step (built with
+`king_bench=`, main validator only) schedules ONE display-only sweep of the
+king on all four public suites (gift, boom, time, fev) on the lane D bench
+host, after the settlement is published, on its own thread, with an SSH
+allowance that ends an hour before the next boundary (chain time; less than
+15 min left: not started). The result is stored at
+`<state dir>/lane_d_king_bench/<digest>.json` and published in the unsigned
+`status/lane_d.json` as `king.bench` (prior kings keep theirs), with the
+numbers under lane A's BenchScores keys (`gifteval_crps`, `gifteval_mase`,
+`boom_*`, `time_*`, `fev_*`) plus `bench_method`, `data_revisions`, `digest`,
+`as_of`, `complete`, `suites`. A failure is logged and retried at the next
+settlement; the signed report and receipt are those of a step without it;
+the house is never benched (`test_w8b_king_full_bench.py`).

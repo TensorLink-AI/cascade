@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,57 @@ def _error_rows(suites: Sequence[str]) -> dict:
     return {s: {"status": "error", "rows": []} for s in suites}
 
 
+def _positive(v) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) and f > 0 else None
+
+
+def suite_aggregates(report: Mapping | None) -> dict:
+    """Each suite's aggregate CRPS / MASE of one sidecar report, keyed by gate
+    key: ``{"gift": {"status", "crps", "mase", "partial"[, "data_revision"]
+    [, "bench_method"]}, …}``. The suite-level ``metrics`` lane A's six
+    numbers come from (:func:`cascade.eval.benchmarks.extract_bench_scores`:
+    same metric aliases, same coverage rule), so a lane D king's public
+    numbers compare with the lane A king's signed ones. Display only (the
+    gate pairs item rows, never these). A non-finite or non-positive metric
+    is ``None``; ``{}`` for a missing report. Never raises."""
+    if not isinstance(report, Mapping):
+        return {}
+    from .benchmarks import (
+        _CRPS_ALIASES,
+        _MASE_ALIASES,
+        ITEM_SUITE_KEY,
+        _pick_metric,
+        suite_incomplete,
+    )
+
+    out: dict[str, dict] = {}
+    try:
+        method = report.get("bench_method")
+        revisions = report.get("data_revisions") or {}
+        for s in report.get("suites") or []:
+            key = ITEM_SUITE_KEY.get(s.get("suite")) if isinstance(s, Mapping) else None
+            if key is None:
+                continue
+            m = s.get("metrics") if isinstance(s.get("metrics"), Mapping) else {}
+            agg = {"status": s.get("status"),
+                   "crps": _positive(_pick_metric(dict(m), _CRPS_ALIASES)),
+                   "mase": _positive(_pick_metric(dict(m), _MASE_ALIASES)),
+                   "partial": bool(suite_incomplete(dict(s)))}
+            rev = revisions.get(s.get("suite")) if isinstance(revisions, Mapping) else None
+            if rev:
+                agg["data_revision"] = str(rev)
+            if isinstance(method, str) and method:
+                agg["bench_method"] = method
+            out[key] = agg
+    except Exception as e:  # noqa: BLE001 — display numbers, never a verdict
+        log.warning("lane_d_bench: could not parse suite aggregates: %s", e)
+        return {}
+    return out
+
+
 def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
                 sidecar: Callable | None = None, fingerprint: Mapping | None = None) -> dict:
     """Answer one :data:`REQUEST_SCHEMA` request (see the module docstring).
@@ -169,6 +221,7 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
     digests, suites, contexts, grants, settings = _checked(request)
     names = _gate_keys()
     rows: dict[str, dict] = {}
+    aggregates: dict[str, dict] = {}
     dirs: list[tuple[str, Path]] = []
     for dg in digests:
         # W15 lease: no process sharing the cache root evicts the entry between
@@ -199,8 +252,15 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
         for (dg, _), rep in zip(dirs, reports, strict=True):
             got = item_rows_from_report(rep)
             rows[dg] = _error_rows(suites) if got is None else got
+            agg = suite_aggregates(rep)
+            if agg:
+                aggregates[dg] = {s: agg[s] for s in suites if s in agg}
     fp = probe_fingerprint() if fingerprint is None else dict(fingerprint)
+    # ``aggregates`` (the lane D king's public numbers, display only) rides
+    # beside ``rows``: the gate reads ``rows`` alone, so a box that predates
+    # it reads this reply unchanged.
     reply = {"schema": REPLY_SCHEMA, "rows": {dg: rows[dg] for dg in digests},
+             "aggregates": {dg: aggregates[dg] for dg in digests if dg in aggregates},
              "fingerprint": fp}
     json.dumps(reply, allow_nan=False)
     return reply
@@ -255,4 +315,4 @@ if __name__ == "__main__":
 
 
 __all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "SWEEP_ERROR_CODES", "LaneDBenchSweepError",
-           "materialise", "probe_fingerprint", "serve_sweep"]
+           "materialise", "probe_fingerprint", "serve_sweep", "suite_aggregates"]
