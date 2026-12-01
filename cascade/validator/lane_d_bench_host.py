@@ -167,11 +167,14 @@ class SSHBenchHost:
                 "--cache-dir", self.cache_dir, "--budget-bytes", str(self.budget_bytes)]
         if host.chain_toml:
             args += ["--chain-toml", host.chain_toml]
-        cmd = f"cd {shlex.quote(host.workdir)} && {env}" + " ".join(shlex.quote(a) for a in args)
-        payload = json.dumps(request, sort_keys=True).encode("utf-8")
         timeout = self.timeout_per_checkpoint_s * len(ds)
         if timeout_s is not None:
             timeout = min(timeout, float(timeout_s))
+        # IR008: the sweep ends ON the host too (subprocess timeout= kills only
+        # the local ssh client; the remote sidecar would keep running)
+        cmd = (f"cd {shlex.quote(host.workdir)} && {env}timeout -k 30 {max(1, int(timeout))} "
+               + " ".join(shlex.quote(a) for a in args))
+        payload = json.dumps(request, sort_keys=True).encode("utf-8")
         proc = self._run(build_ssh_argv(host, cmd), input=payload, capture_output=True,
                          timeout=timeout, check=False)
         err = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
