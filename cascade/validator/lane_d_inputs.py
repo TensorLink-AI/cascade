@@ -1611,10 +1611,13 @@ def load_inputs_services(cfg: Any, path) -> dict:
         score_cache = ScoreCache(raw["score_cache_dir"])
     bench = None
     if raw.get("bench_hosts"):
-        from .lane_d_bench_host import SSHBenchHost, bench_settings
+        from .lane_d_bench_host import HouseSidecarSource, SSHBenchHost, bench_settings
 
+        # the house has no vault grant: the bench host builds it from the
+        # house pointer's sidecar (the eval host's house_source build step)
         bench = SSHBenchHost(raw["bench_hosts"], cache_dir=raw["eval_cache_dir"],
                              budget_bytes=raw["eval_cache_budget_bytes"], grants=grants,
+                             house_sources=HouseSidecarSource(raw["house_pointer"]),
                              settings=bench_settings(cfg))
     return {"intake_state_dir": intake, "pool": PinFilePool(raw["pool_pins"]),
             "eval_host": host, "house_pointer": Path(raw["house_pointer"]),
