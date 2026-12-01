@@ -78,7 +78,15 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    a re-gate is then a typed ``bench_hold`` skip). FAIL CLOSED: with no ``bench``
    or no ``boundary_block_hash`` (the legacy call) every candidate is
    ``bench_hold``: never crowned, lost or charged. The report carries the
-   ``gate`` record whenever the gate ran; a crowned report always has one;
+   ``gate`` record whenever the gate ran; a crowned report always has one.
+   Held first (owner 2026-12-01): a held candidate was scored on an earlier
+   settlement's set, so its LCB is never ranked against this settlement's
+   clears. The held candidates are swept and decided first (the earliest
+   hold, then the best LCB); when one passes it is crowned and every new
+   clear is not swept (``bench_hold`` in ``gate.results``) and re-queued
+   unjudged and uncharged (``pending``/``pending_floor``, as a hold whose
+   KING_D changed), judged afresh against the new king. Only when no held
+   candidate passes are the new clears gated and ranked;
 6. writes the signed ``lane-d-report/1`` (W7a: the schema file
    ``schemas/lane_d_report_1.json``; every entry considered and not judged is
    a typed skip, court slots that burn name a ``burn_reason``; ``pool.snapshots``
@@ -623,6 +631,20 @@ def _ranked(cands: list[dict]) -> list[dict]:
     return sorted(cands, key=lambda c: (-c["lcb"], c["reveal_ts"], c["digest"]))
 
 
+def _held_ranked(cands: list[dict]) -> list[dict]:
+    """Held candidates in crown order (owner 2026-12-01): the earliest hold
+    first (holds from one settlement share its eval set), then max-T."""
+    return sorted(cands, key=lambda c: (int(c["held_from"]["boundary"]), -c["lcb"],
+                                        c["reveal_ts"], c["digest"]))
+
+
+def _held_crowns(cands: list[dict], outcomes: dict[str, str]) -> bool:
+    """Owner 2026-12-01 (lane D order = reveal order): does a held candidate
+    pass the gate? Then it is decided before, and crowned instead of, every
+    clear first made at this settlement (scored on a different eval set)."""
+    return any(c.get("held") and outcomes.get(c["digest"]) == "pass" for c in cands)
+
+
 def _gate_result(res: dict, digest: str) -> dict:
     """A :func:`paired_gate` result projected onto one ``gate.results[]``
     item (no free text, §14.3 item 4)."""
@@ -674,7 +696,10 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     sweep with KING_D and the house in ``bench``'s session (the drawn suite,
     plus the sentinel suite when one is given) decided by
     :func:`paired_gate`. A host sweep that raises is that candidate's
-    ``bench_hold`` (infrastructure, never the miner's fault)."""
+    ``bench_hold`` (infrastructure, never the miner's fault). Held first
+    (owner 2026-12-01): the held candidates are swept first; when one passes
+    the new clears are not swept (``bench_hold``: undecided, re-queued by
+    :func:`settle_lane_d`). Results stay in max-T order."""
     if not cands:
         return None, {}
     if bench is None or block_hash is None:
@@ -684,10 +709,17 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     suites = [suite] if sentinel is None else [suite, str(sentinel)]
     king_d, house_d = str(state["king"]["digest"]), str(state["house"]["digest"])
     seed = f"lane-d/1:gate:{int(boundary)}:{record['block_hash']}"
-    results, outcomes = [], {}
-    for c in _ranked(cands):
+    by_dg, outcomes = {}, {}
+    held = _held_ranked([c for c in cands if c.get("held")])
+    fresh = _ranked([c for c in cands if not c.get("held")])
+    for c in [*held, *fresh]:
         dg = c["digest"]
         bound = None
+        if not c.get("held") and _held_crowns(held, outcomes):
+            # A held candidate crowns: this new clear is not decided here.
+            outcomes[dg] = "bench_hold"
+            by_dg[dg] = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            continue
         try:
             cand_rec, king_rec, house_rec = bench.paired(dg, king_d, house_d, suites=suites)
         except Exception:  # any host failure is infrastructure: hold, never crown
@@ -713,8 +745,8 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
         if "held_from" in c:
             # RV7 B2: a held candidate (no verdict here) names its hold.
             result["held_from"] = dict(c["held_from"])
-        results.append(result)
-    return {**record, "results": results}, outcomes
+        by_dg[dg] = result
+    return {**record, "results": [by_dg[c["digest"]] for c in _ranked(cands)]}, outcomes
 
 
 def _adopted_gate(cands: list[dict], persisted: dict, where) -> tuple[dict | None, dict[str, str]]:
@@ -2098,10 +2130,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # Recovery: the outcomes the persisted, verified report recorded.
         gate, gate_outcomes = _adopted_gate(candidates, persisted, rp)
     by_verdict = {v["digest"]: v for v in verdicts}
+    held_crowns = _held_crowns(candidates, gate_outcomes)
     passing = []
     for c in candidates:
         dg, outcome = c["digest"], gate_outcomes[c["digest"]]
         rec = house_rec if c["house"] else state["entries"][dg]
+        if held_crowns and not c.get("held") and outcome in ("pass", "bench_hold"):
+            # Owner 2026-12-01: a held candidate crowns, so this settlement's
+            # clear (another eval set) is re-queued unjudged and uncharged,
+            # like a hold whose KING_D changed: judged afresh against the new
+            # king (its windows stay used; its verdict stays ``cleared``).
+            rec.pop("gate_hold", None)
+            rec.update(status="pending", reason="pending_floor", confirm=None, frozen_set=None)
+            continue
         if outcome == "pass":
             rec.pop("gate_hold", None)
             passing.append(c)
@@ -2141,7 +2182,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
 
     new_king = None
     if passing:
-        best = _ranked(passing)[0]
+        best = (_held_ranked(passing) if held_crowns else _ranked(passing))[0]
         old = state["king"]
         if not old.get("house"):
             state["prior_kings"] = [_king_record(old)] + state["prior_kings"]

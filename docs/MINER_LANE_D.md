@@ -223,6 +223,12 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   stay within `tau_public` (1%) of both KING_D and the house, or the entry is
   `gate_regression`. A bench outage holds the verdict (`bench_hold`) for up to
   `max_bench_holds` (4) settlements.
+- **Crown order: held first.** A held entry was scored on an earlier
+  settlement's windows, so it is gated before any entry that first clears now.
+  If a held entry passes, it is crowned. The new clears are not gated or
+  charged: they go back to `pending` (`pending_floor`) and are duelled at the
+  next settlement against the new king. Only if no held entry passes are the
+  new clears gated, and the highest LCB crowns.
 
 ## How you are paid
 
