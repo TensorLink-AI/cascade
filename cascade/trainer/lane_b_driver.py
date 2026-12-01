@@ -2448,6 +2448,15 @@ class RunnerLaneBOps:
                 outer(leg, ptr, *a, failure=failure, **kw)
 
         def _run():
+            # owner 2026-12-01: this thread's leg is a lane B funded leg — with
+            # [lane_b] pod_image set it rents / code-checks / declares that
+            # image (leg_pins.leg_round, the dispatch hook); unset = no-op
+            from .leg_pins import lane_b_leg_scope
+
+            with lane_b_leg_scope(self.r):
+                return _run_leg()
+
+        def _run_leg():
             if reattach is None:
                 return _body()
             if not self.leg_pod_ledgered(leg):
@@ -2508,6 +2517,11 @@ class RunnerLaneBOps:
 
                 contract = lane_b_leg_contract(contract)
                 contract = apply_spec_levers(self.r.cfg.lane_b, contract, spec, int(block))
+                # owner 2026-12-01: [lane_b] pod_image set ⇒ the leg declares
+                # (and its pod runs) lane B's own image; unset ⇒ same object
+                from .leg_pins import lane_b_leg_contract_image
+
+                contract = lane_b_leg_contract_image(self.r.cfg, contract)
                 # 2026-11-30: a leg contract the pinned model cannot build fails
                 # on the pod every time; refuse it here, before generation and
                 # any rent (operator side: never charged, never burned)

@@ -206,12 +206,14 @@ class _RollingMixin:
         )
 
     def _leg_pins_hook(self) -> dict:
-        """DEC-CA-0067: the per-leg image hook, only while a repin is armed."""
+        """DEC-CA-0067: the per-leg image hook, only while a repin is armed
+        (or, owner 2026-12-01, ``[lane_b] pod_image`` is set: lane B's own
+        image needs its own code check + rendered config at dispatch)."""
         from ..shared.era import image_after_armed
+        from .leg_pins import dispatch_host_hook, lane_b_image
 
-        if not image_after_armed(self.cfg):
+        if not image_after_armed(self.cfg) and not lane_b_image(self.cfg):
             return {}
-        from .leg_pins import dispatch_host_hook
 
         return {"host_hook": dispatch_host_hook(self)}
 
