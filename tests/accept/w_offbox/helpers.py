@@ -108,14 +108,20 @@ class OffloadHost:
     """The lane D eval host as an offloaded box sees it: ``hello()`` (W8c's
     fake) and ``settle(request)`` (the host's ``serve_settle`` over
     ``pool_root`` with W8c's table forecaster, JSON both ways). ``forecast``
-    is never called on the box."""
+    is never called on the box. ``floor(request)`` (owner 2026-12-01) is the
+    host's ``serve_floor`` over ``pool_root`` (no forecast), JSON both ways;
+    ``floor=False`` is a host without it."""
 
-    def __init__(self, fake: w8c.EvalHost, pool_root: Path, *, fork: bool = False):
+    def __init__(self, fake: w8c.EvalHost, pool_root: Path, *, fork: bool = False,
+                 floor: bool = True):
         self.fake = fake
         self.pool_root = Path(pool_root)
         self.fork = fork
         self.requests: list[dict] = []
+        self.floor_requests: list[dict] = []
         self.hellos = 0
+        if not floor:
+            self.floor = None
 
     def hello(self):
         self.hellos += 1
@@ -127,6 +133,19 @@ class OffloadHost:
     def _serve(self, raw: bytes) -> bytes:
         settle = importlib.import_module(SETTLE)
         reply = settle.serve_settle(raw, pool_root=self.pool_root, forecaster=self.fake)
+        return json.dumps(reply, sort_keys=True).encode("utf-8")
+
+    def floor(self, request: dict) -> dict:
+        raw = json.dumps(request, sort_keys=True).encode("utf-8")
+        self.floor_requests.append(json.loads(raw))
+        forecasts = len(self.fake.calls)
+        out = in_child(self._serve_floor, raw) if self.fork else self._serve_floor(raw)
+        assert len(self.fake.calls) == forecasts, "the floor request forecast something"
+        return json.loads(out.decode("utf-8"))
+
+    def _serve_floor(self, raw: bytes) -> bytes:
+        settle = importlib.import_module(SETTLE)
+        reply = settle.serve_floor(raw, pool_root=self.pool_root)
         return json.dumps(reply, sort_keys=True).encode("utf-8")
 
     def settle(self, request: dict) -> dict:

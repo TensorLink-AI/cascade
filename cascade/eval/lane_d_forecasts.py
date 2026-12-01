@@ -676,6 +676,11 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="this host's B6 score cache (default: none)")
     s.add_argument("--chain-toml", type=Path, default=None,
                    help="this host's chain.toml (the contract a cache miss ingests against)")
+    fl = sub.add_parser("floor", help="owner 2026-12-01: one settlement's floor pre-check "
+                        "(pins, windows, frozen sets, cohort draw; no forecast) read as JSON "
+                        "from stdin")
+    fl.add_argument("--pool-root", type=Path, required=True,
+                    help="this host's copy of the pinned pool_d snapshots (<root>/<snapshot>/)")
     w = sub.add_parser("warm-public", help="fill the public blob cache with whole source "
                        "mirrors ahead of a settlement (resumable)")
     w.add_argument("--index", action="append", required=True, metavar="SOURCE=INDEX_SHA256",
@@ -767,7 +772,11 @@ def main(argv: list[str] | None = None) -> int:
         print(refusal, file=sys.stderr)
         return EXIT_MISSING_MODULES
     try:
-        if args.cmd == "settle":
+        if args.cmd == "floor":
+            from .lane_d_settle import serve_floor
+
+            reply = serve_floor(sys.stdin.buffer.read(), pool_root=args.pool_root)
+        elif args.cmd == "settle":
             from .lane_d_settle import LocalForecaster, serve_settle
 
             score_cache = None

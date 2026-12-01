@@ -130,6 +130,9 @@ STATE_FILE = "lane_d_state.json"
 BOX_POOL_BUDGET_BYTES = 64 * 1024 * 1024
 SETTLE_REQUEST_SCHEMA = "lane-d-settle-request/1"
 SETTLE_REPLY_SCHEMA = "lane-d-settle-reply/1"
+# owner 2026-12-01: the eval host's floor pre-check (no forecast, no model)
+FLOOR_REQUEST_SCHEMA = "lane-d-floor-request/1"
+FLOOR_REPLY_SCHEMA = "lane-d-floor-reply/1"
 REVEALED = "revealed"
 ENTRY_FIELDS = ("hotkey", "digest", "context", "coldkey_at_ready", "ready_block",
                 "reveal_block", "reveal_ts")
@@ -345,6 +348,13 @@ def _forecast_group(eval_host: Any, need: dict[str, int], bars: frozenset[str],
         out[dg] = _per_window(arr, ids, per)
     return out
 
+
+
+def _max_channels_of(cfg: Any) -> int | None:
+    """``[generator] max_channels`` as the settlement receives it
+    (:func:`~cascade.validator.lane_d_wiring._max_channels`)."""
+    v = getattr(getattr(cfg, "generator", None), "max_channels", None)
+    return None if v is None else int(v)
 
 
 def pool_dir_bytes(d: Path) -> int:
@@ -769,7 +779,9 @@ class LaneDInputsSource:
         return ctx, frozenset(bars)
 
     def _judged(self, b: int, need: dict[str, int], entries: list[dict], state: dict,
-                house: dict, boundary_ts: int, uid_of: dict, armed: dict
+                house: dict, boundary_ts: int, uid_of: dict, armed: dict,
+                floor: Callable[[dict], dict | None] | None = None,
+                block_hash: str | None = None
                 ) -> tuple[dict[str, int], dict[str, int]]:
         """Owner 2026-12-01 ("it doesn't need live and public benchmark
         again"): ``(live, public)``, the part of :meth:`_needed`'s ``need``
@@ -782,9 +794,22 @@ class LaneDInputsSource:
         public record carries the eval host's read-time drops, which one
         digest's public reply gives. A held, lost, closed, before-delay or
         below-armed entry is never forecast. Any failure of the prediction
-        asks for the whole ``need``, as before (never a missing forecast)."""
-        from .lane_d import judged_digests
+        asks for the whole ``need``, as before (never a missing forecast).
 
+        ``floor`` (owner 2026-12-01, live settlement 9626400: 1 h 45 of
+        forecasts for six members all skipped ``pending_floor``) runs the
+        floors before any forecast: ``floor(plan)`` is
+        :func:`~cascade.validator.lane_d.forecast_plan` of the
+        :func:`~cascade.validator.lane_d.forecast_plan_request` over the
+        settlement's pools (in this process, or the eval host's ``floor``
+        request), and the members it finds below the floors are neither
+        forecast nor asked on the public half; they are ``self._floored``,
+        which the settlement skips ``pending_floor`` (same report bytes). A
+        floor failure, or a plan whose duelled set is not this one, floors
+        nobody (#1047's plan, as before)."""
+        from .lane_d import forecast_plan_request, judged_digests
+
+        self._floored = ()
         try:
             got = judged_digests(cfg=self.cfg.lane_d, boundary=b, boundary_ts=boundary_ts,
                                  state=state, house=house, entries=entries,
@@ -795,16 +820,62 @@ class LaneDInputsSource:
             got = None
         if got is None:
             return dict(need), dict(need)
+        floored: set[str] = set()
+        if floor is not None and got["duel"]:
+            try:
+                req = forecast_plan_request(
+                    cfg=self.cfg.lane_d, boundary=b, boundary_ts=boundary_ts, state=state,
+                    house=house, entries=entries, uid_of=uid_of, armed=armed,
+                    boundary_block_hash=block_hash, max_channels=_max_channels_of(self.cfg))
+                fl = floor(req) if req is not None else None
+                if fl is not None:
+                    if sorted(fl.get("duel") or ()) != sorted(got["duel"]) \
+                            or fl.get("king_d") != got["king_d"]:
+                        raise ValueError("the floor plan duels another set")
+                    floored = {str(dg) for dg in fl.get("floored") or ()}
+                    if not floored <= set(got["duel"]) - {str(house["digest"])}:
+                        raise ValueError("the floor plan floors a digest it does not duel")
+            except Exception as e:  # noqa: BLE001 — floor nobody, as before
+                log.warning("lane_d_floor_plan settlement %d: no floor pre-check, forecasting "
+                            "every duelled digest (%s: %s)", b, type(e).__name__, e)
+                floored = set()
         kd = got["king_d"]
-        want = set(got["duel"]) | ({kd} if got["duel"] else set())
+        duel = [dg for dg in got["duel"] if dg not in floored]
+        want = set(duel) | ({kd} if duel else set())
         live = {dg: int(need[dg]) for dg in sorted(want) if dg in need}
         public = dict(live)
         if kd in need:
             public[kd] = int(need[kd])
+        self._floored = tuple(sorted(floored))
         log.info("lane_d_forecast_plan settlement %d: %d of %d needed digest(s) forecast "
-                 "live, %d on the public half (duelled %d)", b, len(live), len(need),
-                 len(public), len(got["duel"]))
+                 "live, %d on the public half (duelled %d, %d below the floors)", b,
+                 len(live), len(need), len(public), len(got["duel"]), len(floored))
         return live, dict(sorted(public.items()))
+
+    def _host_floor(self, pins: list[dict], plan: dict, *, cap: int, bound_lo,
+                    block_hash: str) -> dict | None:
+        """The eval host's floor pre-check (``floor`` request: the pins, the
+        plan and the window cut's inputs as the settle request carries them;
+        no forecast) bound to the pins; ``None`` when the host has no
+        ``floor`` (an older host: nobody is floored)."""
+        ask = getattr(self._eval_host, "floor", None)
+        if not callable(ask):
+            return None
+        reply = ask({"schema": FLOOR_REQUEST_SCHEMA, "pins": list(pins), "plan": plan,
+                     "cap": int(cap), "bound_lo": None if bound_lo is None else float(bound_lo),
+                     "block_hash": str(block_hash)})
+        if not isinstance(reply, dict) or reply.get("schema") != FLOOR_REPLY_SCHEMA:
+            raise ValueError(f"not a {FLOOR_REPLY_SCHEMA} reply")
+        if not reply.get("ok"):
+            raise ValueError(f"eval host floor refused ({reply.get('code')}: "
+                             f"{reply.get('detail')})")
+        if reply.get("snapshots") != [p["sha256"] for p in pins]:
+            raise ValueError("the eval host floored other snapshots than the pins")
+        got = reply.get("plan")
+        if not isinstance(got, dict) or not isinstance(got.get("duel"), list) \
+                or not isinstance(got.get("floored"), list):
+            raise ValueError("malformed floor plan")
+        return got
 
     def _windows(self, pools: list[tuple[Path, dict]], boundary: int | None = None,
                  bound_lo: float | None = None) -> list[dict]:
@@ -1011,27 +1082,35 @@ class LaneDInputsSource:
         if not callable(getattr(self._eval_host, "settle", None)):
             raise LaneDInputsError("forecasts_unavailable",
                                    "settle_on_host: the eval host cannot settle")
-        live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
-                                      armed)
+        try:
+            block_hash = str(reader.block_hash(b))
+        except Exception as e:  # noqa: BLE001 — the channel pick's input
+            raise LaneDInputsError("chain_unavailable",
+                                   f"boundary {b} block hash unreadable ({e})") from e
+        host_pins = [{"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])}
+                     for p in pins]
+        # owner 2026-12-01: the floors run on the eval host (the window clocks
+        # are there) before anything is forecast
+        self._floored = ()
+        cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
+        live, pub_need = self._judged(
+            b, need, entries, state, house, boundary_ts, uid_of, armed,
+            floor=lambda plan: self._host_floor(host_pins, plan, cap=cap, bound_lo=bound_lo,
+                                                block_hash=block_hash),
+            block_hash=block_hash)
+        floored = self._floored
         public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
         if callable(set_contexts):
             set_contexts(dict(need))
-        try:
-            block_hash = str(reader.block_hash(b))
-        except Exception as e:  # noqa: BLE001 — the channel pick's input
-            raise LaneDInputsError("chain_unavailable",
-                                   f"boundary {b} block hash unreadable ({e})") from e
         host_ns = None
         if host is not None:
             from .lane_d_score_cache import namespace
 
             host_ns = namespace(host["identity"], ident.package_hash)
-        cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
-        judge = HostJudge(self._eval_host, boundary=b, pins=[
-            {"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])} for p in pins],
+        judge = HostJudge(self._eval_host, boundary=b, pins=host_pins,
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
             armed=[int(c) for c in ctxs], score_ns=host_ns)
@@ -1041,7 +1120,7 @@ class LaneDInputsSource:
                            armed=armed, boundary_ts=boundary_ts, channel_block_hash=None,
                            host=host, eval_identity=self._eval_identity,
                            public_indexes=public_indexes, public_scores=public_scores,
-                           pool_phase=judge)
+                           pool_phase=judge, floored=floored)
 
     @staticmethod
     def _fault(ids: list[str], horizon: int, per: list[int] | None = None) -> dict:
@@ -1085,8 +1164,13 @@ class LaneDInputsSource:
         windows = self._windows(pools, b, bound_lo=(self._bound_lo(entries, state)
                                                     if bands_on(self.cfg.lane_d) else None))
         need, bars = self._needed(entries, state, house, ctxs)
+        plan_hash = self._plan_block_hash(reader, b)
+        self._floored = ()
         live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
-                                      armed)
+                                      armed, floor=None if plan_hash is None else (
+                                          lambda plan: self._local_floor(pools, plan, windows)),
+                                      block_hash=plan_hash)
+        floored = self._floored
         forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
         public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
         # W3b6a: the bench host sweeps each digest at the context it is
@@ -1100,7 +1184,29 @@ class LaneDInputsSource:
                            armed=armed, boundary_ts=boundary_ts,
                            channel_block_hash=self.channel_block_hash,
                            host=host, eval_identity=getattr(self, "_eval_identity", None),
-                           public_indexes=public_indexes, public_scores=public_scores)
+                           public_indexes=public_indexes, public_scores=public_scores,
+                           floored=floored)
+
+    def _local_floor(self, pools: list[tuple[Path, dict]], plan: dict,
+                     windows: list[dict]) -> dict:
+        """The floor pre-check in this process (the reference path: the pools
+        are already loaded here, under the box budget), over the windows the
+        eval host is asked to forecast."""
+        from .lane_d import forecast_plan, settle_order
+
+        return forecast_plan(plan, settle_order([(Path(d).resolve(), p) for d, p in pools]),
+                             cfg=self.cfg.lane_d,
+                             forecast_ids=[w["window_id"] for w in windows])
+
+    @staticmethod
+    def _plan_block_hash(reader: Any, b: int) -> str | None:
+        """The boundary block hash the settlement is given (the cohort draw's
+        input); ``None`` when unreadable (the floor pre-check then fails
+        and floors nobody)."""
+        try:
+            return str(reader.block_hash(int(b)))
+        except Exception:  # noqa: BLE001 — no plan input: floor nobody
+            return None
 
 
 def build_lane_d_inputs(cfg: Any, *, state_dir, intake_state_dir,
@@ -1452,6 +1558,22 @@ class SSHEvalHost:
         limit = self.timeout_s * max(1, len(request.get("need") or {}))
         return json.loads(self._ssh(host, args, payload, timeout_s=limit))
 
+    def floor(self, request: dict) -> dict:
+        """Owner 2026-12-01: the settlement's floor pre-check on the host
+        (``floor`` request, JSON both ways): the host loads the pins from
+        ``pool_root`` and runs :func:`~cascade.validator.lane_d.forecast_plan`
+        over them. No forecast, no model, no grant; bounded on the host
+        (``timeout -k``) and under the eval lock like every non-``hello``
+        request, at one ``eval_timeout_seconds``."""
+        host = self._host
+        if host is None:
+            raise RuntimeError("lane D eval host: floor before a matching hello")
+        if not self.pool_root:
+            raise RuntimeError("lane D eval host: floor needs eval_pool_root")
+        args = ["floor", "--pool-root", self.pool_root]
+        payload = json.dumps(request, sort_keys=True).encode("utf-8")
+        return json.loads(self._ssh(host, args, payload))
+
     def public_scores(self, digest: str, *, context: int, horizon: int, draws,
                       block_hash: str, max_channels: int, keep: dict | None = None) -> dict:
         """rev6.18 A3 (F4): ``digest``'s per-window scores on the public
@@ -1674,7 +1796,8 @@ def load_inputs_services(cfg: Any, path) -> dict:
                                                  BOX_POOL_BUDGET_BYTES))}
 
 
-__all__ = ["BOX_POOL_BUDGET_BYTES", "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
+__all__ = ["BOX_POOL_BUDGET_BYTES", "FLOOR_REPLY_SCHEMA", "FLOOR_REQUEST_SCHEMA",
+           "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
            "SETTLE_REQUEST_SCHEMA", "DocumentFile", "HostJudge", "LaneDInputsConfigError",
            "LaneDInputsError", "LaneDInputsSource", "PinFilePool", "RemoteForecasts",
            "SSHEvalHost", "VaultGetGrants", "build_lane_d_inputs", "forecast_windows",

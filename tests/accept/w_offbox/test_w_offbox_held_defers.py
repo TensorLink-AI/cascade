@@ -76,9 +76,12 @@ def test_held_settlement_forecasts_nothing_in_process(tmp_path):
     rig, _ = _rig(tmp_path / "v", fx)
     per = _run(_early(rig), (B1, B2, B3))
     _check_story(rig, fx)
-    x, y = fx["x"], fx["late"]["digest"]
+    y = fx["late"]["digest"]
     assert per[B2] == [], f"B2 forecast {per[B2]}: a held settlement scores no new entry"
-    assert per[B3] == sorted([y, x]), per[B3]
+    # owner 2026-12-01 (floor before forecasts): on this fixture's windows Y
+    # falls short of the floors at B3 (pending_floor), so nothing is forecast
+    assert {"digest": y, "reason": "pending_floor"} in _report(rig, B3)["skipped"]
+    assert per[B3] == [], per[B3]
 
 
 def test_held_settlement_settle_request_has_no_members(tmp_path):
@@ -98,7 +101,9 @@ def test_held_settlement_settle_request_has_no_members(tmp_path):
     need = {r["judge"]["boundary"]: sorted(r["need"]) for r in host.requests}
     assert calls[B2] == (1, 0), f"B2 settle/forecast calls {calls[B2]}: expected (1, 0)"
     assert need[B2] == [], f"B2 settle request needs {need[B2]}; expected nothing"
-    assert need[B3] == sorted([fx["late"]["digest"], fx["x"]]), need[B3]
+    # owner 2026-12-01: Y is below the floors at B3 (the host's floor
+    # pre-check), so the settle request needs nothing
+    assert need[B3] == [], need[B3]
 
 
 def test_held_settlement_public_half_asks_king_d_alone(tmp_path):
@@ -121,4 +126,5 @@ def test_held_settlement_public_half_asks_king_d_alone(tmp_path):
     assert asked[B2] == [fx["house"]["digest"]], \
         f"B2 public half asked {asked[B2]}: KING_D alone (no new entry is scored)"
     assert "public" in _report(rig, B2)
-    assert fx["late"]["digest"] in asked[B3]
+    # owner 2026-12-01: Y below the floors at B3: KING_D alone again
+    assert asked[B3] == [fx["x"]], asked[B3]
