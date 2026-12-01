@@ -113,7 +113,7 @@ that it is well formed: they depend on the pins, the windows' clocks, the
 entries' reveal_ts / used_windows and the king.
 
 `lane_d.forecast_plan` now also runs them, the same functions on the same
-inputs (`_advance_member`, `_cohort_set`, `_seen_set`, `_drawn`, every
+inputs (#1056's `_cohort_plan`: `_advance_member`, own-cut-off `_drawn`; every
 forecast on the windows the host would cut taken as well formed), before
 anything is forecast: on the eval host as a `floor` request when the box
 settles there (the pins and the plan as JSON; no forecast, no model, no
@@ -128,7 +128,7 @@ that duels another set floors nobody (the plan above, as before).
 
 `test_w_offbox_floor_first` proves the report and posterior state bytes equal
 forecasting every member for: all members below the floors, some below, a
-frozen latest-T member dropped by the draw, nobody pending (settle_lane_d
+frozen members whose own draw misses the floors, nobody pending (settle_lane_d
 directly), and through the inputs source in-process, offloaded, with a
 refusing host and with the public half (the #1047 fixture, whose B3 member
 is below the floors). What the pre-check cannot foresee is a malformed
