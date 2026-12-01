@@ -99,3 +99,5 @@ cascade/trainer/runner_rolling.py
 chain.toml
 chain.testnet.toml
 tests/unit/test_lane_b_pod_image.py
+docs/MINER.md
+tests/unit/test_stage_pods_gate_on_their_own_pins.py
