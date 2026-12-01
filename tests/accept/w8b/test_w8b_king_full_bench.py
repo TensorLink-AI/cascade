@@ -128,7 +128,7 @@ def _website_king_bench(king):
     return None
 
 
-def test_a_crowning_schedules_exactly_one_full_sweep_of_the_new_king(tmp_path):
+def test_a_crowning_schedules_one_suite_per_settlement_until_complete(tmp_path):
     cfg = h.chain_cfg(tmp_path / "v", sentinel=False)
     rig = KBRig(tmp_path / "rig", cfg, h.fixture(tmp_path))
     rig.run(h.B1)
@@ -138,15 +138,19 @@ def test_a_crowning_schedules_exactly_one_full_sweep_of_the_new_king(tmp_path):
     assert len(rig.full.calls) == 1, rig.full.calls
     call = rig.full.calls[0]
     assert call["digests"] == (rig.fx["x"],)
-    assert set(call["suites"]) == {"gift", "boom", "time", "fev"}
+    # live 2026-12-01: one suite per attempt, GIFT-Eval first
+    assert call["suites"] == ("gift",), call["suites"]
     assert call["contexts"] == {rig.fx["x"]: 4096}
     # the allowance ends an hour before the next boundary (chain time)
     grid_s = 12 * h.SETTLEMENT
     assert call["timeout_s"] is not None and 0 < call["timeout_s"] <= grid_s - 3600 - 60 + 1
     rig.run(h.B3)
     rig.restart()
-    rig.run(h.B3 + h.SETTLEMENT)
-    assert len(rig.full.calls) == 1, "the king was swept again after a stored full bench"
+    for k in (1, 2, 3):
+        rig.run(h.B3 + k * h.SETTLEMENT)
+    assert [c["suites"] for c in rig.full.calls] == [("gift",), ("boom",), ("time",),
+                                                      ("fev",)], rig.full.calls
+    assert rig.status()["king"]["bench"]["complete"] is True
     # the gate's bench host never saw the full sweep
     assert all(set(s) != {"gift", "boom", "time", "fev"} for _, s in rig.host.calls)
 
@@ -160,7 +164,12 @@ def test_the_result_lands_in_status_king_bench_in_the_website_shape(tmp_path):
     assert king["digest"] == rig.fx["x"] and king["house"] is False
     bench = king.get("bench")
     assert isinstance(bench, dict), f"status king carries no bench: {king}"
+    # GIFT-Eval alone already feeds the website's best-model panel
     assert _website_king_bench(king) == (0.40, 0.80)
+    assert bench["complete"] is False
+    for b in (h.B3, h.B3 + h.SETTLEMENT, h.B3 + 2 * h.SETTLEMENT):
+        rig.run(b)
+    bench = rig.status()["king"]["bench"]
     for k in SIX + ("fev_crps", "fev_mase"):
         assert isinstance(bench.get(k), float) and bench[k] > 0, k
     assert bench["digest"] == rig.fx["x"]
@@ -172,7 +181,7 @@ def test_the_result_lands_in_status_king_bench_in_the_website_shape(tmp_path):
                         .read_text())
     assert stored == bench
     # the next settlement's status still carries it (read from the store)
-    rig.run(h.B3)
+    rig.run(h.B3 + 3 * h.SETTLEMENT)
     assert rig.status()["king"]["bench"] == bench
 
 

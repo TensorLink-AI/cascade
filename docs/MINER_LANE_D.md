@@ -77,8 +77,8 @@ pool, and the bench gate, caps and queue run only live.
 **Where `--king` and `--pool-dir` come from.** No `cascade` command downloads either
 yet. Before the first lane D crown the bar is the house, a BF16 cast of the
 frozen lane A king (uid 164) that the operator builds and does not publish.
-After a crown, each king's checkpoint is published (HF dataset
-`tensorlink-dev/cascade-lane-d-kings`, indexed in the signed
+After a crown, each king's checkpoint is published (Hippius Hub repo
+`cascade/laned-king-c<context>-<hotkey8>`, indexed in the signed
 `champions/lane_d/index.json`). Spent `pool_d` snapshots are public (see
 [Past evaluations](#past-evaluations)): every window of a snapshot no entry
 can still be judged on, with the house's forecasts and scores. Preview on
@@ -231,6 +231,12 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   outage or a sweep past its time limit (`[eval] bench_hold_max_hours`, 9 h)
   holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
   entry goes back to the queue unjudged, never charged.
+- **Crown order: held first.** A held entry was scored on an earlier
+  settlement's windows, so it is gated before any entry that first clears now.
+  If a held entry passes, it is crowned. The new clears are not gated or
+  charged: they go back to `pending` (`pending_floor`) and are duelled at the
+  next settlement against the new king. Only if no held entry passes are the
+  new clears gated, and the highest LCB crowns.
 
 ## How you are paid
 
@@ -239,6 +245,11 @@ Lane D pays a **court**: the king and up to two prior kings, split
 limit. Empty seats renormalise over the miner kings that exist. A
 deregistered king's seat burns to `burn_uid` (unchanged): its uid no longer
 resolves, so it is never paid to whoever holds that uid now.
+Between a settlement boundary and the publication of that settlement's lane D
+report, the court of the most recent published settlement keeps being paid (at
+most `court_carry_max_settlements`, default 2, settlements back; older or none
+published: lane D's share burns), so a court stops being paid only when someone
+beats it.
 
 **Genesis (DEC-CA-0076).** Until a miner is first crowned, lane D pays nobody
 and burns nothing. Its share stays with lane A, its `takes_from` lane, so the
@@ -273,8 +284,7 @@ These are shares of the validators' weight vector, not TAO or dollars.
 - **Train on multivariate data.** Panels are scored as panels. Related
   channels (covariates, sensor groups, sales hierarchies) are where a model
   can beat a univariate king.
-- **Fine-tune the king.** Kings are public under MIT (Hub, R2, HF mirror
-  `tensorlink-dev/cascade-lane-d-kings`). `python -P -m
+- **Fine-tune the king.** Kings are public under MIT on the Hippius Hub. `python -P -m
   cascade.miner.lane_d_finetune` (`--base`, `--data`, `--out`, `--steps`,
   `--lr`, `--context-length`, `--dry-run`) is a starting point.
 - **Distil only from teachers you may republish.** Restricted-licence
@@ -402,5 +412,5 @@ used.
 **Does winning lane A help in lane D?** The lane A king is the house. It is
 the bar for the first crown only, and never a paid seat.
 
-**Where are kings published?** Hippius Hub, the R2 public mirror and the HF
-mirror, indexed in the signed `champions/lane_d/index.json`.
+**Where are kings published?** The Hippius Hub only, indexed in the signed
+`champions/lane_d/index.json`.

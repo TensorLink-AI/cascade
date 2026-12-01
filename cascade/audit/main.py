@@ -557,13 +557,21 @@ def fetch_lane_d_record(receipt: RoundReceipt, store) -> dict | None:
     """rev6.18 B1: the lane D record of the settlement ``receipt`` closes —
     ``{"report", "receipt"}`` — read from the published layout, the receipt
     record preferring the one the signed round receipt embeds (W14).
-    ``None``: nothing is published (lane D's share burns). An unparseable
+    ``None``: nothing is published (lane D's share burns). A receipt naming
+    ``lane_d_court_boundary`` (a carried court) reads the record published
+    at that boundary. An unparseable
     object yields ``report`` / ``receipt`` ``None`` (malformed: lane D's
     share burns). Any other read failure raises (the caller retries)."""
     from ..shared.hippius import ObjectNotFound
 
     b = int(receipt.epoch_start_block)
     rec = getattr(receipt, "lane_d", None)
+    carried = int(getattr(receipt, "lane_d_court_boundary", 0) or 0)
+    if carried:
+        # owner 2026-12-01: the vector paid the court of this earlier published
+        # settlement (lane_d_pay bounds it); the embedded record is the
+        # settlement's own, so the published one at ``carried`` is read
+        b, rec = carried, None
     if not isinstance(rec, dict):
         try:
             rec = _strict_json(store.get_text(LANE_D_RECEIPT_KEY.format(boundary=b)))

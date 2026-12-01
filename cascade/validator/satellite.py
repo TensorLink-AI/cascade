@@ -178,6 +178,43 @@ class Replay:
     # with lane D's share on ``burn_uid`` (lanes A/B/C identical); a lane D
     # payee the satellite's metagraph does not register burns to it.
     vector_d_burned: list[float] | None = None
+    # owner 2026-12-01: the earlier boundary whose published lane D court
+    # ``vector`` pays because the settlement's own lane D report was not yet
+    # known (0 = its own court, or none): sync re-checks for the own report.
+    lane_d_carried: int = 0
+
+
+def _with_court_boundary(receipt, court_boundary: int):
+    """``receipt`` with ``lane_d_court_boundary`` = ``court_boundary``, still
+    verifying against the bytes the main validator signed (a satellite-side
+    view for the audit's lane D reads; never published)."""
+    body = getattr(receipt, "_received_body", None) or receipt.canonical_body()
+    out = replace(receipt, lane_d_court_boundary=int(court_boundary))
+    object.__setattr__(out, "_received_body", body)
+    return out
+
+
+def _carried_lane_d_record(receipt, cfg: ChainConfig, reader: Any):
+    """Owner 2026-12-01 ("miners only stop getting paid when someone beats
+    them"), the satellite side of the carry: the settlement's own lane D
+    record is not published and the receipt names no carried court, so the
+    newest record published at most ``[lane_d] court_carry_max_settlements``
+    settlements back (:func:`~cascade.shared.config.lane_d.court_carry_boundaries`,
+    the bound the main validator and the audit use) is read instead.
+    ``(boundary, record)`` or ``(0, None)``. A read failure raises
+    :class:`Transient`."""
+    from ..audit.main import fetch_lane_d_record
+    from ..shared.config.lane_d import court_carry_boundaries
+
+    n = int(getattr(cfg.lane_d, "court_carry_max_settlements", 0) or 0)
+    for b in court_carry_boundaries(cfg.round, int(receipt.epoch_start_block), n):
+        try:
+            rec = fetch_lane_d_record(_with_court_boundary(receipt, b), reader)
+        except Exception as e:  # noqa: BLE001 — a read failure is retried, never a burn
+            raise Transient(f"lane-d-fetch: {e}") from e
+        if rec is not None:
+            return b, rec
+    return 0, None
 
 
 def _fail(check: str, detail: str, *, advance: bool = True) -> Replay:
@@ -478,6 +515,15 @@ def replay_receipt(receipt, cfg: ChainConfig, *, reader: Any, prev: dict | None,
             lane_d = fetch_lane_d_record(receipt, reader)
         except Exception as e:  # noqa: BLE001 — a read failure is retried, never a burn
             raise Transient(f"lane-d-fetch: {e}") from e
+        if lane_d is None and not int(getattr(receipt, "lane_d_court_boundary", 0) or 0):
+            # owner 2026-12-01: the settlement's report is not published yet;
+            # the newest published court within the bound is paid meanwhile
+            cb, carried_rec = _carried_lane_d_record(receipt, cfg_r, reader)
+            if carried_rec is not None:
+                log.warning("round=%s lane D report at %d not published; carrying the "
+                            "court published at %d", rid, int(receipt.epoch_start_block), cb)
+                receipt, lane_d = _with_court_boundary(receipt, cb), carried_rec
+    d_carried = int(getattr(receipt, "lane_d_court_boundary", 0) or 0) if pays_d else 0
     # d. the audit's tier-0 re-derivation (verdict, cohort, bench gate from the
     # trainer-signed report, king check / ladder, lane payouts, weights)
     rows = audit_receipt(receipt, cfg_audit, tier=0, client=None,
@@ -541,6 +587,26 @@ def replay_receipt(receipt, cfg: ChainConfig, *, reader: Any, prev: dict | None,
                               burn_lanes=frozenset(scoped))
     if vec is None:
         return _fail("weights-derive", why)
+    if d_carried and not lane_d_burn and not why:
+        # the carried court verified; once the settlement's own report is
+        # published and verifies, its court is paid instead (the main
+        # validator's re-asserts switch the same way)
+        own = _with_court_boundary(receipt, 0)
+        try:
+            own_rec = fetch_lane_d_record(own, reader)
+        except Exception as e:  # noqa: BLE001 — keep the carried court, retried by sync
+            log.info("round=%s own lane D record unreadable yet (%s)", rid, e)
+            own_rec = None
+        if own_rec is not None:
+            own_vec, own_why = derive_weights(own, cfg_r, lane_d=own_rec,
+                                              burn_lanes=frozenset(scoped))
+            if own_vec is not None and not own_why:
+                twin, _ = derive_weights(own, cfg_r, lane_d=None, burn_lanes=frozenset(scoped))
+                log.info("round=%s lane D: the settlement's own court is published; paying "
+                         "it instead of the court carried from %d", rid, d_carried)
+                return Replay(ok=True, vector=list(own_vec), burn_uid=int(cfg_r.scoring.burn_uid),
+                              attribution=_attribution(own, lane_d_court_payees(own_rec)),
+                              vector_d_burned=None if twin is None else list(twin))
 
     def _paid(v: list[float]) -> Replay:
         """``v`` set; when it pays lane D's verified court (#913) the court's
@@ -551,7 +617,8 @@ def replay_receipt(receipt, cfg: ChainConfig, *, reader: Any, prev: dict | None,
         twin, _ = derive_weights(receipt, cfg_r, lane_d=None, burn_lanes=frozenset(scoped))
         return Replay(ok=True, vector=list(v), burn_uid=burn,
                       attribution=_attribution(receipt, lane_d_court_payees(lane_d)),
-                      vector_d_burned=None if twin is None else list(twin))
+                      vector_d_burned=None if twin is None else list(twin),
+                      lane_d_carried=d_carried)
 
     if scoped:
         # containment: the failed lane's share burns; lane A (and lane D,
@@ -623,6 +690,12 @@ class SatelliteState:
     failing: str = ""
     failing_detail: str = ""
     failing_round: str = ""
+    # owner 2026-12-01: the verified vector pays the lane D court carried from
+    # this earlier boundary (0 = none); ``lane_d_prev_anchor`` is the anchor
+    # its receipt replayed against, so sync can replay it again once the
+    # settlement's own lane D report is published.
+    lane_d_carried: int = 0
+    lane_d_prev_anchor: dict | None = None
 
     def to_json(self) -> str:
         return json.dumps(self.__dict__, sort_keys=True, indent=2)
@@ -782,6 +855,8 @@ class SatelliteRunner(ActivationMixin):
         anchor = self.state.anchor
         if anchor is not None and str(latest.round_id) == anchor["round_id"]:
             self._caught_up = not self.state.failing
+            if self.state.lane_d_carried and not self.state.failing:
+                self._recheck_carried_court(latest, client)
             return
         try:
             chain = self._pending(latest)
@@ -794,6 +869,7 @@ class SatelliteRunner(ActivationMixin):
             return
         for receipt in chain:
             rid = str(receipt.round_id)
+            prev_anchor = self.state.anchor
             try:
                 res = replay_receipt(receipt, self.cfg, reader=self.reader,
                                      prev=self.state.anchor, client=client)
@@ -818,11 +894,41 @@ class SatelliteRunner(ActivationMixin):
             if res.vector is not None:
                 st.vector, st.burn_uid, st.attribution = res.vector, res.burn_uid, res.attribution
                 st.vector_d_burned = res.vector_d_burned
+            st.lane_d_carried = int(res.lane_d_carried) if res.vector is not None else 0
+            st.lane_d_prev_anchor = prev_anchor if st.lane_d_carried else None
             log.info("round=%s verified (%s)", rid,
                      "vector derived" if res.vector is not None else "no vector recorded; "
                      "the standing vector stays")
         else:
             self._caught_up = not self.state.failing
+        self._persist()
+
+    def _recheck_carried_court(self, latest, client=None) -> None:
+        """Owner 2026-12-01: the verified vector pays a carried lane D court;
+        once the settlement's own lane D report is published, replay the same
+        receipt again so its own court is paid (the main validator's
+        re-asserts switch the same way). Never raises."""
+        from ..audit.main import LANE_D_REPORT_KEY
+
+        st = self.state
+        try:
+            self.reader.get_text(LANE_D_REPORT_KEY.format(
+                boundary=int(latest.epoch_start_block)))
+        except Exception:  # noqa: BLE001 — not published yet (or unreadable): next poll
+            return
+        try:
+            res = replay_receipt(latest, self.cfg, reader=self.reader,
+                                 prev=st.lane_d_prev_anchor, client=client)
+        except Exception as e:  # noqa: BLE001 — keep the carried court, retried next poll
+            log.info("round=%s lane D own-court re-check deferred (%s)", latest.round_id, e)
+            return
+        if not res.ok or res.vector is None or res.lane_d_carried:
+            return
+        st.vector, st.burn_uid, st.attribution = res.vector, res.burn_uid, res.attribution
+        st.vector_d_burned = res.vector_d_burned
+        st.lane_d_carried, st.lane_d_prev_anchor = 0, None
+        log.info("round=%s lane D: switched from the carried court to the settlement's own",
+                 latest.round_id)
         self._persist()
 
     # ── weights ──

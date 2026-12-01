@@ -8,7 +8,14 @@ request order:
 
 1. the W15 :class:`~cascade.eval.lane_d_cache.PrefetchCache` (the eval host's
    rule, :func:`cascade.eval.lane_d_forecasts._checkpoint`): a verified hit is
-   used as is, a miss with a grant fills through W4 ingest;
+   used as is, a miss with a grant fills through W4 ingest; a miss of the
+   house (``house_sources``: the lane A king pointer the box read from the
+   house pointer's ``.source.json``) is built here exactly as the eval host's
+   house is (``python -P -m cascade.lane_d.house_source build --cache-dir``:
+   the king fetched from the Hub, the D47 BF16 cast,
+   :func:`~cascade.lane_d.house_source.build_house_entry`) and admitted only
+   when it hashes to the requested digest (live bug 2026-12-01: the house was
+   never on the bench host, so every gate sweep held);
 2. the entry (already lane A's sidecar layout: W4 admits exactly
    ``config.json``, ``forecast_wrapper.py``, ``model.py``,
    ``weights.safetensors`` with the release's own code) is materialised into
@@ -19,8 +26,9 @@ request order:
    :func:`~cascade.eval.benchmarks.item_rows_from_report`.
 
 **Faults.** Infrastructure fails the whole sweep (:class:`LaneDBenchSweepError`,
-nothing swept; the box raises, the gate holds): a miss without a grant, a
-failed fetch, a vault / disk / budget fault (``checkpoint_unavailable``), a
+nothing swept; the box raises, the gate holds): a miss without a grant or a
+house source, a failed fetch or house build (or one that does not hash to its
+digest), a vault / disk / budget fault (``checkpoint_unavailable``), a
 pass with no report at all (``sweep_failed``). The miner's bytes (a W4
 refusal) and a digest the sidecar gave no report for get ``{"status":
 "error", "rows": []}`` on every suite: the gate's ``checkpoint_fault`` on a
@@ -94,6 +102,64 @@ def _checked(request) -> tuple[list[str], list[str], dict[str, int], dict]:
         raise ValueError("request grants must give every digest a grant object or null")
     return (list(digests), list(suites), {d: int(contexts[d]) for d in digests}, dict(grants),
             _checked_settings(request.get("settings")))
+
+
+def _checked_house_sources(request: Mapping, digests: list[str]) -> dict[str, str]:
+    """``{digest: lane A king pointer}`` from the optional ``house_sources``
+    (absent: none). Every key is a requested digest whose value names it."""
+    raw = request.get("house_sources")
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping) or not set(raw) <= set(digests) or not all(
+            isinstance(v, Mapping) and v.get("digest") == d
+            and isinstance(v.get("king_pointer"), str) and v["king_pointer"]
+            for d, v in raw.items()):
+        raise ValueError("request house_sources must map requested digests to "
+                         '{"digest", "king_pointer"}')
+    return {str(d): str(v["king_pointer"]) for d, v in raw.items()}
+
+
+def build_house(king_pointer: str, out_dir) -> dict:
+    """The eval host's house build (``cascade.lane_d.house_source build``
+    without the documents): fetch ``king_pointer``'s checkpoint from the Hub
+    into ``out_dir/king`` and cast it to the house entry ``out_dir/entry``.
+    Returns :func:`~cascade.lane_d.house_source.build_house_entry`'s
+    ``{"digest", "manifest", "cast"}`` plus ``"dir"``."""
+    from ..lane_d.house_source import build_house_entry, king_ref
+    from ..shared.hippius import fetch_from_hub
+
+    out = Path(out_dir)
+    king_dir = out / "king"
+    fetch_from_hub(king_ref(king_pointer), king_dir)
+    entry_dir = out / "entry"
+    shutil.rmtree(entry_dir, ignore_errors=True)
+    return {**build_house_entry(king_dir, entry_dir), "dir": entry_dir}
+
+
+def _house_entry(cache, digest: str, king_pointer: str, work_dir, *,
+                 build: Callable) -> Path:
+    """Admit the house ``digest`` to ``cache`` from ``build(king_pointer,
+    dir)``; raises :class:`LaneDBenchSweepError` (``checkpoint_unavailable``)
+    on any fault, including a build that does not hash to ``digest``."""
+    tmp = Path(work_dir) / f".house-{digest}"
+    try:
+        built = build(king_pointer, tmp)
+        if built.get("digest") != digest:
+            raise ValueError(f"the house built from {king_pointer!r} is "
+                             f"{str(built.get('digest'))[:16]}, not {digest[:16]}")
+        src = Path(built["dir"])
+
+        def fill(staging: Path) -> None:
+            for name in sorted(p.name for p in src.iterdir() if p.is_file()):
+                shutil.copyfile(src / name, Path(staging) / name)
+
+        return Path(cache.put(digest, fill))
+    except Exception as e:  # noqa: BLE001 — the house is ours: never the miner's fault
+        raise LaneDBenchSweepError("checkpoint_unavailable",
+                                   f"{digest[:16]}: house build failed "
+                                   f"({type(e).__name__}: {e})") from e
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _pos_int(v, floor: int) -> bool:
@@ -212,13 +278,16 @@ def suite_aggregates(report: Mapping | None) -> dict:
 
 
 def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
-                sidecar: Callable | None = None, fingerprint: Mapping | None = None) -> dict:
+                sidecar: Callable | None = None, fingerprint: Mapping | None = None,
+                house_build: Callable | None = None) -> dict:
     """Answer one :data:`REQUEST_SCHEMA` request (see the module docstring).
     ``ValueError`` on a malformed request; :class:`LaneDBenchSweepError` when
-    the sweep cannot run here."""
+    the sweep cannot run here. ``house_build(king_pointer, dir)`` defaults to
+    :func:`build_house`."""
     from .lane_d_forecasts import LaneDForecastError, _checkpoint, _scoring_lease
 
     digests, suites, contexts, grants, settings = _checked(request)
+    houses = _checked_house_sources(request, digests)
     names = _gate_keys()
     rows: dict[str, dict] = {}
     aggregates: dict[str, dict] = {}
@@ -231,12 +300,17 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
             try:
                 entry = _checkpoint(cache, dg, grants[dg], contract=contract, expect=expect)
             except LaneDForecastError as e:
-                if e.code != "checkpoint_refused":
+                if e.code == "checkpoint_unavailable" and grants[dg] is None and dg in houses:
+                    entry = _house_entry(cache, dg, houses[dg], work_dir,
+                                         build=build_house if house_build is None
+                                         else house_build)
+                elif e.code != "checkpoint_refused":
                     raise LaneDBenchSweepError("checkpoint_unavailable",
                                                f"{dg[:16]}: {e}") from e
-                log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
-                rows[dg] = _error_rows(suites)
-                continue
+                else:
+                    log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
+                    rows[dg] = _error_rows(suites)
+                    continue
             try:
                 dirs.append((dg, materialise(entry, work_dir, digest=dg, context=contexts[dg])))
             except (OSError, ValueError) as e:

@@ -31,9 +31,13 @@ DEFAULT_EVAL_HOST = ""                          # unset until the S4 bring-up (D
 DEFAULT_QUEUE_MAX_INFLIGHT = 1                  # one launch eval host (24 GB class)
 DEFAULT_QUEUE_MAX_PENDING = 64                  # advisory; consensus caps stay in [lane_d]
 DEFAULT_QUEUE_POLL_SECONDS = 60
+# Owner 2026-12-01: lane D king weights go to the Hippius Hub only. The names
+# a king MAY go to are cascade.lane_d.publish.MIRRORS (kept equal by test).
+KING_MIRROR_NAMES = ("hub", "r2", "hf")
+DEFAULT_KING_MIRRORS = ("hub",)
 
 KEYS = ("vault_bucket", "vault_prefix", "pool_d_bucket", "pool_d_prefix", "eval_host",
-        "queue_max_inflight", "queue_max_pending", "queue_poll_seconds")
+        "queue_max_inflight", "queue_max_pending", "queue_poll_seconds", "king_mirrors")
 
 # [storage] buckets other services share or publish from; the private lane D
 # buckets are never one of them (§1.2 / §13: private code once leaked through
@@ -57,7 +61,10 @@ class LaneDOpsConfig:
     that runs lane D forecasts (``""`` = none configured). ``queue_max_inflight``:
     forecast jobs in flight on the eval host. ``queue_max_pending``: the intake's
     backpressure cap on pending entries (advisory). ``queue_poll_seconds``: the
-    ready-queue poll interval."""
+    ready-queue poll interval. ``king_mirrors``: the public mirrors a crowned
+    king's weights are published to (and read back, checked and taken down
+    from), a non-empty subset of ``hub`` / ``r2`` / ``hf`` held in that order;
+    default the Hippius Hub only (owner 2026-12-01)."""
 
     vault_bucket: str = DEFAULT_VAULT_BUCKET
     vault_prefix: str = DEFAULT_VAULT_PREFIX
@@ -67,6 +74,7 @@ class LaneDOpsConfig:
     queue_max_inflight: int = DEFAULT_QUEUE_MAX_INFLIGHT
     queue_max_pending: int = DEFAULT_QUEUE_MAX_PENDING
     queue_poll_seconds: int = DEFAULT_QUEUE_POLL_SECONDS
+    king_mirrors: tuple[str, ...] = DEFAULT_KING_MIRRORS
 
 
 def _is_secret_name(key: object) -> bool:
@@ -103,6 +111,14 @@ def _positive_int(key: str, v: object) -> int:
     return v
 
 
+def _king_mirrors(v: object) -> tuple[str, ...]:
+    if (not isinstance(v, list | tuple) or not v or not all(isinstance(n, str) for n in v)
+            or len(set(v)) != len(v) or any(n not in KING_MIRROR_NAMES for n in v)):
+        raise ValueError(f"[{TABLE}] king_mirrors must be a non-empty list of unique names "
+                         f"from {list(KING_MIRROR_NAMES)}; got {v!r}")
+    return tuple(n for n in KING_MIRROR_NAMES if n in v)
+
+
 def parse_lane_d_ops(table: dict | None, storage: dict | None = None) -> LaneDOpsConfig:
     """Parse a ``[lane_d_ops]`` table (None/absent = the defaults), checking its
     buckets against the ``[storage]`` table's shared buckets."""
@@ -132,6 +148,7 @@ def parse_lane_d_ops(table: dict | None, storage: dict | None = None) -> LaneDOp
             "queue_max_pending", table.get("queue_max_pending", DEFAULT_QUEUE_MAX_PENDING)),
         queue_poll_seconds=_positive_int(
             "queue_poll_seconds", table.get("queue_poll_seconds", DEFAULT_QUEUE_POLL_SECONDS)),
+        king_mirrors=_king_mirrors(table.get("king_mirrors", list(DEFAULT_KING_MIRRORS))),
     )
     if out.pool_d_bucket == out.vault_bucket:
         raise ValueError(f"[{TABLE}] pool_d_bucket must differ from vault_bucket "

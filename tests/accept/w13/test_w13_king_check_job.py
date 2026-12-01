@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import fixture_key, king_record, vault_with_king
+from .helpers import every_mirror, every_mirror_argv, fixture_key, king_record, vault_with_king
 
 B = 9_000_900
 
@@ -114,10 +114,11 @@ def test_full_check_rehashes_vault_and_mirrors(setup, capsys, tmp_path):
     hk = fixture_key("miner").ss58_address
     vault, digest, _files = vault_with_king(tmp_path, hk)
     mirrors = {n: FilesystemStorage(tmp_path / "m" / n) for n in MIRRORS}
-    publish_king(hotkey=hk, digest=digest, vault=vault, mirrors=mirrors, alert=lambda a: None)
+    publish_king(hotkey=hk, digest=digest, vault=vault, mirrors=mirrors, alert=lambda a: None,
+                 **every_mirror(publish_king))
     _report(setup, B, digest)
     index = _index(setup, [king_record(hk, digest, crown_block=B)])
-    full = ["--vault-dir", str(tmp_path / "vault"),
+    full = ["--vault-dir", str(tmp_path / "vault"), *every_mirror_argv(tmp_path),
             *[f"--mirror={n}={tmp_path / 'm' / n}" for n in MIRRORS]]
     assert _run(_argv(setup, index, *full)) == 0
     assert _last(capsys)["scope"] == "full"

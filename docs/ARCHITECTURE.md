@@ -316,8 +316,9 @@ satellites and the audit: replay the signed report (no pool, no weights, no torc
   `lane_d_state.json` (`cascade/validator/lane_d_state.py`) before the state
   that binds it. The receipt binds the prior and posterior state digests and
   the report digest.
-- Crowned kings are published to the Hub, R2 and HF mirrors and listed in
-  the signed `champions/lane_d/index.json`.
+- Crowned kings are published to the Hippius Hub (`[lane_d_ops]
+  king_mirrors`, default Hub only) and listed in the signed
+  `champions/lane_d/index.json`.
 
 ## The controlled-experiment invariant
 
