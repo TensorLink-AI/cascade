@@ -134,9 +134,12 @@ class SSHBenchHost:
                      if isinstance(s, str) and isinstance(a, dict)}
                 for dg, per in raw.items() if dg in digests and isinstance(per, dict)}
 
-    def __call__(self, digests, suites) -> dict:
+    def __call__(self, digests, suites, *, contexts: Mapping[str, int] | None = None) -> dict:
+        """The gate's sweep. ``contexts`` overrides the settlement's map (the
+        held-candidate prefetch, swept before the settlement sets it; owner
+        2026-12-01); the rows are the same call's either way."""
         ds = [str(d) for d in digests]
-        return self._checked(self._sweep(ds, [str(s) for s in suites]), ds)
+        return self._checked(self._sweep(ds, [str(s) for s in suites], contexts=contexts), ds)
 
     def sweep_full(self, digests, suites, *, contexts: Mapping[str, int] | None = None,
                    timeout_s: float | None = None) -> dict:

@@ -476,6 +476,51 @@ class LaneDInputsSource:
 
         return SweepSession(f"{BENCH_SESSION_PREFIX}/{int(boundary)}", self._bench_host)
 
+    def gate_prefetch(self, boundary: int) -> dict | None:
+        """Owner 2026-12-01 (timing only): what the box may sweep on the bench
+        host while the eval host scores, ``{"digests": (held..., KING_D, the
+        house), "contexts": {digest: effective context}}``: the gate's held
+        candidates (:func:`~cascade.validator.lane_d.held_gate_digests`)
+        with the references every gate sweep pairs them with, at the
+        contexts :meth:`_needed` gives this settlement (the map ``__call__``
+        hands the bench host). ``None`` with no bench host, lane D inactive,
+        the boundary already settled, no held candidate, or any read failing
+        (the gate then sweeps as before). Reads only; never raises."""
+        if self._bench_host is None:
+            return None
+        b = int(boundary)
+        try:
+            if self._cfg_at is not None:
+                self.cfg = self._cfg_at(b)     # what ``__call__`` sets for ``b``
+            if not self.cfg.lane_d.active(b):
+                return None
+            house = self._house()
+            state = self._state(house)
+            if int(state["boundary"]) >= b:
+                return None
+            from .lane_d import held_gate_digests
+
+            held = held_gate_digests(state, self.cfg.lane_d, b)
+            if not held:
+                return None
+            entries = self._entries(self._reader(), b)
+            armed = self._armed()
+            need, _ = self._needed(entries, state, house, tuple(armed["armed_contexts"]))
+            refs = [str(state["king"]["digest"]), str(state["house"]["digest"])]
+            if any(r not in need for r in refs):
+                return None
+            digests: list[str] = []
+            for dg in [d for d in held if d in need] + refs:
+                if dg not in digests:
+                    digests.append(dg)
+            if not any(d in need for d in held):
+                return None
+            return {"digests": tuple(digests), "contexts": {d: int(need[d]) for d in digests}}
+        except Exception as e:  # noqa: BLE001 — timing only: the gate sweeps as before
+            log.info("lane_d_gate_prefetch settlement %d: no plan (%s: %s)", b,
+                     type(e).__name__, e)
+            return None
+
     # ── the reads, in order ─────────────────────────────────────────────────
 
     def _reader(self) -> Any:
