@@ -19,14 +19,19 @@ does not. You train a `cascade_pyramid` checkpoint anywhere, on your own
 hardware and data, and submit only the weights. The winner is published
 under MIT so everyone can build on it.
 
-Your model is judged on data that did not exist when you submitted it, so
-memorising public benchmarks cannot win.
+Half the score is a live pool of recent real-world series. Every one of
+those windows is data nobody had when you submitted, so memorising public
+data cannot win.
 
 **Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
-22:28 UTC), set by the signed launch overlay. At launch it is scored on
-**live windows only** (`public_weight = 0.0`). A 50/50 live/public score is
-the template rule and switches on later by overlay, once the public mirror
-exists.
+22:28 UTC), set by the signed launch overlay. It launched on live windows
+only. **The public half is now on**: a signed overlay set `public_weight` to
+0.5, so the score is 50/50 live/public (`params.public_weight` in every
+signed report shows the value in force).
+
+**Try it first.** An [example round](#example-round) with real evaluation
+windows and the king's score on each one is public. Score your checkpoint
+on it before you submit.
 
 ## What you submit
 
@@ -37,7 +42,8 @@ exists.
 - **BF16 weights only.** F32 is refused (`dtype_mismatch`). A 120m entry is
   about 2.5 GB.
 - **A declared context:** 4096, 8192, 16384, 32768, 65536 or 131072
-  (`contexts`).
+  (`contexts`). Use the same value in `test`, `submit` and `ready` (the
+  examples below use 16384; `--context 32768` works the same way).
 - **An MIT licence attestation.** MIT is the only licence accepted. You
   attest that the weights and training data may be published under it and
   that you used no restricted-licence teacher outputs (Timestral outputs,
@@ -52,9 +58,11 @@ Score your checkpoint offline first, with the validators' own lane D code
 (the window draw, `score_window`, `judge_cohort` and the crown bar). Pass
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
-against the bar and whether it would clear. It is live-only by default, as
-at launch; `--public-weight 0.5 --public-pool-dir DIR` previews the later
-rule, and `--tenure N` sets the bar for a king of that tenure.
+against the bar and whether it would clear. The tool defaults to live-only
+(`--public-weight 0`). The live deployment scores at 0.5, so pass
+`--public-weight 0.5 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
+tenure. Without the house weights, use the [example round](#example-round)
+below: it needs no `--king`.
 
 ```bash
 cascade lane-d test ./my-trained-ckpt --king ./king --context 16384 \
@@ -71,8 +79,62 @@ yet. Before the first lane D crown the bar is the house, a BF16 cast of the
 frozen lane A king (uid 164) that the operator builds and does not publish.
 After a crown, each king's checkpoint is published (HF dataset
 `tensorlink-dev/cascade-lane-d-kings`, indexed in the signed
-`champions/lane_d/index.json`). No `pool_d` snapshot is published for miners;
-preview on your own data with `--series S.npz`.
+`champions/lane_d/index.json`). Spent `pool_d` snapshots are public (see
+[Past evaluations](#past-evaluations)): every window of a snapshot no entry
+can still be judged on, with the house's forecasts and scores. Preview on
+those (`windows.npz`) or on your own data with `--series S.npz`.
+
+### Example round
+
+Real lane D evaluation windows, each with the score of the current king (the
+house, the best lane A checkpoint), and a script that judges your checkpoint
+against it by the settlement rule (both halves, 50/50, the crown bar).
+
+One command downloads it (about 860 MB, every file checked against a sha256
+pinned in the CLI) and scores your checkpoint:
+
+```bash
+cascade lane-d example-round --out ./example-round                       # download only
+cascade lane-d example-round --out ./example-round \
+    --candidate ./my-trained-ckpt --context 4096 --device cuda     # download, then score
+```
+
+Files already in `--out` with the right sha256 are kept, so the second
+command downloads nothing. `--max-windows 200` is a quick smoke run;
+`--json` gives your score and the house's for every window.
+
+What is in it
+(<https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/README.md>):
+
+| File | What |
+|---|---|
+| [`live_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/live_windows.npz) | 4,064 windows of a retired live pool (697 sources, one per series) drawn with the settlement's live draw in the horizon mix (1,499 short, 1,297 medium, 1,268 long), with the house's CRPS and MASE per window |
+| [`public_windows.npz`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/public_windows.npz) | 5,000 public-benchmark windows cut by the size rule from settlement 9,617,400's draw (4,327 GiftEvalPretrain, 673 RMISC; horizons 32 to 928, up to 32 channels), with the house's CRPS and MASE per window (about 820 MB) |
+| [`score_round.py`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/score_round.py) | Scores your checkpoint on both files and prints the verdict |
+| [`manifest.json`](https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/manifest.json) | sha256 of each file, the parameters and the bar |
+
+Without the CLI (an older checkout), fetch the files and run the script that
+ships with the round:
+
+```bash
+mkdir example-round && cd example-round
+for f in live_windows.npz public_windows.npz manifest.json score_round.py; do
+  curl -fLO https://s3.hippius.com/cascade-manifests/lane-d/example-round/9615600/$f
+done
+cd /path/to/cascade        # this repo, miner environment installed
+python /path/to/example-round/score_round.py \
+    --round /path/to/example-round --candidate ./my-trained-ckpt --context 4096
+```
+
+Either way it prints your gain over the house on each half, the combined
+lower bound, the bar, and whether you would clear. You do not need the house weights: the
+round stores the house's score for every window. It is an unsigned example,
+not a settlement. The live pool validators judge on is newer and private,
+and a settlement judges only the live windows that are unseen for your entry
+(this retired pool has no entry to be unseen for, so its 4,064 windows are not
+cut by those clocks), so treat the result as directional. The files were
+replaced on 2026-11-30 (the folder keeps its old name); an older checkout's
+CLI refuses the new manifest, so update the repo or use the script.
 
 **Scoring environments.** Validators score lane D only on an environment
 listed as `qualified` in `deploy/laned/scoring_envs.toml` and past its
@@ -103,31 +165,46 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   736, daily 32 / 320 / 480; the table is in `docs/LANE_D.md`). Your model
   predicts the whole horizon in one pass after its declared context, so a
   model that only forecasts well 64 steps ahead loses on the long cells.
-  Every (frequency class, band) cell counts equally. Each window's ratio is
-  clamped to [0.5, 2] and log-averaged. A paired cluster bootstrap over sources gives a
+  Every judged window counts equally (no balancing by frequency or band).
+  Each window's ratio is clamped to [0.5, 2] and log-averaged. A paired cluster bootstrap over sources gives a
   one-sided lower confidence bound (LCB) at `alpha` = 0.05.
-- **Live windows.** Forward windows from the private live pool. A window is
-  *fresh* when all its target data arrived after your entry, or *embargo*
-  when it was held back up to `embargo_hours` and released after your entry.
-  The launch overlay sets `embargo_hours` to 24 h (the template is 48 h; a
-  later overlay restores 48). At least 20% of live windows are fresh (`min_fresh_window_share`).
-  Nobody, the operator included, had those targets when you submitted.
-- **Public windows (off at launch).** When an overlay raises
-  `public_weight` above 0, each settlement also draws 5000 windows from each
-  of `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`. The score becomes
-  `L = (1 − public_weight) · L_live + public_weight · L_public`, and you must
-  gain on each half separately. The template value is 0.5.
-- **Volume.** Up to `max_windows_per_settlement` (5000) windows per
-  settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
+- **Live windows.** Each settlement judges up to 5000 windows of the private
+  live pool in the short / medium / long horizon mix, fewer while the pool
+  holds fewer (about 1,400 per settlement on 2026-11-30, growing as data
+  arrives). Every one is **unseen**: nobody, the operator included, had its
+  targets when you submitted. A window is *fresh* when all its target data
+  arrived after your entry, or *embargo* when it was held back up to
+  `embargo_hours` (48 h) and released after your entry. The embargo was
+  24 h at launch; signed overlay seq 9 set it to 48 h from block 9619200
+  (about 2026-11-30 10:27 UTC).
+  At least 20% of the live windows are fresh (`min_fresh_window_share`).
+- **Public windows (on, weight 0.5).** Each settlement also judges 5000
+  windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
+  split between them by their number of series (about 4664 / 336; a source
+  that falls short is filled from the other). Missing target points are
+  masked; a history of 32 clean points or more is used at its own length.
+  The score is
+  `L = (1 − public_weight) · L_live + public_weight · L_public` with
+  `public_weight` = 0.5, and you must gain on each half separately.
+- **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
+  about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
 - **Timing.** Judging starts at least 6 h after your entry is ready
   (`eval_delay_hours`). Settlements are about 3 h apart. Slow series (daily,
-  weekly) take days to fill forward windows.
+  weekly) add windows only as new data arrives.
 - **Context.** You are scored at your declared context if it is armed,
   otherwise at the highest armed context below it. If none is armed below
   it, the entry waits (`context_below_armed`). You are never run above your
   declaration. A context arms when enough long series exist and the eval host
-  passes its time and memory check.
+  passes its time and memory check. "Enough long series" is counted on the
+  private pool itself: at least 300 series from at least 20 sources whose
+  every window has that many history points.
+- **History per window.** The private pool stores up to 131072 history
+  points per series (16384 in snapshots built before the 2026-11-29 builder
+  release). You receive the newest points of each window up to the context
+  you are scored at, never padded: a window with 20,000 stored points gives
+  a 32768 entry 20,000. A window that older pinned snapshots also hold
+  keeps its 16384-point copy until those snapshots retire.
 - **The bar.** Your gain's LCB must clear the crown bar against the lane D
   king (KING_D). The house (the current lane A king) exists only for lane
   D's genesis (owner 2026-11-24, DEC-CA-0076).
@@ -142,11 +219,24 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
     records the bar used (`crown_bar`).
   - The crown is decided at the first verdict. There is no confirmation
     duel.
-- **The gate.** Each settlement draws one public bench suite from GIFT-Eval,
-  BOOM, TIME and FEV (minus the era's sentinel). Your CRPS and MASE must each
-  stay within `tau_public` (1%) of both KING_D and the house, or the entry is
-  `gate_regression`. A bench outage holds the verdict (`bench_hold`) for up to
-  `max_bench_holds` (4) settlements.
+- **The gate.** An entry that clears the bar must also pass a public
+  benchmark no-regression check before it is crowned. Each settlement draws
+  one suite from GIFT-Eval, BOOM, TIME and FEV (minus the era's sentinel,
+  when one is armed) by the boundary block hash. Your entry, KING_D and the
+  house run paired on one bench host. On the drawn suite the lower bound of
+  your CRPS gain and of your MASE gain must each be at least −1%
+  (`tau_public`), against both KING_D and the house, or the entry is
+  `gate_regression`. Multivariate suites are scored jointly, as panels. A
+  sweep that faults on your checkpoint alone is `checkpoint_fault`. A bench
+  outage or a sweep past its time limit (`[eval] bench_hold_max_hours`, 9 h)
+  holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
+  entry goes back to the queue unjudged, never charged.
+- **Crown order: held first.** A held entry was scored on an earlier
+  settlement's windows, so it is gated before any entry that first clears now.
+  If a held entry passes, it is crowned. The new clears are not gated or
+  charged: they go back to `pending` (`pending_floor`) and are duelled at the
+  next settlement against the new king. Only if no held entry passes are the
+  new clears gated, and the highest LCB crowns.
 
 ## How you are paid
 
@@ -175,13 +265,17 @@ These are shares of the validators' weight vector, not TAO or dollars.
 
 ## Strategies worth trying
 
-- **Train for real forecasting.** Live windows are data nobody has seen, and
-  the gate checks a public suite every settlement. A model fitted to public
-  benchmarks looks good locally and then loses.
+- **Train for real forecasting.** Every live window is data
+  nobody has seen, you must gain on the live half and the public half
+  separately, and the gate checks a public suite every settlement. A model
+  fitted to public benchmarks looks good locally and then loses.
 - **Use long context.** You may declare up to 131072. A model that uses
   32k–128k of history well can beat a 4k king on long-seasonality series.
   Declare only what the model supports: an over-declared entry gains nothing
-  and may wait `context_below_armed`.
+  and may wait `context_below_armed`. Until a long context arms, a 32768
+  entry is scored at 16384 like everyone else; each signed report lists
+  what is armed (`armed_contexts`). `cascade lane-d test` assumes every
+  context is armed unless you pass `--armed-contexts 4096,8192,16384`.
 - **Train on multivariate data.** Panels are scored as panels. Related
   channels (covariates, sensor groups, sales hierarchies) are where a model
   can beat a univariate king.
@@ -229,6 +323,23 @@ Full lists: [LANE_D.md](LANE_D.md#lane-d-faq).
 
 ## Past evaluations
 
+**What "spent" means.** A snapshot is published only when no value in it can
+reach a window still eligible to be judged: every target point was first
+seen, and every history point recorded, at least `embargo_hours` (48 h) plus
+6 h before the earliest reveal time of any entry still to be judged (open
+entries included). A snapshot is typically public 2 to 3 days after it was
+built. Windows whose target lies in the future (publish-ahead feeds) are left
+out.
+
+**A settlement's judged windows** are published the same way, as soon as they
+can never be judged again (`lane-d/evals/`). A judged window is NOT retired at
+its settlement: the draw re-runs every settlement, and the same window stays
+eligible for any entry still open and, as an embargo window, for entries
+revealed up to `embargo_hours` (48 h) after its target was first seen. It is
+retired once every target point was first seen (and lies) at least 48 h + 6 h
+before the earliest reveal of any entry still to be judged: at most about
+54 h after the settlement, later only while an older entry is still open.
+
 Lane D publishes one signed report per settlement boundary in the public
 `cascade-manifests` bucket (`https://s3.hippius.com/cascade-manifests/<key>`,
 no keys needed):
@@ -238,7 +349,10 @@ no keys needed):
 | Latest receipt | `lane-d/receipts/latest.json` | Its `boundary` is the newest settlement. `status: "absent"` with a `reason` (for example `infra_deferred`) means that boundary published no report |
 | One boundary's receipt | `lane-d/receipts/lane_d_receipt_<boundary>.json` | Binds the report by `report_sha256` and chains the state hashes |
 | One boundary's report | `lane-d/reports/lane_d_report_<boundary>.json` | Signed by the validator (`signer`, `signature`) |
-| Spent windows | `lane-d/spent/<boundary>/` (coming) | The windows a boundary used, with per-window scores |
+| Spent pools index | [`lane-d/spent/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json) | Every published spent `pool_d` snapshot (`pools[]`: `as_of_ts`, `windows`, `windows_sha256`, `manifest_url`, `windows_url`, `readme_url`). Updated hourly; append-only |
+| One spent pool | `lane-d/spent/pool-preview-<as_of_ts>/` | `windows.npz` (history as the judge used it, up to 131072 points; target, both clocks, the house's 9 quantiles, CRPS and MASE per window), `manifest.json` (sha256s, counts, the spent rule's `cut_ts`), `README.md` (load snippet). Every window of the snapshot, not a settlement's draw; consecutive pools overlap, dedupe by `window_id` |
+| Settlement eval sets index | [`lane-d/evals/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json) | Every published settlement eval set (`items[]`: `boundary`, `windows`, `windows_sha256`, `cut_ts`, `report_url`, `manifest_url`, `windows_url`, `readme_url`) and the settlements still `waiting` to retire. Updated hourly |
+| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` |
 | Live lane D board | `status/lane_d.json` | King, prior kings, queue, latest board and verdicts |
 
 A boundary is a block number that is a multiple of 900 (`epoch_blocks`,
@@ -256,9 +370,10 @@ in `windows` names its `band` and `h`). `entries` and `skipped`
 give each entry's status and reason code (the codes are in `reason_enum` of
 `status/lane_d.json`), and `windows` and `cohorts` show what was drawn.
 
-**No miner entry has been judged yet** (checked 2026-11-27): the house still
+**No miner entry has been judged yet** (checked 2026-11-29): the house still
 holds the crown and every published report has empty `entries` and
-`verdicts`. Examples:
+`verdicts`, so the settlement eval sets index is empty. Until it fills, use
+the [example round](#example-round). Examples:
 
 - Report, boundary 9,593,100 (2026-11-26 19:27 UTC):
   <https://s3.hippius.com/cascade-manifests/lane-d/reports/lane_d_report_9593100.json>
@@ -275,11 +390,15 @@ holds the crown and every published report has empty `entries` and
 **Can I submit a different architecture?** No. Lane D is the
 `cascade_pyramid` code with your weights.
 
-**Is the public half scored?** Not at launch. The verdict is the live half
-alone until an overlay raises `public_weight`.
+**Is the public half scored?** Yes, at weight 0.5 (it was off at launch).
+You need a positive gain on the live half and on the public half, and the
+combined lower bound at or above the bar.
+
+**Can I test against the king before I submit?** Yes: the
+[example round](#example-round).
 
 **Why was my entry not judged this settlement?** Read the skip reason in
-`cascade lane-d status`. Common ones: `pending_floor` (not enough fresh
+`cascade lane-d status`. Common ones: `pending_floor` (not enough unseen
 windows yet), `context_below_armed`, `coldkey_cap_settlement`, `bench_hold`.
 
 **What bar will I face?** 3% against a fresh king, down to 1% after 32
