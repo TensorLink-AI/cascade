@@ -3802,6 +3802,13 @@ promotion engine to the overlay at the same block.
 
 #### Mainnet launch runbook: lanes B, C and D live at 9586800
 
+**Launch history (done).** This is the runbook as run for the 2026-11-25
+launch. Lane D armed at 9586800 (seq 3). The `public_weight = 0.0` and
+`embargo_hours = 24` values below were launch settings. They are not in
+force now: a later signed overlay set `public_weight = 0.5`, and seq 9 set
+`embargo_hours = 48` from block 9619200. Check `cascade status --json` and
+the signed reports for the values in force.
+
 Owner decision (2026-11-24, 22:30): lane D goes live at the launch block
 9586800, together with lanes B and C. Publish two overlays, both at least
 one era (3600 blocks) before 9586800:
@@ -3848,7 +3855,8 @@ one era (3600 blocks) before 9586800:
    value is 48). Owner decision 2026-11-25: lane A pool data up to snapshot
    block 9579600 is already public on HF, and a 48 h embargo window would
    overlap it. Restore `[lane_d] embargo_hours = 48` by overlay after
-   2026-11-27, once cascade#935 is in force.
+   2026-11-27, once cascade#935 is in force. (Done: seq 9, in force from
+   block 9619200, about 2026-11-30 10:27 UTC.)
 
 Testnet rehearses the same flow with `launch-20261125.{pre.,}testnet.toml`
 and the fallback `lane-d-step2.testnet.toml`. The gate exists only in this

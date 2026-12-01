@@ -58,9 +58,9 @@ Score your checkpoint offline first, with the validators' own lane D code
 (the window draw, `score_window`, `judge_cohort` and the crown bar). Pass
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
-against the bar and whether it would clear. It is live-only by default;
-`--public-weight 0.5 --public-pool-dir DIR` adds the public half as
-validators now score it, and `--tenure N` sets the bar for a king of that
+against the bar and whether it would clear. The tool defaults to live-only
+(`--public-weight 0`). The live deployment scores at 0.5, so pass
+`--public-weight 0.5 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
 tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
@@ -170,12 +170,13 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   one-sided lower confidence bound (LCB) at `alpha` = 0.05.
 - **Live windows.** Each settlement judges up to 5000 windows of the private
   live pool in the short / medium / long horizon mix, fewer while the pool
-  holds fewer (a late-November 2026 replay found about 1,400 to 2,300,
-  growing as data arrives). Every one is **unseen**: nobody, the operator included, had its
+  holds fewer (about 1,400 per settlement on 2026-11-30, growing as data
+  arrives). Every one is **unseen**: nobody, the operator included, had its
   targets when you submitted. A window is *fresh* when all its target data
   arrived after your entry, or *embargo* when it was held back up to
-  `embargo_hours` and released after your entry. The launch overlay sets
-  `embargo_hours` to 24 h (the template is 48 h; a later overlay restores 48).
+  `embargo_hours` (48 h) and released after your entry. The embargo was
+  24 h at launch; signed overlay seq 9 set it to 48 h from block 9619200
+  (about 2026-11-30 10:27 UTC).
   At least 20% of the live windows are fresh (`min_fresh_window_share`).
 - **Public windows (on, weight 0.5).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
@@ -218,11 +219,18 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
     records the bar used (`crown_bar`).
   - The crown is decided at the first verdict. There is no confirmation
     duel.
-- **The gate.** Each settlement draws one public bench suite from GIFT-Eval,
-  BOOM, TIME and FEV (minus the era's sentinel). Your CRPS and MASE must each
-  stay within `tau_public` (1%) of both KING_D and the house, or the entry is
-  `gate_regression`. A bench outage holds the verdict (`bench_hold`) for up to
-  `max_bench_holds` (4) settlements.
+- **The gate.** An entry that clears the bar must also pass a public
+  benchmark no-regression check before it is crowned. Each settlement draws
+  one suite from GIFT-Eval, BOOM, TIME and FEV (minus the era's sentinel,
+  when one is armed) by the boundary block hash. Your entry, KING_D and the
+  house run paired on one bench host. On the drawn suite the lower bound of
+  your CRPS gain and of your MASE gain must each be at least −1%
+  (`tau_public`), against both KING_D and the house, or the entry is
+  `gate_regression`. Multivariate suites are scored jointly, as panels. A
+  sweep that faults on your checkpoint alone is `checkpoint_fault`. A bench
+  outage or a sweep past its time limit (`[eval] bench_hold_max_hours`, 9 h)
+  holds the verdict (`bench_hold`); after `max_bench_holds` (4) holds the
+  entry goes back to the queue unjudged, never charged.
 
 ## How you are paid
 

@@ -13,10 +13,11 @@ can have trained on them. Design record: [`docs/plans/LANE_D_PLAN.md`](plans/LAN
 The `chain.toml` template ships lane D **unarmed** (`[lane_d] from_block =
 0`). Networks arm it by a signed overlay at an era boundary, never by a
 `chain.toml` edit. On mainnet the launch overlay
-(`deploy/overlays/launch-20261125.mainnet.toml`) arms it at block 9586800
-(about Wed 2026-11-25 22:28 UTC) with a 50% share, and sets
-`public_weight = 0.0`: **at launch lane D is scored on the live half only**
-(see [How entries are judged](#how-entries-are-judged)). Check
+(`deploy/overlays/launch-20261125.mainnet.toml`) armed it at block 9586800
+(about Wed 2026-11-25 22:28 UTC) with a 50% share, live-only at first. **Now
+both halves are scored 50/50**: a later signed overlay set
+`public_weight = 0.5`, and signed overlay seq 9 set the embargo to 48 h from
+block 9619200 (see [How entries are judged](#how-entries-are-judged)). Check
 `cascade status --json` (`lanes.d`) and the public queue before you spend
 anything.
 
@@ -237,9 +238,9 @@ burn): one seen window stops the lane D share on every validator that has
 not updated. Seen windows need a release every validator runs first.
 Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
-at their 32-point short band. The embargo top-up (`embargo_hours`: 24 h from the launch overlay,
-48 h in the template and once a later overlay restores it) fills the live half
-sooner: embargo windows count as unseen, and at least `min_fresh_window_share`
+at their 32-point short band. The embargo top-up (`embargo_hours`, 48 h; it
+was 24 h from the launch overlay until seq 9 at block 9619200) fills the live
+half sooner: embargo windows count as unseen, and at least `min_fresh_window_share`
 (0.2) of the live windows are not embargo-held. Judging starts no earlier than
 `eval_delay_hours` (6 h) after max(T_E, T_K), and the crown is decided at the
 first verdict (FAQ).
@@ -284,16 +285,16 @@ windows (`n`) and the
 point gain per cell of both halves. `horizon_bands = []` is the fixed `horizon` (64) rule.
 
 At the first settlement an entry can be judged (6 h after it), the unseen
-span is about the embargo plus 3 to 6 h. With `embargo_hours` 24 (launch
-overlay) the live cells are secondly feeds (all three bands), 150 s
+span is about the embargo plus 3 to 6 h. With `embargo_hours` 24 (the
+launch overlay, until block 9619200) the live cells were secondly feeds (all three bands), 150 s
 (short, medium), minutely (all three), 4-, 5- and 6-minutely (short), 10-
-and 15-minutely (short); 30-minutely and slower have none yet. At 48 h
-(template) 150 s and 4-minutely add long, 5- and 6-minutely add medium and
+and 15-minutely (short); 30-minutely and slower had none. At 48 h (live
+since block 9619200) 150 s and 4-minutely add long, 5- and 6-minutely add medium and
 30-minutely adds short; hourly and slower still have none (64 h for the
 hourly short band). Later settlements add the rest as data arrives.
 
 **Live half and public half.** The score has a live half (the forward
-windows above) and an optional public half: 5000 windows per settlement from
+windows above) and a public half (on, weight 0.5): 5000 windows per settlement from
 `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, drawn by
 the settlement block hash from the whole dataset (multivariate sets are scored
 as `(C, L)` panels). The draw takes 5000 windows from each source; a window
@@ -311,11 +312,11 @@ other. The windows left out are listed as drops with reason
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
 
-- **At the mainnet launch** the overlay sets `public_weight = 0.0`. The
-  verdict is the live half alone; no public windows are drawn or required.
-- **Later**, once the public mirror exists, a signed overlay can raise it.
-  The template value is `public_weight` = 0.5 (a 50/50 live/public score).
-  `cascade status --json` shows the value in force.
+- **Now:** `public_weight = 0.5` (a 50/50 live/public score), set by a
+  signed overlay. `params.public_weight` in every signed report and
+  `cascade status --json` show the value in force.
+- **History:** the mainnet launch overlay set `public_weight = 0.0`, so the
+  first verdicts were the live half alone.
 
 **Verdict.** A two-part paired cluster bootstrap of the combined score L
 (live clusters = source, public clusters = source and family) with lane A's
@@ -357,15 +358,17 @@ published. The rules:
 
 **The gate** is a rotating public-benchmark direction check, run once per
 crowning candidate. One suite is drawn from `gate_suites` (GIFT-Eval, BOOM,
-TIME, FEV, minus the era's sentinel) by the settlement boundary's block hash,
+TIME, FEV, minus the era's sentinel when one is armed) by the settlement boundary's block hash,
 so no miner can know it at commit. On the drawn suite, CRPS and MASE must each
 satisfy `LCB ≥ -tau_public` (`tau_public = 0.01`) against both KING_D and the
 house, run paired on one host in one sweep. A loss is `gate_regression`; a
 sweep that errors, returns partial results or NaN is the miner's
-`checkpoint_fault`; a bench host outage holds the crowning (`bench_hold`)
-for at most `max_bench_holds` settlements. There is no separate
-low-frequency check: the public half covers slow-cadence series once it is
-on. Public
+`checkpoint_fault`; a bench host outage, or a sweep past its time limit
+(`[eval] bench_hold_max_hours`, 9 h), holds the crowning (`bench_hold`).
+After `max_bench_holds` (4) holds the entry goes back to the queue unjudged
+and is never charged. Multivariate suites are scored jointly, as `(C, L)`
+panels (PR #1034). There is no separate low-frequency check: the public half
+covers slow-cadence series. Public
 bench suites never pay and are never targets.
 
 **The sentinel** is the cross-lane rotating held-out suite: each era one suite
