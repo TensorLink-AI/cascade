@@ -2237,10 +2237,11 @@ Lane D needs no compute keys: you train on your own hardware, on any data
 and with any recipe, and the operator pays for evaluation. Nothing is rented
 on your provider account. Use a dedicated hotkey: a lane D commit replaces
 that hotkey's lane A pointer. Lane D's template ships unarmed
-(`[lane_d] from_block = 0`). On mainnet the signed launch overlay arms it at
-block 9586800 (with lane B, and lane C's template block) and scores it on
-the **live half only** (`public_weight = 0.0`); the 50/50 live/public rule
-switches on later by overlay. Check `cascade status --json` before you
+(`[lane_d] from_block = 0`). On mainnet the signed launch overlay armed it at
+block 9586800 (with lane B, and lane C's template block), live-only at
+first. A later signed overlay set `public_weight = 0.5`, so lane D now
+scores a live half and a public half 50/50. Every live window is unseen by
+the entry, and the embargo is 48 h. Check `cascade status --json` before you
 submit. The [lane D brief](MINER_LANE_D.md) covers scoring, pay and tips.
 
 - `cascade lane-d export ./trained --out ./entry` writes the entry directory

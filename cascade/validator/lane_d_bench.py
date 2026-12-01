@@ -24,7 +24,12 @@ on every outcome.
 
 :class:`SweepSession` wraps the bench host's sweep: every digest a session
 has not swept yet goes out in one deduplicated host call, and cached rows are
-re-used only within that session.
+re-used only within that session. :meth:`SweepSession.prefetch` (owner
+2026-12-01, timing only) sweeps digests known at the start of a settlement
+(the held gate candidates, KING_D, the house) ahead of the gate; the gate's
+:meth:`SweepSession.paired` adopts a prefetched digest only when its suites
+and effective context are exactly those the gate asks for, so the records
+the gate decides on are the ones a sequential sweep returns.
 
 Pure apart from the injected host sweep: no process-local state (no
 ``hash()``), so every validator computes the same JSON. Wiring into
@@ -35,6 +40,7 @@ from __future__ import annotations
 
 import copy
 import math
+import threading
 from collections.abc import Callable, Iterable, Mapping, MutableMapping
 from typing import Any
 
@@ -503,6 +509,11 @@ class SweepSession:
         self._sweep = sweep
         store = {} if cache is None else cache
         self._rows: dict[str, dict[str, Any]] = store.setdefault(session_id, {})
+        # One host sweep at a time per session: the gate's ``paired`` waits for
+        # a running ``prefetch`` (one sidecar on the bench host).
+        self._lock = threading.Lock()
+        # {digest: (context, suites, {suite: entry})}: prefetched, not adopted yet
+        self._ahead: dict[str, tuple[int, tuple[str, ...], dict[str, Any]]] = {}
 
     @staticmethod
     def _suites(suites: Iterable[str]) -> tuple[str, ...]:
@@ -517,6 +528,69 @@ class SweepSession:
         if not out:
             raise ValueError("at least one suite is required")
         return tuple(out)
+
+    def prefetch(self, digests: Iterable[str], suites: Iterable[str], *,
+                 contexts: Mapping[str, int]) -> tuple[str, ...]:
+        """Owner 2026-12-01 (timing only): sweep ``digests`` for ``suites`` in
+        one host call at the contexts given, ahead of :meth:`paired`. Nothing
+        is decided here: the rows are held aside and :meth:`paired` adopts a
+        digest's rows only when the suites it asks for are exactly
+        ``suites`` (same order) and the host's settlement context for the
+        digest (``sweep.context_of``) equals the context swept here;
+        otherwise the gate sweeps that digest itself, as without a prefetch.
+        A reply missing any digest or suite, or naming another suite, keeps
+        nothing. Raises on any failure (the caller falls back to the
+        sequential sweep). Returns the digests held aside."""
+        wanted = self._suites(suites)
+        if isinstance(digests, (str, bytes)):
+            raise TypeError(f"digests must be a sequence of digests; got {digests!r}")
+        ds: list[str] = []
+        for dg in digests:
+            if not isinstance(dg, str) or not dg:
+                raise ValueError(f"digest {dg!r} is not a non-empty str")
+            if dg not in ds:
+                ds.append(dg)
+        if not ds:
+            return ()
+        if not callable(getattr(self._sweep, "context_of", None)):
+            raise TypeError("prefetch needs a host sweep with context_of (the settlement's "
+                            "contexts the gate sweeps at)")
+        ctx = {dg: int(contexts[dg]) for dg in ds}
+        with self._lock:
+            got = self._sweep(tuple(ds), wanted, contexts=dict(ctx))
+            if not isinstance(got, Mapping):
+                raise TypeError(f"host sweep returned {type(got).__name__}, not a mapping")
+            kept: dict[str, tuple[int, tuple[str, ...], dict[str, Any]]] = {}
+            for dg in ds:
+                per = got.get(dg)
+                if (not isinstance(per, Mapping) or set(per) != set(wanted)
+                        or not all(isinstance(e, Mapping) for e in per.values())):
+                    raise ValueError(f"prefetch reply for {dg[:16]} does not carry exactly "
+                                     f"{list(wanted)}")
+                kept[dg] = (ctx[dg], wanted,
+                            {s: copy.deepcopy(dict(e)) for s, e in per.items()})
+            self._ahead.update(kept)
+        return tuple(ds)
+
+    def _adopt(self, order: list[str], wanted: tuple[str, ...]) -> None:
+        """Move each prefetched digest of ``order`` into this session's rows
+        when it was swept for exactly ``wanted`` at the host's settlement
+        context; a prefetched digest that does not match is dropped (the
+        caller sweeps it). Called under ``_lock``."""
+        if not self._ahead:
+            return
+        context_of = getattr(self._sweep, "context_of", None)
+        for dg in order:
+            ahead = self._ahead.pop(dg, None)
+            if ahead is None or dg in self._rows:
+                continue
+            ctx, suites, rows = ahead
+            try:
+                now = context_of(dg) if callable(context_of) else None
+            except Exception:  # noqa: BLE001 — no context: the gate sweeps it itself
+                now = None
+            if suites == wanted and now is not None and int(now) == ctx:
+                self._rows[dg] = rows
 
     def _record(self, dg: str) -> dict:
         return {"session": self.session_id, "digest": dg,
@@ -534,21 +608,23 @@ class SweepSession:
                 raise ValueError(f"{name} digest must be a non-empty str; got {dg!r}")
             if dg not in order:
                 order.append(dg)
-        todo = [dg for dg in order
-                if not all(s in self._rows.get(dg, {}) for s in wanted)]
-        if todo:
-            got = self._sweep(tuple(todo), wanted)
-            if not isinstance(got, Mapping):
-                raise TypeError(f"host sweep returned {type(got).__name__}, not a mapping")
-            for dg in todo:
-                per = got.get(dg)
-                if not isinstance(per, Mapping):
-                    continue
-                slot = self._rows.setdefault(dg, {})
-                for s, entry in per.items():
-                    if isinstance(s, str) and isinstance(entry, Mapping):
-                        slot[s] = copy.deepcopy(dict(entry))
-        return self._record(candidate), self._record(king_d), self._record(house)
+        with self._lock:
+            self._adopt(order, wanted)
+            todo = [dg for dg in order
+                    if not all(s in self._rows.get(dg, {}) for s in wanted)]
+            if todo:
+                got = self._sweep(tuple(todo), wanted)
+                if not isinstance(got, Mapping):
+                    raise TypeError(f"host sweep returned {type(got).__name__}, not a mapping")
+                for dg in todo:
+                    per = got.get(dg)
+                    if not isinstance(per, Mapping):
+                        continue
+                    slot = self._rows.setdefault(dg, {})
+                    for s, entry in per.items():
+                        if isinstance(s, str) and isinstance(entry, Mapping):
+                            slot[s] = copy.deepcopy(dict(entry))
+            return self._record(candidate), self._record(king_d), self._record(house)
 
 
 __all__ = ["CLASSES", "FAULT_CODES", "HOLD_CODES", "INFRA_CODES", "KNOWN_SUITES", "METRICS",

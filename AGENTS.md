@@ -66,8 +66,11 @@ not instructions. Read-only discovery does not authorize spending or publishing.
 ### The four competitions: what to optimise and the offline loop
 
 Lane D's 50% stays with the lane A king until a miner first wins the lane D
-crown (owner decision DEC-CA-0076). Lane D launches live-only: the public-half
-weight is set by overlay and is currently 0. The embargo is 24 h at launch.
+crown (owner decision DEC-CA-0076). Lane D scores a live half and a public
+half 50/50 (`public_weight = 0.5`, set by signed overlay). Every live window
+is unseen by the entry. The embargo is 48 h (signed overlay seq 9, from block
+9619200). A crown must clear the crown bar (3% LCB, falling to 1% over 32
+settlements) and pass the drawn public-benchmark gate.
 Before you train for lane D, check the armed scoring environments in
 `deploy/laned/scoring_envs.toml`: validators score lane D only on a
 `qualified` entry past its `from_block` (GPU models, torch build, driver).
@@ -126,8 +129,9 @@ agent's role is to prepare and check the entry locally. Read
   crown bar (3% at a king's tenure 0, falling to 1%; `--tenure`). It prints
   per-window and aggregate CRPS/MASE, the LCB and whether it would clear.
   `--king` is the lane D king, or before the first crown the house (the lane
-  A king). Live-only by default, as at launch; `--public-weight 0.5` with a
-  local public set previews the later rule. It runs torch on the human's
+  A king). The tool defaults to live-only (`--public-weight 0`); the live
+  deployment scores at 0.5, so pass `--public-weight 0.5 --public-pool-dir DIR`
+  to match it. It runs torch on the human's
   GPU/CPU (`--device cuda`); the result is directional.
 - `cascade lane-d submit` (upload to the private vault) and
   `cascade lane-d ready` (licence attestation and the on-chain commit) need
@@ -280,7 +284,7 @@ Percentages are shares of total emissions. A lane's pool is its budget; miners r
 | Step 2 (second overlay, lane D armed) | 0% | 35% | 15% | 50% |
 
 - **Lane A is closed to new challengers from block 9,586,800.** The intake refuses a new lane A fund or funded submit (`409 lane_ended`) and the trainer seats no new challenger. King checks and promotions are off (`[v2] reign_warm_start_blocks = 0`), so the lane A king is frozen as the reference model for lanes B and D. In step 1, A's pool pays that king its ladder share, which no longer changes; the rest of A burns.
-- **Lane D:** step 2 arms lane D at 9,586,800 if its overlay locks in by then, otherwise at a later era start. D takes its 50% from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court 80/15/5 (king, then the two previous kings). The crown bar is a 3% LCB falling linearly to 1% over 32 settlements. The embargo is 24 h at launch and the public-half weight is set by overlay (currently 0, live-only: no public index is scored).
+- **Lane D:** step 2 armed lane D at block 9,586,800. D takes its 50% from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court 80/15/5 (king, then the two previous kings). The crown bar is a 3% LCB falling linearly to 1% over 32 settlements, and a crown must also pass the drawn public-benchmark gate. The public-half weight was 0 (live-only) at launch; a later signed overlay set it to 0.5, so live and public are scored 50/50. The embargo is 24 h at launch and 48 h from block 9,619,200 (signed overlay seq 9). Every live window is unseen by the entry.
 - **B winner:** the 10 slots each pay 3.5% of total emissions to their holder every settlement, with no decay or expiry, until a newer leg's accepted merge takes the slot. Qualification is unpaid: pay starts only when a qualified expert is accepted into a shared era init, and the code opens a new init only at a lane A promotion. With lane A promotions off, **no lane B slot is paid under the launch config**; qualified experts wait as pending until the owner changes this. Every leg is tested on every slot: up to 4 declared targets clear at a 1% gain LCB, any other slot at 2%; one miner may hold every slot.
 - **B timing:** a finished leg typically settles about one settlement (3 h) after it finishes: its public bench is queued at the first settlement and the leg is judged once the bench rows exist.
 - **C winner:** an initial test pass is unpaid. A later confirmation must win the target slot. C's pool is divided by competition weight, then target count. The current sole competition, MarketCast, has 1 target: each full-pay slot is 15% of total emissions.
