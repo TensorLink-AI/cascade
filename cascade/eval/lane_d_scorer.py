@@ -23,6 +23,18 @@
   input length, horizon, patch size and :data:`MAX_FORWARD_TOKENS`. The
   pinned wrapper's edge-pad is never used, so a 4k model and a declared-128k
   copy of it score identically on windows with ≤ 4096 history (T7).
+* **Missing values are masked, never refused (owner 2026-12-01: "it's meant
+  to mask NaN").** A non-finite history point (NaN / ±inf) is filled with
+  :data:`~cascade.eval.pad_mask.FILL_VALUE` and marked UNOBSERVED in the
+  point mask the pyramid already takes for the horizon: the scaler
+  (``causal_standardize``) counts observed points only and the stem reads
+  ``values * (1 - mask)``. A patch whose points are more than half missing
+  is unobserved as a whole. It is the GluonTS observed-mask rule of the
+  public bench and the lane A / B scoring paths, one implementation
+  (:func:`cascade.eval.pad_mask.observed_context`, via
+  :func:`observed_rows`). An all-finite input is bit-identical to before (the
+  same mask). A window with no finite point in its model input is a
+  ``ValueError`` before anything loads, like a history shorter than a patch.
 * **Context is scorer-side.** The model is built from the checkpoint's own
   ``config.json`` with ``context_length`` set to the declared context; the
   weights fit any context (non-persistent positional buffers).
@@ -334,6 +346,26 @@ def _load_model(checkpoint_dir: Path, context: int, device: str):
     return pm, cfg, model.to(device)
 
 
+def observed_rows(rows, patch_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(values, observed)`` of ``(B, L)`` / ``(B, C, L)`` histories (``L`` a
+    patch multiple, the model input): ``values`` float64 with every non-finite
+    point set to :data:`~cascade.eval.pad_mask.FILL_VALUE`, ``observed`` bool,
+    False on a non-finite point and on every point of a patch more than half
+    missing (:func:`cascade.eval.pad_mask.observed_context` per row; no
+    padding here, the input is real history). Numpy only. An all-finite input
+    gives its own values and an all-True mask."""
+    from .pad_mask import observed_context
+
+    a = np.asarray(rows, dtype=np.float64)
+    if a.ndim not in (2, 3):
+        raise ValueError(f"observed_rows takes (B, L) or (B, C, L), got {a.shape}")
+    flat = a.reshape(-1, a.shape[-1])
+    if np.isfinite(flat).all():
+        return a.copy(), np.ones(a.shape, dtype=bool)
+    values, observed, _ = observed_context(list(flat), int(a.shape[-1]), int(patch_size))
+    return values.reshape(a.shape), observed.reshape(a.shape)
+
+
 def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.ndarray:
     """``(B, L)`` univariate or ``(B, C, L)`` multichannel float64 histories
     (L a patch multiple) → ``(B, horizon, Q21)`` resp. ``(B, C, horizon,
@@ -342,7 +374,9 @@ def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.
     are one joint forecast (the model's variate axis); each channel is
     standardized on its own, as in training. ``(B, L)`` is exactly the
     ``C = 1`` case, so a univariate batch runs the same arithmetic as before
-    F2 (rev6.18 A4: bit-identical)."""
+    F2 (rev6.18 A4: bit-identical). Unobserved history points
+    (:func:`observed_rows`) are masked as the horizon is: in the scaler and
+    in the model's patch mask."""
     import torch
 
     ps = int(cfg.patch_size)
@@ -350,11 +384,12 @@ def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.
     uni = rows.ndim == 2
     b, c, length = (rows.shape[0], 1, rows.shape[1]) if uni else rows.shape
     count = (int(horizon) + ps - 1) // ps
-    context = torch.as_tensor(rows, dtype=torch.float64, device=device)
-    context = context[:, None] if uni else context
+    values, observed = observed_rows(rows, ps)
+    context = torch.as_tensor(values, dtype=torch.float64, device=device)
+    seen = torch.as_tensor(observed, dtype=torch.bool, device=device)
+    context, seen = (context[:, None], seen[:, None]) if uni else (context, seen)
     x = torch.cat([context, context.new_zeros(b, c, count * ps)], -1)
-    mask = torch.zeros_like(x, dtype=torch.bool)
-    mask[..., length:] = True
+    mask = torch.cat([~seen, seen.new_ones(b, c, count * ps)], -1)
     flat = x.reshape(b * c, -1)
     z, loc, scale = pm.causal_standardize(flat, mask.reshape_as(flat))
     z = z.masked_fill(mask.reshape_as(flat), 0).float().reshape(b, c, -1, ps)
@@ -404,8 +439,10 @@ def _as_window(hist, i: int) -> np.ndarray:
         row = a.reshape(-1)
     else:
         raise ValueError(f"window {i}: history shape {a.shape} is neither (L,) nor (C, L)")
-    if not np.isfinite(row).all():
-        raise ValueError(f"window {i}: non-finite history")
+    # Missing points are masked (observed_rows), never refused; a window
+    # with nothing observed at all cannot be forecast.
+    if not np.isfinite(row).any():
+        raise ValueError(f"window {i}: no finite history point")
     return row
 
 
@@ -443,9 +480,10 @@ def forecast_quantiles(checkpoint_dir: str | os.PathLike, histories, *, context:
     window's model input is its last :func:`batch_plan` length points plus
     ``ceil(h/32)`` masked horizon patches, one batch per length, run in
     micro-batches of :func:`forward_batch_size` windows (``max_tokens``
-    patch tokens per forward; #785). Raises
-    ``ValueError`` on a history shorter than one patch, a non-finite history
-    or a non-finite forecast."""
+    patch tokens per forward; #785). A non-finite history point is masked
+    (:func:`observed_rows`). Raises ``ValueError`` on a history shorter than
+    one patch, a window with no finite point in its model input, or a
+    non-finite forecast."""
     ctx = declared_context(context, SCORER_CONTEXTS if contexts is None else contexts)
     h = _checked_horizon(horizon)
     tokens = _as_int(max_tokens, "max_tokens")
@@ -467,6 +505,12 @@ def forecast_quantiles(checkpoint_dir: str | os.PathLike, histories, *, context:
         members = [i for i, k in enumerate(n_ch) if k == c]
         sub = batch_plan([rows[i].shape[-1] for i in members], context=ctx, patch_size=ps)
         plans[c] = {length: [members[j] for j in idx] for length, idx in sub.items()}
+    for plan in plans.values():
+        for length, idx in plan.items():
+            for i in idx:
+                if not np.isfinite(rows[i][..., -length:]).any():
+                    raise ValueError(f"window {i}: no finite point in its last {length} "
+                                     f"history points")
     offsets = np.concatenate([[0], np.cumsum(n_ch)]).astype(np.int64)
 
     import torch
@@ -546,4 +590,4 @@ def _score_multichannel(q: np.ndarray, target, history, seasonal_period: int
 __all__ = ["MAX_FORWARD_TOKENS", "MAX_HORIZON", "MEDIAN_INDEX", "SCORER_CONTEXTS",
            "SCORING_LEVELS", "SCORING_METHOD", "batch_plan", "declared_context",
            "forecast_quantiles", "forecast_rows", "forward_batch_size", "level_indices",
-           "score_window", "usable_length"]
+           "observed_rows", "score_window", "usable_length"]

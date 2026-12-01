@@ -53,7 +53,8 @@ log = logging.getLogger("cascade.eval.lane_d_public_cut")
 
 # Bump when read_public_windows / build_window / keep_public change what a
 # cut window holds: old files then stop matching any key.
-CUT_SCHEMA = "lane-d-public-cut/1"
+# /2 (2026-12-01): a kept window's history is its whole masked history.
+CUT_SCHEMA = "lane-d-public-cut/2"
 MAGIC = b"LANEDCUT\x01\n"
 SUFFIX = ".cut"
 DEFAULT_BUDGET_BYTES = 16 * 2**30

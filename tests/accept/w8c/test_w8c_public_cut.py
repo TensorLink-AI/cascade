@@ -280,3 +280,21 @@ def test_the_public_command_caches_beside_the_mirrors_blob_cache(tmp_path):
         ["public", "--cache-dir", str(tmp_path), "--budget-bytes", "1",
          "--public-root", str(tmp_path), "--cut-cache-dir", str(tmp_path / "x")])
     assert fc._cut_cache(args, None).root == tmp_path / "x"
+
+
+def test_masked_histories_get_a_new_cut_schema_and_round_trip_with_their_nan(tmp_path):
+    """Owner 2026-12-01 ("it's meant to mask NaN"): a kept public window now
+    carries its whole history with its NaN (the scorer masks them), so a cut
+    file of the finite-suffix era must never be served: the schema moved."""
+    cut = _cutmod()
+    assert cut.CUT_SCHEMA == "lane-d-public-cut/2", (
+        "build_window changed what a cut window holds; CUT_SCHEMA must be bumped")
+    wins, drops = _source_windows("rmisc", 12, 7)
+    gappy = [w for w in wins if np.isnan(w["history"]).any()]
+    assert gappy, "a gappy history reaches the cut window (masked later, not cut away)"
+    cc = cut.CutCache(tmp_path)
+    assert cc.store("m" * 64, wins, {"rmisc": drops})
+    got, _ = cc.load("m" * 64)
+    by_id = {w["window_id"]: w for w in got}
+    for w in gappy:
+        assert by_id[w["window_id"]]["history"].tobytes() == w["history"].tobytes()
