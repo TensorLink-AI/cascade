@@ -278,10 +278,11 @@ class LaneDStep:
         """The court uids of the settlement this step PUBLISHED (or followed)
         at EXACTLY ``boundary`` (``None`` when there is none: lane D's share
         burns). Exact, never the latest one at or before ``boundary``: the
-        audit (``cascade.audit.checks.lane_d_pay``) pays only a record at the
-        settlement's own boundary, and a restarted node, a satellite and CI
-        hold no older court, so a carried-forward court would fork a running
-        node from them. Memory only; never raises."""
+        weight fold carries an older court itself, only within ``[lane_d]
+        court_carry_max_settlements`` and named in the receipt's
+        ``lane_d_court_boundary`` (owner 2026-12-01), which the audit
+        (``cascade.audit.checks.lane_d_pay``) reads. Memory only; never
+        raises."""
         try:
             b = int(boundary)
             with self._lock:
