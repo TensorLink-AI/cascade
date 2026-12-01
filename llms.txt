@@ -68,7 +68,7 @@ Percentages are shares of total emissions. A lane's pool is its budget; miners r
 - [Lane B: expert targets](docs/MINER_LANE_B.md): declared domain and horizon targets, selected expert rows, the slot judge and merge acceptance.
 - [Lane C: MarketCast](docs/MINER_LANE_C_MARKETCAST.md): the `mkt:market` target, the pinned Timestral base, confirmation and full-pay duration.
 - [Lane D: open weights](docs/MINER_LANE_D.md): BF16 cascade_pyramid checkpoints, the crown bar, the court and skip reasons.
-- [Lane D guide](docs/LANE_D.md): checkpoint format, `cascade lane-d` test/export/verify/submit/ready/status, forward-only judging, caps and FAQ.
+- [Lane D guide](docs/LANE_D.md): checkpoint format, `cascade lane-d` test/pull-king/export/verify/submit/ready/status, forward-only judging, caps and FAQ.
 - [MarketCast reference](docs/MARKETCAST.md): the MarketCast observation pool and scorer behind lane C.
 
 ## Submit
