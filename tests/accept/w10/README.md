@@ -220,6 +220,27 @@ The only fake is the model forward (`forecast_quantiles`); its torch path is
 the scorer's own and CI covers it. The module is loaded with `importlib`
 from `cascade/miner/lane_d.py` (W9 invariant 12).
 
+## `pull-king [--digest D] [--out DIR] [--index-url URL]` (owner 2026-12-01)
+
+Downloads a crowned lane D king from the Hippius registry
+(`test_w10_pull_king.py`). The signed `champions/lane_d/index.json` (default:
+the public manifest store of `[storage]`) must verify under `[manifest]
+validator_hotkey` (`cascade.lane_d.publish.verify_index`) before anything is
+pulled; the king is the newest crown, or `--digest`. Its Hub repo is
+`cascade.lane_d.publish.hub_repo(hub_namespace, context, hotkey)`, pulled with
+`hippius_hub.HippiusApi(token=False)` (anonymous, no ambient credential). The
+tests pin, with a fake index and a fake Hub:
+
+- a good index: the four files, `manifest.json`, `PROVENANCE.json` and
+  `MODEL_CARD.md` are written, byte-identical to the published ones, and the
+  next `cascade lane-d test --king DIR --king-context N` line is printed;
+- a bad signature is `index_signature_invalid` and the Hub is never called;
+- a file whose sha256 differs from the signed manifest is `hash_mismatch`
+  and no file (partial or staged) is left behind;
+- `--digest` picks a prior king's repo and files;
+- no index (HTTP 403/404) or an index with no king is `no_king`, naming the
+  house and `example-round`.
+
 ## Secrets (every flow)
 
 stdout, stderr and every log record never contain any of these:

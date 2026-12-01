@@ -166,7 +166,8 @@ def test_lane_d_help_has_runnable_examples_and_points_at_rules():
     for line in examples:
         args = _parse(shlex.split(line)[1:])
         seen.add(args.lane_d_cmd)
-    assert seen == {"example-round", "export", "verify", "submit", "ready", "status", "test"}, seen
+    assert seen == {"example-round", "export", "verify", "submit", "ready", "status", "test",
+                    "pull-king"}, seen
     assert any("--licence MIT" in line for line in examples)
 
 
