@@ -11,6 +11,12 @@ step, in order:
    thread's client);
 3. with W-S1 armed for the boundary's era, the era-start block hash and the
    era's sentinel drawn from it;
+3a. owner 2026-12-01 (timing only): when the boundary has held gate
+   candidates and a bench host, their gate sweep (with KING_D and the house)
+   starts on a background thread in the boundary's bench session, beside
+   the eval host's scoring; the gate in 6 adopts those rows only where the
+   suites and contexts match (``SweepSession.prefetch``), so the signed
+   report is the sequential one, byte for byte;
 4. the last published lane D receipt (``RECEIPT_LATEST_KEY``), which binds
    the local state (``expect_prior_sha256``, W7c);
 5. the settlement inputs (``inputs(boundary)``: pool snapshots, revealed
@@ -262,6 +268,9 @@ class LaneDStep:
         self._courts: dict[int, list[int | None]] = {}
         self._genesis: dict[int, bool] = {}
         self._lock = threading.Lock()
+        # owner 2026-12-01: the held gate candidates' bench sweep started at
+        # the step's start, [boundary, session, thread, used] (None: none)
+        self._prefetch: list | None = None
 
     # ── the weight fold's read ──────────────────────────────────────────────
 
@@ -365,6 +374,84 @@ class LaneDStep:
             log.warning("lane D settlement %d: bench host unavailable (%s); a crowning "
                         "candidate is held", boundary, e)
             return None
+
+    def _start_gate_prefetch(self, boundary: int, block_hash: str,
+                             sentinel: str | None) -> Any:
+        """Owner 2026-12-01 (timing only): at the step's start, sweep the
+        boundary's held gate candidates (and KING_D and the house) on the
+        bench host on a background thread while the eval host scores. Returns
+        the boundary's bench session doing it (the one the settlement then
+        gates with), or ``None``: no bench, no plan (no held candidate,
+        :meth:`~cascade.validator.lane_d_inputs.LaneDInputsSource.
+        gate_prefetch`), the king's full bench or an earlier prefetch still
+        on the host, or any failure; the gate then sweeps as before. Same
+        session id, suite draw, sentinel and contexts as the gate, and the
+        gate adopts a prefetched digest only when they match
+        (:meth:`~cascade.validator.lane_d_bench.SweepSession.prefetch`), so
+        the signed report is byte-identical either way."""
+        b = int(boundary)
+        pending = self._prefetch
+        if pending is not None:
+            pb, session, thread, used = pending
+            if pb == b and not used:
+                return session          # a retried tick: the same sweep, never a second
+            if thread.is_alive():
+                log.info("lane_d_gate_prefetch settlement %d: skipped (the settlement %d "
+                         "prefetch is still on the bench host)", b, pb)
+                return None
+            self._prefetch = None
+        plan_of = getattr(self._inputs, "gate_prefetch", None)
+        if self._bench is None or not callable(plan_of):
+            return None
+        kb = self._king_bench
+        try:
+            if kb is not None and getattr(kb, "running", None):
+                log.info("lane_d_gate_prefetch settlement %d: skipped (the king's full bench "
+                         "is on the bench host)", b)
+                return None
+            plan = plan_of(b)
+            if not plan or not plan.get("digests"):
+                return None
+            session = self._bench(b)
+            if session is None or not callable(getattr(session, "prefetch", None)):
+                return None
+            from .lane_d_gate import gate_record
+
+            suite = gate_record(self.cfg.lane_d, b, block_hash, sentinel=sentinel)["suite"]
+            suites = (suite,) if sentinel is None else (suite, str(sentinel))
+            digests = tuple(plan["digests"])
+            contexts = dict(plan["contexts"])
+        except Exception as e:  # noqa: BLE001 — timing only: the gate sweeps as before
+            log.warning("lane_d_gate_prefetch settlement %d: not started (%s: %s)", b,
+                        type(e).__name__, e)
+            return None
+
+        def run() -> None:
+            try:
+                kept = session.prefetch(digests, suites, contexts=contexts)
+                log.info("lane_d_gate_prefetch settlement %d: swept %d digest(s) ahead of the "
+                         "gate", b, len(kept))
+            except Exception as e:  # noqa: BLE001 — the gate sweeps them itself
+                log.warning("lane_d_gate_prefetch_failed settlement %d: %s: %s; the gate sweeps "
+                            "in order", b, type(e).__name__, e)
+
+        thread = threading.Thread(target=run, name="lane-d-gate-prefetch", daemon=True)
+        try:
+            thread.start()
+        except Exception as e:  # noqa: BLE001
+            log.warning("lane_d_gate_prefetch settlement %d: could not start (%s)", b, e)
+            return None
+        log.info("lane_d_gate_prefetch settlement %d: started (%d digest(s) incl. KING_D and "
+                 "the house, suites %s)", b, len(digests), list(suites))
+        self._prefetch = [b, session, thread, False]
+        return session
+
+    def _await_prefetch(self) -> None:
+        """Wait for a running prefetch to leave the bench host (one sweep on
+        it at a time); its own SSH timeout bounds the wait."""
+        pending = self._prefetch
+        if pending is not None:
+            pending[2].join()
 
     def _local_state(self, house: Mapping) -> dict:
         try:
@@ -758,6 +845,9 @@ class LaneDStep:
             except (TypeError, ValueError) as e:
                 raise LaneDWiringError("settle_refused",
                                        f"era {era}: no sentinel draw ({e})") from e
+        # owner 2026-12-01: the held candidates' gate sweep runs while the
+        # eval host scores (timing only; see _start_gate_prefetch).
+        ahead = self._start_gate_prefetch(b, block_hash, sentinel)
         latest = self._latest_receipt()
         inp = self._read_inputs(b)
         picked_with = getattr(inp, "channel_block_hash", None)
@@ -797,7 +887,12 @@ class LaneDStep:
             self._request_publication(b, s, None)
             self._publish_status(b, s, inp.house, era=era, era_hash=era_hash)
             return s
-        session = self._bench_session(b)
+        if ahead is not None:
+            session = ahead
+            self._prefetch[3] = True        # used: a retry never reuses its rows
+        else:
+            self._await_prefetch()          # a stale prefetch leaves the host first
+            session = self._bench_session(b)
         s = self._settle(b, inp,
                          expect=None if latest is None else latest["posterior_state_sha256"],
                          block_hash=block_hash, sentinel=sentinel, bench=session)
@@ -807,6 +902,8 @@ class LaneDStep:
         self._publish(b, s)
         self._request_publication(b, s, record)
         self._publish_status(b, s, inp.house, era=era, era_hash=era_hash)
+        self._await_prefetch()              # never beside the king's full bench
+        self._prefetch = None
         self._schedule_king_bench(b, inp)
         return s
 

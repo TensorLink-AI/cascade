@@ -618,6 +618,30 @@ def _keeps_hold(rec: dict, state: dict) -> bool:
     return True
 
 
+def held_gate_digests(state: dict, cfg, boundary: int) -> list[str]:
+    """Owner 2026-12-01 (timing only): the digests a settlement at
+    ``boundary`` would re-gate as held (:func:`_held_candidates` and the held
+    house entry), read from ``state`` WITHOUT changing it. The box uses it
+    to start their bench sweep ahead of the scoring phase
+    (:meth:`~cascade.validator.lane_d_bench.SweepSession.prefetch`); the
+    settlement still decides its candidates itself, so a digest named here
+    and not gated costs a sweep, never a different record."""
+    if _closing(cfg, boundary):
+        return []
+    king = state["king"]["digest"]
+
+    def held(rec) -> bool:
+        hold = rec.get("gate_hold") if isinstance(rec, dict) else None
+        return (rec["status"] in OPEN_STATUSES and bool(hold)
+                and hold["king_d"] == king)
+
+    out = [dg for dg, rec in sorted(state["entries"].items()) if held(rec)]
+    house_rec = state.get(HOUSE_ENTRY_KEY) if state["king"].get("house") else None
+    if house_rec is not None and held(house_rec):
+        out.append(str(state["house"]["digest"]))
+    return out
+
+
 def _ranked(cands: list[dict]) -> list[dict]:
     """Max-T order: highest LCB first, then the earlier reveal, then digest."""
     return sorted(cands, key=lambda c: (-c["lcb"], c["reveal_ts"], c["digest"]))
@@ -2382,5 +2406,5 @@ def absent_settlement(*, cfg, boundary: int, state_path, house: dict, reason: st
                            receipt=receipt)
 
 
-__all__ = ["LaneDSettlement", "absent_settlement", "judge_cohort", "load_pool",
-           "settle_lane_d", "window_id"]
+__all__ = ["LaneDSettlement", "absent_settlement", "held_gate_digests", "judge_cohort",
+           "load_pool", "settle_lane_d", "window_id"]
