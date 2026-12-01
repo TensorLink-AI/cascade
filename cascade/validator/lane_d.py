@@ -1578,7 +1578,11 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
     # queue's selection is deferred, unjudged and uncharged, to the next
     # settlement (``pending`` / ``pending_floor``, a reason the released
     # checkers accept): no forecast check, no frozen set, no cohort.
-    defer = bool(held) or house_held
+    # Owner 2026-12-01 (one-off, "don't run rounds until this king gets emissions"):
+    # settlement 9625500 duels nobody, so its report publishes at once and every
+    # validator pays the new king (crowned at 9624600); its entries defer to the
+    # next settlement with the same skip a held-candidate settlement uses.
+    defer = bool(held) or house_held or int(boundary) in OWNER_NO_DUEL_BOUNDARIES
 
     # A member whose forecasts are malformed on any pool window is the miner's fault
     # (the house's own: its entry closes, fail closed).
@@ -1626,6 +1630,9 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
         house_open = False
     return {"skipped": skipped, "held": held, "house_held": house_held, "chosen": chosen,
             "house_open": house_open, "house_rec": house_rec, "hd": hd}
+
+
+OWNER_NO_DUEL_BOUNDARIES = frozenset({9625500})
 
 
 def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
