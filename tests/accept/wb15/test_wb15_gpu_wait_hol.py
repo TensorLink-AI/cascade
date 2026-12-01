@@ -288,6 +288,9 @@ def test_two_waiting_entries_sharing_a_target_take_turns(tmp_path, esft):
 
 
 def test_non_waiting_entries_still_first_in_claim_order(tmp_path):
+    import cascade.trainer.row_claims as rc
+
+    assert hasattr(rc, "wait_order"), "row_claims.wait_order is missing (waiting entries not rotated)"
     sc = h.Scenario(tmp_path)
     _both_waiting(sc)
     # two non-waiting entries on the same target: the senior of them wins the
