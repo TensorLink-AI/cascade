@@ -6,21 +6,21 @@ The joint set over windows eligible for ALL of them (forward of the latest
 T) met no floor, so the latest-T member was dropped ``pending_floor`` until
 none was left: 61ab1757 (1,924 fresh windows of its own) was dropped because
 its joint set with the older 7b11d440 held 2 fresh windows, and 7b11d440
-alone had 84 fresh windows left (its other fresh ones were used in its
-9623700 duel), under the 20 % fresh share of a 1,000-window floor. Nobody
+alone had 84 fresh windows left (its other fresh ones were excluded as used
+in its 9623700 duel), under the 20 % fresh share of a 1,000-window floor. Nobody
 was judged.
 
 Now each member is its own cohort, in reveal order, over the windows
 eligible from its own T, within what is left of
 ``max_windows_per_settlement`` (earliest reveal first), with the floors per
-member; a frozen set whose fresh windows were spent on an earlier duel
-reopens and grows. The released satellite checkers (890fe6d1, 0445a442) pay
+member. A window a member was judged on before stays eligible (owner
+2026-12-01: "Miners should be able to use the same windows; it should be
+driven by cut-off"), and members share windows freely. The released satellite checkers (890fe6d1, 0445a442) pay
 a report with several miner cohorts.
 """
 
 from __future__ import annotations
 
-import json
 import subprocess
 
 import pytest
@@ -187,46 +187,34 @@ def test_the_window_budget_is_shared_across_cohorts_earliest_reveal_first(tmp_pa
         assert state["entries"][e["digest"]]["used_windows"] == []
 
 
-# ── a frozen set spent on an earlier duel reopens (7b11d440) ────────────────
+# ── windows are never spent: the cut-off alone decides (owner 2026-12-01) ──
 
 
-def test_a_frozen_set_whose_fresh_windows_were_used_reopens_and_grows(tmp_path):
-    """7b11d440 at 9626400: frozen with 360 fresh windows, 276+ of them used
-    in its 9623700 duel; the frozen check counted the used ones, so the set
-    stayed frozen and every draw failed the fresh share. Now the check
-    counts only windows not yet judged: the set reopens, keeps those, and
-    grows with the windows that arrived since (all forward of its own T)."""
-    from cascade.validator.lane_d import load_pool_for
-    from cascade.validator.lane_d_frozen import advance_frozen_set, fresh_feasible
+def test_a_window_judged_in_an_earlier_duel_stays_eligible(tmp_path):
+    """Owner 2026-12-01: "Miners should be able to use the same windows; it
+    should be driven by cut-off." 7b11d440 at 9626400: 1,380 of its windows
+    were judged in its 9623700 duel against the house king; on the base they
+    were excluded against the new king, leaving 84 fresh. Now a window the
+    member was judged on before (against any king) stays in its set."""
+    from cascade.validator.lane_d import _cohort_set, load_pool_for
 
-    cfg = band_cfg(min_fresh_window_share=0.2, embargo_hours=48.0)
-    kt = T0 - 2 * 86_400
-
-    def fleet(tag, start, n=24):
-        return [band_series(f"{tag}-s{i % 4}-{i}", f"src{i % 4}", freq="min", step=MINUTE,
-                            region=736, start=start + i * 7, bound=T0) for i in range(n)]
-
-    first = fleet("first", T0 + HOUR)
-    d1 = write_band_pool(tmp_path / "p1", first, feeds=feeds_for(first, 48.0), snapshot="p1")
-    p1 = load_pool_for(d1, cfg)
-    froze = advance_frozen_set(None, [p1], t_entry=T0, t_king=kt, cfg=cfg, seed="s1")
-    assert froze["frozen"] is True
-    fresh = [w for w in froze["window_ids"] if w not in set(froze.get("embargo_ids") or ())]
-    used = fresh[: len(fresh) - 1]            # the earlier duel spent all but one
-    assert not fresh_feasible([w for w in froze["window_ids"] if w not in set(used)],
-                              froze.get("embargo_ids") or (), cfg), "fixture"
-    later = fleet("later", T0 + 20 * HOUR)
-    d2 = write_band_pool(tmp_path / "p2", first + later,
-                         feeds=feeds_for(first + later, 48.0), snapshot="p2")
-    p2 = load_pool_for(d2, cfg)
-    again = advance_frozen_set(json.loads(json.dumps(froze)), [p1, p2], t_entry=T0, t_king=kt,
-                               cfg=cfg, seed="s2", exclude=used)
-    assert again != froze, "a frozen set the draw can no longer serve stayed frozen"
-    assert not set(used) & set(again["window_ids"]), "a used window rejoined the set"
-    assert again["frozen"] is True and fresh_feasible(
-        again["window_ids"], again.get("embargo_ids") or (), cfg)
-    kept = set(froze["window_ids"]) - set(used)
-    assert kept <= set(again["window_ids"]), "the set was reset, not grown"
+    a_band, b_band, c_band = _bands()
+    records = a_band + b_band + c_band
+    A = w5c_entry("alpha", reveal_ts=T_A)
+    h = w5c_house()
+    cfg = lane_d_cfg()
+    pool = load_pool_for(write_pool(tmp_path / "pool", records, "w5c-reuse"), cfg)
+    every = wids(records)
+    used = every[: len(every) // 2]
+    rec = {"reveal_ts": T_A, "used_windows": list(used),
+           "frozen_set": {"frozen": True, "window_ids": list(every)}}
+    fc = {h["digest"]: model_forecasts(records, "bad", "house"),
+          A["digest"]: model_forecasts(records, "good", A["digest"])}
+    got, _ = _cohort_set([pool], [A["digest"]], [h["digest"]], h["reveal_ts"],
+                         {A["digest"]: rec}, fc, cfg, {}, {})
+    ids = {w["window_id"] for w, _, _ in got}
+    assert set(used) <= ids, "a window judged in an earlier duel was excluded (spent)"
+    assert ids == set(every)
 
 
 # ── the released satellite checkers pay several miner cohorts ───────────────
@@ -268,6 +256,7 @@ def test_fixture_two_miner_cohorts_with_own_t_bounds(tmp_path):
     assert [c["t_max"] for c in rep["cohorts"]] == [alice["reveal_ts"], bob["reveal_ts"]]
     a, b = (set(c["window_ids"]) for c in rep["cohorts"])
     assert a - b, "Alice was not judged on windows only her own T admits"
+    assert a & b, "members may share windows"
     win = {w["window_id"]: w for w in rep["windows"]}
     # every window has one record, so one class across the cohorts judging it
     assert all(win[x]["embargo_window"] is False for x in a & b)

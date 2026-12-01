@@ -18,14 +18,15 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    the §1.3 verdicts of
    :func:`~cascade.validator.lane_d_forward.eligible_windows` admit for
    ``max(T_E, T_K)`` (both clocks after the bound, mirror lag, forecast
-   products, present in S0, no backfill), excluding windows the entry was
-   already judged on, capped at
+   products, present in S0, no backfill), windows the entry was already
+   judged on included (owner 2026-12-01: the cut-off alone decides), capped at
    ``max_source_share`` with a drop seeded by the boundary, frozen at the
    floors (``min_windows``, ``min_clusters``). An unfrozen entry stays
-   ``pending_floor``; nothing resets at an era boundary (T18). A cohort is
-   the frozen members, judged on the intersection of their frozen sets that
-   is eligible for ``max(T over cohort ∪ king)`` and has forecasts; the
-   latest-T members are deferred until that intersection meets the floors.
+   ``pending_floor``; nothing resets at an era boundary (T18). Each frozen
+   member is its own cohort (owner 2026-12-01), in reveal order, judged on
+   its frozen set eligible for ``max(T_E, T_K)`` with forecasts (consecutive
+   members with the same candidate set share one); a member whose draw
+   misses the floors is deferred alone.
    With ``min_unseen_window_share`` below 1 (owner 2026-11-30: "like lane
    A, with at least some guaranteed unseen data") those are the cohort's
    UNSEEN windows and the draw fills the rest of the judged set with SEEN
@@ -932,8 +933,9 @@ def _cohort_set(pools: list[dict], members: list[str], bars: list[str], king_ts:
     ``max(T over cohort ∪ king)``, each window in the version of its earliest
     admitting snapshot (:func:`_admitted_versions`), with a usable target, a
     usable forecast from every bar the cohort is judged against (KING_D, plus
-    the house when a miner holds KING_D) and from every member, and no window
-    a member was already judged on; plus the §1.3 refusal counts.
+    the house when a miner holds KING_D) and from every member (a window a
+    member was judged on before stays in: owner 2026-12-01, the cut-off alone
+    decides); plus the §1.3 refusal counts.
 
     ``pinned`` maps a window an earlier cohort of this settlement already
     judged to its snapshot's sha256. The report carries one row per window,
@@ -956,8 +958,11 @@ def _cohort_set(pools: list[dict], members: list[str], bars: list[str], king_ts:
         if not _usable(w, h) or any(
                 _fc_ok(forecasts.get(b), wid, h, picks) is not True for b in bars):
             continue
-        if any(wid in recs[m]["used_windows"]
-               or _fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
+        # owner 2026-12-01 ("miners should be able to use the same windows;
+        # it should be driven by cut-off"): a window a member was judged on
+        # before (against any king) stays eligible; only the cut-off rule
+        # (its T and KING_D's) decides.
+        if any(_fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
             continue
         out.append((w, pool, v))
     return out, refused
@@ -973,10 +978,10 @@ def _seen_set(pools: list[dict], members: list[str], bars: list[str], king_ts: i
     (:func:`~cascade.validator.lane_d_forward.seen_pick_ids`) whose verdict
     for ``max(T over cohort ∪ king)`` is ``seen`` (not provably unseen, but
     from a listed feed with recorded clocks, not a forecast product), with a
-    usable target, a usable forecast from every bar and member, and that no
-    member was judged on before. A window any snapshot admits as unseen for
-    that bound is never a seen candidate, nor one a cohort of this settlement
-    judged from another snapshot."""
+    usable target and a usable forecast from every bar and member (a window
+    a member was judged on before included, owner 2026-12-01). A window any
+    snapshot admits as unseen for that bound is never a seen candidate, nor
+    one a cohort of this settlement judged from another snapshot."""
     if not seen_on(cfg) or not pools:
         return []
     pool = pools[-1]
@@ -999,8 +1004,11 @@ def _seen_set(pools: list[dict], members: list[str], bars: list[str], king_ts: i
         if not _usable(w, h) or any(
                 _fc_ok(forecasts.get(b), wid, h, picks) is not True for b in bars):
             continue
-        if any(wid in recs[m]["used_windows"]
-               or _fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
+        # owner 2026-12-01 ("miners should be able to use the same windows;
+        # it should be driven by cut-off"): a window a member was judged on
+        # before (against any king) stays eligible; only the cut-off rule
+        # (its T and KING_D's) decides.
+        if any(_fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
             continue
         out.append((w, pool, v))
     return sorted(out, key=lambda x: x[0]["window_id"])
@@ -1101,6 +1109,117 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
             "freq_class": freq_class(freq), "h": int(h), "origin": int(w["target_ts"][0])}
 
 
+def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, cfg, picks: dict,
+                 block_hash, cap_seed: str, pub_ready, pinned: dict[str, str],
+                 windows_out: dict):
+    """The cohorts of one settlement and their draws, in order (owner
+    2026-12-01: "it shouldn't reset the window, it should only be from when
+    they submitted"; "miners should be able to use the same windows; it
+    should be driven by cut-off"). Score-free, so the floor pre-pass and the
+    judge run the same rule.
+
+    ``jobs``: ``(king digest, stage, [member], {member: record}, is_house)``,
+    one per miner member in reveal order, then the house challenger. Yields
+    ``("skip", digest, reason, record)`` and ``("cohort", king digest, stage,
+    members, records, is_house, bars, king_ts, eligible, refused, seen,
+    picked, draw)``. Each miner member is judged on the windows eligible
+    from its own cut-off (``max(T_E, T_K)``), whatever any other member or an
+    earlier duel used; consecutive members whose candidate sets coincide
+    (record for record) share one cohort and one draw. The draws share
+    ``max_windows_per_settlement``, earliest reveal first; a member whose
+    draw misses the floors waits ``pending_floor`` alone. Each cohort's
+    picked windows enter ``pinned`` / ``windows_out`` before it is yielded
+    (a later cohort skips a window an earlier one judged under another
+    record: the report holds one per window)."""
+    jobs = list(jobs)
+    advanced: set[str] = set()
+    while jobs:
+        kd, stage, members, recs, is_house = jobs.pop(0)
+        members = list(members)
+        king_ts = king_ts_of(kd)
+        # DEC-CA-0076 (owner 2026-11-24): KING_D is the only bar. At genesis
+        # it is the house; after the first miner crown the house is no
+        # second bar (W5c change 3 retired).
+        bars = [kd]
+        if king_ts is None or any(forecasts.get(b) is None or not pub_ready(b) for b in bars):
+            for m in members:
+                yield ("skip", m, "king_unscored", recs[m])
+            continue
+        # A member without a public score set (never asked of the eval host)
+        # cannot be judged on the combined rule: it waits (fail closed).
+        for m in [m for m in members if not pub_ready(m)]:
+            yield ("skip", m, "king_unscored", recs[m])
+            members.remove(m)
+        if not members:
+            continue
+        members = sorted(members, key=lambda m: (recs[m]["reveal_ts"], m))
+        frozen = []
+        for m in members:
+            rec = recs[m]
+            if m not in advanced:
+                rec["frozen_set"] = _advance_member(rec, pools, int(king_ts), cfg, cap_seed)
+                advanced.add(m)
+            if rec["frozen_set"]["frozen"]:
+                frozen.append(m)
+            else:
+                yield ("skip", m, "pending_floor", rec)
+        members = frozen
+        if not members:
+            continue
+        # W5j: the judged windows are the cohort's seeded per-bin draw over
+        # its eligible set, within what is left of the settlement's
+        # max_windows_per_settlement (earlier cohorts, i.e. earlier reveals,
+        # draw first); a draw below the floors (or short of the minimum fresh
+        # share, or out of budget) leaves the member pending.
+        budget = int(cfg.max_windows_per_settlement) - len(windows_out)
+
+        def cands_of(ms, recs, bars=bars, king_ts=king_ts):
+            el, why = _cohort_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned,
+                                  picks)
+            # owner 2026-11-30: the seen candidates the draw fills the set with
+            sc = _seen_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned, picks, el)
+            return (_same_record(el, windows_out, cfg, picks), why,
+                    _same_record(sc, windows_out, cfg, picks))
+
+        eligible, refused, seen_c = cands_of(members, recs)
+        # The next members in reveal order whose candidate set is this one,
+        # window for window and record for record, join this cohort: one
+        # draw serves them all (the draw each would get alone), so they share
+        # the window budget instead of each spending it.
+        while not is_house and jobs and not jobs[0][4] and jobs[0][0] == kd:
+            nm = jobs[0][2][0]
+            nrec = jobs[0][3][nm]
+            if not pub_ready(nm):
+                break
+            if nm not in advanced:
+                nrec["frozen_set"] = _advance_member(nrec, pools, int(king_ts), cfg, cap_seed)
+                advanced.add(nm)
+            if not nrec["frozen_set"]["frozen"]:
+                break
+            n_el, _, n_sc = cands_of([nm], {**recs, nm: nrec})
+            if _cand_key(n_el, cfg, picks) != _cand_key(eligible, cfg, picks) \
+                    or _cand_key(n_sc, cfg, picks) != _cand_key(seen_c, cfg, picks):
+                break
+            jobs.pop(0)
+            recs = {**recs, nm: nrec}
+            members.append(nm)
+            eligible, refused, seen_c = cands_of(members, recs)
+        picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        while members and not ok:
+            m = members.pop()
+            yield ("skip", m, "pending_floor", recs[m])
+            if members:
+                eligible, refused, seen_c = cands_of(members, recs)
+                picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        if not members:
+            continue
+        for w, src_pool, v in picked:
+            pinned[w["window_id"]] = str(src_pool["sha256"])
+            windows_out[w["window_id"]] = _window_record(w, src_pool, v, cfg, picks)
+        yield ("cohort", kd, stage, members, recs, is_house, bars, king_ts, eligible, refused,
+               seen_c, picked, drawn)
+
+
 def _window_record(w: dict, src_pool: dict, v, cfg, picks: dict) -> dict:
     """The report's ``windows[]`` record of one judged window, as the
     cohort that judges it (its snapshot and its §1.3 verdict at the cohort's
@@ -1164,7 +1283,7 @@ def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str) 
     if prog is not None and int(prog.get("t_max", -1)) != t_max:
         prog = None
     prog = advance_frozen_set(prog, pools, t_entry=int(rec["reveal_ts"]), t_king=int(king_ts),
-                              cfg=cfg, seed=seed, exclude=rec["used_windows"])
+                              cfg=cfg, seed=seed)
     prog["t_max"] = t_max
     return prog
 
@@ -1660,93 +1779,17 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
     candidates: list[dict] = []
     # rev6.18 A3 (F4): every digest scored on the public half (report rows).
     pub_scored: set[str] = set()
-    # The members whose frozen set this settlement already advanced (a
-    # cohort looks ahead at the next member's set: see below).
-    advanced: set[str] = set()
-    while jobs:
-        kd, stage, members, recs, is_house = jobs.pop(0)
-        king_ts = _king_reveal_ts(state, kd)
-        # DEC-CA-0076 (owner 2026-11-24): KING_D is the only bar. At genesis
-        # it is the house; after the first miner crown the house is no
-        # second bar (W5c change 3 retired).
-        bars = [kd]
-        if king_ts is None or any(forecasts.get(b) is None or not _pub_ready(pub_of(b))
-                                  for b in bars):
-            for m in members:
-                skip(m, "king_unscored", recs[m])
+    for step in _cohort_plan(jobs, king_ts_of=lambda kd: _king_reveal_ts(state, kd),
+                             pools=pools, forecasts=forecasts, cfg=cfg, picks=picks,
+                             block_hash=boundary_block_hash, cap_seed=cap_seed,
+                             pub_ready=lambda dg: _pub_ready(pub_of(dg)), pinned=pinned,
+                             windows_out=windows_out):
+        if step[0] == "skip":
+            _, m, why, rec = step
+            skip(m, why, rec)
             continue
-        # A member without a public score set (never asked of the eval host)
-        # cannot be judged on the combined rule: it waits (fail closed).
-        for m in [m for m in members if not _pub_ready(pub_of(m))]:
-            skip(m, "king_unscored", recs[m])
-            members.remove(m)
-        if not members:
-            continue
-        members = sorted(members, key=lambda m: (recs[m]["reveal_ts"], m))
-        frozen = []
-        for m in members:
-            rec = recs[m]
-            if m not in advanced:
-                rec["frozen_set"] = _advance_member(rec, pools, int(king_ts), cfg, cap_seed)
-                advanced.add(m)
-            if rec["frozen_set"]["frozen"]:
-                frozen.append(m)
-            else:
-                skip(m, "pending_floor", rec)
-        members = frozen
-        if not members:
-            continue
-        # W5j: the judged windows are the cohort's seeded per-bin draw over
-        # its eligible set, within what is left of the settlement's
-        # max_windows_per_settlement (earlier cohorts, i.e. earlier reveals,
-        # draw first); a draw below the floors (or short of the minimum fresh
-        # share, or out of budget) leaves the member pending.
-        budget = int(cfg.max_windows_per_settlement) - len(windows_out)
-
-        def cands_of(ms, bars=bars, king_ts=king_ts, recs=recs):
-            el, why = _cohort_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned,
-                                  picks)
-            # owner 2026-11-30: the seen candidates the draw fills the set with
-            sc = _seen_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned, picks, el)
-            # owner 2026-12-01: cohorts of one settlement have different T;
-            # the report holds ONE record per judged window, so a window an
-            # earlier cohort judged under another record (its class at that
-            # cohort's bound) is left out of this one (fail closed).
-            return (_same_record(el, windows_out, cfg, picks), why,
-                    _same_record(sc, windows_out, cfg, picks))
-
-        eligible, refused, seen_c = cands_of(members)
-        # The next members in reveal order whose own-T candidate set is this
-        # one, window for window and record for record, join this cohort:
-        # one draw serves them all (the same draw each would get alone), so
-        # they share the window budget instead of each spending it.
-        while not is_house and jobs and not jobs[0][4] and jobs[0][0] == kd:
-            nm = jobs[0][2][0]
-            nrec = jobs[0][3][nm]
-            if not _pub_ready(pub_of(nm)):
-                break
-            if nm not in advanced:
-                nrec["frozen_set"] = _advance_member(nrec, pools, int(king_ts), cfg, cap_seed)
-                advanced.add(nm)
-            if not nrec["frozen_set"]["frozen"]:
-                break
-            n_el, _, n_sc = cands_of([nm], recs={**recs, nm: nrec})
-            if _cand_key(n_el, cfg, picks) != _cand_key(eligible, cfg, picks) \
-                    or _cand_key(n_sc, cfg, picks) != _cand_key(seen_c, cfg, picks):
-                break
-            jobs.pop(0)
-            recs = {**recs, nm: nrec}
-            members.append(nm)
-            eligible, refused, seen_c = cands_of(members, recs=recs)
-        picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget, seen_c)
-        while members and not ok:
-            m = members.pop()
-            skip(m, "pending_floor", recs[m])
-            if members:
-                eligible, refused, seen_c = cands_of(members, recs=recs)
-                picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget, seen_c)
-        if not members:
-            continue
+        (_, kd, stage, members, recs, is_house, bars, king_ts, eligible, refused, seen_c,
+         picked, drawn) = step
         ws = [w for w, _, _ in picked]
         scores = {}
         scored = [*bars, *members]
@@ -1754,9 +1797,8 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             pairs = [score_window(forecasts[dg][w["window_id"]], w["target"], w["history"],
                                   w["seasonal_period"]) for w in ws]
             scores[dg] = (np.asarray([p[0] for p in pairs]), np.asarray([p[1] for p in pairs]))
-        for i, (w, src_pool, v) in enumerate(picked):
-            pinned[w["window_id"]] = str(src_pool["sha256"])
-            windows_out[w["window_id"]] = _window_record(w, src_pool, v, cfg, picks)
+        for i, (w, _src_pool, _v) in enumerate(picked):
+            # (``pinned`` / ``windows_out`` already hold it: _cohort_plan)
             for dg in scored:
                 rows.append({"window_id": w["window_id"], "digest": dg, "cohort": len(cohorts),
                              "crps": float(scores[dg][0][i]), "mase": float(scores[dg][1][i])})

@@ -244,9 +244,10 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   never blocks yours. Entries are judged in reveal order, earliest first,
   sharing the settlement's `max_windows_per_settlement` budget. If the
   budget runs short of `min_windows`, the later entries wait
-  (`pending_floor`) for the next settlement. Windows you were already
-  judged on are never used again. If that leaves too few fresh windows,
-  your set reopens and grows with the newer windows.
+  (`pending_floor`) for the next settlement. Only the cut-off decides
+  which windows you can be judged on: entries may share windows, and a
+  window you were judged on in an earlier duel (against any king) stays
+  eligible.
 
 ## How you are paid
 

@@ -30,8 +30,10 @@ behaviour is change 3, and those tests fail on main.
 
 - A member's set is its frozen set that is eligible (§1.3, W5a) for its own
   `t_max`, with a usable target and a usable forecast from the king and the
-  member, minus the windows it was already judged on. No other member's T
-  or frozen set shrinks it.
+  member. A window the member was judged on in an earlier duel (against any
+  king) stays in (owner 2026-12-01: "Miners should be able to use the same
+  windows; it should be driven by cut-off"), and members share windows. No
+  other member's T or frozen set shrinks it.
 - The settlement's `max_windows_per_settlement` budget is shared across the
   cohorts, earliest reveal first (a window judged in two cohorts counts once).
 - A window an earlier cohort of the settlement judged under a different
@@ -48,9 +50,8 @@ behaviour is change 3, and those tests fail on main.
 - A deferred entry is not judged: no rows, no verdict, not in `judged`. It
   gets one `skipped` record with the typed reason `pending_floor` (in
   `ENTRY_REASONS`), and its state stays `pending` / `pending_floor` with
-  `used_windows` unchanged. Its `frozen_set` stays frozen and unchanged,
-  unless the windows it was not yet judged on can no longer meet the fresh
-  share: then it reopens and grows (W5b).
+  `used_windows` unchanged (a record of what it was judged on; it no longer
+  excludes anything). Its `frozen_set` stays frozen and unchanged.
 - At the next settlement it is judged on its frozen set: the cohort's
   `set_sha256` equals the frozen set's.
 - The released satellite checkers (890fe6d1, 0445a442) pay a report with
