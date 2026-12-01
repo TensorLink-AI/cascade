@@ -283,9 +283,11 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   time T (and the king's, if the king is newer). A later entry never
   shrinks your set, and an earlier entry that cannot meet the floors yet
   never blocks yours. Entries are judged in reveal order, earliest first,
-  sharing the settlement's `max_windows_per_settlement` budget. If the
-  budget runs short of `min_windows`, the later entries wait
-  (`pending_floor`) for the next settlement. Only the cut-off decides
+  sharing the settlement's `max_windows_per_settlement` budget, which
+  counts each window once: a window an earlier entry was already judged on
+  this settlement costs a later entry nothing. If the new windows a later
+  entry's draw needs do not fit what is left, its draw shrinks to fit; below
+  `min_windows` it waits (`pending_floor`) for the next settlement. Only the cut-off decides
   which windows you can be judged on: entries may share windows, and a
   window you were judged on in an earlier duel (against any king) stays
   eligible.
