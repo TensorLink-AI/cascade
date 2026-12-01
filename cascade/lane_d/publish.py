@@ -1,10 +1,17 @@
 """Lane D king publication (LANE_D_PLAN §11.1, W13).
 
-A crowned lane D king leaves the private vault for three public mirrors (the
-Hippius Hub, the R2 public bucket and the HF dataset
-:data:`HF_MIRROR_REPO`), is listed in the signed
+A crowned lane D king leaves the private vault for its public mirrors, is
+listed in the signed
 ``champions/lane_d/index.json`` and gets repo cards
 ``champions/lane_d/<digest>/{PROVENANCE.json, MODEL_CARD.md}``.
+
+Which mirrors (owner 2026-12-01): ``[lane_d_ops] king_mirrors``, a subset of
+:data:`MIRRORS` (the Hippius Hub, the R2 public bucket and the HF dataset
+:data:`HF_MIRROR_REPO`), default :data:`DEFAULT_KING_MIRRORS` = the Hub only.
+Publication, the read-back, the one-digest check, the takedown and the cards
+use that set and nothing else: with the Hub only, nothing touches R2 or HF and
+no check asks for them. The signed index entry names no mirror (its schema is
+unchanged by the set).
 
 Immutability (rev6.4 §1.2): Hippius offers no write-once storage mode, so
 nothing here asks a mirror for one and nothing published claims one. A
@@ -16,7 +23,7 @@ king's bytes are pinned by
   hash to the digest in the path and every file to its manifest sha256, so an
   overwrite in place, even a consistent rewrite of weights and manifest,
   reads as ``digest_mismatch``;
-* the signed digest in the index, and the three independent mirrors.
+* the signed digest in the index (and any further mirror configured).
 
 A mirror client is any object with ``put(key, data)``, ``get(key)`` (raises
 ``KeyError`` when absent), ``list(prefix)`` (sorted keys), ``size(key)`` and
@@ -31,9 +38,9 @@ there to each mirror, and each read-back is hashed chunk by chunk
 (:data:`cascade.lane_d.storage.STREAM_CHUNK_BYTES`). A client without them is
 given and asked for whole files as bytes (test fakes, small local copies).
 
-Takedown (rev5, B13): a licence or rights claim removes the Hub and HF copies
-(:func:`takedown`); the vault, the R2 copy, the digest and the verdict record
-stay, and the re-signed index marks the king ``takedown``.
+Takedown (rev5, B13): a licence or rights claim removes the configured Hub
+and HF copies (:func:`takedown`); the vault, any R2 copy, the digest and the
+verdict record stay, and the re-signed index marks the king ``takedown``.
 
 Torch-free: stdlib plus the lane D intake helpers and the sr25519 verifier.
 """
@@ -60,7 +67,10 @@ from .intake import (
     manifest_digest,
 )
 
+# Every mirror a king MAY be published to; ``[lane_d_ops] king_mirrors``
+# picks the ones it is (owner 2026-12-01: the Hippius Hub only by default).
 MIRRORS = ("hub", "r2", "hf")
+DEFAULT_KING_MIRRORS = ("hub",)
 HF_MIRROR_REPO = "tensorlink-dev/cascade-lane-d-kings"
 # Mirror key layout: ``<KINGS_PREFIX>/<digest>/<file>``.
 KINGS_PREFIX = "lane-d-kings"
@@ -75,6 +85,9 @@ KING_FIELDS = ("hotkey", "context", "digest", "crown_block", "lcb", "gate", "sen
 # B13: the claims a takedown answers, and the mirrors it unpublishes.
 TAKEDOWN_REASONS = ("licence", "rights")
 TAKEDOWN_MIRRORS = ("hub", "hf")
+_MIRROR_WORDS = {"hub": "the Hippius Hub", "r2": "the R2 public mirror",
+                 "hf": f"the Hugging Face dataset `{HF_MIRROR_REPO}`"}
+_MIRROR_SHORT = {"hub": "Hub", "r2": "R2", "hf": "HF"}
 
 OK, MISSING, DIGEST_MISMATCH = "ok", "missing", "digest_mismatch"
 
@@ -109,6 +122,33 @@ class PublishError(ValueError):
 def hub_repo(ns: str, context: int, hotkey: str) -> str:
     """§11.1: the public Hub repository of a king."""
     return f"{ns}/laned-king-c{int(context)}-{str(hotkey)[:8]}"
+
+
+def king_mirror_names(names=None) -> tuple[str, ...]:
+    """The mirrors kings are published to, in :data:`MIRRORS` order: ``names``
+    (``[lane_d_ops] king_mirrors``), or :data:`DEFAULT_KING_MIRRORS` when
+    ``None``. A non-empty list of unique names from :data:`MIRRORS`, else
+    ``ValueError``."""
+    if names is None:
+        return DEFAULT_KING_MIRRORS
+    if isinstance(names, str) or not isinstance(names, list | tuple):
+        raise ValueError(f"king mirrors must be a list of names from {list(MIRRORS)}; "
+                         f"got {names!r}")
+    got = list(names)
+    if not got or len(set(got)) != len(got) or any(n not in MIRRORS for n in got):
+        raise ValueError(f"king mirrors must be a non-empty list of unique names from "
+                         f"{list(MIRRORS)}; got {got!r}")
+    return tuple(n for n in MIRRORS if n in got)
+
+
+def takedown_mirror_names(names=None) -> tuple[str, ...]:
+    """The configured mirrors a takedown unpublishes (those of
+    :data:`TAKEDOWN_MIRRORS`; an R2 copy stays)."""
+    return tuple(n for n in king_mirror_names(names) if n in TAKEDOWN_MIRRORS)
+
+
+def _spoken(parts: list[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
 def mirror_prefix(digest: str) -> str:
@@ -284,12 +324,15 @@ def verify_mirrors(digest: str, mirrors: Mapping) -> dict[str, str]:
 
 def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
                  alert: Callable[[dict], object],
-                 spool_dir: str | os.PathLike | None = None) -> dict:
-    """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the Hub, R2 and
-    HF mirrors under ``lane-d-kings/<digest>/`` and read every mirror back.
+                 spool_dir: str | os.PathLike | None = None,
+                 king_mirrors=None) -> dict:
+    """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the king mirrors
+    (``king_mirrors``, :func:`king_mirror_names`: the Hub only by default)
+    under ``lane-d-kings/<digest>/`` and read each of them back. A client in
+    ``mirrors`` outside that set is never called.
 
     The vault entry is re-hashed first (``vault_digest_mismatch``, alerted,
-    nothing written); all three mirrors are required (``mirror_missing``,
+    nothing written); every king mirror is required (``mirror_missing``,
     nothing written); a mirror that reads back other bytes is alerted and
     refused (``mirror_digest_mismatch``). A mirror that already holds the
     king intact is not rewritten. The vault is only read.
@@ -299,12 +342,15 @@ def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
     from there; that directory is removed before this returns or raises. A
     disk without room for it is refused first (``spool_disk_low``, nothing
     fetched, nothing written)."""
-    absent = [name for name in MIRRORS if name not in mirrors]
+    names = king_mirror_names(king_mirrors)
+    absent = [name for name in names if name not in mirrors]
     if absent:
-        raise PublishError("mirror_missing", f"publishing needs every mirror; missing {absent}")
+        raise PublishError("mirror_missing",
+                           f"publishing needs every king mirror {list(names)}; missing {absent}")
     spool = Path(tempfile.mkdtemp(prefix=SPOOL_PREFIX, dir=spool_dir))
     try:
-        return _publish_spooled(hotkey, digest, vault, mirrors, alert, spool)
+        return _publish_spooled(hotkey, digest, vault, {n: mirrors[n] for n in names}, alert,
+                                spool)
     finally:
         shutil.rmtree(spool, ignore_errors=True)
 
@@ -318,15 +364,14 @@ def _publish_spooled(hotkey: str, digest: str, vault, mirrors: Mapping,
             alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
         raise
     prefix = mirror_prefix(digest)
-    for name in MIRRORS:
-        client = mirrors[name]
+    for client in mirrors.values():
         if _verify_one(digest, client) == OK:
             continue
         for fname in sorted(files):
             _put_spooled(client, prefix + fname, files[fname],
                          int(manifest["files"][fname]["size"]))
         client.put(prefix + MANIFEST_OBJECT, raw_manifest)
-    verdicts = {name: _verify_one(digest, mirrors[name]) for name in MIRRORS}
+    verdicts = {name: _verify_one(digest, client) for name, client in mirrors.items()}
     bad = [name for name, v in verdicts.items() if v != OK]
     for name in bad:
         alert({"code": "mirror_digest_mismatch", "mirror": name, "digest": digest,
@@ -465,10 +510,12 @@ def publish_index(index: Mapping, store, signer_ss58: str) -> str:
 # ── repo cards (laned-king-sync.yml) ─────────────────────────────────────────
 
 
-def provenance(king: Mapping) -> dict:
-    """``PROVENANCE.json`` of one index entry."""
+def provenance(king: Mapping, king_mirrors=None) -> dict:
+    """``PROVENANCE.json`` of one index entry (``hf_repo`` only when the HF
+    dataset is a king mirror)."""
     out = {f: copy.deepcopy(king[f]) for f in KING_FIELDS}
-    out["hf_repo"] = HF_MIRROR_REPO
+    if "hf" in king_mirror_names(king_mirrors):
+        out["hf_repo"] = HF_MIRROR_REPO
     out["mirror_path"] = mirror_prefix(king["digest"])
     if "takedown" in king:
         out["takedown"] = copy.deepcopy(king["takedown"])
@@ -478,8 +525,12 @@ def provenance(king: Mapping) -> dict:
     return out
 
 
-def model_card(king: Mapping) -> str:
-    """``MODEL_CARD.md`` of one index entry."""
+def model_card(king: Mapping, king_mirrors=None) -> str:
+    """``MODEL_CARD.md`` of one index entry, naming the king mirrors only."""
+    names = king_mirror_names(king_mirrors)
+    where = _spoken([_MIRROR_WORDS[n] for n in names])
+    down = [_MIRROR_SHORT[n] for n in takedown_mirror_names(names)]
+    gone = f" from the {_spoken(down)} mirror{'s' if len(down) > 1 else ''}" if down else ""
     digest = king["digest"]
     sentinel = king["sentinel"]
     lines = [
@@ -496,8 +547,7 @@ def model_card(king: Mapping) -> str:
         "## Where the weights are",
         "",
         f"The checkpoint is not in git. Its files are published under `{mirror_prefix(digest)}`"
-        f" on the Hippius Hub, the R2 public mirror and the Hugging Face dataset "
-        f"`{HF_MIRROR_REPO}`.",
+        f" on {where}.",
         "",
         "## Checking a copy",
         "",
@@ -512,7 +562,7 @@ def model_card(king: Mapping) -> str:
         lines += [
             "## Takedown",
             "",
-            f"Unpublished from the Hub and HF mirrors at block {td['block']} after a "
+            f"Unpublished{gone} at block {td['block']} after a "
             f"{td['reason']} claim. The digest and the verdict record stay in the signed index.",
             "",
         ]
@@ -529,12 +579,14 @@ def _write_if_changed(path: Path, data: bytes) -> bool:
     return True
 
 
-def sync_cards(repo_root, index, signer_ss58: str) -> list[Path]:
+def sync_cards(repo_root, index, signer_ss58: str, king_mirrors=None) -> list[Path]:
     """Write the signed index and every king's cards under
     ``<repo_root>/champions/lane_d/``; returns the paths written (files whose
     bytes changed). ``index is None`` (lane D unarmed, nothing published)
     writes nothing. An index that does not verify under ``signer_ss58`` is
-    refused (``index_signature_invalid``) before anything is written."""
+    refused (``index_signature_invalid``) before anything is written. The
+    cards name the ``king_mirrors`` (:func:`king_mirror_names`)."""
+    names = king_mirror_names(king_mirrors)
     if index is None:
         return []
     if not verify_index(index, signer_ss58):
@@ -543,20 +595,23 @@ def sync_cards(repo_root, index, signer_ss58: str) -> list[Path]:
     planned: list[tuple[Path, bytes]] = [(root / "index.json", index_bytes(index))]
     for king in index["kings"]:
         d = root / king["digest"]
-        planned.append((d / PROVENANCE_FILE, index_bytes(provenance(king))))
-        planned.append((d / MODEL_CARD_FILE, model_card(king).encode("utf-8")))
+        planned.append((d / PROVENANCE_FILE, index_bytes(provenance(king, names))))
+        planned.append((d / MODEL_CARD_FILE, model_card(king, names).encode("utf-8")))
     return [path for path, data in planned if _write_if_changed(path, data)]
 
 
 # ── one digest, one identity ─────────────────────────────────────────────────
 
 
-def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
-    """§11.1: the report's crowned digest, the index, the vault and the
-    mirrors must agree. Read-only (vault and mirror ``get``/``list`` only,
+def check_one_digest(*, index, report, vault, mirrors: Mapping,
+                     king_mirrors=None) -> list[str]:
+    """§11.1: the report's crowned digest, the index, the vault and the king
+    mirrors (``king_mirrors``, :func:`king_mirror_names`; a client in
+    ``mirrors`` outside the set is not read) must agree. Read-only (vault and mirror ``get``/``list`` only,
     ``get_to`` where offered: files are hashed as they stream, none is kept).
     Returns problem codes; ``[]`` means everything agrees. The report's
     signature is the caller's check (``verify_report``)."""
+    names = king_mirror_names(king_mirrors)
     crowned = report.get("crowned") if isinstance(report, Mapping) else None
     if crowned is None:
         return ["report_no_crown"]
@@ -569,7 +624,7 @@ def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
     elif entry.get("crown_block") != report.get("boundary"):
         problems.append("crown_block_mismatch")
     if not isinstance(crowned, str) or not _DIGEST_RE.fullmatch(crowned):
-        return [*problems, "vault_digest_mismatch", *(f"{m}_{MISSING}" for m in MIRRORS)]
+        return [*problems, "vault_digest_mismatch", *(f"{m}_{MISSING}" for m in names)]
     hotkey = entry.get("hotkey") if entry is not None else _vault_hotkey(vault, crowned)
     try:
         if not isinstance(hotkey, str):
@@ -578,7 +633,7 @@ def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
     except PublishError:
         problems.append("vault_digest_mismatch")
     taken_down = entry is not None and isinstance(entry.get("takedown"), Mapping)
-    for name in MIRRORS:
+    for name in names:
         client = mirrors.get(name)
         verdict = _verify_one(crowned, client) if client is not None else MISSING
         if verdict == MISSING and taken_down and name in TAKEDOWN_MIRRORS:
@@ -675,13 +730,21 @@ def king_entry(report: Mapping, *, licence: str, sentinel: Mapping) -> dict:
 # ── takedown (rev5, B13) ─────────────────────────────────────────────────────
 
 
-def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, signer) -> dict:
-    """Unpublish a king from the Hub and HF mirrors after a licence or rights
-    claim and return the re-signed index whose entry gains
-    ``"takedown": {"reason", "block"}``. The vault, the R2 copy and every
-    §11.1 field stay. The input index is verified under ``signer`` first and
+def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, signer,
+             king_mirrors=None) -> dict:
+    """Unpublish a king from the configured Hub and HF mirrors
+    (:func:`takedown_mirror_names` of ``king_mirrors``: the Hub only by
+    default) after a licence or rights claim and return the re-signed index
+    whose entry gains ``"takedown": {"reason", "block"}``. The vault, any R2
+    copy and every §11.1 field stay; a client in ``mirrors`` outside the set
+    is never called. The input index is verified under ``signer`` first and
     never mutated; an unknown digest is refused (``unknown_king``) before any
     mirror changes."""
+    names = takedown_mirror_names(king_mirrors)
+    if not names:
+        raise PublishError("takedown_incomplete",
+                           f"no takedown mirror among the king mirrors "
+                           f"{list(king_mirror_names(king_mirrors))}")
     if not reason:
         raise ValueError("takedown needs a reason ('licence' or 'rights')")
     if reason not in TAKEDOWN_REASONS:
@@ -697,26 +760,27 @@ def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, s
     entry = next((k for k in kings if k["digest"] == digest), None)
     if entry is None:
         raise PublishError("unknown_king", f"{digest!r} is not in the index")
-    absent = [name for name in TAKEDOWN_MIRRORS if name not in mirrors]
+    absent = [name for name in names if name not in mirrors]
     if absent:
         raise PublishError("mirror_missing", f"takedown needs the {absent} mirror(s)")
     prefix = mirror_prefix(digest)
-    for name in TAKEDOWN_MIRRORS:
+    for name in names:
         client = mirrors[name]
         for k in client.list(prefix):
             client.delete(k)
-    left = {name: mirrors[name].list(prefix) for name in TAKEDOWN_MIRRORS}
+    left = {name: mirrors[name].list(prefix) for name in names}
     if any(left.values()):
         raise PublishError("takedown_incomplete", f"objects remain under {prefix}: {left}")
     entry["takedown"] = {"reason": reason, "block": block}
     return build_index(kings, signer)
 
 
-__all__ = ["HF_MIRROR_REPO", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
+__all__ = ["DEFAULT_KING_MIRRORS", "HF_MIRROR_REPO", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
            "MIRRORS", "PUBLISH_CODES", "PUBLISH_REQUESTS_DIR", "PUBLISH_REQUEST_SCHEMA",
            "PublishError", "SENTINEL_NOT_ARMED", "SPOOL_MARGIN_BYTES", "SPOOL_PREFIX",
            "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS", "build_index", "check_one_digest",
-           "hub_repo", "index_body", "index_bytes", "king_entry", "mirror_prefix",
+           "hub_repo", "index_body", "index_bytes", "king_entry", "king_mirror_names",
+           "mirror_prefix",
            "model_card", "provenance", "publish_index", "publish_king", "publish_request",
            "publish_request_path", "sentinel_entry", "spool_bytes_needed", "sync_cards",
-           "takedown", "verify_index", "verify_mirrors"]
+           "takedown", "takedown_mirror_names", "verify_index", "verify_mirrors"]

@@ -18,3 +18,14 @@ cascade/lane_d/ops_jobs.py
 # Lane D ops gaps PR: the production mirror clients (Hub / HF / R2 over the
 # existing storage clients and key names) the king-publish / takedown jobs use.
 cascade/lane_d/mirrors.py
+# Owner 2026-12-01 (king weights on the Hippius Hub only): the mirror set is
+# [lane_d_ops] king_mirrors, parsed here; the publish / check unit templates,
+# the streaming unit tests and the docs that name the mirrors ride along.
+cascade/shared/config/lane_d_ops.py
+deploy/laned/systemd/cascade-laned-king-publish.service
+deploy/laned/systemd/cascade-laned-king-check.service
+tests/unit/test_lane_d_king_publish_streaming.py
+docs/LANE_D.md
+docs/MINER_LANE_D.md
+docs/OPERATOR.md
+docs/ARCHITECTURE.md

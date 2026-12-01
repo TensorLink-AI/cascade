@@ -2,7 +2,8 @@
 # publication. Every crowned persisted lane D report not yet in the signed
 # index (the validator's settlement step leaves
 # lane_d_publish_requests/<boundary>.json beside lane_d_state.json) is copied
-# from the vault to the Hub, R2 and HF mirrors with a read-back re-hash, the
+# from the vault to the king mirrors ([lane_d_ops] king_mirrors of
+# LANED_CHAIN_TOML; default the Hippius Hub only) with a read-back re-hash, the
 # index is re-signed with the validator hotkey (by name from the wallet dir),
 # put on the public manifest store and written to LANED_INDEX for king-check.
 # publish_king holds no checkpoint in memory: the king is spooled to a

@@ -28,8 +28,9 @@ def king(tmp_path):
 def _publish(king, mirrors, alerts=None):
     hotkey, vault, digest, _ = king
     sink = alerts if alerts is not None else []
-    return h.publish().publish_king(hotkey=hotkey, digest=digest, vault=vault,
-                                    mirrors=mirrors, alert=sink.append)
+    pk = h.publish().publish_king
+    return pk(hotkey=hotkey, digest=digest, vault=vault, mirrors=mirrors, alert=sink.append,
+              **h.every_mirror(pk))
 
 
 def test_publish_writes_every_mirror_and_each_hashes_to_the_digest(king):

@@ -77,8 +77,8 @@ pool, and the bench gate, caps and queue run only live.
 **Where `--king` and `--pool-dir` come from.** No `cascade` command downloads either
 yet. Before the first lane D crown the bar is the house, a BF16 cast of the
 frozen lane A king (uid 164) that the operator builds and does not publish.
-After a crown, each king's checkpoint is published (HF dataset
-`tensorlink-dev/cascade-lane-d-kings`, indexed in the signed
+After a crown, each king's checkpoint is published (Hippius Hub repo
+`cascade/laned-king-c<context>-<hotkey8>`, indexed in the signed
 `champions/lane_d/index.json`). Spent `pool_d` snapshots are public (see
 [Past evaluations](#past-evaluations)): every window of a snapshot no entry
 can still be judged on, with the house's forecasts and scores. Preview on
@@ -284,8 +284,7 @@ These are shares of the validators' weight vector, not TAO or dollars.
 - **Train on multivariate data.** Panels are scored as panels. Related
   channels (covariates, sensor groups, sales hierarchies) are where a model
   can beat a univariate king.
-- **Fine-tune the king.** Kings are public under MIT (Hub, R2, HF mirror
-  `tensorlink-dev/cascade-lane-d-kings`). `python -P -m
+- **Fine-tune the king.** Kings are public under MIT on the Hippius Hub. `python -P -m
   cascade.miner.lane_d_finetune` (`--base`, `--data`, `--out`, `--steps`,
   `--lr`, `--context-length`, `--dry-run`) is a starting point.
 - **Distil only from teachers you may republish.** Restricted-licence
@@ -413,5 +412,5 @@ used.
 **Does winning lane A help in lane D?** The lane A king is the house. It is
 the bar for the first crown only, and never a paid seat.
 
-**Where are kings published?** Hippius Hub, the R2 public mirror and the HF
-mirror, indexed in the signed `champions/lane_d/index.json`.
+**Where are kings published?** The Hippius Hub only, indexed in the signed
+`champions/lane_d/index.json`.

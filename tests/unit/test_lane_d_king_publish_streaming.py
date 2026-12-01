@@ -27,7 +27,7 @@ from cascade.lane_d import mirrors as mirrors_mod
 from cascade.lane_d import ops_jobs, publish, storage
 from cascade.lane_d.hippius_vault import S3VaultStorage
 from cascade.lane_d.storage import FilesystemStorage
-from tests.accept.w13.helpers import MIRRORS, FakeMirror, vault_with_king
+from tests.accept.w13.helpers import MIRRORS, FakeMirror, every_mirror, vault_with_king
 
 REPO = Path(__file__).resolve().parents[2]
 SYSTEMD = REPO / "deploy" / "laned" / "systemd"
@@ -142,7 +142,8 @@ def king(tmp_path):
 def _publish(king, mirrors, alerts=None, vault=None):
     return publish.publish_king(
         hotkey=HOTKEY, digest=king["digest"], vault=vault or king["vault"], mirrors=mirrors,
-        alert=(alerts if alerts is not None else []).append, spool_dir=king["spool"])
+        alert=(alerts if alerts is not None else []).append, spool_dir=king["spool"],
+        **every_mirror(publish.publish_king))
 
 
 def _writes(mirrors) -> list[tuple[str, str]]:
