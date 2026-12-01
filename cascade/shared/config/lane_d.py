@@ -160,6 +160,14 @@ class LaneDConfig:
     # they replace the retired geometric ``king_decay``.
     reward_prior_kings: int = 2
     court_weights: tuple[float, ...] = (0.80, 0.15, 0.05)
+    # Owner 2026-12-01 ("miners only stop getting paid when someone beats
+    # them"): while a settlement's lane D report is not yet known, the weight
+    # vector pays the court of the most recent published settlement at most
+    # this many settlements back (0 = never carry: the share burns, the rule
+    # before). Older than that, or none ever published: lane D's share burns.
+    # A weight-side knob only: not a signed report parameter, not part of the
+    # eval host's judge request (lane_d_config_record leaves it out).
+    court_carry_max_settlements: int = 2
     # Rate limits, queue and TTLs (D3, D8, A1, A8, A9, B10).
     max_entries_per_settlement: int = 8
     max_open_per_coldkey: int = 2
@@ -429,6 +437,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,
         d_margin_start=d_start, d_margin_warmup_settlements=d_warmup,
         reward_prior_kings=rpk, court_weights=court_w,
+        court_carry_max_settlements=_int(ld.get("court_carry_max_settlements", 2),
+                                         "court_carry_max_settlements", lo=0, hi=64),
         max_entries_per_settlement=_int(ld.get("max_entries_per_settlement", 8),
                                         "max_entries_per_settlement", lo=1),
         max_open_per_coldkey=_int(ld.get("max_open_per_coldkey", 2),
@@ -447,6 +457,26 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         ready_ttl_blocks=_int(ld.get("ready_ttl_blocks", 7200), "ready_ttl_blocks", lo=1),
         notes=dict(notes) if isinstance(notes, dict) else {},
     )
+
+
+def court_carry_boundaries(round_cfg, boundary: int, max_settlements: int) -> list[int]:
+    """The settlement boundaries before ``boundary`` whose published lane D
+    court a vector at ``boundary`` may carry while ``boundary``'s own report
+    is not yet known, newest first: at most ``max_settlements`` of them
+    (``[lane_d] court_carry_max_settlements``), each the previous boundary on
+    the grid in force just before the later one (a cadence change is
+    honoured). One function, so the weight fold and the audit agree."""
+    from .rounds import effective_epoch_blocks
+
+    out: list[int] = []
+    b = int(boundary)
+    for _ in range(max(0, int(max_settlements))):
+        if b <= 0:
+            break
+        eb = max(1, int(effective_epoch_blocks(round_cfg, b - 1)))
+        b = (b - 1) // eb * eb
+        out.append(b)
+    return out
 
 
 # ── rev6.18 B5: the qualified lane D scoring environments ────────────────────
@@ -664,6 +694,7 @@ __all__ = [
     "RETIRED_LANE_D_F4_KEYS",
     "RETIRED_LANE_D_KEYS",
     "LaneDConfig",
+    "court_carry_boundaries",
     "lane_d_crown_bar",
     "parse_lane_d",
 ]

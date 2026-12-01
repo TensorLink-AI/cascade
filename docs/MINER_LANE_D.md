@@ -239,6 +239,11 @@ Lane D pays a **court**: the king and up to two prior kings, split
 limit. Empty seats renormalise over the miner kings that exist. A
 deregistered king's seat burns to `burn_uid` (unchanged): its uid no longer
 resolves, so it is never paid to whoever holds that uid now.
+Between a settlement boundary and the publication of that settlement's lane D
+report, the court of the most recent published settlement keeps being paid (at
+most `court_carry_max_settlements`, default 2, settlements back; older or none
+published: lane D's share burns), so a court stops being paid only when someone
+beats it.
 
 **Genesis (DEC-CA-0076).** Until a miner is first crowned, lane D pays nobody
 and burns nothing. Its share stays with lane A, its `takes_from` lane, so the
