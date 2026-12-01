@@ -2141,7 +2141,13 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
 
     new_king = None
     if passing:
-        best = _ranked(passing)[0]
+        # Owner 2026-12-01: candidates held from an earlier settlement are
+        # decided first (reveal order; their clear is on an earlier eval set,
+        # so their LCB is not comparable with this settlement's clears). A
+        # passing held candidate crowns ahead of any new clear; the audit
+        # already allows any passing held candidate (audit/lane_d.py).
+        held_passing = [c for c in passing if c.get("held")]
+        best = _ranked(held_passing or passing)[0]
         old = state["king"]
         if not old.get("house"):
             state["prior_kings"] = [_king_record(old)] + state["prior_kings"]
