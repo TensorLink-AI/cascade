@@ -272,6 +272,9 @@ def test_the_default_index_url_is_the_public_manifest_store():
 
 def test_the_hub_is_pulled_anonymously(monkeypatch):
     mod = _mod()
+    assert callable(getattr(mod, "hub_endpoint", None)), (
+        "pull-king has no hub_endpoint(): it must pull from the Hippius Hub's "
+        "huggingface_hub API (https://hub.hippius.com), not the registry API")
     seen = {}
 
     class Api:
