@@ -402,9 +402,12 @@ class _LazyApi:
 
 def open_live_vault(cfg, environ: Mapping[str, str] | None = None):
     """The private vault (read by publication only)."""
+    from ..shared.config.lane_d_ops import lane_d_ops_config
     from .hippius_vault import S3VaultStorage, VaultClient, VaultEndpoint
 
-    ep = VaultEndpoint.from_storage(cfg.storage, bucket=cfg.lane_d_ops.vault_bucket)
+    # ChainConfig has no ``lane_d_ops`` attribute: the table is parsed from
+    # ``cfg.raw`` (first live king-publish 2026-12-01 failed on it).
+    ep = VaultEndpoint.from_storage(cfg.storage, bucket=lane_d_ops_config(cfg).vault_bucket)
     return S3VaultStorage(VaultClient(ep, environ=environ))
 
 
