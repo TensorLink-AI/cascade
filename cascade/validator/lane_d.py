@@ -1111,7 +1111,7 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
 
 def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, cfg, picks: dict,
                  block_hash, cap_seed: str, pub_ready, pinned: dict[str, str],
-                 windows_out: dict):
+                 windows_out: dict, floored=frozenset()):
     """The cohorts of one settlement and their draws, in order (owner
     2026-12-01: "it shouldn't reset the window, it should only be from when
     they submitted"; "miners should be able to use the same windows; it
@@ -1130,7 +1130,11 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
     draw misses the floors waits ``pending_floor`` alone. Each cohort's
     picked windows enter ``pinned`` / ``windows_out`` before it is yielded
     (a later cohort skips a window an earlier one judged under another
-    record: the report holds one per window)."""
+    record: the report holds one per window).
+
+    ``floored``: miner members the floor pre-pass found below the floors (no
+    forecast was asked for them): each is skipped ``pending_floor`` where its
+    own draw would have failed, the report unchanged."""
     jobs = list(jobs)
     advanced: set[str] = set()
     while jobs:
@@ -1141,13 +1145,18 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
         # it is the house; after the first miner crown the house is no
         # second bar (W5c change 3 retired).
         bars = [kd]
-        if king_ts is None or any(forecasts.get(b) is None or not pub_ready(b) for b in bars):
+        # with every member below the floors no bar was forecast either
+        # (nothing is scored); the floors still run
+        only_floored = king_ts is not None and all(m in floored for m in members)
+        if king_ts is None or (not only_floored and any(
+                forecasts.get(b) is None or not pub_ready(b) for b in bars)):
             for m in members:
                 yield ("skip", m, "king_unscored", recs[m])
             continue
         # A member without a public score set (never asked of the eval host)
-        # cannot be judged on the combined rule: it waits (fail closed).
-        for m in [m for m in members if not pub_ready(m)]:
+        # cannot be judged on the combined rule: it waits (fail closed). A
+        # floored member was not asked: the floors below skip it.
+        for m in [m for m in members if m not in floored and not pub_ready(m)]:
             yield ("skip", m, "king_unscored", recs[m])
             members.remove(m)
         if not members:
@@ -1159,7 +1168,7 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
             if m not in advanced:
                 rec["frozen_set"] = _advance_member(rec, pools, int(king_ts), cfg, cap_seed)
                 advanced.add(m)
-            if rec["frozen_set"]["frozen"]:
+            if rec["frozen_set"]["frozen"] and m not in floored:
                 frozen.append(m)
             else:
                 yield ("skip", m, "pending_floor", rec)
@@ -1189,7 +1198,7 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
         while not is_house and jobs and not jobs[0][4] and jobs[0][0] == kd:
             nm = jobs[0][2][0]
             nrec = jobs[0][3][nm]
-            if not pub_ready(nm):
+            if nm in floored or not pub_ready(nm):
                 break
             if nm not in advanced:
                 nrec["frozen_set"] = _advance_member(nrec, pools, int(king_ts), cfg, cap_seed)
@@ -1205,13 +1214,11 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
             members.append(nm)
             eligible, refused, seen_c = cands_of(members, recs)
         picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
-        while members and not ok:
-            m = members.pop()
-            yield ("skip", m, "pending_floor", recs[m])
-            if members:
-                eligible, refused, seen_c = cands_of(members, recs)
-                picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
-        if not members:
+        if not ok:
+            # The members share one candidate set, so each alone gets this
+            # same draw: every one waits, in reveal order.
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
             continue
         for w, src_pool, v in picked:
             pinned[w["window_id"]] = str(src_pool["sha256"])
