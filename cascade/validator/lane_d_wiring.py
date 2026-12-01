@@ -169,6 +169,9 @@ class LaneDInputs:
     # W-OFFBOX (2026-11-28): the settlement's pool phase on the eval host
     # (settle_lane_d(pool_phase=)); None = judged in this process.
     pool_phase: Any = None
+    # owner 2026-12-01: the members the forecast plan found below the floors,
+    # never forecast (settle_lane_d(floored=)); () = every member was asked.
+    floored: tuple = ()
 
 
 def _eval_identity_of(cfg: Any, inp: Any, boundary: int) -> dict | None:
@@ -482,6 +485,8 @@ class LaneDStep:
                               **({} if _host_of(inp) is None else {"host": _host_of(inp)}),
                               **({} if getattr(inp, "pool_phase", None) is None
                                  else {"pool_phase": inp.pool_phase}),
+                              **({"floored": tuple(fl)} if (fl := getattr(inp, "floored", ()))
+                                 else {}),
                               **({"eval_identity": ident} if (ident := _eval_identity_of(
                                   self.cfg, inp, int(boundary))) else {}))
         except Exception as e:  # noqa: BLE001 — LaneDStateError, schema, pool or crash

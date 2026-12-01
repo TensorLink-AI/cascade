@@ -686,19 +686,171 @@ def judged_digests(*, cfg, boundary: int, boundary_ts, state: dict, house: dict,
     the bench), so no live forecast is read. ``None`` when lane D does not
     settle at ``boundary`` or it is already settled (the caller then asks
     as before)."""
+    plan = forecast_plan_request(cfg=cfg, boundary=boundary, boundary_ts=boundary_ts,
+                                 state=state, house=house, entries=entries, uid_of=uid_of,
+                                 armed=armed)
+    return None if plan is None else forecast_plan(plan, None, cfg=cfg)
+
+
+FORECAST_PLAN_SCHEMA = "lane-d-forecast-plan/1"
+
+
+def forecast_plan_request(*, cfg, boundary: int, boundary_ts, state: dict, house: dict,
+                          entries: list[dict], uid_of: dict, armed: dict | None,
+                          boundary_block_hash: str | None = None,
+                          max_channels: int | None = None) -> dict | None:
+    """The JSON input of :func:`forecast_plan` (``None`` when lane D does not
+    settle at ``boundary`` or it is already settled): the settlement's
+    selection inputs, with ``state`` a copy after the settlement's own
+    :func:`~cascade.validator.lane_d_state.migrate_confirm_pending` and
+    :func:`~cascade.validator.lane_d_state.refresh_house` (``state`` is never
+    changed), plus the floors' inputs the pools do not hold: the boundary
+    block hash (the cohort draw, the channel pick) and ``max_channels``,
+    exactly as :func:`settle_lane_d` receives them."""
     if not cfg.active(boundary) or int(state["boundary"]) >= int(boundary):
         return None
     st = copy.deepcopy(state)
     migrate_confirm_pending(st)
     refresh_house(st, check_house(dict(house)))
     armed_fields = None if armed is None else check_armed(armed, cfg)
-    sel = _choose(st, cfg, int(boundary), boundary_ts, copy.deepcopy(list(entries)),
-                  dict(uid_of), armed_fields, lambda _dg: False)
-    duel = list(sel["chosen"])
+    return {"schema": FORECAST_PLAN_SCHEMA, "lane_d": lane_d_config_record(cfg),
+            "boundary": int(boundary),
+            "boundary_ts": None if boundary_ts is None else int(boundary_ts),
+            "boundary_block_hash": boundary_block_hash,
+            "max_channels": None if max_channels is None else int(max_channels),
+            "armed_fields": plain_json(armed_fields, "armed_fields"),
+            "state": plain_json(st, "state"), "entries": plain_json(list(entries), "entries"),
+            "uid_of": plain_json(dict(uid_of), "uid_of")}
+
+
+def forecast_plan(plan: dict, pools: list[dict] | None = None, *, cfg=None,
+                  forecast_ids=None) -> dict:
+    """Which digests a settlement duels and which of its members the floors
+    leave pending, decided BEFORE any forecast is asked (owner 2026-12-01).
+
+    Runs the settlement's own selection (:func:`_choose`: registration, the
+    held gate candidates, the queue, the armed context and the judging
+    start) on a copy of ``plan["state"]`` (:func:`forecast_plan_request`).
+    No forecast exists yet, so no member is a ``checkpoint_fault`` here: the
+    duelled set is a superset of what the settlement duels (a member it
+    closes on its forecasts was forecast, as before), never a subset.
+
+    With ``pools`` (the settlement's snapshots in its order, oldest first:
+    on the lane D eval host, where the window clocks are) it also runs the
+    floors of the miner cohort, the same functions on the same inputs as
+    :func:`_judge_pools` (:func:`_below_floors`); none of them reads a
+    forecast but to ask that it is well formed, so every forecast the eval
+    host would make (on ``forecast_ids``, the windows
+    :func:`~cascade.validator.lane_d_inputs.pinned_windows` cuts; ``None``:
+    every pool window) is taken as well formed. ``floored`` lists the members left ``pending_floor``:
+    their frozen set is not frozen, or the cohort draw drops them (latest T
+    first). They need no forecast: :func:`_judge_pools` skips them
+    ``pending_floor`` at the step that does today, and the report is the
+    same bytes.
+
+    Returns ``{"duel", "king_d", "floored"}``: the duelled miner members plus
+    the house challenger when its cohort runs (``floored`` never names the
+    house), and the KING_D the cohorts are judged against. ``duel`` empty:
+    nobody is duelled (only held candidates re-gate, from the bench)."""
+    if not isinstance(plan, dict) or plan.get("schema") != FORECAST_PLAN_SCHEMA:
+        raise ValueError(f"not a {FORECAST_PLAN_SCHEMA} request")
+    cfg = lane_d_config_from_record(plan["lane_d"]) if cfg is None else cfg
+    b = int(plan["boundary"])
+    st = copy.deepcopy(plan["state"])
+    sel = _choose(st, cfg, b, plan["boundary_ts"], copy.deepcopy(list(plan["entries"])),
+                  dict(plan["uid_of"]), copy.deepcopy(plan["armed_fields"]),
+                  lambda _dg: False)
+    chosen = list(sel["chosen"])
+    duel = list(chosen)
     # the house challenger's cohort runs under exactly _judge_pools' condition
     if sel["house_open"] and not sel["house_held"] and not st["king"].get("house"):
         duel.append(sel["hd"])
-    return {"duel": sorted(set(duel)), "king_d": str(st["king"]["digest"])}
+    kd = str(st["king"]["digest"])
+    floored: list[str] = []
+    king_ts = _king_reveal_ts(st, kd)
+    if pools is not None and chosen and king_ts is not None:
+        floored = _below_floors(chosen, {m: st["entries"][m] for m in chosen}, pools=pools,
+                                king_ts=int(king_ts), bars=[kd], cfg=cfg, boundary=b,
+                                block_hash=plan["boundary_block_hash"],
+                                max_channels=plan["max_channels"], forecast_ids=forecast_ids)
+    return {"duel": sorted(set(duel)), "king_d": kd, "floored": floored}
+
+
+class _WellFormed:
+    """One digest's forecasts as :func:`forecast_plan` takes them: a
+    well-formed (zero-valued, never allocated) quantile array on every pool
+    window, in the window's scored shape (:func:`_fc_ok`)."""
+
+    def __init__(self, shapes: dict[str, tuple]):
+        self._shapes = shapes
+
+    def __contains__(self, wid) -> bool:
+        return wid in self._shapes
+
+    def __getitem__(self, wid):
+        return np.broadcast_to(np.float64(0.0), self._shapes[wid])
+
+
+def _below_floors(members: list[str], recs: dict[str, dict], *, pools: list[dict],
+                  king_ts: int, bars: list[str], cfg, boundary: int, block_hash,
+                  max_channels, forecast_ids=None) -> list[str]:
+    """The miner cohort's members :func:`_judge_pools` leaves
+    ``pending_floor`` when every forecast is well formed: its frozen-set
+    advance (:func:`_advance_member`, seeded by the settlement) and its
+    cohort draw loop (:func:`_cohort_set`, :func:`_seen_set`,
+    :func:`_drawn`: the latest-T member dropped until the draw meets the
+    floors), on copies of ``recs`` and of the pools (the channel pick reduces
+    the windows in place). Every digest's forecasts are well formed on
+    ``forecast_ids`` (``None``: on every pool window) and absent elsewhere."""
+    ids = None if forecast_ids is None else {str(x) for x in forecast_ids}
+    pools = [dict(p) for p in pools]
+    picks = _pick_channels(pools, block_hash, max_channels)
+    n_q = len(SCORING_LEVELS)
+    shapes = {}
+    for p in pools:
+        for w in p["windows"]:
+            wid = w["window_id"]
+            if wid and (ids is None or wid in ids):
+                h = window_horizon(w, cfg)
+                shapes[wid] = (forecast_shape(picks[wid], h, n_q) if wid in picks
+                               else (h, n_q))
+    fc = _WellFormed(shapes)
+    forecasts = {dg: fc for dg in [*bars, *members]}
+    recs = copy.deepcopy(recs)
+    cap_seed = f"lane-d/1:cap:{boundary}"
+    out: list[str] = []
+    frozen: list[str] = []
+    for m in sorted(members, key=lambda m: (recs[m]["reveal_ts"], m)):
+        recs[m]["frozen_set"] = _advance_member(recs[m], pools, int(king_ts), cfg, cap_seed)
+        (frozen if recs[m]["frozen_set"]["frozen"] else out).append(m)
+    if frozen:
+        budget = int(cfg.max_windows_per_settlement)
+
+        def ok_with(ms: list[str]) -> bool:
+            eligible, _ = _cohort_set(pools, ms, bars, king_ts, recs, forecasts, cfg, {}, picks)
+            seen_c = _seen_set(pools, ms, bars, king_ts, recs, forecasts, cfg, {}, picks,
+                               eligible)
+            return _drawn(eligible, cfg, block_hash, budget, seen_c)[2]
+
+        ok = ok_with(frozen)
+        while frozen and not ok:
+            out.append(frozen.pop())
+            if frozen:
+                ok = ok_with(frozen)
+    return sorted(out)
+
+
+def settle_order(named: list[tuple[object, dict]]) -> list[dict]:
+    """The settlement's snapshot order (:func:`_load_pools`) of ``(key,
+    pool)`` pairs in pin order: the distinct earlier snapshots oldest first,
+    the newest last (a key listed twice, or equal to the newest's, once)."""
+    newest = named[-1][0]
+    seen, out = {newest}, []
+    for k, p in named[:-1]:
+        if k not in seen:
+            seen.add(k)
+            out.append(p)
+    return out + [named[-1][1]]
 
 
 def _ranked(cands: list[dict]) -> list[dict]:
@@ -1630,7 +1782,7 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
 
 def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
                  armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
-                 pools: list[dict], pub, crown_bar: float) -> dict:
+                 pools: list[dict], pub, crown_bar: float, floored=()) -> dict:
     """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
     step that reads a ``pool_d`` window (the channel pick, the forecast
     checks, the frozen sets, the cohort draws, the per-window scores), from
@@ -1644,7 +1796,15 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
     (:data:`~cascade.validator.lane_d_inputs.BOX_POOL_BUDGET_BYTES`); the lane D
     eval host runs it for the live settlement
     (:func:`cascade.eval.lane_d_settle.serve_settle`), where the pools and
-    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged."""
+    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged.
+
+    ``floored`` (owner 2026-12-01): the members :func:`forecast_plan` found
+    below the floors, which were never forecast (live or public). Each is
+    skipped ``pending_floor`` at the step that skips it with every forecast
+    asked (its frozen set is not frozen; or, frozen, the cohort draw drops
+    it, latest T first), so the judged record is the same; it is never
+    ``king_unscored`` for the forecasts it was not asked."""
+    floored = frozenset(str(dg) for dg in floored)
     pub_arr: dict[str, object] = {}
 
     def pub_of(dg: str):
@@ -1714,14 +1874,18 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         # it is the house; after the first miner crown the house is no
         # second bar (W5c change 3 retired).
         bars = [kd]
-        if king_ts is None or any(forecasts.get(b) is None or not _pub_ready(pub_of(b))
-                                  for b in bars):
+        # owner 2026-12-01: with every member below the floors no bar was
+        # forecast either (nothing is scored); the floors still run
+        only_floored = king_ts is not None and all(m in floored for m in members)
+        if king_ts is None or (not only_floored and any(
+                forecasts.get(b) is None or not _pub_ready(pub_of(b)) for b in bars)):
             for m in members:
                 skip(m, "king_unscored", recs[m])
             continue
         # A member without a public score set (never asked of the eval host)
-        # cannot be judged on the combined rule: it waits (fail closed).
-        for m in [m for m in members if not _pub_ready(pub_of(m))]:
+        # cannot be judged on the combined rule: it waits (fail closed). A
+        # floored member was not asked: the floors below skip it.
+        for m in [m for m in members if m not in floored and not _pub_ready(pub_of(m))]:
             skip(m, "king_unscored", recs[m])
             members.remove(m)
         if not members:
@@ -1735,7 +1899,12 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                 frozen.append(m)
             else:
                 skip(m, "pending_floor", rec)
-        members = frozen
+        # owner 2026-12-01: a frozen floored member is one the cohort draw
+        # below drops (latest T first, before the members it judges); it has
+        # no forecast to draw on, so it is dropped here in that same order.
+        for m in reversed([m for m in frozen if m in floored]):
+            skip(m, "pending_floor", recs[m])
+        members = [m for m in frozen if m not in floored]
         if not members:
             continue
         # W5j: the judged windows are the cohort's seeded per-bin draw over
@@ -2002,7 +2171,10 @@ def judge_request(phase: dict) -> dict:
             "entries": plain_json(phase["entries"], "entries"),
             "uid_of": plain_json(phase["uid_of"], "uid_of"),
             "pub": _pub_record(phase["pub"]),
-            "crown_bar": float(phase["crown_bar"])}
+            "crown_bar": float(phase["crown_bar"]),
+            # owner 2026-12-01: present only when a member was not forecast
+            **({"floored": sorted(str(dg) for dg in phase["floored"])}
+               if phase.get("floored") else {})}
 
 
 def judge_phase_of(request: dict) -> dict:
@@ -2016,7 +2188,8 @@ def judge_phase_of(request: dict) -> dict:
             "max_channels": request["max_channels"], "armed_fields": request["armed_fields"],
             "state": request["state"], "entries": request["entries"],
             "uid_of": request["uid_of"], "pub": _pub_from_record(request["pub"]),
-            "crown_bar": float(request["crown_bar"])}
+            "crown_bar": float(request["crown_bar"]),
+            "floored": [str(dg) for dg in request.get("floored") or ()]}
 
 
 def judged_record(judged: dict) -> dict:
@@ -2054,7 +2227,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                   public_scores: dict | None = None,
                   host: dict | None = None,
                   eval_identity: dict | None = None,
-                  pool_phase=None) -> LaneDSettlement:
+                  pool_phase=None, floored=()) -> LaneDSettlement:
     """Settle lane D at ``boundary`` (see the module docstring).
 
     ``pool_phase`` (W-OFFBOX, 2026-11-28): ``None`` judges in this process
@@ -2136,7 +2309,13 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     ``eval_identity`` (W-IMG, plan rev6.24 (e)): the eval host's code
     identity the forecasts ran on, recorded under ``extensions`` as
     :data:`EVAL_IMAGE_EXTENSION` (logged, never consensus). ``None`` (every
-    settlement before ``[v2] image_epoch_from_block``) records nothing."""
+    settlement before ``[v2] image_epoch_from_block``) records nothing.
+
+    ``floored`` (owner 2026-12-01): the members the forecast plan
+    (:func:`forecast_plan`, before any forecast) found below the floors and
+    left out of ``forecasts`` and the public half; they are skipped
+    ``pending_floor`` exactly as with their forecasts (:func:`_judge_pools`),
+    so the report is the same bytes."""
     if not cfg.active(boundary):
         return LaneDSettlement(report=None, pay=None, receipt=None)
     if boundary_ts is not None and (isinstance(boundary_ts, bool) or not isinstance(boundary_ts, int)
@@ -2203,7 +2382,8 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     phase = {"cfg": cfg, "boundary": boundary, "boundary_ts": boundary_ts,
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,
-             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar}
+             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar,
+             "floored": tuple(sorted(str(dg) for dg in floored or ()))}
     if pool_phase is None:
         # The in-process reference path (tests, tools): the pools load here.
         # The validator runs it only under the box pool budget

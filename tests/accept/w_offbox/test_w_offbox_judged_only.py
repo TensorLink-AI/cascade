@@ -147,8 +147,11 @@ def test_only_duelled_digests_are_forecast_in_process(tmp_path):
     assert per[B1] == sorted([x, lo, house]), \
         f"B1 forecast {per[B1]}: Y (before its judging start) must not be forecast"
     assert per[B2] == [], f"B2 (only a held candidate) forecast {per[B2]}; expected none"
-    assert per[B3] == sorted([y, x]), \
-        f"B3 forecast {per[B3]}: the lost entry and the house must not be forecast"
+    # owner 2026-12-01 (floor before forecasts): Y, the one member duelled at
+    # B3, falls short of the floors on this fixture's windows (pending_floor),
+    # so nothing is forecast live (the lost entry and the house never are)
+    assert {"digest": y, "reason": "pending_floor"} in _report(rig, B3)["skipped"]
+    assert per[B3] == [], f"B3 forecast {per[B3]}: Y is below the floors"
 
 
 def test_offloaded_settle_request_needs_only_duelled_digests(tmp_path):
@@ -159,11 +162,11 @@ def test_offloaded_settle_request_needs_only_duelled_digests(tmp_path):
     rig, host = _rig(tmp_path / "v", fx, offload=True)
     _run(rig, (B1, B2, B3))
     _check_story(rig, fx)
-    x, lo, y, house = fx["x"], fx["loser"]["digest"], fx["late"]["digest"], fx["house"]["digest"]
+    x, lo, house = fx["x"], fx["loser"]["digest"], fx["house"]["digest"]
     need = {r["judge"]["boundary"]: sorted(r["need"]) for r in host.requests}
     assert need[B1] == sorted([x, lo, house]), need[B1]
     assert need[B2] == [], f"B2 settle request needs {need[B2]}; expected nothing"
-    assert need[B3] == sorted([y, x]), need[B3]
+    assert need[B3] == [], f"B3 settle request needs {need[B3]}: Y is below the floors"
     assert not rig.eval_host.calls or all(
         c["digest"] in need[B1] + need[B3] for c in rig.eval_host.calls)
 
@@ -214,9 +217,10 @@ def test_public_half_asks_only_duelled_digests_and_king_d(tmp_path):
 
     new, ref = _identical(tmp_path, offload=False, public=public)
     fx = new.fx
-    x, lo, y, house = fx["x"], fx["loser"]["digest"], fx["late"]["digest"], fx["house"]["digest"]
+    x, lo, house = fx["x"], fx["loser"]["digest"], fx["house"]["digest"]
     asked = [c["digest"] for c in new.eval_host.public_calls]
-    assert sorted(asked) == sorted([x, lo, house, house, y, x]), \
-        f"public half asked {asked}: B1 X, L, house; B2 KING_D alone; B3 Y, X"
+    assert sorted(asked) == sorted([x, lo, house, house, x]), \
+        f"public half asked {asked}: B1 X, L, house; B2 KING_D alone; B3 KING_D alone " \
+        "(Y below the floors, owner 2026-12-01)"
     assert len(ref.eval_host.public_calls) > len(asked)
     assert "public" in _report(new, B2), "the only-held settlement keeps its public record"
