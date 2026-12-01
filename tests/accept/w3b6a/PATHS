@@ -14,3 +14,8 @@ cascade/validator/lane_d_bench_host.py
 cascade/validator/lane_d_inputs.py
 # #903: the offloaded sweep's remote command resolves uv on the host.
 cascade/validator/eval_offload.py
+# Owner 2026-12-01 (the lane D king's display-only full bench, W8b): the
+# reply also carries each digest's per-suite aggregate CRPS / MASE
+# (suite_aggregates: lane A's extract_bench_scores convention) beside the
+# unchanged gate rows; SSHBenchHost.sweep_full returns them merged into the
+# rows, with a context override and a capped allowance.
