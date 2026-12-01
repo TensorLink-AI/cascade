@@ -28,7 +28,7 @@ Torch-free. It may use the existing lane D intake and storage modules
 MIRRORS = ("hub", "r2", "hf")
 HF_MIRROR_REPO = "tensorlink-dev/cascade-lane-d-kings"
 class PublishError(ValueError):            # .code: a string from the codes below
-def hub_repo(ns, context, hotkey) -> str   # f"{ns}/laned-king-c{context}-{hotkey[:8]}"
+def hub_repo(ns, context, hotkey) -> str   # f"{ns}/laned-king-c{context}-{hotkey[:8].lower()}"
 def publish_king(*, hotkey, digest, vault, mirrors, alert) -> dict
 def verify_mirrors(digest, mirrors) -> dict[str, str]
 def build_index(kings, signer) -> dict

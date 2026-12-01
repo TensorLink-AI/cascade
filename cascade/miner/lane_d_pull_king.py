@@ -3,7 +3,7 @@ one) from the Hippius registry and check every byte (owner 2026-12-01).
 
 A crowned lane D king is published to the Hippius Hub only (``[lane_d_ops]
 king_mirrors``, default ``["hub"]``): one public model repo per king,
-``{[storage] hub_namespace}/laned-king-c{context}-{hotkey8}``
+``{[storage] hub_namespace}/laned-king-c{context}-{hotkey8}`` (``hotkey8`` lowercased)
 (:func:`cascade.lane_d.publish.hub_repo`), holding the entry's four files
 and its ``manifest.json``. The signed index ``champions/lane_d/index.json`` on
 the public manifest store lists every king (context, digest, crown block,
