@@ -30,3 +30,12 @@ cascade/audit/lane_d_chain.py
 # rebuilt node following the signed published lane D court, documented in
 # "Lane D: what satellites verify" / "Lane D: rebuilt from empty state".
 docs/VALIDATOR.md
+# Owner 2026-12-01 ("if someone is crowned we score them"): the lane D king's
+# display-only full public bench. After a settlement is published, a miner
+# KING_D without a stored bench gets ONE sweep on gift/boom/time/fev on the
+# lane D bench host (own thread, allowance ending an hour before the next
+# boundary, retried next settlement on failure, never the house); the result
+# is stored in the state dir and published as status/lane_d.json king.bench
+# (lane A's BenchScores keys, the ones cascade/website reads). Never gate,
+# crown, pay, signed report or any consensus value; main validator only.
+cascade/validator/lane_d_king_bench.py

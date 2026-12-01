@@ -76,6 +76,12 @@ class SSHBenchHost:
         """Each digest's effective context for this settlement (W8c source)."""
         self._contexts = {str(d): int(c) for d, c in contexts.items()}
 
+    def context_of(self, digest: str) -> int | None:
+        """``digest``'s effective context of the last settlement (``None``:
+        not set)."""
+        c = self._contexts.get(str(digest))
+        return None if c is None else int(c)
+
     def _resolve(self):
         from ..trainer.remote import load_hosts
 
@@ -86,8 +92,11 @@ class SSHBenchHost:
             raise LaneDBenchHostError(f"{self.hosts_path}: no final/any bench host")
         return hosts[0]
 
-    def _request(self, digests: list[str], suites: list[str]) -> dict:
-        missing = [d for d in digests if d not in self._contexts]
+    def _request(self, digests: list[str], suites: list[str],
+                 contexts: Mapping[str, int] | None = None) -> dict:
+        ctx = self._contexts if contexts is None else {str(d): int(c)
+                                                       for d, c in contexts.items()}
+        missing = [d for d in digests if d not in ctx]
         if missing:
             raise LaneDBenchHostError(f"no effective context for {[d[:16] for d in missing]}")
         grants = {}
@@ -95,7 +104,7 @@ class SSHBenchHost:
             g = None if self._grants is None else self._grants(d)
             grants[d] = None if g is None else dict(g)
         return {"schema": REQUEST_SCHEMA, "digests": digests, "suites": suites,
-                "contexts": {d: self._contexts[d] for d in digests}, "grants": grants,
+                "contexts": {d: ctx[d] for d in digests}, "grants": grants,
                 "settings": {k: self.settings[k] for k in SETTINGS_KEYS}}
 
     @staticmethod
@@ -114,10 +123,40 @@ class SSHBenchHost:
                 raise LaneDBenchHostError(f"reply rows for {dg[:16]} are malformed")
         return rows
 
+    @staticmethod
+    def _aggregates(reply: dict, digests: list[str]) -> dict:
+        """The reply's optional per-suite aggregates (display only; ``{}``
+        from a bench host that predates them)."""
+        raw = reply.get("aggregates")
+        if not isinstance(raw, dict):
+            return {}
+        return {dg: {s: dict(a) for s, a in per.items()
+                     if isinstance(s, str) and isinstance(a, dict)}
+                for dg, per in raw.items() if dg in digests and isinstance(per, dict)}
+
     def __call__(self, digests, suites) -> dict:
         ds = [str(d) for d in digests]
-        ss = [str(s) for s in suites]
-        request = self._request(ds, ss)
+        return self._checked(self._sweep(ds, [str(s) for s in suites]), ds)
+
+    def sweep_full(self, digests, suites, *, contexts: Mapping[str, int] | None = None,
+                   timeout_s: float | None = None) -> dict:
+        """One display-only sweep (the lane D king's full public bench): the
+        ``__call__`` rows, each suite entry carrying the reply's
+        ``aggregate`` (``{"status", "crps", "mase", "partial", …}``) when the
+        bench host sent one. ``contexts`` overrides the settlement's map,
+        ``timeout_s`` caps the allowance. Raises as ``__call__`` does."""
+        ds = [str(d) for d in digests]
+        reply = self._sweep(ds, [str(s) for s in suites], contexts=contexts,
+                            timeout_s=timeout_s)
+        rows = self._checked(reply, ds)
+        aggs = self._aggregates(reply, ds)
+        return {dg: {s: ({**e, "aggregate": aggs[dg][s]} if s in aggs.get(dg, {}) else e)
+                     for s, e in per.items()} for dg, per in rows.items()}
+
+    def _sweep(self, ds: list[str], ss: list[str], *,
+               contexts: Mapping[str, int] | None = None,
+               timeout_s: float | None = None) -> dict:
+        request = self._request(ds, ss, contexts)
         host = self._resolve()
         from ..trainer.remote import build_ssh_argv
 
@@ -128,10 +167,16 @@ class SSHBenchHost:
                 "--cache-dir", self.cache_dir, "--budget-bytes", str(self.budget_bytes)]
         if host.chain_toml:
             args += ["--chain-toml", host.chain_toml]
-        cmd = f"cd {shlex.quote(host.workdir)} && {env}" + " ".join(shlex.quote(a) for a in args)
+        timeout = self.timeout_per_checkpoint_s * len(ds)
+        if timeout_s is not None:
+            timeout = min(timeout, float(timeout_s))
+        # IR008: the sweep ends ON the host too (subprocess timeout= kills only
+        # the local ssh client; the remote sidecar would keep running)
+        cmd = (f"cd {shlex.quote(host.workdir)} && {env}timeout -k 30 {max(1, int(timeout))} "
+               + " ".join(shlex.quote(a) for a in args))
         payload = json.dumps(request, sort_keys=True).encode("utf-8")
         proc = self._run(build_ssh_argv(host, cmd), input=payload, capture_output=True,
-                         timeout=self.timeout_per_checkpoint_s * len(ds), check=False)
+                         timeout=timeout, check=False)
         err = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
         if proc.returncode != 0:
             raise LaneDBenchHostError(f"{host.name}: lane D bench sweep exited "
@@ -144,7 +189,9 @@ class SSHBenchHost:
             reply = json.loads(lines[-1])
         except ValueError as e:
             raise LaneDBenchHostError(f"{host.name}: reply is not JSON ({e})") from e
-        return self._checked(reply, ds)
+        if not isinstance(reply, dict):
+            raise LaneDBenchHostError(f"not a {REPLY_SCHEMA} reply")
+        return reply
 
 
 __all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "SETTINGS_KEYS", "LaneDBenchHostError", "SSHBenchHost",

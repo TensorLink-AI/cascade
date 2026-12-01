@@ -601,6 +601,13 @@ def main(argv: list[str] | None = None) -> int:
             chain_factory=lambda: ChainClient.from_config(
                 runner.cfg, network=args.network, history_network=_history(args)),
             cfg_at=runner.cfg_at, always=True, **lane_d_services)
+    # owner 2026-12-01: the display-only full public bench of a new lane D
+    # king, on the lane D bench host (only where --lane-d-inputs wires one)
+    lane_d_king_bench = None
+    if lane_d_services is not None and lane_d_services.get("bench_host") is not None:
+        from .lane_d_king_bench import KingBench
+
+        lane_d_king_bench = KingBench(lane_d_services["bench_host"], state_dir=lane_d_dir)
     runner.lane_d_step = build_lane_d_step(
         runner.cfg, state_dir=lane_d_dir,
         signer=runner.bench_signer,
@@ -608,7 +615,7 @@ def main(argv: list[str] | None = None) -> int:
             runner.cfg, network=args.network, history_network=_history(args)),
         store=lane_d_store, inputs=lane_d_inputs,
         bench=None if lane_d_inputs is None else lane_d_inputs.bench,
-        cfg_at=runner.cfg_at, always=True)
+        cfg_at=runner.cfg_at, always=True, king_bench=lane_d_king_bench)
     if armed_at_start:
         log.info("lane D armed from block %d: settlements run off the poll thread",
                  int(runner.cfg.lane_d.from_block))

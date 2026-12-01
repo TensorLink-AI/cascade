@@ -25,7 +25,14 @@ step, in order:
    (``lane_d_publish_requests/<boundary>.json``, with the sentinel record):
    the king-publish ops job copies the king to the mirrors and re-signs the
    index; nothing heavy runs here and a failure never withholds pay;
-10. ``status/lane_d.json`` (W17, which embeds the W-S3 sentinel board).
+10. ``status/lane_d.json`` (W17, which embeds the W-S3 sentinel board, and
+    the stored full public bench of KING_D and the prior kings);
+11. with a ``king_bench`` wired (the main validator), a miner KING_D without
+    a stored full bench is handed to
+    :meth:`~cascade.validator.lane_d_king_bench.KingBench.schedule`: one
+    display-only sweep on all four public suites on its own thread, ending
+    an hour before the next boundary; never gating, never pay, never in the
+    signed report, retried at the next settlement after a failure.
 
 FAIL CLOSED: any unreadable input in 2-6 raises :class:`LaneDWiringError`
 before anything is written, published or swept; the W19 worker retries the
@@ -70,6 +77,7 @@ from .lane_d import (
     bench_rows_dir,
     settle_lane_d,
 )
+from .lane_d_king_bench import attach_benches, load_benches
 from .lane_d_report import canonical_json
 from .lane_d_sentinel import sweep_and_publish
 from .lane_d_state import (
@@ -231,8 +239,13 @@ class LaneDStep:
                  chain_factory: Callable[[], Any], store: Any,
                  inputs: Callable[[int], LaneDInputs] | None = None,
                  bench: Callable[[int], Any] | None = None,
-                 cfg_at: Callable[[int], Any] | None = None):
+                 cfg_at: Callable[[int], Any] | None = None,
+                 king_bench: Any = None):
         self.cfg = cfg
+        # owner 2026-12-01: the display-only full public bench of a new king
+        self._king_bench = king_bench
+        self._status_lock = threading.Lock()
+        self._last_status: dict | None = None
         # containment (owner 2026-11-24): the config in force at a boundary
         # (the adopted overlay's), so an overlay-armed lane D settles; None =
         # the startup config (direct construction)
@@ -507,9 +520,55 @@ class LaneDStep:
             doc = build_lane_d_status(self.cfg, state=state, report=s.report,
                                       block=int(boundary), era_block=era,
                                       era_block_hash=era_hash, store=self.store)
-            publish_lane_d_status(self.store, doc)
+            if doc is not None:
+                kings = [doc["king"]["digest"]] + [p["digest"] for p in doc["prior_kings"]]
+                attach_benches(doc, load_benches(self.state_path.parent, kings))
+            with self._status_lock:
+                publish_lane_d_status(self.store, doc)
+                self._last_status = doc
         except Exception as e:  # noqa: BLE001 — status never gates pay
             log.warning("lane D settlement %d: status/lane_d.json not published (%s)",
+                        boundary, e)
+
+    def _republish_bench(self, bench: Mapping) -> None:
+        """A finished king bench into the last published status (the king
+        unchanged since). Display only; never raises."""
+        try:
+            with self._status_lock:
+                doc = self._last_status
+                if doc is None or doc["king"].get("house") \
+                        or doc["king"]["digest"] != bench.get("digest"):
+                    return
+                doc = json.loads(json.dumps(doc))
+                attach_benches(doc, {str(bench["digest"]): dict(bench)})
+                publish_lane_d_status(self.store, doc)
+                self._last_status = doc
+        except Exception as e:  # noqa: BLE001 — status never gates pay
+            log.warning("lane D: king bench not republished in status/lane_d.json (%s)", e)
+
+    def _schedule_king_bench(self, boundary: int, inp: LaneDInputs) -> None:
+        """Step 11 (module docstring): after the settlement is published.
+        Never raises, never waits for the sweep."""
+        kb = self._king_bench
+        if kb is None:
+            return
+        try:
+            king = load_state(self.state_path, dict(inp.house))["king"]
+            if king.get("house"):
+                return
+            ts = getattr(inp, "boundary_ts", None)
+            if ts is None:
+                log.info("lane_d_king_bench_deferred settlement %d: no boundary timestamp",
+                         boundary)
+                return
+            from ..shared.config import BLOCK_SECONDS, effective_epoch_blocks
+
+            grid = int(effective_epoch_blocks(self.cfg.round, int(boundary)))
+            deadline = float(ts) + grid * BLOCK_SECONDS - float(kb.guard_s)
+            kb.schedule(digest=str(king["digest"]), boundary=int(boundary),
+                        deadline_ts=deadline, on_done=self._republish_bench)
+        except Exception as e:  # noqa: BLE001 — display only, never the settlement
+            log.warning("lane_d_king_bench_failed settlement %d: not scheduled (%s)",
                         boundary, e)
 
     def _catch_up(self, settled: int, inp: LaneDInputs, latest: dict | None) -> dict:
@@ -748,6 +807,7 @@ class LaneDStep:
         self._publish(b, s)
         self._request_publication(b, s, record)
         self._publish_status(b, s, inp.house, era=era, era_hash=era_hash)
+        self._schedule_king_bench(b, inp)
         return s
 
 
@@ -756,7 +816,7 @@ def build_lane_d_step(cfg: Any, *, state_dir: str | Path, signer: Any,
                       inputs: Callable[[int], LaneDInputs] | None = None,
                       bench: Callable[[int], Any] | None = None,
                       cfg_at: Callable[[int], Any] | None = None,
-                      always: bool = False) -> LaneDStep | None:
+                      always: bool = False, king_bench: Any = None) -> LaneDStep | None:
     """The lane D step for ``cfg`` (the full ``ChainConfig``), or ``None``
     while ``[lane_d] from_block = 0`` (nothing is built, read or called).
     ``always`` (containment, owner 2026-11-24; the validator passes it with
@@ -765,11 +825,15 @@ def build_lane_d_step(cfg: Any, *, state_dir: str | Path, signer: Any,
     unarmed — until an adopted overlay arms lane D.
     ``chain_factory()`` builds the step's own read-only chain reader
     (``block_hash(block) -> str``) on the step's thread, at its first armed
-    call; ``store`` is the bucket the report, receipt and status go to."""
+    call; ``store`` is the bucket the report, receipt and status go to.
+    ``king_bench`` (main validator only) is the display-only
+    :class:`~cascade.validator.lane_d_king_bench.KingBench` (``None``: no
+    king bench)."""
     if not always and int(getattr(getattr(cfg, "lane_d", None), "from_block", 0) or 0) <= 0:
         return None
     return LaneDStep(cfg, state_dir=state_dir, signer=signer, chain_factory=chain_factory,
-                     store=store, inputs=inputs, bench=bench, cfg_at=cfg_at)
+                     store=store, inputs=inputs, bench=bench, cfg_at=cfg_at,
+                     king_bench=king_bench)
 
 
 __all__ = ["RECEIPT_LATEST_KEY", "WIRING_ERROR_CODES", "LaneDInputs", "LaneDStep",
