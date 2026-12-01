@@ -228,7 +228,11 @@ the public manifest store of `[storage]`) must verify under `[manifest]
 validator_hotkey` (`cascade.lane_d.publish.verify_index`) before anything is
 pulled; the king is the newest crown, or `--digest`. Its Hub repo is
 `cascade.lane_d.publish.hub_repo(hub_namespace, context, hotkey)`, pulled with
-`hippius_hub.HippiusApi(token=False)` (anonymous, no ambient credential). The
+`huggingface_hub.HfApi(endpoint="https://hub.hippius.com", token=False)`
+(anonymous, no ambient credential; the endpoint is per instance, the global
+`HF_ENDPOINT` / `HF_TOKEN` are never read or set; the Hippius registry API
+refuses model pushes since 2026-12-01, so kings live on the Hub's
+huggingface_hub API). The
 tests pin, with a fake index and a fake Hub:
 
 - a good index: the four files, `manifest.json`, `PROVENANCE.json` and

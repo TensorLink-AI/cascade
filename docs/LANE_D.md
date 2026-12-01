@@ -203,8 +203,9 @@ licence permits it.
 
 Kings are published to the Hippius Hub only (owner 2026-12-01; the mirrors
 are `[lane_d_ops] king_mirrors`), one public repo per king,
-`cascade/laned-king-c<context>-<hotkey8>`. `cascade lane-d pull-king [--digest D]
---out DIR` downloads the current king (or a prior one) anonymously, after it
+`cascade/laned-king-c<context>-<hotkey8>` (`hotkey8`: the first 8 characters of the hotkey, lowercased — OCI repo names are lowercase). `cascade lane-d pull-king [--digest D]
+--out DIR` downloads the current king (or a prior one) anonymously from
+<https://hub.hippius.com> (the Hub's `huggingface_hub` model API), after it
 has checked the signed index against `[manifest] validator_hotkey` and every
 file against the signed digest. Pass `DIR` to `cascade lane-d test --king DIR
 --king-context N`. A licence or rights claim triggers a
