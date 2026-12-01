@@ -29,7 +29,14 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import MIRRORS, fixture_key, no_network, vault_with_king  # noqa: F401
+from .helpers import (  # noqa: F401
+    MIRRORS,
+    every_mirror,
+    every_mirror_argv,
+    fixture_key,
+    no_network,
+    vault_with_king,
+)
 
 
 def jobs():
@@ -109,12 +116,12 @@ def _publish(t, *extra: str) -> int:
                         "--signer-ss58", t["signer"].ss58_address, *_fs(t), *extra])
 
 
-def _check(t) -> int:
+def _check(t, *extra: str) -> int:
     return _main(["king-check", "--state", str(t["state"]), "--index",
                         str(t["tmp"] / "index.json"), "--signer-ss58", t["signer"].ss58_address,
                         "--vault-dir", str(t["vault"]),
                         *(a for m in MIRRORS
-                          for a in ("--mirror", f"{m}={t['tmp'] / 'mirrors' / m}"))])
+                          for a in ("--mirror", f"{m}={t['tmp'] / 'mirrors' / m}")), *extra])
 
 
 # ── the index entry of a real crowned report ─────────────────────────────────
@@ -171,6 +178,29 @@ def test_king_check_is_red_before_and_green_after_king_publish(rig, capsys):
     assert public == index and [k["digest"] for k in index["kings"]] == [rig["digest"]]
 
 
+def test_hub_only_jobs_publish_check_and_take_down_on_the_hub_alone(rig, capsys):
+    """Owner 2026-12-01: with the default king mirrors (the Hub only) the
+    jobs need, write and check the Hub copy alone; R2 and HF are never
+    named, written or reported missing."""
+    hub = ["--mirror", f"hub={rig['tmp'] / 'mirrors' / 'hub'}"]
+    common = ["--index", str(rig["tmp"] / "index.json"),
+              "--signer-ss58", rig["signer"].ss58_address, "--vault-dir", str(rig["vault"])]
+    assert _main(["king-publish", "--state", str(rig["state"]), "--intake-state-dir",
+                  str(rig["intake"]), *common, *hub,
+                  "--index-store-dir", str(rig["tmp"] / "public")]) == 0
+    assert _last(capsys)["mirrors"][0]["mirrors"] == {"hub": "ok"}
+    assert sorted(p.name for p in (rig["tmp"] / "mirrors").iterdir()) == ["hub"]
+    assert _main(["king-check", "--state", str(rig["state"]), *common, *hub]) == 0
+    out = _last(capsys)
+    assert out["scope"] == "full" and out["problems"] == {}
+    assert _main(["takedown", "--digest", rig["digest"], "--reason", "rights", "--block",
+                  str(rig["report"]["boundary"] + 1), *common, *hub,
+                  "--index-store-dir", str(rig["tmp"] / "public")]) == 0
+    assert not list((rig["tmp"] / "mirrors" / "hub").rglob("*.safetensors"))
+    assert _main(["king-check", "--state", str(rig["state"]), *common, *hub]) == 0
+    assert sorted(p.name for p in (rig["tmp"] / "mirrors").iterdir()) == ["hub"]
+
+
 def test_king_publish_is_idempotent_and_dry_run_writes_nothing(rig, capsys):
     assert _publish(rig, "--dry-run") == 0
     assert _last(capsys)["action"] == "planned"
@@ -201,10 +231,11 @@ def test_king_publish_refuses_a_wallet_that_is_not_the_pinned_signer(rig, monkey
 
 
 def test_takedown_unpublishes_hub_and_hf_and_king_check_stays_green(rig, capsys):
-    assert _publish(rig) == 0
+    three = every_mirror_argv(rig["tmp"])
+    assert _publish(rig, *three) == 0
     argv = ["takedown", "--digest", rig["digest"], "--reason", "licence", "--block",
             str(rig["report"]["boundary"] + 1), "--index", str(rig["tmp"] / "index.json"),
-            "--signer-ss58", rig["signer"].ss58_address, *_fs(rig)]
+            "--signer-ss58", rig["signer"].ss58_address, *_fs(rig), *three]
     assert _main([*argv, "--dry-run"]) == 0
     capsys.readouterr()
     assert _main(argv) == 0
@@ -215,7 +246,7 @@ def test_takedown_unpublishes_hub_and_hf_and_king_check_stays_green(rig, capsys)
         assert not list((rig["tmp"] / "mirrors" / m).rglob("*.safetensors"))
     assert list((rig["tmp"] / "mirrors" / "r2").rglob("*.safetensors")), "R2 copy stays"
     capsys.readouterr()
-    assert _check(rig) == 0
+    assert _check(rig, *three) == 0
 
 
 # ── the live mirror adapters (fakes of the API / client objects) ─────────────
@@ -318,10 +349,12 @@ def test_live_adapters_carry_publish_king_and_check_one_digest(tmp_path):
     cfg = SimpleNamespace(storage=SimpleNamespace(hub_namespace="cascade", backup_bucket="",
                                                   manifest_bucket="cascade-manifests",
                                                   backup_s3_endpoint="https://r2.example"))
+    names = {"names": MIRRORS} if every_mirror(publish_king) else {}
     ms = open_live_mirrors(cfg, context=8192, hotkey=hk, digest=digest, environ={},
-                           hub_api=hub, hf_api=hf, r2_client=r2)
+                           hub_api=hub, hf_api=hf, r2_client=r2, **names)
     assert sorted(ms) == sorted(MIRRORS)
-    publish_king(hotkey=hk, digest=digest, vault=vault, mirrors=ms, alert=lambda d: None)
+    publish_king(hotkey=hk, digest=digest, vault=vault, mirrors=ms, alert=lambda d: None,
+                 **every_mirror(publish_king))
     assert sorted(hub.repos[(hub_repo("cascade", 8192, hk), "model")]) == sorted(
         [*files, "manifest.json"])
     assert f"lane-d-kings/{digest}/weights.safetensors" in hf.repos[(HF_MIRROR_REPO, "dataset")]
@@ -334,7 +367,8 @@ def test_live_adapters_carry_publish_king_and_check_one_digest(tmp_path):
 
     index = build_index([king_record(hk, digest, crown_block=7)], signer)
     report = {"crowned": digest, "boundary": 7}
-    assert check_one_digest(index=index, report=report, vault=vault, mirrors=ms) == []
+    assert check_one_digest(index=index, report=report, vault=vault, mirrors=ms,
+                            **every_mirror(check_one_digest)) == []
     with pytest.raises(KeyError):
         ms["hf"].get(f"lane-d-kings/{'e' * 64}/manifest.json")
     for key in ms["hf"].list(f"lane-d-kings/{digest}/"):

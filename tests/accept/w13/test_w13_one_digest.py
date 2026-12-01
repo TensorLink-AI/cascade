@@ -32,7 +32,8 @@ def build_world(tmp_path, signer):
     hotkey = h.fixture_key("king").ss58_address
     vault, digest, _ = h.vault_with_king(tmp_path, hotkey)
     mirrors = h.mirrors()
-    pub.publish_king(hotkey=hotkey, digest=digest, vault=vault, mirrors=mirrors, alert=[].append)
+    pub.publish_king(hotkey=hotkey, digest=digest, vault=vault, mirrors=mirrors, alert=[].append,
+                     **h.every_mirror(pub.publish_king))
     index = pub.build_index([h.king_record(hotkey, digest, crown_block=CROWN)], signer)
     report = {"crowned": digest, "boundary": CROWN}
     return {"pub": pub, "hotkey": hotkey, "vault": vault, "digest": digest,
@@ -41,6 +42,7 @@ def build_world(tmp_path, signer):
 
 def _check(w, **override):
     args = {k: w[k] for k in ("index", "report", "vault", "mirrors")}
+    args.update(h.every_mirror(w["pub"].check_one_digest))
     args.update(override)
     return list(w["pub"].check_one_digest(**args))
 
@@ -115,7 +117,8 @@ def test_takedown_unpublishes_hub_and_hf_and_keeps_the_record(tmp_path, signer, 
     w, pub = world, world["pub"]
     original = copy.deepcopy(w["index"])
     out = pub.takedown(w["index"], digest=w["digest"], reason=reason, block=CROWN + 1800,
-                       mirrors=w["mirrors"], signer=signer)
+                       mirrors=w["mirrors"], signer=signer,
+                       **h.every_mirror(w["pub"].takedown))
     assert w["index"] == original, "takedown must not mutate its input"
     for name in ("hub", "hf"):
         assert w["mirrors"][name].keys_with(w["digest"]) == [], name
@@ -132,7 +135,8 @@ def test_takedown_keeps_the_vault(tmp_path, signer):
     world = build_world(tmp_path, signer)
     before = h.tree(tmp_path / "vault")
     world["pub"].takedown(world["index"], digest=world["digest"], reason="rights",
-                          block=CROWN + 1, mirrors=world["mirrors"], signer=signer)
+                          block=CROWN + 1, mirrors=world["mirrors"], signer=signer,
+                          **h.every_mirror(world["pub"].takedown))
     assert h.tree(tmp_path / "vault") == before
 
 
@@ -142,7 +146,8 @@ def test_a_taken_down_king_still_passes_the_one_digest_check(tmp_path, signer):
     which is not a disagreement for a king the index marks taken down."""
     w = world
     out = w["pub"].takedown(w["index"], digest=w["digest"], reason="licence", block=CROWN + 1,
-                            mirrors=w["mirrors"], signer=signer)
+                            mirrors=w["mirrors"], signer=signer,
+                            **h.every_mirror(w["pub"].takedown))
     problems = _check(w, index=out)
     assert not [p for p in problems if p.startswith(("hub_", "hf_", "vault_", "index_", "report_"))]
     assert "crown_block_mismatch" not in problems
@@ -154,7 +159,8 @@ def test_takedown_of_an_unknown_digest_is_refused(tmp_path, signer):
     before = {n: dict(m.objects) for n, m in world["mirrors"].items()}
     with pytest.raises(pub.PublishError) as e:
         pub.takedown(world["index"], digest=h.sha256(b"never crowned"), reason="rights",
-                     block=CROWN + 1, mirrors=world["mirrors"], signer=signer)
+                     block=CROWN + 1, mirrors=world["mirrors"], signer=signer,
+                     **h.every_mirror(world["pub"].takedown))
     assert e.value.code == "unknown_king"
     assert {n: dict(m.objects) for n, m in world["mirrors"].items()} == before
 
@@ -164,16 +170,17 @@ def test_takedown_needs_a_reason(tmp_path, signer):
     pub = world["pub"]
     with pytest.raises(ValueError):
         pub.takedown(world["index"], digest=world["digest"], reason="", block=CROWN + 1,
-                     mirrors=world["mirrors"], signer=signer)
+                     mirrors=world["mirrors"], signer=signer, **h.every_mirror(pub.takedown))
 
 
 def test_takedown_cards_keep_the_record(tmp_path, signer):
     world = build_world(tmp_path, signer)
     w, pub = world, world["pub"]
     out = pub.takedown(w["index"], digest=w["digest"], reason="licence", block=CROWN + 1,
-                       mirrors=w["mirrors"], signer=signer)
+                       mirrors=w["mirrors"], signer=signer,
+                       **h.every_mirror(w["pub"].takedown))
     repo = tmp_path / "repo"
-    pub.sync_cards(repo, out, signer.ss58_address)
+    pub.sync_cards(repo, out, signer.ss58_address, **h.every_mirror(pub.sync_cards))
     prov = json.loads((repo / "champions" / "lane_d" / w["digest"] / "PROVENANCE.json")
                       .read_text(encoding="utf-8"))
     assert prov["digest"] == w["digest"]
