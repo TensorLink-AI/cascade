@@ -261,6 +261,17 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   no new entry is duelled there. New entries wait in `pending`
   (`pending_floor`), unjudged and never charged, and are duelled at the next
   settlement against whoever is king then (the held entry if it passed).
+- **Your windows start at your own reveal.** Every entry is judged in a
+  cohort of its own, on the windows that are unseen from its own reveal
+  time T (and the king's, if the king is newer). A later entry never
+  shrinks your set, and an earlier entry that cannot meet the floors yet
+  never blocks yours. Entries are judged in reveal order, earliest first,
+  sharing the settlement's `max_windows_per_settlement` budget. If the
+  budget runs short of `min_windows`, the later entries wait
+  (`pending_floor`) for the next settlement. Only the cut-off decides
+  which windows you can be judged on: entries may share windows, and a
+  window you were judged on in an earlier duel (against any king) stays
+  eligible.
 
 ## How you are paid
 
