@@ -172,3 +172,44 @@ def test_an_all_finite_forecast_is_unchanged_and_the_fill_value_is_inert(entry):
     assert not np.array_equal(qa, forecast_quantiles(entry, [c], context=4096,
                                                      horizon=HORIZON)), (
         "a masked point must not score like an observed 0.0")
+
+
+@torch_mark
+def test_the_scorer_masks_exactly_as_the_shared_observed_mask_wrapper(tmp_path_factory):
+    """One rule, not a new one: on a full-context history (nothing to pad)
+    with NaN, the scorer's forecast equals ``pad_mask.ObservedMaskWrapper``
+    around the checkpoint's byte-pinned wrapper (the bench sidecar's
+    ``observed_mask/3`` path) at the nine scoring levels."""
+    import importlib.util
+    import json
+
+    import torch
+
+    from cascade.eval.lane_d_scorer import SCORING_LEVELS, forecast_quantiles, level_indices
+    from cascade.eval.pad_mask import ObservedMaskWrapper
+
+    from .test_w5d_scorer import _checkpoints
+
+    house = _checkpoints(str(tmp_path_factory.getbasetemp() / "w5d_ckpts"))["house"]
+    ctx = int(json.loads((house / "config.json").read_text())["moe"]["context_length"])
+    h = series(ctx, seed=7)
+    h[[11, 500, 501, ctx - 40]] = np.nan
+    h[64:64 + PATCH // 2 + 3] = np.nan                    # one mostly-missing patch
+    spec = importlib.util.spec_from_file_location("w5d_pinned_wrapper",
+                                                  house / "forecast_wrapper.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    threads = torch.get_num_threads()
+    torch.set_num_threads(2)
+    try:
+        wrapped = ObservedMaskWrapper(mod.Wrapper(str(house)), pad_keys=True)
+        want = wrapped.forecast_quantiles_batch([h], HORIZON)[0]
+        try:
+            got = forecast_quantiles(house, [h], context=ctx, horizon=HORIZON)[0]
+        except ValueError as e:
+            raise AssertionError(f"the scorer refused a NaN history ({e})") from e
+    finally:
+        torch.set_num_threads(threads)
+    picks = level_indices(wrapped.quantile_levels, SCORING_LEVELS)
+    assert np.allclose(got, want[:, picks], rtol=1e-5, atol=1e-5), (
+        "the lane D scorer's mask is the shared observed-mask rule")
