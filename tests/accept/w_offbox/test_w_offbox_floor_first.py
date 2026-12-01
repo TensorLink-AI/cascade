@@ -20,7 +20,7 @@ at the step that skips it today.
 
 Consensus: the signed report and the posterior state are byte-identical to
 forecasting every member, for: all members below the floors (no frozen set),
-some below, a frozen latest-T member dropped by the cohort draw, and nobody
+some below, frozen members whose draw misses the floors, and nobody
 pending; in-process and offloaded, with and without the public half. Numpy
 only (W7a's synthetic chain, W8c's rig); every test asserts the floor-first
 surface first, so on a build without it each fails on an assertion.
@@ -164,37 +164,33 @@ def test_some_members_below_the_floors_are_not_forecast(tmp_path):
     assert out["state"]["entries"][b]["frozen_set"]["frozen"] is False
 
 
-def test_latest_member_dropped_by_the_draw_is_not_forecast(tmp_path):
-    """Both members' frozen sets freeze, but they share too few windows (each
-    was already judged on other sources): the draw drops the latest-T member.
-    The plan floors exactly it; the earlier member is judged alone."""
-    _require()
-    fx = _chain(tmp_path, 2)
-    a, b = (e["digest"] for e in fx["entries"])
-    fx["entries"][1]["reveal_ts"] += HOUR
-    cfg = w7a.lane_d_cfg()
-    # S1: both registered, before their judging start (nothing is judged)
-    prior = tmp_path / "prior" / "lane_d_state.json"
-    prior.parent.mkdir(parents=True)
-    _settle(fx, cfg, prior, S1, forecasts=fx["chain"]["forecasts"][1],
-            boundary_ts=w7a.T0 + HOUR)
-    st = json.loads(prior.read_bytes())
-    assert st["entries"][a]["status"] == st["entries"][b]["status"] == "pending"
-    ids = _window_ids(fx["chain"]["pools"][1])
-    st["entries"][a]["used_windows"] = sorted(i for i in ids if i.split("-")[0] in
-                                              ("src0", "src1"))
-    st["entries"][b]["used_windows"] = sorted(i for i in ids if i.split("-")[0] in
-                                              ("src4", "src5"))
-    from cascade.validator.lane_d_state import canonical_state
+def test_frozen_members_whose_draw_misses_the_floors_are_not_forecast(tmp_path,
+                                                                     monkeypatch):
+    """Both members' frozen sets freeze (their own-cut-off candidate sets
+    coincide, so they share one cohort and one draw, #1056), but the draw
+    misses the floors (forced here, for the plan and both settlements alike:
+    W7a's windows always meet them once a set freezes). The plan floors both
+    through the judge's own cohort rule; nothing is forecast, same bytes."""
+    from cascade.validator import lane_d
 
-    prior.write_bytes(canonical_state(st))  # a test fixture's state, never a live one
-    out = _compare(tmp_path, fx, cfg, S2, prior=prior)
-    assert out["plan"]["floored"] == [b], out["plan"]
-    assert out["state"]["entries"][b]["frozen_set"]["frozen"] is True, \
-        "the latest-T member is frozen: the draw, not its set, drops it"
-    assert out["report"]["judged"] == [a]
-    assert _skips(out["report"], "pending_floor") == [b]
-    assert out["live"] == sorted([a, out["plan"]["king_d"]])
+    _require()
+    real = lane_d._drawn
+
+    def short(*a, **k):
+        picked, d, _ = real(*a, **k)
+        return picked, d, False
+
+    monkeypatch.setattr(lane_d, "_drawn", short)
+    fx = _chain(tmp_path, 2)
+    fx["entries"][1]["reveal_ts"] += HOUR
+    members = sorted(e["digest"] for e in fx["entries"])
+    out = _compare(tmp_path, fx, w7a.lane_d_cfg(), S1)
+    assert out["plan"]["floored"] == members, out["plan"]
+    for m in members:
+        assert out["state"]["entries"][m]["frozen_set"]["frozen"] is True, \
+            "frozen: the draw, not the set, misses the floors"
+    assert out["report"]["judged"] == [] and out["live"] == []
+    assert _skips(out["report"], "pending_floor") == members
 
 
 def _window_ids(pool_dir) -> list[str]:
