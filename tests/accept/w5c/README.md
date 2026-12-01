@@ -36,6 +36,12 @@ behaviour is change 3, and those tests fail on main.
   other member's T or frozen set shrinks it.
 - The settlement's `max_windows_per_settlement` budget is shared across the
   cohorts, earliest reveal first (a window judged in two cohorts counts once).
+  A cohort's draw is charged only for windows no earlier cohort of the
+  settlement judged (owner 2026-12-01, settlement 9630000): the draw keeps its
+  seed and algorithm; its size is the full cap when its new windows fit what is
+  left, else the largest size whose new windows fit (bisection). A member
+  skipped for budget stays `pending_floor` and the validator logs
+  `lane_d_budget_skip <digest> budget_left=N need=M`.
 - A window an earlier cohort of the settlement judged under a different
   `windows[]` record (another snapshot, or another fresh / embargo class at
   that cohort's bound) is left out (one record per window, fail closed).
