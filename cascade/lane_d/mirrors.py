@@ -360,21 +360,34 @@ def _r2_client(storage, environ: Mapping[str, str]):
 def open_live_mirrors(cfg, *, context: int, hotkey: str, digest: str,
                       environ: Mapping[str, str] | None = None,
                       hub_api=None, hf_api=None, r2_client=None,
-                      tmp_dir: str | os.PathLike | None = None) -> dict:
-    """``{"hub", "r2", "hf"}`` mirror clients for one king from the loaded
-    ``ChainConfig`` (``[storage]``). The ``*_api`` / ``r2_client`` arguments
+                      tmp_dir: str | os.PathLike | None = None, names=None) -> dict:
+    """The mirror clients of ``names`` (the king mirrors,
+    :func:`cascade.lane_d.publish.king_mirror_names`: the Hub only by
+    default) for one king from the loaded ``ChainConfig`` (``[storage]``); no
+    other mirror's client is built. The ``*_api`` / ``r2_client`` arguments
     replace the live backends (tests). ``tmp_dir`` is where the Hub and HF
     mirrors download a file for a read-back (default: the system temp
     directory)."""
+    from .publish import king_mirror_names
+
     env = os.environ if environ is None else environ
     storage = cfg.storage
-    hub = hub_api if hub_api is not None else _LazyApi(lambda: _hub_api(env))
-    hf = hf_api if hf_api is not None else _LazyApi(lambda: _hf_api(env))
-    r2 = (lambda: r2_client) if r2_client is not None else _lazy(lambda: _r2_client(storage, env))
-    return {"hub": hub_mirror(hub, namespace=str(getattr(storage, "hub_namespace", "cascade")),
-                              context=context, hotkey=hotkey, digest=digest, tmp_dir=tmp_dir),
-            "r2": S3Mirror(r2, bucket=r2_bucket(storage)),
-            "hf": hf_mirror(hf, tmp_dir=tmp_dir)}
+    out: dict = {}
+    for name in king_mirror_names(names):
+        if name == "hub":
+            hub = hub_api if hub_api is not None else _LazyApi(lambda: _hub_api(env))
+            out[name] = hub_mirror(hub, namespace=str(getattr(storage, "hub_namespace",
+                                                              "cascade")),
+                                   context=context, hotkey=hotkey, digest=digest,
+                                   tmp_dir=tmp_dir)
+        elif name == "r2":
+            r2 = ((lambda: r2_client) if r2_client is not None
+                  else _lazy(lambda: _r2_client(storage, env)))
+            out[name] = S3Mirror(r2, bucket=r2_bucket(storage))
+        else:
+            hf = hf_api if hf_api is not None else _LazyApi(lambda: _hf_api(env))
+            out[name] = hf_mirror(hf, tmp_dir=tmp_dir)
+    return out
 
 
 class _LazyApi:
@@ -389,9 +402,12 @@ class _LazyApi:
 
 def open_live_vault(cfg, environ: Mapping[str, str] | None = None):
     """The private vault (read by publication only)."""
+    from ..shared.config.lane_d_ops import lane_d_ops_config
     from .hippius_vault import S3VaultStorage, VaultClient, VaultEndpoint
 
-    ep = VaultEndpoint.from_storage(cfg.storage, bucket=cfg.lane_d_ops.vault_bucket)
+    # ChainConfig has no ``lane_d_ops`` attribute: the table is parsed from
+    # ``cfg.raw`` (first live king-publish 2026-12-01 failed on it).
+    ep = VaultEndpoint.from_storage(cfg.storage, bucket=lane_d_ops_config(cfg).vault_bucket)
     return S3VaultStorage(VaultClient(ep, environ=environ))
 
 

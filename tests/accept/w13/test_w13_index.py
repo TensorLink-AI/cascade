@@ -176,7 +176,8 @@ def test_sync_cards_armed_nonempty_lane_d_effect(tmp_path, kings, signer):
 
 def test_cards_carry_the_king_record(tmp_path, kings, signer):
     pub = h.publish()
-    pub.sync_cards(tmp_path, pub.build_index(kings, signer), signer.ss58_address)
+    pub.sync_cards(tmp_path, pub.build_index(kings, signer), signer.ss58_address,
+                   **h.every_mirror(pub.sync_cards))
     for king in kings:
         d = tmp_path / "champions" / "lane_d" / king["digest"]
         prov = json.loads((d / "PROVENANCE.json").read_text(encoding="utf-8"))

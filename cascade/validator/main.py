@@ -612,7 +612,9 @@ def main(argv: list[str] | None = None) -> int:
     if lane_d_services is not None and lane_d_services.get("bench_host") is not None:
         from .lane_d_king_bench import KingBench
 
-        lane_d_king_bench = KingBench(lane_d_services["bench_host"], state_dir=lane_d_dir)
+        lane_d_king_bench = KingBench(
+            lane_d_services["bench_host"], state_dir=lane_d_dir,
+            suite_estimate_s=getattr(runner.cfg.lane_d, "king_bench_suite_estimate_s", 1800.0))
     runner.lane_d_step = build_lane_d_step(
         runner.cfg, state_dir=lane_d_dir,
         signer=runner.bench_signer,

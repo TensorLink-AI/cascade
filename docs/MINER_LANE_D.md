@@ -65,7 +65,7 @@ tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
 ```bash
-cascade lane-d test ./my-trained-ckpt --king ./king --context 16384 \
+cascade lane-d test ./my-trained-ckpt --king ./king --king-context 16384 --context 16384 \
     --pool-dir ./pool_d --device cuda          # a pool_d/1 snapshot
 cascade lane-d test ./my-trained-ckpt --king ./king --context 4096 \
     --series ./my-series.npz --windows-per-series 20   # your own series
@@ -74,15 +74,35 @@ cascade lane-d test ./my-trained-ckpt --king ./king --context 4096 \
 The result is directional. Your local windows are not the private live
 pool, and the bench gate, caps and queue run only live.
 
-**Where `--king` and `--pool-dir` come from.** No `cascade` command downloads either
-yet. Before the first lane D crown the bar is the house, a BF16 cast of the
-frozen lane A king (uid 164) that the operator builds and does not publish.
-After a crown, each king's checkpoint is published (HF dataset
-`tensorlink-dev/cascade-lane-d-kings`, indexed in the signed
-`champions/lane_d/index.json`). Spent `pool_d` snapshots are public (see
-[Past evaluations](#past-evaluations)): every window of a snapshot no entry
-can still be judged on, with the house's forecasts and scores. Preview on
-those (`windows.npz`) or on your own data with `--series S.npz`.
+**Where `--king` and `--pool-dir` come from.** After a lane D crown, download
+the king from the Hippius registry (no account or credential needed):
+
+```bash
+cascade lane-d pull-king --out ./king                  # the current king
+cascade lane-d pull-king --digest D --out ./king-old   # a prior king
+```
+
+It reads the signed index `champions/lane_d/index.json` from the public
+manifest store (<https://s3.hippius.com/cascade-manifests/champions/lane_d/index.json>,
+`--index-url` to override) and checks its signature against the main
+validator hotkey pinned in `chain.toml` (`[manifest] validator_hotkey`). It
+then pulls the king's Hippius Hub repo `cascade/laned-king-c<context>-<hotkey8>`
+anonymously and checks `manifest.json` against the signed digest and every
+file against its sha256. Nothing is written unless every check passes.
+`--out` then holds `config.json`, `weights.safetensors`, `model.py`,
+`forecast_wrapper.py`, `manifest.json`, `PROVENANCE.json` and `MODEL_CARD.md`,
+and the command prints the `cascade lane-d test ... --king DIR --king-context N`
+line to run next. Use the king's own context as `--king-context`. It is
+read-only and needs no GPU or torch.
+
+Before the first lane D crown, `pull-king` reports `no_king`. The bar is then
+the house, a BF16 cast of the frozen lane A king (uid 164), which the
+operator builds and does not publish. Use the [example round](#example-round)
+instead: it stores the house's score on every window. Spent `pool_d`
+snapshots are public (see [Past evaluations](#past-evaluations)): every window
+of a snapshot no entry can still be judged on, with the house's forecasts and
+scores. Preview on those (`windows.npz`) or on your own data with
+`--series S.npz`.
 
 ### Example round
 
@@ -283,8 +303,7 @@ These are shares of the validators' weight vector, not TAO or dollars.
 - **Train on multivariate data.** Panels are scored as panels. Related
   channels (covariates, sensor groups, sales hierarchies) are where a model
   can beat a univariate king.
-- **Fine-tune the king.** Kings are public under MIT (Hub, R2, HF mirror
-  `tensorlink-dev/cascade-lane-d-kings`). `python -P -m
+- **Fine-tune the king.** Kings are public under MIT on the Hippius Hub. `python -P -m
   cascade.miner.lane_d_finetune` (`--base`, `--data`, `--out`, `--steps`,
   `--lr`, `--context-length`, `--dry-run`) is a starting point.
 - **Distil only from teachers you may republish.** Restricted-licence
@@ -412,5 +431,5 @@ used.
 **Does winning lane A help in lane D?** The lane A king is the house. It is
 the bar for the first crown only, and never a paid seat.
 
-**Where are kings published?** Hippius Hub, the R2 public mirror and the HF
-mirror, indexed in the signed `champions/lane_d/index.json`.
+**Where are kings published?** The Hippius Hub only, indexed in the signed
+`champions/lane_d/index.json`.

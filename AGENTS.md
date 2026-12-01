@@ -129,7 +129,9 @@ agent's role is to prepare and check the entry locally. Read
   crown bar (3% at a king's tenure 0, falling to 1%; `--tenure`). It prints
   per-window and aggregate CRPS/MASE, the LCB and whether it would clear.
   `--king` is the lane D king, or before the first crown the house (the lane
-  A king). The tool defaults to live-only (`--public-weight 0`); the live
+  A king). `cascade lane-d pull-king --out DIR` downloads the current king
+  from the Hippius registry (read-only, no credential, every file checked
+  against the signed index); before the first crown it reports `no_king`. The tool defaults to live-only (`--public-weight 0`); the live
   deployment scores at 0.5, so pass `--public-weight 0.5 --public-pool-dir DIR`
   to match it. It runs torch on the human's
   GPU/CPU (`--device cuda`); the result is directional.

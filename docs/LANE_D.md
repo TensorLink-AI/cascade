@@ -201,11 +201,15 @@ the CLI shows the statement and sends nothing. Distillation is allowed, from
 Ephemeris or anything else, on your own account, as long as the teacher's
 licence permits it.
 
-Kings are published to the Hippius Hub, the R2 public bucket and the HF
-dataset `tensorlink-dev/cascade-lane-d-kings`. A licence or rights claim
-triggers a takedown: the Hub and HF copies are removed, while the vault, the
-R2 copy, the digest and the verdict record stay, and the re-signed lane D
-index marks the king `takedown`.
+Kings are published to the Hippius Hub only (owner 2026-12-01; the mirrors
+are `[lane_d_ops] king_mirrors`), one public repo per king,
+`cascade/laned-king-c<context>-<hotkey8>`. `cascade lane-d pull-king [--digest D]
+--out DIR` downloads the current king (or a prior one) anonymously, after it
+has checked the signed index against `[manifest] validator_hotkey` and every
+file against the signed digest. Pass `DIR` to `cascade lane-d test --king DIR
+--king-context N`. A licence or rights claim triggers a
+takedown: the Hub copy is removed, while the vault, the digest and the verdict
+record stay, and the re-signed lane D index marks the king `takedown`.
 
 ## How entries are judged
 

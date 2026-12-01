@@ -39,6 +39,14 @@ docs/VALIDATOR.md
 # (lane A's BenchScores keys, the ones cascade/website reads). Never gate,
 # crown, pay, signed report or any consensus value; main validator only.
 cascade/validator/lane_d_king_bench.py
+# Live 2026-12-01 (all four suites in one call outran the 2484 s allowance,
+# TimeoutExpired every settlement): one missing suite per attempt (gift, boom,
+# time, fev), each merged into the stored record at once (complete: false
+# until all four, published partial), resumed at the next missing suite, a
+# complete record never re-swept; skipped when less than one suite's estimate
+# ([lane_d] king_bench_suite_estimate_s, default 1800, parsed in
+# cascade/shared/config/lane_d.py above, left out of the judge request in
+# cascade/validator/lane_d.py) is left. Display only.
 # Owner 2026-12-01 ("miners only stop getting paid when someone beats them"):
 # while a settlement's lane D report is not yet known, the weight fold
 # (weights.py, above) pays the newest published court at most [lane_d]

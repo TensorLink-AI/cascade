@@ -35,6 +35,9 @@ SYNC_SCRIPT = REPO / "scripts" / "laned_king_sync.py"
 PUBLISH_SRC = REPO / "cascade" / "lane_d" / "publish.py"
 
 MIRRORS = ("hub", "r2", "hf")
+# Owner 2026-12-01: kings go to the Hippius Hub only unless [lane_d_ops]
+# king_mirrors names more. The three-mirror tests configure every mirror.
+DEFAULT_KING_MIRRORS = ("hub",)
 INDEX_PATH = "champions/lane_d/index.json"
 INDEX_SCHEMA = "lane-d-index/1"
 HF_REPO = "tensorlink-dev/cascade-lane-d-kings"
@@ -54,6 +57,35 @@ CHECKPOINT_FILES = ("config.json", "forecast_wrapper.py", "model.py", "weights.s
 def publish():
     """The module under test (imported inside the test body)."""
     return importlib.import_module(MODULE)
+
+
+def every_mirror(fn) -> dict:
+    """The keyword that configures every mirror for ``fn``
+    (``king_mirrors=MIRRORS``), or nothing for a release whose ``fn`` has no
+    such keyword (there every mirror was the only rule)."""
+    import inspect
+
+    return {"king_mirrors": MIRRORS} if "king_mirrors" in inspect.signature(fn).parameters else {}
+
+
+def chain_toml_with_king_mirrors(tmp: Path, names) -> Path:
+    """The shipped chain.toml with ``[lane_d_ops] king_mirrors = names``."""
+    src = (REPO / "chain.toml").read_text(encoding="utf-8")
+    assert src.count("\n[lane_d_ops]\n") == 1
+    line = "king_mirrors = [" + ", ".join(f'"{n}"' for n in names) + "]"
+    out = tmp / f"chain.king_mirrors.{'-'.join(names)}.toml"
+    out.write_text(src.replace("\n[lane_d_ops]\n", f"\n[lane_d_ops]\n{line}\n"),
+                   encoding="utf-8")
+    return out
+
+
+def every_mirror_argv(tmp: Path) -> list[str]:
+    """``--chain-toml`` configuring every mirror for an ops job, or nothing
+    for a release without ``[lane_d_ops] king_mirrors`` (every mirror was the
+    only rule there)."""
+    if not every_mirror(publish().check_one_digest):
+        return []
+    return ["--chain-toml", str(chain_toml_with_king_mirrors(tmp, MIRRORS))]
 
 
 @pytest.fixture(autouse=True)
