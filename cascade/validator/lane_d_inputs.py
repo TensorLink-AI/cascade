@@ -768,6 +768,44 @@ class LaneDInputsSource:
                                        "(no declared context)")
         return ctx, frozenset(bars)
 
+    def _judged(self, b: int, need: dict[str, int], entries: list[dict], state: dict,
+                house: dict, boundary_ts: int, uid_of: dict, armed: dict
+                ) -> tuple[dict[str, int], dict[str, int]]:
+        """Owner 2026-12-01 ("it doesn't need live and public benchmark
+        again"): ``(live, public)``, the part of :meth:`_needed`'s ``need``
+        the eval host forecasts this settlement. ``live`` is the digests the
+        settlement duels (:func:`~cascade.validator.lane_d.judged_digests`:
+        the queue's members after the held, armed-context and judging-start
+        exclusions, the house challenger when its cohort runs) plus KING_D;
+        empty when nobody is duelled (only held candidates re-gate, from the
+        bench). ``public`` is ``live`` plus KING_D always: the signed report's
+        public record carries the eval host's read-time drops, which one
+        digest's public reply gives. A held, lost, closed, before-delay or
+        below-armed entry is never forecast. Any failure of the prediction
+        asks for the whole ``need``, as before (never a missing forecast)."""
+        from .lane_d import judged_digests
+
+        try:
+            got = judged_digests(cfg=self.cfg.lane_d, boundary=b, boundary_ts=boundary_ts,
+                                 state=state, house=house, entries=entries,
+                                 uid_of=uid_of, armed=armed)
+        except Exception as e:  # noqa: BLE001 — ask for everything, as before
+            log.warning("lane_d_forecast_plan settlement %d: no plan, forecasting every "
+                        "needed digest (%s: %s)", b, type(e).__name__, e)
+            got = None
+        if got is None:
+            return dict(need), dict(need)
+        kd = got["king_d"]
+        want = set(got["duel"]) | ({kd} if got["duel"] else set())
+        live = {dg: int(need[dg]) for dg in sorted(want) if dg in need}
+        public = dict(live)
+        if kd in need:
+            public[kd] = int(need[kd])
+        log.info("lane_d_forecast_plan settlement %d: %d of %d needed digest(s) forecast "
+                 "live, %d on the public half (duelled %d)", b, len(live), len(need),
+                 len(public), len(got["duel"]))
+        return live, dict(sorted(public.items()))
+
     def _windows(self, pools: list[tuple[Path, dict]], boundary: int | None = None,
                  bound_lo: float | None = None) -> list[dict]:
         """Every pinned window (:func:`pinned_windows`); the boundary's block
@@ -973,7 +1011,11 @@ class LaneDInputsSource:
         if not callable(getattr(self._eval_host, "settle", None)):
             raise LaneDInputsError("forecasts_unavailable",
                                    "settle_on_host: the eval host cannot settle")
-        public_indexes, public_scores = self._public(reader, b, need, bars, ctxs)
+        live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
+                                      armed)
+        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
+        # the bench host sweeps at every needed context (the gate's held
+        # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
         if callable(set_contexts):
             set_contexts(dict(need))
@@ -990,11 +1032,11 @@ class LaneDInputsSource:
         cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
         judge = HostJudge(self._eval_host, boundary=b, pins=[
             {"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])} for p in pins],
-            need=need, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
+            need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
             armed=[int(c) for c in ctxs], score_ns=host_ns)
         dirs = [Path(p["dir"]) for p in pins]
-        return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(need),
+        return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
                            armed=armed, boundary_ts=boundary_ts, channel_block_hash=None,
                            host=host, eval_identity=self._eval_identity,
@@ -1043,8 +1085,10 @@ class LaneDInputsSource:
         windows = self._windows(pools, b, bound_lo=(self._bound_lo(entries, state)
                                                     if bands_on(self.cfg.lane_d) else None))
         need, bars = self._needed(entries, state, house, ctxs)
-        forecasts, host = self._forecasts(need, bars, windows, state, house, ctxs, b)
-        public_indexes, public_scores = self._public(reader, b, need, bars, ctxs)
+        live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
+                                      armed)
+        forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
+        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
         # W3b6a: the bench host sweeps each digest at the context it is
         # forecast at (the same map, once per settlement).
         set_contexts = getattr(self._bench_host, "set_contexts", None)
