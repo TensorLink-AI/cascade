@@ -170,21 +170,9 @@ def test_cohorts_follow_reveal_order_not_digest_or_input_order(tmp_path):
     assert [r["cohort"] for r in s.report["rows"]] == sorted(r["cohort"] for r in s.report["rows"])
 
 
-def test_the_window_budget_is_shared_across_cohorts_earliest_reveal_first(tmp_path):
-    """max_windows_per_settlement 50: A (earliest) draws its 40 windows; 10
-    are left, under the 24-window floor, so B and C wait ``pending_floor``
-    (on the base the joint cohort {A, B, C} was judged on band C)."""
-    a_band, b_band, c_band = _bands()
-    A, B, C = _people()
-    s, path, _ = _run(tmp_path, a_band + b_band + c_band, (A, B, C),
-                      max_windows_per_settlement=50)
-    assert [c["members"] for c in s.report["cohorts"]] == [[A["digest"]]], \
-        "the budget was not spent earliest reveal first"
-    assert len({w["window_id"] for w in s.report["windows"]}) <= 50
-    state = read_state(path)
-    for e in (B, C):
-        assert skipped_reasons(s.report, e["digest"]) == ["pending_floor"]
-        assert state["entries"][e["digest"]]["used_windows"] == []
+# The shared max_windows_per_settlement budget (earliest reveal first, each
+# cohort charged only for windows no earlier cohort judged; owner 2026-12-01)
+# is pinned in test_w5c_budget_reuse.py.
 
 
 # ── windows are never spent: the cut-off alone decides (owner 2026-12-01) ──

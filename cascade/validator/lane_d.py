@@ -170,6 +170,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import os
 from dataclasses import dataclass
@@ -223,6 +224,8 @@ from .lane_d_state import (
     save_state,
     state_digest,
 )
+
+_log = logging.getLogger("cascade.validator.lane_d")
 
 POOL_SCHEMA = "pool_d/1"
 CLOCKS_FILE = "clk.npz"
@@ -1126,6 +1129,49 @@ def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
     return ws, d, bool(d["meets_floors"])
 
 
+def _drawn_in_budget(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
+                     windows_out: dict, seen: list[tuple[dict, dict, object]] | tuple = ()
+                     ) -> tuple[list[tuple[dict, dict, object]], dict | None, bool, int, int]:
+    """One cohort's draw (:func:`_drawn`) charged against
+    ``max_windows_per_settlement`` only for its NEW windows (owner
+    2026-12-01, settlement 9630000: three frozen members waited
+    ``pending_floor`` with 888 windows left of 5,000, though their sets
+    overlapped what earlier cohorts had judged). A window an earlier cohort
+    of this settlement judged (``windows_out``) costs nothing again: the
+    settlement's unique judged windows stay within the cap, which is what
+    every checker counts.
+
+    The draw itself is unchanged (same seed, same algorithm); only its size
+    budget is chosen: the full ``max_windows_per_settlement`` when its new
+    windows fit what is left, else the largest budget whose draw's new
+    windows fit, found by bisection between what is left (always fits: a
+    draw never exceeds its budget) and the full cap. Deterministic in the
+    candidates, the block hash and ``windows_out``.
+
+    Returns ``(judged, draw, meets floors, budget used, new windows the full
+    draw needs)``."""
+    cap = int(cfg.max_windows_per_settlement)
+    left = max(0, cap - len(windows_out))
+
+    def new(ws) -> int:
+        return sum(1 for w, _, _ in ws if w["window_id"] not in windows_out)
+
+    full = _drawn(picked, cfg, block_hash, cap, seen)
+    need = new(full[0])
+    if need <= left:
+        return (*full, cap, need)
+    lo, hi = left, cap
+    best = _drawn(picked, cfg, block_hash, lo, seen)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        got = _drawn(picked, cfg, block_hash, mid, seen)
+        if new(got[0]) <= left:
+            lo, best = mid, got
+        else:
+            hi = mid
+    return (*best, lo, need)
+
+
 def _band_cand(w: dict, v) -> dict:
     """A band draw candidate (:func:`~cascade.validator.lane_d_draw.draw_band_windows`)."""
     return {"window_id": w["window_id"], "series_id": str(w["series_id"]),
@@ -1177,8 +1223,9 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
     from its own cut-off (``max(T_E, T_K)``), whatever any other member or an
     earlier duel used; consecutive members whose candidate sets coincide
     (record for record) share one cohort and one draw. The draws share
-    ``max_windows_per_settlement``, earliest reveal first; a member whose
-    draw misses the floors waits ``pending_floor`` alone. Each cohort's
+    ``max_windows_per_settlement``, earliest reveal first, each charged only
+    for windows no earlier cohort judged (:func:`_drawn_in_budget`); a member
+    whose draw misses the floors waits ``pending_floor`` alone. Each cohort's
     picked windows enter ``pinned`` / ``windows_out`` before it is yielded
     (a later cohort skips a window an earlier one judged under another
     record: the report holds one per window).
@@ -1227,11 +1274,12 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
         if not members:
             continue
         # W5j: the judged windows are the cohort's seeded per-bin draw over
-        # its eligible set, within what is left of the settlement's
+        # its eligible set; its NEW windows (not judged by an earlier cohort
+        # of this settlement) come out of what is left of the settlement's
         # max_windows_per_settlement (earlier cohorts, i.e. earlier reveals,
-        # draw first); a draw below the floors (or short of the minimum fresh
-        # share, or out of budget) leaves the member pending.
-        budget = int(cfg.max_windows_per_settlement) - len(windows_out)
+        # draw first; owner 2026-12-01: a re-judged window costs nothing,
+        # :func:`_drawn_in_budget`); a draw below the floors (or short of the
+        # minimum fresh share, or out of budget) leaves the member pending.
 
         def cands_of(ms, recs, bars=bars, king_ts=king_ts):
             el, why = _cohort_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned,
@@ -1264,7 +1312,12 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
             recs = {**recs, nm: nrec}
             members.append(nm)
             eligible, refused, seen_c = cands_of(members, recs)
-        picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        picked, drawn, ok, used, need = _drawn_in_budget(eligible, cfg, block_hash,
+                                                         windows_out, seen_c)
+        if not ok and used < int(cfg.max_windows_per_settlement):
+            left = max(0, int(cfg.max_windows_per_settlement) - len(windows_out))
+            for m in members:
+                _log.info("lane_d_budget_skip %s budget_left=%d need=%d", m, left, need)
         if not ok:
             # The members share one candidate set, so each alone gets this
             # same draw: every one waits, in reveal order.
