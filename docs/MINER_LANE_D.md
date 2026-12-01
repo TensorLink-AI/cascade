@@ -225,6 +225,23 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   you are scored at, never padded: a window with 20,000 stored points gives
   a 32768 entry 20,000. A window that older pinned snapshots also hold
   keeps its 16384-point copy until those snapshots retire.
+- **Missing values are masked (owner 2026-12-01).** A NaN or inf in a
+  window's history is never a refusal and is never cut away. The scorer
+  fills it with 0.0 and passes it to your model as unobserved, in the same
+  point mask the model already takes for the forecast horizon. The scaler
+  then counts observed points only, and a patch that is more than half
+  missing is unobserved as a whole (the GluonTS observed-mask rule of the
+  public bench). A public window keeps its whole history before the cut,
+  gaps included. Before this, it was cut to the points after its last gap.
+  Which windows are judged did not change, and neither did the MASE scale,
+  which still uses that finite suffix. The public bench suites (the gate's
+  rotating suites and the king's full bench) run every entry with the
+  release's own `forecast_wrapper.py` / `model.py` under the
+  `observed_mask/3` method. That method masks left padding and missing
+  values the same way, so the wrapper's own refusal of a non-finite history
+  is never reached. `cascade lane-d test` uses the same scorer. Private pool
+  histories have their gaps interpolated when the pool_d snapshot is built,
+  so they reach the model finite.
 - **The bar.** Your gain's LCB must clear the crown bar against the lane D
   king (KING_D). The house (the current lane A king) exists only for lane
   D's genesis (owner 2026-11-24, DEC-CA-0076).

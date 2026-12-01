@@ -18,3 +18,9 @@ cascade/lane_d/ops_jobs.py
 # Lane D ops gaps PR: the T7 pod command (1000 and 5000 windows per variant;
 # writes the laned_t7/1 the evidence job installs).
 cascade/eval/lane_d_t7_pod.py
+# Owner 2026-12-01 ("it's meant to mask NaN"): the scorer masks a non-finite
+# history point (filled, unobserved in the scaler and the model's point mask:
+# observed_rows, pad_mask.observed_context's rule) instead of refusing it;
+# test_w5d_nan_mask.py. The miner guide's "Missing values are masked" bullet
+# rides along.
+docs/MINER_LANE_D.md

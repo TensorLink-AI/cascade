@@ -24,3 +24,8 @@ cascade/validator/eval_offload.py
 # .source.json names (HouseSidecarSource, wired in lane_d_inputs.py); the
 # bench host builds it as the eval host's house_source build step does (Hub
 # fetch + D47 cast) and admits it only when it hashes to the digest.
+# Owner 2026-12-01 ("it's meant to mask NaN"): materialise writes the release's
+# canonical model.py / forecast_wrapper.py (canonical_code), the sidecar pass
+# pins --bench-method observed_mask/3 (pad_mask.ObservedMaskWrapper: NaN and
+# left padding masked on every gate / full-bench suite), and a report of
+# another method fails the sweep; test_w3b6a_masked_bench.py.
