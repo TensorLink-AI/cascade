@@ -86,7 +86,12 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    clear is not swept (``bench_hold`` in ``gate.results``) and re-queued
    unjudged and uncharged (``pending``/``pending_floor``, as a hold whose
    KING_D changed), judged afresh against the new king. Only when no held
-   candidate passes are the new clears gated and ranked;
+   candidate passes are the new clears gated and ranked. Held defers duels
+   (owner 2026-12-01, "we don't need that"): a settlement with a held
+   candidate duels no new entry at all; the queue's selection is skipped
+   ``pending_floor`` (unjudged, uncharged, no forecast asked) and duelled at
+   the next settlement against whoever is king then, so a held-only
+   settlement is the gate alone (no cohort, row or verdict);
 6. writes the signed ``lane-d-report/1`` (W7a: the schema file
    ``schemas/lane_d_report_1.json``; every entry considered and not judged is
    a typed skip, court slots that burn name a ``burn_reason``; ``pool.snapshots``
@@ -601,6 +606,13 @@ def _king_reveal_ts(state: dict, digest: str) -> int | None:
 
 
 # ── the §1.3b gate (W5e) ────────────────────────────────────────────────────
+
+
+# Owner 2026-12-01 ("we don't need that"): the typed skip of a new entry a
+# settlement with a held gate candidate does not duel (deferred to the next
+# settlement, unjudged and uncharged). An existing reason: the released
+# satellite checkers accept it.
+HELD_DEFER_REASON = "pending_floor"
 
 
 def _held_candidates(state: dict) -> list[str]:
@@ -1510,7 +1522,10 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
     member's forecasts are malformed on a pool window or its public half is
     not finite), the armed context and the judging start. Mutates ``state``
     and returns ``skipped``, ``held``, ``house_held``, ``chosen`` (the miner
-    members duelled), ``house_open``, ``house_rec`` and ``hd``.
+    members duelled), ``house_open``, ``house_rec`` and ``hd``. With a held
+    gate candidate ``chosen`` is empty and the house challenger closed for
+    the settlement: the queue's selection waits ``pending_floor`` (held
+    defers duels, owner 2026-12-01).
     :func:`judged_digests` runs it on a copy of the state, before any
     forecast exists, to know which digests the settlement duels (owner
     2026-12-01)."""
@@ -1558,11 +1573,17 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
         chosen, queued = select_queue(state, cfg, boundary, entries, frozenset(held))
         skipped += queued
         house_held = house_open and _keeps_hold(house_rec, state)
+    # Owner 2026-12-01 ("we don't need that"): with a held gate candidate
+    # this settlement duels NO new entry (held first: none could crown). The
+    # queue's selection is deferred, unjudged and uncharged, to the next
+    # settlement (``pending`` / ``pending_floor``, a reason the released
+    # checkers accept): no forecast check, no frozen set, no cohort.
+    defer = bool(held) or house_held
 
     # A member whose forecasts are malformed on any pool window is the miner's fault
     # (the house's own: its entry closes, fail closed).
     for dg in list(chosen):
-        if faulty(dg):
+        if not defer and faulty(dg):
             state["entries"][dg]["status"] = "closed"
             skip(dg, "checkpoint_fault")
             chosen.remove(dg)
@@ -1591,6 +1612,13 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
         why = _judging_start_skip(boundary_ts, house_rec["reveal_ts"], king_t, delay_s)
         if why is not None:
             skip(hd, why, house_rec)
+            house_open = False
+    if defer:
+        for dg in chosen:
+            skip(dg, HELD_DEFER_REASON)
+        chosen = []
+        if house_open and not house_held:
+            skip(hd, HELD_DEFER_REASON, house_rec)
             house_open = False
     if house_open and not house_held and faulty(hd):
         house_rec["status"] = "closed"
@@ -2525,5 +2553,5 @@ def absent_settlement(*, cfg, boundary: int, state_path, house: dict, reason: st
                            receipt=receipt)
 
 
-__all__ = ["LaneDSettlement", "absent_settlement", "held_gate_digests", "judge_cohort",
-           "load_pool", "settle_lane_d", "window_id"]
+__all__ = ["HELD_DEFER_REASON", "LaneDSettlement", "absent_settlement", "held_gate_digests",
+           "judge_cohort", "load_pool", "settle_lane_d", "window_id"]
