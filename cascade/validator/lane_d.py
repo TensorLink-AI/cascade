@@ -1235,6 +1235,8 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
     own draw would have failed, the report unchanged."""
     jobs = list(jobs)
     advanced: set[str] = set()
+    # members whose frozen set reopened after a short draw (once each)
+    reopened: set[str] = set()
     while jobs:
         kd, stage, members, recs, is_house = jobs.pop(0)
         members = list(members)
@@ -1318,6 +1320,25 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
             left = max(0, int(cfg.max_windows_per_settlement) - len(windows_out))
             for m in members:
                 _log.info("lane_d_budget_skip %s budget_left=%d need=%d", m, left, need)
+        if not ok and used >= int(cfg.max_windows_per_settlement) \
+                and any(m not in reopened for m in members):
+            # A frozen set whose draw misses the floors (or the fresh share)
+            # would miss them at every settlement: it reopens now (its
+            # windows as its union, plus what the loaded pools admit, then
+            # the freeze test with this settlement's seed) and each member
+            # is redrawn once, alone, in reveal order. Not on a budget
+            # shortfall: that is this settlement's spend, not the set.
+            requeue = []
+            for m in members:
+                if m in reopened:
+                    yield ("skip", m, "pending_floor", recs[m])
+                    continue
+                reopened.add(m)
+                recs[m]["frozen_set"] = _advance_member(recs[m], pools, int(king_ts), cfg,
+                                                        cap_seed, reopen=True)
+                requeue.append((kd, stage, [m], {**recs, m: recs[m]}, is_house))
+            jobs[:0] = requeue
+            continue
         if not ok:
             # The members share one candidate set, so each alone gets this
             # same draw: every one waits, in reveal order.
@@ -1383,7 +1404,8 @@ def _subscore(scores, idx: list[int]) -> dict:
     return {"n": len(idx), "geomean": math.sqrt(math.exp(lc) * math.exp(lm))}
 
 
-def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str) -> dict:
+def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str,
+                    reopen: bool = False) -> dict:
     """Advance one entry's ``frozen_set`` against a king revealed at
     ``king_ts``. The record carries the bound it was built for
     (``t_max = max(T_E, T_K)``): a not-yet-judged set built for another bound
@@ -1394,7 +1416,7 @@ def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str) 
     if prog is not None and int(prog.get("t_max", -1)) != t_max:
         prog = None
     prog = advance_frozen_set(prog, pools, t_entry=int(rec["reveal_ts"]), t_king=int(king_ts),
-                              cfg=cfg, seed=seed)
+                              cfg=cfg, seed=seed, reopen=reopen)
     prog["t_max"] = t_max
     return prog
 
