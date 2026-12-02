@@ -202,8 +202,8 @@ def test_removed_tiles_stay_removed(page: str, gone: str):
 
 def test_benchmark_cells_are_tagged_when_the_king_beats_timestral(page: str):
     body = re.search(r"function renderTrainStats\(rows, info\)\{(.*?)\n\}", page, re.S)
-    assert body and 'return (rv!=null&&s[key]<rv)?"beats "+ref.label:""' in body.group(1)
-    assert 'tag=beat(key)' in body.group(1)
+    assert body and 'return (rv!=null&&lane.six[key]<rv)?"beats "+ref.label:""' in body.group(1)
+    assert 'tag=beat(lane,key)' in body.group(1)
     assert '["mase","crps"]' in body.group(1)
 
 
