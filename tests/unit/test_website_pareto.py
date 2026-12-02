@@ -117,3 +117,90 @@ def test_matrix_follows_newly_crowned_king_and_its_actual_training(tmp_path):
     els = run_js(tmp_path, "setPage('train')", "renderTrain()", fixtures=fx)
     assert '0.1234' in _html(els, 'train-stats')
     assert '>2k<' in _html(els, 'train-stats')
+
+
+# ── lane D kings on the Benchmarks tab (status/lane_d.json bench) ────────────
+
+LD_HK, LD_PRIOR = "5LaneDKing" + "k" * 38, "5LaneDPrior" + "p" * 37
+LD_REV = {"boom": "b" * 40, "gift": "g" * 40, "time": "t" * 40}
+
+
+def _ld_bench(**scores):
+    # lane-d-king-bench/1, the shape the validator publishes
+    flat = {f"{s}_{m}": v for s, (c, a) in scores.items() for m, v in (("crps", c), ("mase", a))}
+    return {"schema": "lane-d-king-bench/1", "as_of": "2026-12-02T19:52:54Z",
+            "bench_method": "observed_mask/3", "complete": len(scores) == 4,
+            "data_revisions": dict(LD_REV), "digest": "e" * 64, **flat}
+
+
+def _lane_d_status(king_bench, prior_bench=None, house=False):
+    king = {"digest": "e" * 64, "hotkey": None if house else LD_HK, "house": house,
+            "since_boundary": 9_634_500, "tenure_blocks": 1800}
+    if king_bench is not None:
+        king["bench"] = king_bench
+    prior = [{"digest": "0" * 64, "hotkey": LD_PRIOR, "reveal_ts": 1, "bench": prior_bench}] if prior_bench else []
+    return {"block": 9_636_300, "boundary": 9_636_300, "era": 2676, "lane": "open",
+            "king": king, "prior_kings": prior, "house": {"digest": "h" * 64}, "queue": []}
+
+
+def _train_render(tmp_path, lane_d, *calls):
+    fx = _bucket(v2_from=1000, block=50000, lane_b=True)
+    if lane_d is not None:
+        fx["status/lane_d.json"] = lane_d
+    bench = next(v for k, v in fx.items() if k.startswith("benchmarks/round-"))
+    return run_js(tmp_path, f"_bench[{json.dumps(bench['round_id'])}]={json.dumps(bench)}",
+                  "setPage('train')", *calls, fixtures=fx)
+
+
+PARTIAL = _ld_bench(gifteval=(0.4824, 0.7006), boom=(0.3691, 0.6142), time=(0.5237, 0.6742))
+FULL = _ld_bench(gifteval=(0.5198, 0.7486), boom=(0.3815, 0.6457), time=(0.5, 0.6), fev=(0.6081, 0.7539))
+
+
+def test_lane_d_kings_join_the_pareto_rows_tiles_and_checkpoints(tmp_path):
+    els = _train_render(tmp_path, _lane_d_status(PARTIAL, FULL), "renderTrain()")
+    rows, stats, table = _html(els, "pareto-rows"), _html(els, "train-stats"), _html(els, "train-rows")
+    # size axis: the lane D contract preset's total parameter count (1.23B)
+    assert "Lane D king" in rows and "1.23B" in rows and "0.7006" in rows and "0.4824" in rows
+    assert "partial (3/4 suites)" in rows and "Lane D prior king" in rows and "0.7486" in rows
+    assert "Timestral-5M" in rows                    # lane A references still render
+    assert 'data-metric="gifteval_crps">0.4700' in stats    # the lane A king's row is unchanged
+    ld = stats.split('data-ld-metric="gifteval_crps">', 1)[1].split("</td>", 1)[0]
+    assert ld.startswith("0.4824")
+    fev = stats.split('data-ld-metric="fev_crps">', 1)[1].split("</td>", 1)[0]
+    assert "pending" in fev and "0.6081" not in fev          # the current king's FEV is not swept
+    assert "Lane A MASE" in stats and "Lane D CRPS" in stats and "partial (3/4 suites)" in stats
+    assert "lane D king" in table and "lane D prior king" in table and "cascade-moe-v2-120m" in table
+    assert "pending" in table
+    for html in (rows, stats, table):
+        assert "undefined" not in html and "NaN" not in html
+    assert "lane D king" in _html(els, "pareto-status")
+
+
+def test_missing_lane_d_suite_is_pending_not_plotted(tmp_path):
+    els = _train_render(tmp_path, _lane_d_status(PARTIAL), "_paretoBenchmark='fev'; renderTrain()",
+                        "if(modelPoints(trainRows().rows).laned.length) throw Error('plotted a suite never swept')")
+    rows = _html(els, "pareto-rows")
+    assert "Lane D king" in rows and "FEV pending" in rows
+    assert "lane D FEV pending" in _html(els, "pareto-status")
+
+
+@pytest.mark.parametrize("lane_d", [None, _lane_d_status(None), _lane_d_status(PARTIAL, house=True),
+                                    _lane_d_status({"gifteval_crps": "0.1", "gifteval_mase": None}), "garbage"])
+def test_lane_a_renders_unchanged_without_a_lane_d_bench(tmp_path, lane_d):
+    els = _train_render(tmp_path, lane_d, "renderTrain()")
+    rows, stats, table = _html(els, "pareto-rows"), _html(els, "train-stats"), _html(els, "train-rows")
+    assert "Timestral-5M" in rows and 'data-metric="gifteval_crps">0.4700' in stats
+    assert 'scope="row">MASE' in stats and "king" in table
+    for html in (rows, stats, table):
+        assert "Lane D" not in html and "lane D" not in html and "data-ld-metric" not in html
+
+
+def test_lane_d_points_never_join_the_lane_a_trajectory(tmp_path):
+    run_js(tmp_path, """
+      _paretoAxes='mase-crps';
+      var points=[{id:'1',label:'king',kind:'current',x:.8,y:.5,order:0},
+                  {id:'2',label:'Lane D king',kind:'laned',x:.7,y:.4,order:1}];
+      var html=paretoChartSVG(points,1000,420);
+      if(html.includes('class="king-trajectory"')) throw Error('bridged lane A to lane D');
+      if(!html.includes('class="laned-point"')||!html.includes('>Lane D king<')) throw Error('lane D marker or label missing');
+    """)

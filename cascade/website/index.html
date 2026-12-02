@@ -1084,6 +1084,8 @@ tr.is-new td { background: rgba(126, 155, 126, 0.13); }
 .train-big ~ .chart-meta .legend { gap:14px 20px; flex-wrap:wrap; }
 .train-big ~ .chart-meta .swatch { width:18px; height:3px; }
 .train-legend .swatch.dashed { height:0; border-top:2px dashed var(--ink); background:transparent; }
+.train-legend .swatch.pareto-laned { width:9px; height:9px; background:var(--ink); border-radius:0; }
+.train-legend .swatch.laned-hollow { width:9px; height:9px; background:transparent; border:1.5px solid var(--ink); border-radius:0; }
 .chart-meta > .legend { flex-wrap:wrap; max-width:100%; }
 .train-tiles { display:grid; grid-template-columns:repeat(5, minmax(0,1fr)); gap:12px; }
 .score-matrix, .lineage-heading { grid-column:1 / -1; }
@@ -1588,6 +1590,8 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
           <span><i class="swatch dashed"></i>Pareto frontier</span>
           <span><i class="swatch pareto-king"></i>Current king</span>
           <span><i class="swatch hollow"></i>Prior kings</span>
+          <span><i class="swatch pareto-laned"></i>Lane D king</span>
+          <span><i class="swatch laned-hollow"></i>Lane D prior kings</span>
         </span>
         <span id="pareto-status" class="muted" aria-live="polite"></span>
       </div>
@@ -3738,6 +3742,53 @@ function trainRows(){
   out.forEach(function(x){ var g=byGen[x.gen]; x.steps=g.steps/g.n; x.tokens=g.tokens/g.n; });
   return {rows:out, pending:pending, missing:missing};
 }
+// ── lane D kings on the Benchmarks tab ──────────────────────────────────
+// status/lane_d.json king and prior_kings[] may carry `bench`
+// (lane-d-king-bench/1): the validator's public-benchmark sweep of that
+// king's weights, flat <suite>_crps / <suite>_mase in the lane A BenchScores
+// keys, `complete` false while suites are still being swept (one suite per
+// settlement). Display only, never scoring. A suite without both numbers is
+// pending, never filled in; a king without any suite is left out. The house
+// (king.house) is the lane A king cast to BF16 and is already plotted as
+// lane A, so it is not repeated. Size: lane D's architecture is fixed, the
+// 120m cascade_pyramid contract (docs/LANE_D.md: an entry's tensor names and
+// shapes must equal the contract's), so its total parameters are the
+// packaged catalog's cascade_presets[LANE_D_PRESET] count (counted on the
+// meta device); without the catalog the size is unavailable and lane D shows
+// on MASE × CRPS only.
+var LANE_D_PRESET="cascade-moe-v2-120m";
+function ldBenchSix(b){
+  if(!b||typeof b!=="object") return null;
+  var six={}, n=0;
+  SUITES.forEach(function(su){
+    var c=b[su.key+"_crps"], m=b[su.key+"_mase"], ok=validLoss(c)&&validLoss(m);
+    six[su.key+"_crps"]=ok?c:null; six[su.key+"_mase"]=ok?m:null; if(ok) n++;
+  });
+  return n?{six:six, n:n}:null;
+}
+// lane D names the GIFT-Eval revision "gift"; lane A's reports say "gift-eval"
+function ldRevisions(b){
+  var r=b&&b.data_revisions, out={}; if(!r||typeof r!=="object") return null;
+  for(var k in r) if(typeof r[k]==="string") out[k==="gift"?"gift-eval":k]=r[k];
+  return out;
+}
+function laneDKings(ld){
+  var out=[]; if(!ld||typeof ld!=="object") return out;
+  function add(k, current){
+    if(!k||typeof k!=="object"||k.house===true) return;
+    var b=k.bench, s=ldBenchSix(b); if(!s) return;
+    var since=k.since_boundary!=null&&isFinite(Number(k.since_boundary))?Number(k.since_boundary):null;
+    out.push({current:current, label:current?"Lane D king":"Lane D prior king · "+shortHk(k.hotkey?String(k.hotkey):""),
+      hotkey:k.hotkey?String(k.hotkey):"", digest:k.digest?String(k.digest):"", since:since,
+      six:s.six, n:s.n, complete:b.complete===true&&s.n===SUITES.length, revisions:ldRevisions(b),
+      asOf:typeof b.as_of==="string"?b.as_of:""});
+  }
+  add(ld.king, true);
+  (Array.isArray(ld.prior_kings)?ld.prior_kings:[]).forEach(function(k){ add(k, false); });
+  return out;
+}
+function ldPartial(k){ return "partial ("+k.n+"/"+SUITES.length+" suites)"; }
+function isLaneDPoint(p){ return p.kind==="laned"||p.kind==="laned-prior"; }
 // ── model Pareto frontier ────────────────────────────────────────────────
 function loadParetoCatalog(){
   if(_paretoLoading||(_paretoFetched&&Date.now()-_paretoFetched<POLL_MS)) return;
@@ -3825,14 +3876,26 @@ function modelPoints(rows){
       mase:entry.six[suite+"_mase"],crps:entry.six[suite+"_crps"],row:item.row,entry:entry,
       source:item.row.label+" · "+entry.size,revisions:entry.revisions});
   });
+  // Lane D kings (status/lane_d.json): plotted only for a suite they have both
+  // numbers for; the rest are listed as pending, never filled in.
+  var laned=[], ldPending=[], ldSize=checkpointSize({size:LANE_D_PRESET});
+  laneDKings(_ld).forEach(function(k,i){
+    if(!_paretoHistory&&!k.current) return;
+    var point={id:"laned:"+(k.digest||i),label:k.label,kind:k.current?"laned":"laned-prior",
+      parameters:ldSize.total,active:ldSize.active,
+      sizeSource:ldSize.total!=null?"lane D contract size ("+LANE_D_PRESET+")":ldSize.source,
+      mase:k.six[suite+"_mase"],crps:k.six[suite+"_crps"],ld:k,revisions:k.revisions,
+      source:"Lane D · "+shortHk(k.hotkey)+" · validator bench"+(k.complete?"":" · "+ldPartial(k))};
+    if(validLoss(point.mase)&&validLoss(point.crps)) laned.push(point); else ldPending.push(point);
+  });
   var current=kings.filter(function(p){ return p.kind==="current"; })[0];
   var revisionKey=suite==="gifteval"?"gift-eval":suite;
   var revision=current&&current.revisions&&current.revisions[revisionKey];
-  refs.concat(kings).forEach(function(p){
+  refs.concat(kings,laned).forEach(function(p){
     var other=p.revisions&&p.revisions[revisionKey];
     p.incompatible=!!(revision&&other&&JSON.stringify(revision)!==JSON.stringify(other));
   });
-  return {references:refs,kings:kings,current:info.current,pending:info.pending};
+  return {references:refs,kings:kings,laned:laned,ldPending:ldPending,current:info.current,pending:info.pending};
 }
 function paretoCoordinates(point){
   if(point.incompatible) return null;
@@ -3884,7 +3947,7 @@ function paretoChartSVG(points,W,H){
     frontier.slice(1).forEach(function(p){ path+="H"+X(p.x)+"V"+Y(p.y); });
     out+='<path class="pareto-frontier" d="'+path+'" fill="none" stroke="var(--ink)" stroke-dasharray="5 5" stroke-width="1.5" opacity=".55"/>';
   }
-  var history=points.filter(function(p){ return p.kind!=="reference"; });
+  var history=points.filter(function(p){ return p.kind==="current"||p.kind==="king"; });
   for(var h=1;h<history.length;h++){
     var a=history[h-1], b=history[h];
     // Do not bridge missing benchmark or size measurements in the trajectory.
@@ -3893,15 +3956,17 @@ function paretoChartSVG(points,W,H){
   }
   var labelBoxes=[];
   points.forEach(function(p,i){
-    p.frontier=!!ids[p.id]; var x=X(p.x), y=Y(p.y), current=p.kind==="current";
+    p.frontier=!!ids[p.id]; var x=X(p.x), y=Y(p.y), current=p.kind==="current", ldKing=p.kind==="laned";
     var color=p.kind==="reference"?'var(--accent)':'var(--brand-coral)';
     var radius=logSize?5:Math.max(4,Math.min(10,validSize(p.parameters)?4+Math.log10(p.parameters/1e6)*1.6:4));
     var description=p.label+", "+parameterLabel(p.parameters)+", MASE "+fmt(p.mase,4)+", CRPS "+fmt(p.crps,4);
     out+='<g class="pareto-point" data-point="'+i+'" tabindex="0" role="button" aria-label="'+esc(description)+'">'+
       '<title>'+esc(description)+'</title><circle class="point-ring" cx="'+x+'" cy="'+y+'" r="14" fill="transparent"/>';
     if(current) out+='<path d="M'+x+','+(y-9)+'L'+(x+9)+','+y+'L'+x+','+(y+9)+'L'+(x-9)+','+y+'Z" fill="var(--brand-coral)" stroke="var(--surface)" stroke-width="2"/>';
+    else if(ldKing||p.kind==="laned-prior"){ var half=ldKing?7:5;
+      out+='<rect class="laned-point" x="'+(x-half)+'" y="'+(y-half)+'" width="'+2*half+'" height="'+2*half+'" fill="'+(ldKing?'var(--ink)':'var(--surface)')+'" stroke="var(--ink)" stroke-width="'+(ldKing?2:1.5)+'"/>'; }
     else out+='<circle cx="'+x+'" cy="'+y+'" r="'+radius+'" fill="'+(p.kind==="king"?'var(--surface)':color)+'" stroke="'+color+'" stroke-width="'+(p.frontier?2.5:1.5)+'" opacity="'+(p.kind==="reference"&&!p.frontier?0.65:1)+'"/>';
-    if(current||p.frontier&&!narrow){
+    if(current||ldKing||p.frontier&&!narrow){
       var anchor=x>W-160?'end':'start', dx=anchor==='end'?-12:12, ly=Math.max(top+10,current?y-14:y-10);
       var labelWidth=p.label.length*7, labelLeft=anchor==='end'?x+dx-labelWidth:x+dx;
       for(var attempt=0;attempt<12;attempt++){
@@ -3910,7 +3975,7 @@ function paretoChartSVG(points,W,H){
         ly-=18; if(ly<top+10){ ly=y+24+attempt*18; }
       }
       labelBoxes.push({left:labelLeft,right:labelLeft+labelWidth,y:ly});
-      out+='<text x="'+(x+dx)+'" y="'+ly+'" text-anchor="'+anchor+'" fill="'+(current?'var(--brand-coral)':'var(--ink)')+'" font-size="12" font-weight="'+(current?'700':'400')+'" stroke="var(--surface)" stroke-width="4" paint-order="stroke">'+esc(p.label)+'</text>';
+      out+='<text x="'+(x+dx)+'" y="'+ly+'" text-anchor="'+anchor+'" fill="'+(current?'var(--brand-coral)':'var(--ink)')+'" font-size="12" font-weight="'+(current||ldKing?'700':'400')+'" stroke="var(--surface)" stroke-width="4" paint-order="stroke">'+esc(p.label)+'</text>';
     }
     out+='</g>';
   });
@@ -3948,7 +4013,7 @@ function wireParetoChart(wrap,points){
 }
 function renderPareto(rows){
   loadParetoCatalog(); loadReference();
-  var data=modelPoints(rows), all=data.references.concat(data.kings), points=[];
+  var data=modelPoints(rows), all=data.references.concat(data.kings,data.laned), points=[];
   all.forEach(function(point,i){ var xy=paretoCoordinates(point); if(!xy) return;
     point.x=xy.x; point.y=xy.y; point.order=i; points.push(point);
   });
@@ -3958,22 +4023,31 @@ function renderPareto(rows){
   svg.setAttribute("viewBox","0 0 "+W+" "+H); svg.setAttribute("preserveAspectRatio","none");
   svg.innerHTML=paretoChartSVG(points,W,H); wireParetoChart(wrap,points);
   var refs=points.filter(function(p){ return p.kind==="reference"; }), front=paretoFrontier(refs);
-  var skipped=all.length-points.length, kings=points.length-refs.length;
+  var skipped=all.length-points.length, ldN=points.filter(isLaneDPoint).length, kings=points.length-refs.length-ldN;
+  var suiteLabel=(SUITES.filter(function(su){ return su.key===_paretoBenchmark; })[0]||{}).label||_paretoBenchmark;
   document.getElementById("pareto-status").textContent=refs.length+" models · "+front.length+" on frontier · "+kings+" king"+(kings===1?'':'s')+
+    (ldN?' · '+ldN+' lane D king'+(ldN===1?'':'s'):'')+(data.ldPending.length?' · lane D '+suiteLabel+' pending':'')+
     (skipped?' · '+skipped+' missing size/score or different data revision':'')+(data.pending?' · current checkpoint pending':'');
   var note=_paretoCatalog&&_paretoCatalog.benchmarks&&_paretoCatalog.benchmarks[_paretoBenchmark];
   var pipeline=refs.some(function(p){ return p.source==="same-pipeline reference"; });
   document.getElementById("train-ref-status").textContent=note?(pipeline?'Published + same-pipeline references':'Published reference')+' · '+(note.n_configs||'')+' configurations':
     pipeline?'Same-pipeline model reference':'Reference models pending for this benchmark';
   document.getElementById("pareto-help").innerHTML=infoTip("Pareto frontier",
-    "A reference model is on the frontier when no other plotted reference is both smaller/better on one axis and at least as good on the other. Both axes favour lower values. Size means total checkpoint parameters, not active MoE parameters. In MASE × CRPS, dot size indicates total parameters. "+
+    "A reference model is on the frontier when no other plotted reference is both smaller/better on one axis and at least as good on the other. Both axes favour lower values. Size means total checkpoint parameters, not active MoE parameters. In MASE × CRPS, dot size indicates total parameters. Lane D kings (squares) are the validator's public-benchmark sweep of the lane D king's weights, read from status/lane_d.json (display only, never scoring); a suite not swept yet is listed as pending. Lane D's architecture is fixed, so its size is the "+LANE_D_PRESET+" contract's total parameter count. "+
     (note&&note.note||"Only measured scores for this benchmark are shown; missing results are never substituted.")+" Known data-revision mismatches with the current king are excluded. Older records without revision metadata remain historical comparisons. King points use the last scored checkpoint per reign; arrows follow settlement order, not the best benchmark score. Dashed segments mark the reference frontier, not measured intermediate models.");
-  document.getElementById("pareto-rows").innerHTML=points.slice().sort(function(a,b){
-    return (a.kind==="current"?-1:b.kind==="current"?1:0)||a.x-b.x;
+  function rank(p){ return p.kind==="current"?0:p.kind==="laned"?1:2; }
+  function status(p){
+    return p.kind==="current"?'Current king':p.kind==="king"?'Prior king':isLaneDPoint(p)?(p.kind==="laned"?'Lane D king':'Lane D prior king')+(p.ld.complete?'':' · '+ldPartial(p.ld)):p.frontier?'Frontier':'Reference';
+  }
+  document.getElementById("pareto-rows").innerHTML=(points.slice().sort(function(a,b){
+    return rank(a)-rank(b)||a.x-b.x;
   }).map(function(p){
     var label=esc(p.label); if(/^https:\/\//.test(p.url||"")) label='<a href="'+esc(p.url)+'" target="_blank" rel="noopener noreferrer">'+label+'</a>';
-    return '<tr><td>'+label+'</td><td class="num">'+esc(parameterLabel(p.parameters))+'</td><td class="num">'+fmt(p.mase,4)+'</td><td class="num">'+fmt(p.crps,4)+'</td><td>'+esc(p.kind==="current"?'Current king':p.kind==="king"?'Prior king':p.frontier?'Frontier':'Reference')+'</td></tr>';
-  }).join("")||'<tr><td colspan="5" class="empty">No measured model comparisons for this view</td></tr>';
+    if(p.ld) label='<span title="'+esc(p.ld.hotkey)+'">'+label+'</span>';
+    return '<tr><td>'+label+'</td><td class="num">'+esc(parameterLabel(p.parameters))+'</td><td class="num">'+fmt(p.mase,4)+'</td><td class="num">'+fmt(p.crps,4)+'</td><td>'+esc(status(p))+'</td></tr>';
+  }).concat(data.ldPending.map(function(p){
+    return '<tr><td><span title="'+esc(p.ld.hotkey)+'">'+esc(p.label)+'</span></td><td class="num">'+esc(parameterLabel(p.parameters))+'</td><td class="num muted">pending</td><td class="num muted">pending</td><td>'+esc(status(p)+' · '+suiteLabel+' pending')+'</td></tr>';
+  })).join(""))||'<tr><td colspan="5" class="empty">No measured model comparisons for this view</td></tr>';
 }
 
 function tile(k,v,sub,o){
@@ -3985,7 +4059,8 @@ function tile(k,v,sub,o){
 function renderTrainStats(rows, info){
   var el=document.getElementById("train-stats"), when=document.getElementById("train-when"); if(!el) return;
   if(!_index){ el.innerHTML='<div class="empty">Waiting for round data&hellip;</div>'; when.textContent=""; return; }
-  if(!rows.length){
+  var ldk=laneDKings(_ld).filter(function(k){ return k.current; })[0]||null;
+  if(!rows.length&&!ldk){
     el.innerHTML='<div class="empty">'+(info.pending?'Loading bench reports&hellip; ('+info.pending+' pending)':'No bench reports published yet')+'</div>';
     when.textContent=""; return;
   }
@@ -4019,30 +4094,46 @@ function renderTrainStats(rows, info){
   }
   var matrix="";
   // One benchmark per column; metric rows share the same order in every suite.
-  if(lastK){
-    var s=lastK.e.six, ref=trainReference(rows);
-    function referenceValue(key){
-      if(!ref) return null;
+  // The lane A king's rows come first; the lane D king (status/lane_d.json
+  // bench) adds its own rows, its unswept suites shown as pending. Where both
+  // kings have a number on the same data revision the lower one is tagged best.
+  if(lastK||ldk){
+    var ref=trainReference(rows), lanes=[];
+    if(lastK) lanes.push({name:"Lane A", six:lastK.e.six, revisions:lastK.e.revisions, ctx:lastK.row.label+".", attr:"data-metric"});
+    if(ldk) lanes.push({name:"Lane D", six:ldk.six, revisions:ldk.revisions, ld:true, attr:"data-ld-metric",
+      ctx:"Lane D king "+shortHk(ldk.hotkey)+", validator bench"+(ldk.asOf?" as of "+ldk.asOf:"")+(ldk.complete?".":", "+ldPartial(ldk)+".")});
+    function revisionOf(revisions, key){
       var suite=key.split("_")[0], revisionKey=suite==="gifteval"?"gift-eval":suite;
-      var kr=lastK.e.revisions&&lastK.e.revisions[revisionKey];
-      var rr=_refBench[REFERENCE_PRESET].data_revisions, revision=rr&&rr[revisionKey];
-      return kr&&revision&&JSON.stringify(kr)!==JSON.stringify(revision)?null:ref.six[key];
+      return revisions&&revisions[revisionKey];
     }
-    function beat(key){ if(!ref||s[key]==null) return ""; var rv=referenceValue(key); return (rv!=null&&s[key]<rv)?"beats "+ref.label:""; }
-    function beatTxt(key){ if(!ref||s[key]==null) return ""; var rv=referenceValue(key); return rv==null?"":" "+ref.label+": "+fmt(rv,4)+"."; }
+    function referenceValue(key, revisions){
+      if(!ref) return null;
+      var kr=revisionOf(revisions,key), rr=revisionOf(_refBench[REFERENCE_PRESET].data_revisions,key);
+      return kr&&rr&&JSON.stringify(kr)!==JSON.stringify(rr)?null:ref.six[key];
+    }
+    function beat(lane,key){ if(!ref||lane.six[key]==null) return ""; var rv=referenceValue(key,lane.revisions); return (rv!=null&&lane.six[key]<rv)?"beats "+ref.label:""; }
+    function beatTxt(lane,key){ if(!ref||lane.six[key]==null) return ""; var rv=referenceValue(key,lane.revisions); return rv==null?"":" "+ref.label+": "+fmt(rv,4)+"."; }
+    function best(lane,key){
+      if(lanes.length<2) return false;
+      var a=lanes[0], d=lanes[1], ra=revisionOf(a.revisions,key), rd=revisionOf(d.revisions,key);
+      if(!validLoss(a.six[key])||!validLoss(d.six[key])||(ra&&rd&&JSON.stringify(ra)!==JSON.stringify(rd))) return false;
+      var other=lane===a?d:a; return lane.six[key]<other.six[key];
+    }
     matrix='<div class="score-matrix"><table class="benchmark-matrix" aria-label="King benchmark scores"><thead><tr><th scope="col">Metric</th>'+
       SUITES.map(function(su){ return '<th scope="col">'+esc(su.label)+'</th>'; }).join("")+'</tr></thead><tbody>'+
-      ["mase","crps"].map(function(metric){
-        var label=metric.toUpperCase(), help=metric==="mase"?"Point-forecast loss, scaled against a seasonal-naive forecast. Lower is better.":"Probabilistic forecast loss. Lower is better.";
-        return '<tr><th scope="row">'+label+infoTip(label,help)+'</th>'+SUITES.map(function(su){
-          var key=su.key+"_"+metric, tag=beat(key);
-          return '<td data-metric="'+key+'">'+fmt(s[key],4)+infoTip(su.label+" "+label,lastK.row.label+'.'+beatTxt(key))+
-            (tag?'<span class="tag">'+esc(tag)+'</span>':'')+'</td>';
+      lanes.map(function(lane){ return ["mase","crps"].map(function(metric){
+        var label=(ldk?lane.name+" ":"")+metric.toUpperCase(), help=(metric==="mase"?"Point-forecast loss, scaled against a seasonal-naive forecast. Lower is better.":"Probabilistic forecast loss. Lower is better.")+
+          (lane.ld?" Lane D king: the validator's public-benchmark sweep of its weights (status/lane_d.json, display only)."+(ldk.complete?"":" "+ldPartial(ldk)+"; the remaining suites are swept one per settlement."):"");
+        return '<tr><th scope="row">'+esc(label)+infoTip(label,help)+'</th>'+SUITES.map(function(su){
+          var key=su.key+"_"+metric, tag=beat(lane,key), top=best(lane,key);
+          var v=lane.ld&&lane.six[key]==null?'<span class="muted">pending</span>':fmt(lane.six[key],4);
+          return '<td '+lane.attr+'="'+key+'">'+v+infoTip(su.label+" "+label,lane.ctx+beatTxt(lane,key))+
+            (top?'<span class="tag">best</span>':'')+(tag?'<span class="tag">'+esc(tag)+'</span>':'')+'</td>';
         }).join("")+'</tr>';
-      }).join("")+'</tbody></table></div>';
+      }).join(""); }).join("")+'</tbody></table></div>';
   }
   el.innerHTML=matrix+(tiles.length?'<div class="lineage-heading">King lineage'+infoTip("King lineage","Training accumulated along the current king checkpoint's warm-start ancestry. Measured counts are used where available; unresolved legs use the contracted budget.")+'</div><div class="train-tiles lineage-grid">'+tiles.join("")+'</div>':'')+
-    (!lastK?'<div class="empty">Current king benchmark pending</div>':'');
+    (!lastK?'<div class="empty">'+(ldk?'Lane A king':'Current king')+' benchmark pending</div>':'');
   when.textContent=lastK&&lastK.row.r.published_at?"benched round settled "+timeAgo(lastK.row.r.published_at):"";
 }
 // ── best model across lanes (owner 2026-11-30) ──────────────────────────
@@ -4133,6 +4224,14 @@ function renderTrain(){
 function renderTrainTable(rows){
   var tb=document.getElementById("train-rows"); if(!tb) return;
   var out=[];
+  // lane D kings (status/lane_d.json bench) first: unswept suites are pending
+  laneDKings(_ld).forEach(function(k){
+    var round="Lane D"+(k.current&&k.since!=null?" · since block "+k.since:"")+(k.complete?"":" · "+ldPartial(k));
+    out.push('<tr><td title="'+esc(k.digest)+'">'+esc(round)+'</td><td><span class="role-pill '+(k.current?'king':'chal')+'">'+(k.current?'&#9819; lane D king':'lane D prior king')+'</span></td>'+
+      '<td title="'+esc(k.hotkey)+'">'+esc(shortHk(k.hotkey))+'</td><td>'+esc(LANE_D_PRESET)+'</td>'+
+      SCORE_KEYS.map(function(key){ return '<td class="num">'+(k.six[key]==null?'<span class="muted">pending</span>':fmt(k.six[key],4))+'</td>'; }).join("")+
+      '<td class="num"><b>'+fmt(sixGeomean(k.six))+'</b></td><td class="num"><span class="muted">--</span></td></tr>');
+  });
   rows.slice().reverse().forEach(function(row){
     var kg=row.king?row.king.geo:null;
     var es=row.entries.filter(function(e){ return _trainScope==="all"||e.role==="king"; }).slice().sort(function(a,b){ return (a.role==="king"?0:1)-(b.role==="king"?0:1)||((a.geo==null?1e9:a.geo)-(b.geo==null?1e9:b.geo)); });
