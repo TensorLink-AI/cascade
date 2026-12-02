@@ -5,11 +5,12 @@ receipt (no post-round king) and an empty bench report, so the king's last
 signed GIFT-Eval report fell out of the dashboards' newest-N bench scan and
 the stakeholder page showed "benchmark pending" for a king that HAS signed
 numbers. Both pages now also load the newest rounds that name a post-round
-king, however old. The stakeholder hero shows the lane D king's GIFT-Eval
-numbers (status/lane_d.json king.bench, validator full bench, display only)
-beside it, measures the BETTER king against the reference on the selected
-metric, says which lane it is, and is "pending" only when neither king has a
-number.
+king, however old. Owner 2026-12-02: the stakeholder hero's PRIMARY king is
+the lane D king (status/lane_d.json king.bench, validator full bench, display
+only; hotkey, digest, Hub model link, bench_method, BOOM/TIME/FEV when
+present), measured against the reference on the selected metric; the frozen
+lane A king's last signed numbers stay as a secondary line. "Pending" only
+when the lane D king's bench has no GIFT-Eval pair.
 
 Renders need ``node`` (CI) and reuse the fixture bucket and harness of
 ``test_website_render.py``. Fixture JSON only, no network. Torch-free.
@@ -21,7 +22,7 @@ import json
 
 import pytest
 
-from .test_website_render import NODE, SIX, WEB, _bucket, _html, _render
+from .test_website_render import NODE, WEB, _bucket, _html, _render
 
 needs_node = pytest.mark.skipif(NODE is None, reason="node not installed")
 
@@ -99,49 +100,57 @@ def test_index_finds_the_frozen_lane_a_king_in_an_older_report(tmp_path):
     assert "0.4700" in panel and "0.6900" in panel and "benchmark pending" not in panel
 
 
+LIVE_D = {"gifteval_crps": 0.5198, "gifteval_mase": 0.7486, "boom_crps": 0.3814, "boom_mase": 0.6457,
+          "time_crps": 0.5519, "time_mase": 0.7067, "fev_crps": 0.6081, "fev_mase": 0.7539}
+HUB_D = "https://hub.hippius.com/cascade/laned-king-c4096-" + HK_D[:8].lower()
+
+
 @needs_node
-def test_lane_d_king_bench_is_shown_beside_the_lane_a_king(tmp_path):
-    fx, _rid = _closed_lane_a(lane_d=_lane_d({"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}))
+def test_lane_d_king_is_the_primary_king_with_its_identity(tmp_path):
+    fx, rid = _closed_lane_a(lane_d=_lane_d(LIVE_D))
     hero, best = _stake(fx, tmp_path)
-    assert "lane A king MASE <b>0.690</b>" in hero
-    assert "lane D king MASE <b>0.749</b>" in hero and "(validator full bench, display only)" in hero
-    assert HK_D[:8] in hero and DIGEST_D[:8] in hero
+    assert "lane D king MASE <b>0.749</b> (validator full bench, display only)" in hero
+    assert "observed_mask/3" in hero
+    assert "BOOM CRPS 0.381 / MASE 0.646" in hero and "TIME CRPS 0.552" in hero and "FEV CRPS 0.608" in hero
+    assert HK_D[:8] in hero and DIGEST_D[:8] in hero and f'href="{HUB_D}"' in hero
+    # the frozen lane A king stays as a secondary line
+    assert "frozen lane A king MASE <b>0.690</b> (last signed)" in hero and f"settlement {rid[:8]}" in hero
     assert "validator full bench, display only" in best and "0.520" in best and "0.749" in best
     for html in (hero, best):
         assert "undefined" not in html and "NaN" not in html
 
 
-@pytest.mark.parametrize("metric,d_bench,winner", [
-    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}, "A"),
-    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.60}, "D"),
-    ("crps", {"gifteval_crps": 0.40, "gifteval_mase": 0.80}, "D"),
-    ("crps", {"gifteval_crps": 0.50, "gifteval_mase": 0.60}, "A"),
+@pytest.mark.parametrize("metric,d_bench", [
+    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}),   # lane A lower: lane D still primary
+    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.60}),
+    ("crps", {"gifteval_crps": 0.40, "gifteval_mase": 0.80}),
+    ("crps", {"gifteval_crps": 0.50, "gifteval_mase": 0.60}),
 ])
 @needs_node
-def test_hero_measures_the_better_king_and_names_its_lane(tmp_path, metric, d_bench, winner):
+def test_hero_headline_measures_the_lane_d_king(tmp_path, metric, d_bench):
     fx, _rid = _closed_lane_a(lane_d=_lane_d(d_bench))
     hero, _best = _stake(fx, tmp_path, metric)
-    kv = min(SIX[f"gifteval_{metric}"], d_bench[f"gifteval_{metric}"])
+    kv = d_bench[f"gifteval_{metric}"]
     gap = (kv / _ref(metric) - 1) * 100
     word = "ahead of" if gap <= 0 else "behind"
     assert f'<div class="hv">{abs(gap):.1f}<span class="u">%</span></div>' in hero
-    assert f"lane {winner} king {word} Timestral-209M" in hero
-    loser = "D" if winner == "A" else "A"
-    assert f"lane {loser} king {word}" not in hero
-    assert f'{"CRPS" if metric == "crps" else "MASE"} <b>{kv:.3f}</b> <span class="tag">best</span>' in hero
+    assert f"lane D king {word} Timestral-209M" in hero and "lane A king ahead" not in hero
+    assert "lane A king behind" not in hero
+    assert f'lane D king {"CRPS" if metric == "crps" else "MASE"} <b>{kv:.3f}</b>' in hero
 
 
 @needs_node
-def test_pending_only_when_neither_king_has_a_number(tmp_path):
+def test_pending_only_when_the_lane_d_king_has_no_gift_pair(tmp_path):
     # lane A has no signed report but the lane D king has numbers: not pending
-    fx, _rid = _closed_lane_a(lane_a_bench=False,
-                              lane_d=_lane_d({"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}))
+    fx, _rid = _closed_lane_a(lane_a_bench=False, lane_d=_lane_d(LIVE_D))
     hero, _best = _stake(fx, tmp_path)
-    assert "awaiting the king" not in hero and "pending" not in hero
+    assert "pending" not in hero and "awaiting the king" not in hero
     assert "lane D king MASE <b>0.749</b>" in hero
     assert "lane D king ahead of Timestral-209M" in hero or "lane D king behind Timestral-209M" in hero
-    # neither: pending, and no invented number
-    fx, _rid = _closed_lane_a(lane_a_bench=False, lane_d=_lane_d(None))
+    # the lane D king's bench has no GIFT pair: pending, the frozen lane A
+    # king's numbers still shown as the secondary line, nothing invented
+    fx, rid = _closed_lane_a(lane_d=_lane_d({"boom_crps": 0.38, "boom_mase": 0.64}))
     hero, _best = _stake(fx, tmp_path)
-    assert "awaiting the king&rsquo;s first signed GIFT-Eval report" in hero
-    assert "lane A king MASE" not in hero and "lane D king MASE" not in hero
+    assert "awaiting the lane D king&rsquo;s GIFT-Eval bench" in hero and '<div class="hv pend">' in hero
+    assert "frozen lane A king MASE <b>0.690</b>" in hero and "lane D king MASE" not in hero
+    assert HK_D[:8] in hero and "undefined" not in hero and "NaN" not in hero

@@ -1143,64 +1143,77 @@ function placeInField(v, metric){
 }
 
 // ── render: hero ────────────────────────────────────────────────────────────
-// Owner 2026-12-02: the hero measures the BEST available king against the
-// reference on the selected metric (lower is better) and says which lane it
-// is. Lane A: the king's newest signed GIFT-Eval report (kingView). Lane D:
-// status/lane_d.json king.bench, the validator's full public bench of a
-// miner-held lane D king (display only, never scoring; ldKingBench). It is
-// "pending" only when neither king has a number.
-function heroKings(){
-  var kvw=kingView(), out=[], k=_ld&&typeof _ld==="object"&&_ld.king&&typeof _ld.king==="object"?_ld.king:null;
-  if(kvw.king) out.push({lane:"A", crps:kvw.king.crps, mase:kvw.king.mase, king:kvw.king, current:kvw.current});
-  var g=k&&k.house!==true?ldKingBench(k):null;
-  if(g) out.push({lane:"D", crps:g.crps, mase:g.mase, hotkey:k.hotkey?String(k.hotkey):"", digest:k.digest?String(k.digest):"",
-                  at:k.bench&&typeof k.bench==="object"&&k.bench.as_of?String(k.bench.as_of):"",
-                  method:k.bench&&typeof k.bench==="object"&&k.bench.bench_method?String(k.bench.bench_method):""});
-  return out;
+// Owner 2026-12-02: lane A is closed with a frozen king, so the hero's
+// PRIMARY king is the lane D king: status/lane_d.json king.bench, the
+// validator's full public bench of a miner-held lane D king (display only,
+// never scoring; ldKingBench), with its hotkey, weights digest, Hub model and
+// bench_method. The frozen lane A king's last signed GIFT-Eval report
+// (kingView) stays as a secondary line. "Pending" only when the lane D king's
+// bench has no GIFT-Eval pair. While the house holds lane D (a BF16 copy of
+// the lane A king) or no lane D status is loaded, the lane A king is primary.
+// The lane D king's public Hub repo (cascade/lane_d/publish.py hub_repo):
+// {ns}/laned-king-c{context}-{lowercased first 8 of the hotkey}.
+var LANE_D_HUB = "https://hub.hippius.com/", LANE_D_HUB_NS = "cascade", LANE_D_CONTEXT = 4096;
+function laneDKingUrl(k){
+  var repo=k&&(k.hub_repo||k.repo);
+  if(repo&&/^[a-z0-9._\/-]+$/.test(String(repo))) return LANE_D_HUB+String(repo);
+  var hk=k&&k.hotkey?String(k.hotkey):""; if(!/^[A-Za-z0-9]{8}/.test(hk)) return "";
+  return LANE_D_HUB+LANE_D_HUB_NS+"/laned-king-c"+LANE_D_CONTEXT+"-"+hk.slice(0,8).toLowerCase();
 }
-function heroBest(kings, metric){
-  var best=null;
-  kings.forEach(function(c){ if(posNum(c[metric])&&(!best||c[metric]<best[metric])) best=c; });
-  return best;
+function heroKings(){
+  var kvw=kingView(), k=_ld&&typeof _ld==="object"&&_ld.king&&typeof _ld.king==="object"?_ld.king:null;
+  var a=kvw.king?{lane:"A", crps:kvw.king.crps, mase:kvw.king.mase, king:kvw.king, current:kvw.current}:null;
+  var d=null;
+  if(k&&k.house!==true){
+    var b=k.bench&&typeof k.bench==="object"?k.bench:{}, g=ldKingBench(k), extra=[];
+    [["BOOM","boom"],["TIME","time"],["FEV","fev"]].forEach(function(x){
+      if(posNum(b[x[1]+"_crps"])&&posNum(b[x[1]+"_mase"])) extra.push({name:x[0], crps:b[x[1]+"_crps"], mase:b[x[1]+"_mase"]});
+    });
+    d={lane:"D", crps:g?g.crps:null, mase:g?g.mase:null, gift:!!g, extra:extra,
+       hotkey:k.hotkey?String(k.hotkey):"", digest:k.digest?String(k.digest):"", url:laneDKingUrl(k),
+       at:b.as_of?String(b.as_of):"", method:b.bench_method?String(b.bench_method):""};
+  }
+  return {primary:d||a, a:a, d:d};
 }
 function renderHero(){
-  var el=document.getElementById("hero"), kings=heroKings();
+  var el=document.getElementById("hero"), hk=heroKings(), p=hk.primary;
   var ref=headlineRef(), metric=_metric, label=metric==="mase"?"MASE":"CRPS";
-  var best=heroBest(kings, metric), kv=best?best[metric]:null, rv=ref?refVal(ref,metric):null;
+  var kv=p&&posNum(p[metric])?p[metric]:null, rv=ref?refVal(ref,metric):null;
   var big, rows=[];
   if(kv!=null&&rv!=null){
     var gap=(kv/rv-1)*100, ahead=gap<=0;
     big='<div class="hv">'+num(Math.abs(gap),1)+'<span class="u">%</span></div>'+
-      '<div class="hl '+(ahead?"ahead":"behind")+'">lane '+best.lane+' king '+(ahead?"ahead of ":"behind ")+esc(ref.model)+'</div>';
+      '<div class="hl '+(ahead?"ahead":"behind")+'">lane '+p.lane+' king '+(ahead?"ahead of ":"behind ")+esc(ref.model)+'</div>';
   } else if(kv!=null){
     big='<div class="hv pend">&mdash;</div><div class="hq">awaiting the leaderboard reference</div>';
   } else if(rv!=null){
     big='<div class="hv pend">&mdash;</div><div class="hl">'+esc(ref.model)+' '+num(rv,3)+'</div>'+
-      '<div class="hq">awaiting the king&rsquo;s first signed GIFT-Eval report</div>';
+      '<div class="hq">'+(p&&p.lane==="D"?'pending &mdash; awaiting the lane D king&rsquo;s GIFT-Eval bench':'awaiting the king&rsquo;s first signed GIFT-Eval report')+'</div>';
   } else {
     big='<div class="hv pend">&mdash;</div><div class="hq">awaiting the leaderboard reference</div>';
   }
-  kings.forEach(function(c){
-    var v=c[metric]; if(!posNum(v)) return;
-    var tag=c===best&&kings.length>1?' <span class="tag">best</span>':'';
-    if(c.lane==="A"){
-      var king=c.king;
-      big+='<div class="hq" title="Lane A king checkpoint, signed bench report of settlement '+esc(king.round_id)+' (the trainer&rsquo;s, or the main validator&rsquo;s once [v2] bench_source = validator)">'+
-        'lane A king '+label+' <b>'+num(v,3)+'</b>'+tag+(king.size?' · '+esc(king.size):'')+' · settlement '+esc(String(king.round_id).slice(0,8))+' · '+esc(prettyDay(king.at))+'</div>';
-      if(!c.current) big+='<div class="hq" title="The newest benched king checkpoint is not the one status/v2.json names as the sitting king">pending &mdash; the sitting king&rsquo;s checkpoint is not benched yet</div>';
-    } else {
-      big+='<div class="hq" title="status/lane_d.json king.bench'+(c.method?' · '+esc(c.method):'')+' · hotkey '+esc(c.hotkey)+' · weights '+esc(c.digest)+'">'+
-        'lane D king '+label+' <b>'+num(v,3)+'</b>'+tag+' (validator full bench, display only) · '+esc(shortId(c.hotkey))+' · weights '+esc(shortId(c.digest))+(c.at?' · '+esc(prettyDay(c.at)):'')+'</div>';
-    }
-  });
+  var d=hk.d, a=hk.a;
+  if(d){
+    if(d.gift) big+='<div class="hq" title="status/lane_d.json king.bench · GIFT-Eval CRPS '+num(d.crps,4)+' · MASE '+num(d.mase,4)+'">'+
+      'lane D king '+label+' <b>'+num(d[metric],3)+'</b> (validator full bench, display only)'+(d.method?' · '+esc(d.method):'')+(d.at?' · '+esc(prettyDay(d.at)):'')+'</div>';
+    if(d.extra.length) big+='<div class="hq">'+d.extra.map(function(x){ return esc(x.name)+' CRPS '+num(x.crps,3)+' / MASE '+num(x.mase,3); }).join(' · ')+'</div>';
+    big+='<div class="hq"><span title="'+esc(d.hotkey)+'">'+esc(shortId(d.hotkey))+'</span> · <span title="'+esc(d.digest)+'">weights '+esc(shortId(d.digest))+'</span>'+
+      (d.url?' · <a href="'+esc(d.url)+'" target="_blank" rel="noopener">model</a>':'')+'</div>';
+  }
+  if(a&&posNum(a[metric])){
+    var king=a.king, sec=p!==a;
+    big+='<div class="hq" title="Lane A king checkpoint, signed bench report of settlement '+esc(king.round_id)+' (the trainer&rsquo;s, or the main validator&rsquo;s once [v2] bench_source = validator)">'+
+      (sec?'frozen ':'')+'lane A king '+label+' <b>'+num(a[metric],3)+'</b>'+(sec?' (last signed)':'')+(king.size?' · '+esc(king.size):'')+' · settlement '+esc(String(king.round_id).slice(0,8))+' · '+esc(prettyDay(king.at))+'</div>';
+    if(!a.current) big+='<div class="hq" title="The newest benched king checkpoint is not the one status/v2.json names as the sitting king">pending &mdash; the sitting lane A king&rsquo;s checkpoint is not benched yet</div>';
+  }
   if(kv!=null){
     var pl=placeInField(kv,metric);
-    if(pl) big+='<div class="place" title="Where the lane '+best.lane+' king&rsquo;s '+label+' geomean would sit among the leaderboard&rsquo;s '+(pl.of-1)+
+    if(pl) big+='<div class="place" title="Where the lane '+p.lane+' king&rsquo;s '+label+' geomean would sit among the leaderboard&rsquo;s '+(pl.of-1)+
       ' entries without test-data leakage (by geomean; the board itself sorts by mean rank)">would place <b>#'+pl.pos+'</b> of '+pl.of+'</div>';
     if(IS_TESTNET) big+='<div class="hq" title="Testnet benches a truncated battery (cascade_bench_max_series)">testnet battery is truncated &mdash; not comparable</div>';
   }
   refModels().forEach(function(m){ var v=refVal(m,metric); if(v!=null) rows.push({name:m.model, org:m.org, v:v, us:false, pos:m.leaderboard&&m.leaderboard.position}); });
-  kings.forEach(function(c){ if(posNum(c[metric])) rows.push({name:"Cascade king", org:"SN91 · lane "+c.lane, v:c[metric], us:true}); });
+  [d,a].forEach(function(c){ if(c&&posNum(c[metric])) rows.push({name:"Cascade king", org:"SN91 · lane "+c.lane+(c.lane==="A"&&d?" (frozen)":""), v:c[metric], us:true}); });
   rows.sort(function(a,b){ return a.v-b.v; });
   var max=0; rows.forEach(function(r){ if(r.v>max) max=r.v; });
   var bestRef=null; rows.forEach(function(r){ if(!r.us&&(!bestRef||r.v<bestRef.v)) bestRef=r; });
