@@ -66,7 +66,7 @@ def test_absent_ids_do_not_count_to_floors_on_reopen():
     assert out["frozen"] and out["window_ids"] == ["a", "b", "c", "d"]
 
 
-def _plan(monkeypatch, pools, rec, cfg, drawable):
+def _plan(monkeypatch, pools, rec, cfg, drawable, windows_out=None):
     """Run ``_cohort_plan`` for one miner member; the draw passes iff the
     member's frozen set holds ``drawable`` (a set of ids) entirely."""
     def cohort_set(pools_, members, bars, king_ts, recs, *a, **k):
@@ -79,6 +79,7 @@ def _plan(monkeypatch, pools, rec, cfg, drawable):
     draws = []
 
     def drawn(picked, cfg_, bh, budget, seen=()):
+        picked = picked[:max(0, int(budget))]
         ids = {w["window_id"] for w, _, _ in picked}
         draws.append(sorted(ids))
         return picked, {"n": len(ids)}, drawable <= ids
@@ -88,7 +89,7 @@ def _plan(monkeypatch, pools, rec, cfg, drawable):
     steps = list(lane_d._cohort_plan(
         jobs, king_ts_of=lambda kd: 5, pools=pools, forecasts={"K": {}, "m": {}}, cfg=cfg,
         picks={}, block_hash="h", cap_seed="seed2", pub_ready=lambda d: True, pinned={},
-        windows_out={}))
+        windows_out={} if windows_out is None else windows_out))
     return steps, draws
 
 
@@ -118,11 +119,12 @@ def test_short_draw_no_new_windows_stays_pending_deterministic(monkeypatch):
 
 
 def test_budget_shortfall_does_not_reopen(monkeypatch):
-    cfg = _cfg(max_windows_per_settlement=3)
+    cfg = _cfg()
     prog = _frozen(["a", "b", "c", "d"])
     rec = {"reveal_ts": 10, "frozen_set": copy.deepcopy(prog)}
     pools = [_pool("p1", ["a", "b", "c", "d"]), _pool("p2", ["e"])]
-    steps, draws = _plan(monkeypatch, pools, rec, cfg, drawable={"zz"})
+    # earlier cohorts spent 98 of the 100-window settlement budget
+    spent = {f"o{i:03d}": {} for i in range(98)}
+    steps, _ = _plan(monkeypatch, pools, rec, cfg, drawable={"d"}, windows_out=spent)
     assert [(s[0], s[2]) for s in steps] == [("skip", "pending_floor")]
-    assert len(draws) == 1
     assert rec["frozen_set"]["window_ids"] == prog["window_ids"]
