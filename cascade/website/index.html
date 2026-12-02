@@ -3495,7 +3495,7 @@ function setPage(p){
 // (mostly) discarded. Reports are immutable once
 // published: fetched once per session, cache-friendly (no bust); a miss is
 // permanent except among the newest few rounds, where a late report is expected.
-var BENCH_SCAN_MAX=120, BENCH_RETRY_NEWEST=6;
+var BENCH_SCAN_MAX=120, BENCH_RETRY_NEWEST=6; var KING_BENCH_LOOKBACK=48;
 var _bench={}, _benchMissing={}, _benchInflight={};
 // training/round-<id>.json: the trainer's unsigned per-leg telemetry (steps,
 // budget count, channel tokens, wall stop) published right after the manifest
@@ -3605,7 +3605,19 @@ function sixGeomean(s){ var sum=0; for(var i=0;i<SIX_KEYS.length;i++){ if(!(s[SI
 function benchRounds(){
   // every round in the index (a validator-rejected round still benches — the
   // report follows the manifest, not the verdict), oldest first
-  return (_index&&_index.rounds||[]).slice().sort(function(a,b){ return (a.epoch_start_block||0)-(b.epoch_start_block||0); }).slice(-BENCH_SCAN_MAX);
+  // — the newest BENCH_SCAN_MAX of them, plus the newest KING_BENCH_LOOKBACK
+  // rounds that name a post-round king however old: with lane A closed every
+  // settlement is a rejected receipt with an empty report, and the frozen
+  // king's last signed numbers must not age out of the scan (owner
+  // 2026-12-02; stakeholders.html benchScanRounds does the same)
+  var all=(_index&&_index.rounds||[]).slice().sort(function(a,b){ return (a.epoch_start_block||0)-(b.epoch_start_block||0); });
+  var tail=all.length-BENCH_SCAN_MAX, kings=0, out=[];
+  for(var i=all.length-1;i>=0;i--){
+    var r=all[i], k=!!r.post_round_king_hotkey;
+    if(i>=tail||(k&&kings<KING_BENCH_LOOKBACK)) out.push(r);
+    if(k) kings++;
+  }
+  return out.reverse();
 }
 // DEC-CA-0063: from [v2] bench_source_from_block the lane-A bench numbers of
 // winners / the king live in the MAIN validator's report (bench_v/…); the
@@ -4097,7 +4109,7 @@ function renderBestModel(rows){
   if(d.state==="house"){ dV='<b>held by the house</b>'; dS="the house is a BF16 copy of the lane A king; no miner holds lane D yet"; }
   else if(d.state==="miner"){
     dV='<b title="'+esc(d.hotkey)+'">'+esc(shortHk(d.hotkey))+'</b> <span class="muted" title="'+esc(d.digest)+'">'+esc(shortDigest(d.digest))+'</span>';
-    dS=(d.gift?nums(d.gift,b.dScore):"public benchmark: not published yet")+(d.since!=null?" &middot; crowned at block "+esc(d.since):"");
+    dS=(d.gift?nums(d.gift,b.dScore)+" (validator full bench, display only)":"public benchmark: not published yet")+(d.since!=null?" &middot; crowned at block "+esc(d.since):"");
   } else { dV='<span class="muted">--</span>'; dS="waiting for status/lane_d.json"; }
   var why={house:"the lane D king is a copy of it", compared:"lower GIFT-Eval geomean(CRPS, MASE)",
            d_unpublished:"the only king with published benchmark numbers", a_pending:"not compared yet: its benchmark is pending",

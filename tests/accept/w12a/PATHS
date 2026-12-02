@@ -38,3 +38,5 @@ tests/unit/test_website_vercel.py
 # (owner 2026-11-30).
 cascade/website/stakeholders.html
 tests/unit/test_website_best_model.py
+# Lane A king GIFT-Eval headline after lane A closed (owner 2026-12-02)
+tests/unit/test_website_king_gift_headline.py
