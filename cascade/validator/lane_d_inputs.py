@@ -1206,8 +1206,10 @@ class VaultGetGrants:
         if not path.exists():
             return None
         doc = json.loads(path.read_text(encoding="utf-8"))
-        rows = [r for r in doc.get("entries", []) if isinstance(r, dict)
-                and r.get("digest") == digest]
+        # ``retired``: closed rows a resubmit of the same hotkey replaced (a
+        # crowned king's checkpoint stays fetchable after its hotkey resubmits).
+        rows = [r for r in [*doc.get("entries", []), *doc.get("retired", [])]
+                if isinstance(r, dict) and r.get("digest") == digest]
         return sorted(rows, key=lambda r: str(r.get("hotkey")))[0] if rows else None
 
     def _url(self, key: str) -> str:
