@@ -756,8 +756,11 @@ class LaneCDriver:
             else:
                 keep.append({**a, "rid": r, "age": age})
         if (entries > 0 or out or keep) and not any(a["rid"] == str(rid) for a in keep):
-            keep.append({"rid": str(rid), "age": 0, **({"entries": int(entries)}
-                                                         if entries > 0 else {})})
+            # the count is recorded even when 0: a round awaited only as a carry
+            # behind an earlier one has no MarketCast entry of its own, and its
+            # absence must not read as "?" entries deferred (live 11-27 → 12-02:
+            # an ERROR at nearly every settlement for candidate-less rounds)
+            keep.append({"rid": str(rid), "age": 0, "entries": int(entries)})
         return out, keep
 
     def _arbiters(self, rid: str, block: int) -> tuple[dict, dict]:
