@@ -58,6 +58,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="The published-weights registry JSON (default "
                         "<state-dir>/published_weights.json); dedup fails closed "
                         "without it.")
+    p.add_argument("--validator-lane-d-state", type=Path, default=None,
+                   help="The validator's local lane_d_state.json (read-only). When set, "
+                        "every refresh tick (and once at startup) closes an open entry "
+                        "the validator judged final (crowned / lost / closed), so its "
+                        "hotkey can submit again. Default: off.")
     p.add_argument("--per-ip-rpm", type=int, default=DEFAULT_PER_IP_RPM,
                    help="Requests per sliding minute per client IP.")
     p.add_argument("--per-hotkey-rpm", type=int, default=DEFAULT_PER_HOTKEY_RPM,
@@ -153,7 +158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     app = LaneDIntake(storage=S3VaultStorage(vault), reads=reads,
                       minter=HippiusMultipartMinter(vault), cfg=cfg.lane_d, ops=ops,
                       state_dir=state_dir, now=time.time, per_ip_rpm=args.per_ip_rpm,
-                      per_hotkey_rpm=args.per_hotkey_rpm, cfg_at=cfg_at)
+                      per_hotkey_rpm=args.per_hotkey_rpm, cfg_at=cfg_at,
+                      verdict_state_path=args.validator_lane_d_state)
     # #842: refresh once at startup, then every queue_poll_seconds, so
     # reveals and TTL expiries reach the queue file without traffic.
     app.tick()
@@ -162,9 +168,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                          handler_class=_handler_class(args.request_timeout))
     host, port = server.server_address[:2]
     log.info("lane_d_intake_up intake-laned up: %s on %s:%d upload_path=%s vault=%s/%s "
-             "state=%s lane_d_active_from=%d refresh_every_s=%d", SERVICE, host, port,
-             UPLOAD_PATH, ops.vault_bucket, ops.vault_prefix, state_dir,
-             int(cfg.lane_d.from_block), int(ops.queue_poll_seconds))
+             "state=%s lane_d_active_from=%d refresh_every_s=%d verdicts=%s", SERVICE, host,
+             port, UPLOAD_PATH, ops.vault_bucket, ops.vault_prefix, state_dir,
+             int(cfg.lane_d.from_block), int(ops.queue_poll_seconds),
+             args.validator_lane_d_state or "off")
     timer.start()
     try:
         server.serve_forever()

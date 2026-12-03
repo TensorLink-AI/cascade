@@ -539,7 +539,8 @@ def _licence(intake_dir: Path, digest: str, hotkey: str) -> str:
     from .service import LICENCES, QUEUE_FILENAME
 
     doc = _read_json(Path(intake_dir) / QUEUE_FILENAME, "intake queue")
-    rows = [r for r in (doc.get("entries") if isinstance(doc, dict) else None) or []
+    rows = [r for r in [*((doc.get("entries") if isinstance(doc, dict) else None) or []),
+                        *((doc.get("retired") if isinstance(doc, dict) else None) or [])]
             if isinstance(r, dict) and r.get("digest") == digest and r.get("hotkey") == hotkey]
     lic = rows[0].get("licence") if rows else None
     if not isinstance(lic, str) or lic not in LICENCES:
