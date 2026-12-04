@@ -11,6 +11,15 @@ The box runs ``run`` hourly after the settlements (systemd timer
   judged (its signed report's ``windows``), each with its history and target
   as the settlement cut them, built on the lane D eval host
   (:mod:`cascade.eval.settlement_eval_build`; the box never loads a pool);
+* **lane D public half** (``lane-d/evals/<boundary>/{public_windows.npz,
+  public_manifest.json}``, listed in the same index; owner 2026-12-01): the
+  PUBLIC windows the settlement judged (GIFT-Eval pretrain, RMISC), as cut,
+  with every judged model's per-window CRPS / MASE from the signed rows.
+  Public data, so no retirement wait: published once the settlement's
+  signed report is in the bucket. Built on the eval host from its
+  cut-window cache (:mod:`cascade.eval.lane_d_public_export`), streamed to
+  the stage like ``windows.npz``; the box reads only its id / score-shape
+  members. Unsigned extra: the signed report is untouched;
 * **MarketCast / lane C** (``marketcast/evals/<round>/{windows.json,
   README.md, manifest.json}`` + ``marketcast/evals/index.json``): the windows
   the MarketCast judge drew for each entry of the round (wid, kind, span, the
@@ -91,6 +100,16 @@ MKT_SCHEMA = "marketcast-round-evals/1"
 LANED_INDEX_SCHEMA = "lane-d-evals-index/1"
 MKT_INDEX_SCHEMA = "marketcast-evals-index/1"
 LANED_FILES = ("windows.npz", "README.md", "manifest.json")      # manifest last
+# owner 2026-12-01: the settlement's PUBLIC half, published at report time
+PUBLIC_NPZ = "public_windows.npz"
+PUBLIC_MANIFEST = "public_manifest.json"
+LANED_PUBLIC_FILES = (PUBLIC_NPZ, PUBLIC_MANIFEST)                 # manifest last
+LANED_PUBLIC_SCHEMA = "lane-d-settlement-public-evals/1"
+PUBLIC_UNAVAILABLE_FILE = "public_unavailable.txt"
+DEFAULT_PUBLIC_PER_RUN = 2
+# a public half is ~1 GB (5000 windows, up to 131072 history points): the box
+# stages it only with this much disk left over
+PUBLIC_STAGE_HEADROOM_BYTES = 20 * 2**30
 MKT_FILES = ("windows.json", "README.md", "manifest.json")
 DEFAULT_LANED_SLACK_HOURS = 6.0
 DEFAULT_MKT_SLACK_HOURS = 72.0
@@ -215,6 +234,9 @@ class EvalHost:
         self.pool_root = str(raw.get("eval_pool_root") or "")
         if not self.pool_root:
             raise ValueError(f"{inputs_path}: eval_pool_root unset (W-OFFBOX host copy)")
+        # the public half's cut-window cache (#1052) sits under the host's
+        # public blob cache, as the validator's ``public`` requests put it
+        self.public_cache_dir = str(raw.get("eval_public_cache_dir") or "")
         self.timeout_s = float(timeout_s)
         self._run = run or subprocess.run
 
@@ -237,13 +259,30 @@ class EvalHost:
     def out_dir(boundary: int) -> str:
         return f"{HOST_STAGE}/{int(boundary)}"
 
+    @staticmethod
+    def public_out_dir(boundary: int) -> str:
+        return f"{HOST_STAGE}/public-{int(boundary)}"
+
     def build(self, request: Mapping) -> dict:
+        return self._ask(["cascade.eval.settlement_eval_build", "build",
+                          "--pool-root", self.pool_root,
+                          "--out-dir", self.out_dir(request["boundary"])], request)
+
+    def build_public(self, request: Mapping) -> dict:
+        """The settlement's ``public_windows.npz`` from the host's cut cache
+        (:mod:`cascade.eval.lane_d_public_export`)."""
+        extra = (["--cut-cache-dir", f"{self.public_cache_dir.rstrip('/')}/cut"]
+                 if self.public_cache_dir else [])
+        return self._ask(["cascade.eval.lane_d_public_export", "build",
+                          "--out-dir", self.public_out_dir(request["boundary"]), *extra],
+                         request)
+
+    def _ask(self, module_args: list[str], request: Mapping) -> dict:
         host = self._host()
         bound = max(1, int(self.timeout_s) - 30)
         cmd = " ".join(shlex.quote(a) for a in [
             "timeout", "-k", "30", str(bound), "nice", "-n", "19", "ionice", "-c", "3",
-            host.remote_python, "-m", "cascade.eval.settlement_eval_build", "build",
-            "--pool-root", self.pool_root, "--out-dir", self.out_dir(request["boundary"])])
+            host.remote_python, "-m", *module_args])
         proc = self._run(self._argv(host, cmd), input=json.dumps(request).encode(),
                          capture_output=True, timeout=self.timeout_s, check=False)
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
@@ -255,8 +294,20 @@ class EvalHost:
 
     def fetch(self, boundary: int, dest: Path) -> None:
         """Stream the host's ``windows.npz`` to ``dest`` (disk, never memory)."""
+        self._cat(f"{self.out_dir(boundary)}/windows.npz", dest)
+
+    def fetch_public(self, boundary: int, dest: Path) -> None:
+        """Stream the host's ``public_windows.npz`` to ``dest`` (disk, never
+        memory)."""
+        self._cat(f"{self.public_out_dir(boundary)}/{PUBLIC_NPZ}", dest)
+
+    def cleanup_public(self, boundary: int) -> None:
         host = self._host()
-        src = f"{self.out_dir(boundary)}/windows.npz"
+        self._run(self._argv(host, f"rm -rf -- {shlex.quote(self.public_out_dir(boundary))}"),
+                  capture_output=True, timeout=600, check=False)
+
+    def _cat(self, src: str, dest: Path) -> None:
+        host = self._host()
         with open(dest, "wb") as f:
             proc = self._run(self._argv(host, f"cat {shlex.quote(src)}"), stdout=f,
                              stderr=subprocess.PIPE, timeout=self.timeout_s, check=False)
@@ -360,6 +411,22 @@ Columns: `history`, `history_offsets`, `target`, `target_offsets`, `target_ts`,
 `feed`, `freq`, `band`, `h`, `origin_ts`, `n_channels`, `history_len`,
 `seasonal_period`, `embargo_window`. Every published settlement is listed in
 `../index.json`.
+
+## The public half
+
+`public_windows.npz` (published at the settlement, no wait; see
+`public_manifest.json`) holds the public windows (GIFT-Eval pretrain, RMISC)
+this settlement judged, as cut, and every judged model's CRPS / MASE on each:
+
+```python
+z = np.load("public_windows.npz")
+i = 0
+c = int(z["n_channels"][i])
+history = z["history"][z["history_offsets"][i]:z["history_offsets"][i + 1]].reshape(c, -1)
+target = z["target"][z["target_offsets"][i]:z["target_offsets"][i + 1]].reshape(c, -1)
+king = [str(r).startswith("king_d") for r in z["roles"]].index(True)   # KING_D's column
+print(z["window_id"][i], z["band"][i], z["crps"][i, king], z["mase"][i, king])
+```
 """
 
 
@@ -394,13 +461,14 @@ def _ctype(name: str) -> str:
             "npz": "application/octet-stream"}[name.rsplit(".", 1)[-1]]
 
 
-def published_ids(client, bucket: str, prefix: str) -> list[str]:
-    """Ids ``<prefix>/<id>/manifest.json`` exists for."""
+def published_ids(client, bucket: str, prefix: str, name: str = "manifest.json") -> list[str]:
+    """Ids ``<prefix>/<id>/<name>`` exists for (``manifest.json``: the
+    retired sets)."""
     out = set()
     for o in _list_keys(client, bucket, prefix + "/"):
         rest = o["Key"][len(prefix) + 1:]
         head, _, tail = rest.partition("/")
-        if head and tail == "manifest.json":
+        if head and tail == name:
             out.add(head)
     return sorted(out)
 
@@ -417,11 +485,14 @@ def upload_dir(client, bucket: str, prefix: str, stage: Path, names) -> list[str
 
 
 def refresh_index(client, bucket: str, prefix: str, *, schema: str, base_url: str, now: int,
-                  entry: Callable[[str, dict], dict], waiting: list, dry_run: bool) -> tuple:
-    """Rebuild ``<prefix>/index.json`` from the published manifests; PUT it
-    only when its list (or the waiting list) changed."""
+                  entry: Callable[[str, dict], dict], waiting: list, dry_run: bool,
+                  ids: Iterable[str] | None = None) -> tuple:
+    """Rebuild ``<prefix>/index.json`` from the published manifests (of
+    ``ids``, default every id with a ``manifest.json``); PUT it only when its
+    list (or the waiting list) changed."""
+    ids = published_ids(client, bucket, prefix) if ids is None else list(ids)
     items = [entry(i, _get_json(client, bucket, f"{prefix}/{i}/manifest.json") or {})
-             for i in published_ids(client, bucket, prefix)]
+             for i in ids]
     doc = {"schema": schema, "generated_ts": int(now), "count": len(items), "items": items,
            "waiting": waiting}
     old = _get_json(client, bucket, f"{prefix}/{INDEX_NAME}") or {}
@@ -434,27 +505,282 @@ def refresh_index(client, bucket: str, prefix: str, *, schema: str, base_url: st
     return doc, True
 
 
-def _laned_entry(base_url: str):
+def _laned_entry(base_url: str, public: Mapping[str, dict] | None = None):
+    """One index item. Every pre-2026-12-01 field is present on every item;
+    on a settlement whose retired set is not out yet (only its public half
+    is) they are ``null``. The public half's fields are optional extras,
+    present iff its ``public_manifest.json`` is published."""
+    public = public or {}
+
     def entry(i: str, man: dict) -> dict:
         f = (man.get("files") or {}).get("windows.npz") or {}
         p = f"{LANED_PREFIX}/{i}"
-        return {"boundary": int(i), "windows": man.get("windows"),
-                "windows_sha256": f.get("sha256"), "windows_bytes": f.get("bytes"),
-                "cut_ts": (man.get("retired_rule") or {}).get("cut_ts"),
-                "built_ts": man.get("built_ts"), "report_url": man.get("report_url"),
-                "manifest_url": f"{base_url}/{p}/manifest.json",
-                "windows_url": f"{base_url}/{p}/windows.npz",
-                "readme_url": f"{base_url}/{p}/README.md"}
+        out = {"boundary": int(i), "windows": man.get("windows"),
+               "windows_sha256": f.get("sha256"), "windows_bytes": f.get("bytes"),
+               "cut_ts": (man.get("retired_rule") or {}).get("cut_ts"),
+               "built_ts": man.get("built_ts"), "report_url": man.get("report_url"),
+               "manifest_url": f"{base_url}/{p}/manifest.json" if man else None,
+               "windows_url": f"{base_url}/{p}/windows.npz" if man else None,
+               "readme_url": f"{base_url}/{p}/README.md" if man else None}
+        pm = public.get(i)
+        if pm:
+            pf = (pm.get("files") or {}).get(PUBLIC_NPZ) or {}
+            out.update({"public_windows": pm.get("windows"),
+                        "public_windows_sha256": pf.get("sha256"),
+                        "public_windows_bytes": pf.get("bytes"),
+                        "public_windows_url": f"{base_url}/{p}/{PUBLIC_NPZ}",
+                        "public_manifest_url": f"{base_url}/{p}/{PUBLIC_MANIFEST}"})
+            if out["report_url"] is None:
+                out["report_url"] = pm.get("report_url")
+        return out
     return entry
+
+
+def laned_index(client, bucket: str, *, base_url: str, now: int, waiting: list,
+                dry_run: bool) -> tuple:
+    """``lane-d/evals/index.json``: one item per settlement with a retired
+    set or a public half (or both), boundary order."""
+    retired = set(published_ids(client, bucket, LANED_PREFIX))
+    pub_ids = set(published_ids(client, bucket, LANED_PREFIX, PUBLIC_MANIFEST))
+    public = {i: _get_json(client, bucket, f"{LANED_PREFIX}/{i}/{PUBLIC_MANIFEST}") or {}
+              for i in pub_ids}
+    ids = sorted(retired | pub_ids, key=lambda x: (not x.isdigit(), int(x) if x.isdigit()
+                                                   else 0, x))
+    return refresh_index(client, bucket, LANED_PREFIX, schema=LANED_INDEX_SCHEMA,
+                         base_url=base_url, now=now, entry=_laned_entry(base_url, public),
+                         waiting=waiting, dry_run=dry_run, ids=ids)
+
+
+# ── lane D: the public half (no retirement wait) ────────────────────────────
+
+
+def public_request(report: Mapping) -> dict | None:
+    """The eval host's export request of one report's judged PUBLIC windows,
+    or ``None`` (no public block, or nobody was scored on it). The judged
+    ids are the distinct ``public.rows`` window ids in the rows' order (the
+    settlement's kept public windows, ``window_id`` order); the scores are
+    the signed rows' values."""
+    from ..eval.lane_d_public_export import REQUEST_SCHEMA
+
+    pub = report.get("public")
+    rows = (pub or {}).get("rows") or []
+    if not rows:
+        return None
+    rec: dict[str, dict] = {}
+    for s in pub.get("sources") or []:
+        for w in s.get("windows") or []:
+            rec[str(w["window_id"])] = {**w, "source": str(s["source"])}
+    ids: list[str] = []
+    seen: set[str] = set()
+    score: dict[tuple[str, str], tuple] = {}
+    for r in rows:
+        wid = str(r["window_id"])
+        if wid not in seen:
+            seen.add(wid)
+            ids.append(wid)
+        score[(wid, str(r["digest"]))] = (r.get("crps"), r.get("mase"))
+    missing = [i for i in ids if i not in rec]
+    if missing:
+        raise ValueError(f"public rows name undrawn windows ({missing[:2]})")
+    king = str(((report.get("king_before") or {}).get("digest")) or "")
+    house = str(((report.get("house") or {}).get("digest")) or "")
+    ctx = {str(e.get("digest")): int(e["context"]) for e in report.get("entries") or []
+           if isinstance(e, Mapping) and type(e.get("context")) is int}
+    models = []
+    for dg in sorted({str(r["digest"]) for r in rows}):
+        role = ("king_d+house" if dg == king == house else "king_d" if dg == king
+                else "house" if dg == house else "member")
+        models.append({"digest": dg, "role": role, "context": ctx.get(dg, -1)})
+    keep = ("window_id", "source", "family", "freq", "cut", "h", "band", "length", "ordinal")
+    nan = float("nan")
+    return {"schema": REQUEST_SCHEMA, "boundary": int(report["boundary"]),
+            "windows": [{k: rec[i][k] for k in keep if k in rec[i]} for i in ids],
+            "drawn_ids": sorted(rec),
+            "models": models,
+            "crps": [[score.get((i, m["digest"]), (nan, nan))[0] for m in models] for i in ids],
+            "mase": [[score.get((i, m["digest"]), (nan, nan))[1] for m in models] for i in ids]}
+
+
+def _npy_header(z: zipfile.ZipFile, name: str) -> tuple:
+    import numpy as np
+
+    with z.open(name + ".npy") as f:
+        major, _ = np.lib.format.read_magic(f)
+        shape, _fortran, dtype = (np.lib.format.read_array_header_1_0(f) if major == 1
+                                  else np.lib.format.read_array_header_2_0(f))
+    return tuple(shape), np.dtype(dtype)
+
+
+def verify_public_npz(npz: Path, request: Mapping) -> None:
+    """Re-check the fetched file on the box without loading its arrays:
+    the ``window_id`` column is the report's judged ids in order, ``models``
+    its digests, and ``crps`` / ``mase`` are ``(n_windows, n_models)``. Only
+    those small members are read; ``history`` / ``target`` never are."""
+    import numpy as np
+
+    ids = [str(w["window_id"]) for w in request["windows"]]
+    digests = [str(m["digest"]) for m in request["models"]]
+    with zipfile.ZipFile(npz) as z:
+        for name in ("crps", "mase"):
+            shape, _ = _npy_header(z, name)
+            if shape != (len(ids), len(digests)):
+                raise RuntimeError(f"{npz}: {name} is {shape}, not ({len(ids)}, {len(digests)})")
+        for name, want in (("window_id", ids), ("models", digests)):
+            with z.open(name + ".npy") as f:
+                got = [str(x) for x in np.lib.format.read_array(f, allow_pickle=False)]
+            if got != want:
+                raise RuntimeError(f"{npz}: {name} is not the report's public draw")
+
+
+def _report_published(client, bucket: str, boundary: int) -> bool:
+    from ..validator.lane_d_wiring import report_key
+
+    key = report_key(int(boundary))
+    return any(o["Key"] == key for o in _list_keys(client, bucket, key))
+
+
+def laned_public_manifest(report: Mapping, report_path: Path, request: Mapping,
+                          reply: Mapping, *, now: int, base_url: str, npz: Path) -> dict:
+    from ..validator.lane_d_wiring import report_key
+
+    b = int(report["boundary"])
+    rk = report_key(b)
+    srcs = (report.get("public") or {}).get("sources") or []
+    seeds = [str(s.get("seed") or "") for s in srcs]
+    return {
+        "schema": LANED_PUBLIC_SCHEMA, "boundary": b, "boundary_ts": report.get("boundary_ts"),
+        "kind": "the public windows this settlement judged (its signed report's public "
+                "rows), each as the settlement cut it, with every judged model's "
+                "per-window CRPS and MASE",
+        "report_key": rk, "report_url": f"{base_url}/{rk}",
+        "report_sha256": _sha_file(report_path),
+        "public_rows_sha256": (report.get("public") or {}).get("rows_sha256"),
+        "boundary_block_hash": seeds[0].partition(":")[0] if seeds else None,
+        "draw_seeds": {str(s["source"]): s.get("seed") for s in srcs},
+        "data": {str(s["source"]): {"repo": s.get("repo"), "revision": s.get("revision"),
+                                    "index_sha256": s.get("index_sha256"),
+                                    "files_sha256": s.get("files_sha256")} for s in srcs},
+        "keep": (report.get("extensions") or {}).get("public_keep"),
+        "windows": reply.get("windows"),
+        "models": list(request["models"]),
+        "quantiles": None,
+        "quantiles_note": "the eval host scores the public forecasts in memory and keeps no "
+                          "quantiles",
+        "cut_key": reply.get("cut_key"), "dtype": reply.get("dtype"), "built_ts": int(now),
+        "files": {PUBLIC_NPZ: {"sha256": _sha_file(npz), "bytes": npz.stat().st_size}},
+    }
+
+
+def _unavailable(stage: Path) -> set[int]:
+    p = Path(stage) / PUBLIC_UNAVAILABLE_FILE
+    try:
+        return {int(x) for x in p.read_text(encoding="utf-8").split() if x.isdigit()}
+    except OSError:
+        return set()
+
+
+def publish_laned_public(*, client, bucket: str, base_url: str, reports_dir: Path, host,
+                         stage: Path, now: int, max_per_run: int = DEFAULT_PUBLIC_PER_RUN,
+                         dry_run: bool = False, log: Callable[[str], None] = print) -> dict:
+    """One public-half pass: every settlement whose signed report is
+    published and has public rows, newest first, gets
+    ``lane-d/evals/<boundary>/public_windows.npz`` + ``public_manifest.json``
+    (built on the eval host from its cut cache, streamed to ``stage``,
+    re-checked, uploaded public-read, manifest last). No retirement wait:
+    the windows are public data, re-derivable from the report's draw."""
+    done = {int(x) for x in published_ids(client, bucket, LANED_PREFIX, PUBLIC_MANIFEST)
+            if x.isdigit()}
+    gone = _unavailable(stage)
+    out = {"built": [], "unavailable": [], "empty": [], "unpublished": [], "failed": []}
+    tried = 0
+    for b, rp in sorted(laned_reports(reports_dir), reverse=True):
+        if b in done or b in gone:
+            continue
+        if tried >= max(0, int(max_per_run)):
+            break
+        rep = json.loads(rp.read_text(encoding="utf-8"))
+        try:
+            req = public_request(rep)
+        except (KeyError, TypeError, ValueError) as e:
+            log(f"evals laned public: {b} malformed public block ({type(e).__name__}: {e})")
+            out["failed"].append(b)
+            continue
+        if req is None:
+            out["empty"].append(b)
+            continue
+        if not _report_published(client, bucket, b):
+            out["unpublished"].append(b)
+            continue
+        tried += 1
+        d = Path(stage) / f"laned-public-{b}"
+        shutil.rmtree(d, ignore_errors=True)
+        d.mkdir(parents=True)
+        try:
+            reply = host.build_public(req)
+            if not reply.get("ok"):
+                log(f"evals laned public: {b} not built ({reply.get('code')}: "
+                    f"{reply.get('detail')})")
+                if reply.get("code") == "cut_unavailable":
+                    out["unavailable"].append(b)
+                    if not dry_run:
+                        with open(Path(stage) / PUBLIC_UNAVAILABLE_FILE, "a",
+                                  encoding="utf-8") as f:
+                            f.write(f"{b}\n")
+                else:
+                    out["failed"].append(b)
+                continue
+            need = int(reply.get("bytes") or 0) + PUBLIC_STAGE_HEADROOM_BYTES
+            free = shutil.disk_usage(d).free
+            if free < need:
+                log(f"evals laned public: {b} waits (stage {free} B free < {need} B: the "
+                    f"file plus {PUBLIC_STAGE_HEADROOM_BYTES} B headroom)")
+                out["failed"].append(b)
+                continue
+            npz = d / PUBLIC_NPZ
+            host.fetch_public(b, npz)
+            if _sha_file(npz) != reply.get("sha256"):
+                raise RuntimeError(f"{b}: fetched {PUBLIC_NPZ} does not hash to the reply")
+            verify_public_npz(npz, req)
+            man = laned_public_manifest(rep, rp, req, reply, now=now, base_url=base_url,
+                                        npz=npz)
+            (d / PUBLIC_MANIFEST).write_text(json.dumps(man, indent=1, sort_keys=True) + "\n",
+                                             encoding="utf-8")
+            log(f"evals laned public: {'would upload' if dry_run else 'upload'} "
+                f"{LANED_PREFIX}/{b}/{PUBLIC_NPZ} windows={man['windows']} "
+                f"models={len(man['models'])} ({npz.stat().st_size} B)")
+            if not dry_run:
+                upload_dir(client, bucket, f"{LANED_PREFIX}/{b}", d, LANED_PUBLIC_FILES)
+            out["built"].append(b)
+        except Exception as e:                                   # noqa: BLE001
+            log(f"evals laned public: {b} FAILED {type(e).__name__}: {e}")
+            out["failed"].append(b)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            cleanup = getattr(host, "cleanup_public", None)
+            if callable(cleanup):
+                cleanup(b)
+    log("evals laned public: " + json.dumps(out, sort_keys=True))
+    return out
 
 
 def publish_laned(*, client, bucket: str, base_url: str, reports_dir: Path, state: Mapping,
                   state_mtime: int, embargo_hours: float, host, stage: Path, now: int,
                   slack_hours: float = DEFAULT_LANED_SLACK_HOURS, history_cap: int | None = None,
                   max_per_run: int = 2, dry_run: bool = False,
-                  log: Callable[[str], None] = print) -> dict:
-    """One lane D pass: plan, build each candidate on the host, verify,
-    upload (unless ``dry_run``), refresh the index."""
+                  log: Callable[[str], None] = print,
+                  public_per_run: int = DEFAULT_PUBLIC_PER_RUN) -> dict:
+    """One lane D pass: the public halves (no wait), then plan, build each
+    retired candidate on the host, verify, upload (unless ``dry_run``),
+    refresh the index."""
+    public = None
+    if public_per_run > 0 and callable(getattr(host, "build_public", None)):
+        try:
+            public = publish_laned_public(client=client, bucket=bucket, base_url=base_url,
+                                          reports_dir=reports_dir, host=host, stage=stage,
+                                          now=now, max_per_run=public_per_run,
+                                          dry_run=dry_run, log=log)
+        except Exception as e:                                   # noqa: BLE001
+            log(f"evals laned public: FAILED {type(e).__name__}: {e}")
     published = [int(x) for x in published_ids(client, bucket, LANED_PREFIX) if x.isdigit()]
     plan = laned_plan(reports_dir, state, now=now, state_mtime=state_mtime,
                       embargo_hours=embargo_hours, slack_hours=slack_hours, published=published)
@@ -496,13 +822,12 @@ def publish_laned(*, client, bucket: str, base_url: str, reports_dir: Path, stat
         finally:
             shutil.rmtree(d, ignore_errors=True)
             host.cleanup(b)
-    doc, wrote = refresh_index(client, bucket, LANED_PREFIX, schema=LANED_INDEX_SCHEMA,
-                               base_url=base_url, now=now, entry=_laned_entry(base_url),
-                               waiting=sorted(waiting, key=lambda x: x["boundary"]),
-                               dry_run=dry_run)
+    doc, wrote = laned_index(client, bucket, base_url=base_url, now=now,
+                             waiting=sorted(waiting, key=lambda x: x["boundary"]),
+                             dry_run=dry_run)
     log(f"evals laned: index {LANED_PREFIX}/{INDEX_NAME} items={doc.get('count')} "
         + ("unchanged" if not wrote else ("would write" if dry_run else "written")))
-    return {"plan": plan, "built": done}
+    return {"plan": plan, "built": done, "public": public}
 
 
 # ── MarketCast / lane C ─────────────────────────────────────────────────────
@@ -793,7 +1118,8 @@ def cmd_run(a) -> int:
                           state=state, state_mtime=int(os.stat(sp).st_mtime),
                           embargo_hours=effective_embargo_hours(cfg.lane_d.embargo_hours),
                           host=host, stage=stage, now=now, slack_hours=a.laned_slack_hours,
-                          history_cap=a.history_cap, dry_run=a.dry_run)
+                          history_cap=a.history_cap, dry_run=a.dry_run,
+                          public_per_run=a.laned_public_per_run)
         except Exception as e:                                   # noqa: BLE001
             print(f"evals laned: FAILED {type(e).__name__}: {e}", file=sys.stderr)
             rc = 2
@@ -831,6 +1157,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--laned-state", type=Path, default=None, help="lane_d_state.json")
     p.add_argument("--laned-inputs", type=Path, default=None, help="the --lane-d-inputs file")
     p.add_argument("--laned-slack-hours", type=float, default=DEFAULT_LANED_SLACK_HOURS)
+    p.add_argument("--laned-public-per-run", type=int, default=DEFAULT_PUBLIC_PER_RUN,
+                   help="settlement public halves exported per run (0: none); no wait")
     p.add_argument("--history-cap", type=int, default=None,
                    help="most history points published per window (default: 131072, the "
                         "longest scorer context, so the set carries what the judge used)")
@@ -852,7 +1180,9 @@ if __name__ == "__main__":
 
 __all__ = [
     "EmbargoViolation", "EvalHost", "LANED_PREFIX", "MKT_PREFIX", "PUBLIC_PREFIXES",
-    "acl_backfill", "build_request", "laned_cut", "laned_plan", "mkt_cut", "mkt_round_retired",
-    "mkt_windows", "publish_laned", "publish_mkt", "report_precheck", "verify_npz",
+    "acl_backfill", "build_request", "laned_cut", "laned_index", "laned_plan", "mkt_cut",
+    "mkt_round_retired", "mkt_windows", "public_request", "publish_laned",
+    "publish_laned_public", "publish_mkt", "report_precheck", "verify_npz",
+    "verify_public_npz",
     "window_retired",
 ]

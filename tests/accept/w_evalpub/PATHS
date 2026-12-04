@@ -20,3 +20,6 @@ docs/MINER_LANE_D.md
 docs/MINER_LANE_C_MARKETCAST.md
 docs/OPERATOR.md
 cascade/website/index.html
+# Owner 2026-12-01: the settlement's public half, exported on the eval host
+# from its cut-window cache (published at report time).
+cascade/eval/lane_d_public_export.py
