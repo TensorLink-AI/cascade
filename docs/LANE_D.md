@@ -333,8 +333,11 @@ house included): `d_margin_start` (0.03) at tenure 0, falling linearly to
 `d_margin` (0.01) over `d_margin_warmup_settlements` (32 settlements, about
 4 days at 3 h each), flat after. A new crown restarts it. The signed report
 records the tenure and the bar applied (`crown_bar`) and your gain per half, per
-source (live, GiftEvalPretrain, RMISC) and per domain. Several entries freezing in one settlement
-form a cohort judged with max-T on their shared window set. KING_D is the
+source (live, GiftEvalPretrain, RMISC) and per domain. Entries revealed in the same settlement
+period (reveal block in the same 3 h window, #1067) form one cohort judged with max-T on
+their shared window set (eligible for the latest member's cut-off), held together
+(`pending_floor`) until that set meets the floors; entries of different periods keep
+cohorts of their own. KING_D is the
 only bar (DEC-CA-0076). An entry is
 judged once; a loser is never re-judged on new windows.
 
