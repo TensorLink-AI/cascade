@@ -278,17 +278,22 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   no new entry is duelled there. New entries wait in `pending`
   (`pending_floor`), unjudged and never charged, and are duelled at the next
   settlement against whoever is king then (the held entry if it passed).
-- **Your windows start at your own reveal.** Every entry is judged in a
-  cohort of its own, on the windows that are unseen from its own reveal
-  time T (and the king's, if the king is newer). A later entry never
-  shrinks your set, and an earlier entry that cannot meet the floors yet
-  never blocks yours. Entries are judged in reveal order, earliest first,
-  sharing the settlement's `max_windows_per_settlement` budget. If the
-  budget runs short of `min_windows`, the later entries wait
-  (`pending_floor`) for the next settlement. Only the cut-off decides
+- **Same submission period, one cohort (from 2026-12-04, #1067).** Entries
+  revealed in the same settlement period (reveal block in the same 3 h
+  window between two boundaries) are judged together: one cohort, on the
+  windows they all share, with one max-T bootstrap, so the LCB is corrected
+  for the number of challengers (family-wise, alpha 0.05). The shared set is
+  the windows unseen from the latest member's reveal time T (and the king's,
+  if the king is newer), so no window predates any member's reveal. If that
+  shared set does not meet the floors yet, the whole group waits together
+  (`pending_floor`) and is judged at a later settlement once it does.
+  Entries from different periods are judged in cohorts of their own, on the
+  windows unseen from their own reveal, in reveal order, sharing the
+  settlement's `max_windows_per_settlement` budget. Only the cut-off decides
   which windows you can be judged on: entries may share windows, and a
   window you were judged on in an earlier duel (against any king) stays
-  eligible.
+  eligible. If several members of a cohort clear the bar, the highest LCB
+  is crowned (ties: earliest reveal).
 
 ## How you are paid
 
@@ -369,7 +374,9 @@ deleted after `loser_ttl_eras` (4).
 - **Context:** a value not in `contexts` (`bad_context` at the intake,
   `context_not_armed` locally).
 - **Duplicates:** the same weights as another entry (`duplicate_weights`).
-- **Caps:** `max_open_per_coldkey` (2) open entries (`coldkey_cap_open`),
+- **Caps:** `max_open_per_coldkey` (2) open entries (`coldkey_cap_open`; an
+  entry the validator has judged final, lost or crowned, closes at the intake
+  and no longer counts, so the same hotkey can submit again),
   `max_judged_per_coldkey_per_settlement` (2) judged per settlement, and
   `max_entries_per_settlement` (8) overall. An entry pending longer than
   `max_reveal_delay_days` (14) closes.
@@ -460,6 +467,10 @@ windows yet), `context_below_armed`, `coldkey_cap_settlement`, `bench_hold`.
 **What bar will I face?** 3% against a fresh king, down to 1% after 32
 settlements of its tenure. The signed report records the bar each verdict
 used.
+
+**Several challengers submitted in the same 3 h period?** They are one
+cohort on their shared windows, with an LCB corrected for all of them, and
+they wait together until the shared set meets the floors.
 
 **Does winning lane A help in lane D?** The lane A king is the house. It is
 the bar for the first crown only, and never a paid seat.
