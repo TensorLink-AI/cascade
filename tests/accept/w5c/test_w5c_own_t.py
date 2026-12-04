@@ -278,3 +278,57 @@ def test_the_released_checkers_pay_several_miner_cohorts(tmp_path, release):
     assert res["burn"] is None, res
     assert res["findings"] == [], res
     assert res["n_cohorts"] == 2 and res["n_rows"] == len(rep["rows"])
+
+
+# ── owner 2026-12-03: one cohort per submission period ──────────────────────
+
+
+def _same_period_report(tmp_path, only_bob=False):
+    """Alice (T0) and Bob (T0 + 1 h): the same settlement period. Fleet one
+    lies between them (Alice only); fleet two follows Bob (both).
+    ``only_bob``: the same settlement with Bob alone."""
+    from cascade.validator.lane_d import load_pool_for, submission_period
+
+    cfg = band_cfg(**OVER)
+    t_bob = T0 + HOUR
+    alice, bob, h = entry("alice", reveal_ts=T0), entry("bob", reveal_ts=t_bob), house()
+    assert submission_period(alice) == submission_period(bob)
+    one, two = _fleet("one", T0 + HOUR // 4), _fleet("two", t_bob + HOUR)
+    d = write_band_pool(tmp_path / "pool", one + two, feeds=feeds_for(one + two, EMBARGO),
+                        snapshot="same-period")
+    p = load_pool_for(d, cfg)
+    es = [bob] if only_bob else [alice, bob]
+    fc = forecasts([p], [e["digest"] for e in es], h["digest"])
+    out = settle(cfg, BOUNDARY_1, d, es, h, fc,
+                 {e["hotkey"]: CHALLENGER_UID + i for i, e in enumerate(es)},
+                 tmp_path / "state.json", HASH_A)
+    return out.report, alice, bob
+
+
+def test_same_period_members_share_one_cohort_bounded_by_the_latest_t(tmp_path):
+    rep, alice, bob = _same_period_report(tmp_path)
+    assert [c["members"] for c in rep["cohorts"]] == [[alice["digest"], bob["digest"]]]
+    assert [c["t_max"] for c in rep["cohorts"]] == [bob["reveal_ts"]]
+    # the overlap is Bob's own set (Alice's cut-off is earlier): the joint
+    # cohort is judged on exactly the windows Bob alone would be judged on
+    alone, *_ = _same_period_report(tmp_path / "alone", only_bob=True)
+    assert rep["cohorts"][0]["window_ids"] == alone["cohorts"][0]["window_ids"]
+    assert {v["digest"] for v in rep["verdicts"]} == {alice["digest"], bob["digest"]}
+
+
+@pytest.mark.parametrize("release", [r for r, _ in RELEASED])
+def test_the_released_checkers_pay_a_same_period_cohort(tmp_path, release):
+    """No burn and no finding from the checker of either deployed release on
+    a report whose two miner members share one cohort (max-T across both)."""
+    rep, *_ = _same_period_report(tmp_path)
+    assert len(rep["cohorts"]) == 1 and len(rep["cohorts"][0]["members"]) == 2
+    got = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{release}^{{commit}}"],
+                         capture_output=True, text=True)
+    assert got.returncode == 0, f"release {release} is not in this clone: {got.stderr}"
+    tree = old_tree(tmp_path, release)
+    raw = {**BAND_RAW, **LIVE_ONLY, **OVER}
+    res = run_old_checker(tree, rep, raw, fixture_key("signer").ss58_address, tmp_path)
+    assert res["transient"] == "", res
+    assert res["burn"] is None, res
+    assert res["findings"] == [], res
+    assert res["n_cohorts"] == 1 and res["n_rows"] == len(rep["rows"])

@@ -218,9 +218,12 @@ def fixture_key(name: str):
 
 
 def entry(name: str, *, reveal_ts: int = T0) -> dict:
+    # owner 2026-12-03: entries revealed in the same settlement period share a
+    # cohort, so the reveal block follows the reveal time (12 s blocks from T0)
+    reveal_block = ARM_BLOCK + 60 + (int(reveal_ts) - T0) // 12
     return {"hotkey": fixture_key(name).ss58_address, "digest": digest(f"w_hz {name}"),
             "context": 4096, "coldkey_at_ready": fixture_key(f"{name}-cold").ss58_address,
-            "ready_block": ARM_BLOCK + 40, "reveal_block": ARM_BLOCK + 60,
+            "ready_block": reveal_block - 20, "reveal_block": reveal_block,
             "reveal_ts": int(reveal_ts)}
 
 

@@ -1160,6 +1160,25 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
             "freq_class": freq_class(freq), "h": int(h), "origin": int(w["target_ts"][0])}
 
 
+# Owner 2026-12-03 ("they should be corrected ... not same eval windows";
+# "the submission period should take precedence: if they are in the same
+# settlement submission period (3 hour window) they are held until they have
+# enough windows"): miner entries revealed in the same settlement period are
+# ONE cohort on the windows they all share, held together until that overlap
+# meets the floors. Lane D settlements fall on multiples of 900 blocks
+# (12 s blocks: 3 h) since block 9136800.
+SETTLEMENT_PERIOD_BLOCKS = 900
+SETTLEMENT_PERIOD_SECONDS = 3 * 3600
+
+
+def submission_period(rec: dict) -> int:
+    """The settlement period an entry was revealed in: ``(B_n, B_n+1]`` by
+    reveal block (``reveal_ts`` in 3 h steps when a record has no block)."""
+    if rec.get("reveal_block") is not None:
+        return (int(rec["reveal_block"]) - 1) // SETTLEMENT_PERIOD_BLOCKS
+    return (int(rec["reveal_ts"]) - 1) // SETTLEMENT_PERIOD_SECONDS
+
+
 def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, cfg, picks: dict,
                  block_hash, cap_seed: str, pub_ready, pinned: dict[str, str],
                  windows_out: dict, floored=frozenset()):
@@ -1175,8 +1194,14 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
     members, records, is_house, bars, king_ts, eligible, refused, seen,
     picked, draw)``. Each miner member is judged on the windows eligible
     from its own cut-off (``max(T_E, T_K)``), whatever any other member or an
-    earlier duel used; consecutive members whose candidate sets coincide
-    (record for record) share one cohort and one draw. The draws share
+    earlier duel used. Owner 2026-12-03: miner members revealed in the same
+    settlement period (:func:`submission_period`, same KING_D and stage) are
+    ONE cohort and one draw on the windows they all share (the intersection
+    of their frozen sets: eligible for every member's cut-off), so the max-T
+    band corrects across them; the group is held together (every member
+    ``pending_floor``) until that overlap meets the floors. Consecutive
+    members of different periods whose candidate sets coincide (record for
+    record) still share one cohort and one draw. The draws share
     ``max_windows_per_settlement``, earliest reveal first; a member whose
     draw misses the floors waits ``pending_floor`` alone. Each cohort's
     picked windows enter ``pinned`` / ``windows_out`` before it is yielded
@@ -1193,6 +1218,19 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
     while jobs:
         kd, stage, members, recs, is_house = jobs.pop(0)
         members = list(members)
+        if not is_house and len(members) == 1:
+            period = submission_period(recs[members[0]])
+            rest = []
+            for job in jobs:
+                jkd, jstage, jms, jrecs, jhouse = job
+                if not jhouse and jkd == kd and jstage == stage and len(jms) == 1 \
+                        and submission_period(jrecs[jms[0]]) == period:
+                    members.append(jms[0])
+                    recs = {**recs, jms[0]: jrecs[jms[0]]}
+                else:
+                    rest.append(job)
+            jobs[:] = rest
+        group = len(members) > 1
         king_ts = king_ts_of(kd)
         # DEC-CA-0076 (owner 2026-11-24): KING_D is the only bar. At genesis
         # it is the house; after the first miner crown the house is no
@@ -1209,7 +1247,13 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
         # A member without a public score set (never asked of the eval host)
         # cannot be judged on the combined rule: it waits (fail closed). A
         # floored member was not asked: the floors below skip it.
-        for m in [m for m in members if m not in floored and not pub_ready(m)]:
+        unscored = [m for m in members if m not in floored and not pub_ready(m)]
+        if group and unscored:
+            # the group is judged together or not at all
+            for m in members:
+                yield ("skip", m, "king_unscored" if m in unscored else "pending_floor", recs[m])
+            continue
+        for m in unscored:
             yield ("skip", m, "king_unscored", recs[m])
             members.remove(m)
         if not members:
@@ -1223,8 +1267,13 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
                 advanced.add(m)
             if rec["frozen_set"]["frozen"] and m not in floored:
                 frozen.append(m)
-            else:
-                yield ("skip", m, "pending_floor", rec)
+        if group and len(frozen) < len(members):
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
+            continue
+        for m in members:
+            if m not in frozen:
+                yield ("skip", m, "pending_floor", recs[m])
         members = frozen
         if not members:
             continue
@@ -1248,7 +1297,11 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
         # window for window and record for record, join this cohort: one
         # draw serves them all (the draw each would get alone), so they share
         # the window budget instead of each spending it.
-        while not is_house and jobs and not jobs[0][4] and jobs[0][0] == kd:
+        while not is_house and not group and jobs and not jobs[0][4] and jobs[0][0] == kd \
+                and len(jobs[0][2]) == 1 \
+                and not any(submission_period(jobs[0][3][jobs[0][2][0]])
+                            == submission_period(j[3][j[2][0]])
+                            for j in jobs[1:] if not j[4] and len(j[2]) == 1):
             nm = jobs[0][2][0]
             nrec = jobs[0][3][nm]
             if nm in floored or not pub_ready(nm):
@@ -1267,6 +1320,21 @@ def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, 
             members.append(nm)
             eligible, refused, seen_c = cands_of(members, recs)
         picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        if group and not ok and any(m not in reopened for m in members):
+            # the group's overlap misses the floors: each member's frozen set
+            # reopens once (as for a lone member) and the group redraws jointly
+            for m in members:
+                if m not in reopened:
+                    reopened.add(m)
+                    recs[m]["frozen_set"] = _advance_member(recs[m], pools, int(king_ts), cfg,
+                                                            cap_seed, reopen=True)
+            eligible, refused, seen_c = cands_of(members, recs)
+            picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        if group and not ok:
+            # held together until the overlap meets the floors
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
+            continue
         if not ok and budget >= int(cfg.min_windows) \
                 and any(m not in reopened for m in members):
             # A frozen set whose draw misses the floors (or the fresh share)
