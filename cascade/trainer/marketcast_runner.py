@@ -71,8 +71,20 @@ class MktLegRecipe:
                            **({"train_time": float(self.train_time)} if self.train_time else {}),
                            **({"init_pointer": self.init_pointer,
                                "init_sha256": self.init_sha256} if self.init_pointer else {}),
-                           **({"instance": json.loads(self.instance)} if self.instance else {})},
+                           **({"instance": json.loads(self.instance)} if self.instance else {}),
+                           **({"train_hook_sha256": self.train_hook_sha256}
+                              if getattr(self, "train_hook_sha256", "") else {})},
                           sort_keys=True, separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class MktHookLegRecipe(MktLegRecipe):
+    """A leg whose recipe uses the optional miner train hook (local-only, off
+    by default): ``train_hook_sha256`` is the sha256 of the ``train.py`` the
+    trainer scanned — the pod runs exactly those bytes. A separate class so
+    that a leg WITHOUT a hook keeps ``asdict`` / its recipe JSON / the
+    driver's state byte-identical."""
+    train_hook_sha256: str = ""
 
 
 def has_generator_tree(d: Path) -> bool:
@@ -136,11 +148,21 @@ def resolve_mkt_init(init: str, lineage: dict, *, submission_time: float | None)
     return str(init), str(rec.get("checkpoint_sha256", ""))
 
 
+def ships_miner_code(d: Path) -> bool:
+    """Whether a recipe tree ships code that runs in training: a generator
+    OR a train hook (``train.py``) — either is embargo-scanned."""
+    from ..shared.marketcast_recipe import TRAIN_HOOK_FILE
+
+    return has_generator_tree(d) or (Path(d) / TRAIN_HOOK_FILE).is_file()
+
+
 def embargo_scan_or_refuse(d: Path, has_generator: bool, scan, *, train_time: float | None
                            ) -> tuple[tuple[str, object], ...]:
     """DEC-CA-0074 guard (b), before anything is rented: the receipt of
     ``scan(tree | None, train_time=...)`` (a tree is scanned only when it
-    ships a generator). ``embedded`` / ``budget_exceeded`` is
+    ships miner code — ``has_generator`` is :func:`ships_miner_code`: a
+    generator or a ``train.py``, so a train-hook-only tree is scanned too;
+    the receipt values are unchanged). ``embedded`` / ``budget_exceeded`` is
     :class:`~cascade.trainer.finetune.RecipeError` ``embargo_series_embedded``
     (miner fault); no scanner wired or a scan that raises is the operator's
     side (the caller requeues uncharged): an unscanned leg could never be
@@ -164,7 +186,8 @@ def embargo_scan_or_refuse(d: Path, has_generator: bool, scan, *, train_time: fl
 
 def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None = None,
                     train_time: float | None = None, lineage: dict | None = None,
-                    embargo_scan=None, instance: str = "") -> MktLegRecipe:
+                    embargo_scan=None, instance: str = "",
+                    allow_train_hook: bool | None = None) -> MktLegRecipe:
     """``marketcast.json`` at the root of the fetched tree, validated with
     the shared rule; :class:`~cascade.trainer.finetune.RecipeError` (miner
     fault) on anything wrong. ``submission_time`` (the commitment's time on
@@ -173,7 +196,12 @@ def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None 
     CLI's check is advisory. ``embargo_scan`` (DEC-CA-0074,
     :func:`embargo_scan_or_refuse`) scans the generator against the embargo
     (None = no scan: the miner CLI's local check; the trainer always passes
-    one, :class:`~cascade.trainer.lane_c_competitions.MarketCastTrainer`)."""
+    one, :class:`~cascade.trainer.lane_c_competitions.MarketCastTrainer`).
+    The tree is scanned whenever it ships a generator OR a ``train.py``.
+    ``allow_train_hook`` (None = the trainer's local gate,
+    :func:`cascade.trainer.train_hook.train_hook_enabled`, off by default)
+    admits the recipe's ``train_hook``; an admitted hook is static-checked
+    (defense in depth) and its ``train.py`` sha256 rides the leg."""
     from ..shared.marketcast_recipe import MARKETCAST_RECIPE_FILE, parse_marketcast_recipe
     from .finetune import RecipeError
 
@@ -183,17 +211,36 @@ def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None 
     try:
         obj = json.loads(p.read_text(encoding="utf-8"))
         gen = has_generator_tree(d)
+        if allow_train_hook is None:
+            from .train_hook import train_hook_enabled
+
+            allow_train_hook = train_hook_enabled()
+        from .train_hook import ships_train_hook
+
         rc = parse_marketcast_recipe(obj, cfg.marketcast, target=target,
-                                     submission_time=submission_time, has_generator=gen)
+                                     submission_time=submission_time, has_generator=gen,
+                                     allow_train_hook=bool(allow_train_hook),
+                                     has_train_hook=ships_train_hook(d))
     except (ValueError, OSError) as e:
         raise RecipeError(f"{MARKETCAST_RECIPE_FILE}: {e}") from e
+    hook_sha = ""
+    if rc.train_hook:
+        from .train_hook import hook_sha256, static_problem
+
+        sg = getattr(cfg, "static_guard", None)
+        why = static_problem(d, tuple(getattr(sg, "blocked", ()) or ()))
+        if why:
+            raise RecipeError(why)
+        hook_sha = hook_sha256(d)
     ip, isha = resolve_mkt_init(rc.init, lineage or {}, submission_time=submission_time)
-    scan = (embargo_scan_or_refuse(d, gen, embargo_scan, train_time=train_time)
+    scan = (embargo_scan_or_refuse(d, ships_miner_code(d), embargo_scan, train_time=train_time)
             if embargo_scan is not None else ())
-    return MktLegRecipe(target=str(target), has_generator=gen,
+    cls, extra = ((MktHookLegRecipe, {"train_hook_sha256": hook_sha}) if hook_sha
+                  else (MktLegRecipe, {}))
+    return cls(target=str(target), has_generator=gen,
                         payload=json.dumps(obj, sort_keys=True, separators=(",", ":")),
                         train_time=float(train_time or 0.0), init_pointer=ip, init_sha256=isha,
-                        embargo_scan=scan, instance=str(instance or ""))
+                        embargo_scan=scan, instance=str(instance or ""), **extra)
 
 
 # ── W-CMP2: the MarketCast table of the leg running on this thread ──────────
@@ -396,9 +443,11 @@ def mkt_relay_corpus(cfg, finetune_recipe: str, *, store=None, mc=None,
         store = mkt_bars_store(cfg.storage, bucket)
     wrap = json.loads(finetune_recipe)
     train_time = float(wrap.get("train_time", 0.0) or 0.0) or None
+    hook = bool(wrap.get("train_hook_sha256"))
     recipe = parse_marketcast_recipe(wrap["marketcast"], mc,
                                      has_generator=bool(wrap.get("has_generator")),
-                                     submission_time=train_time)
+                                     submission_time=train_time, allow_train_hook=hook,
+                                     has_train_hook=hook)
     plan = training_relay_plan(store, prefix, mc, recipe, not_after=train_time)
     return {"corpus_files": {RELAY_FILE: json.dumps(plan, sort_keys=True)}}
 

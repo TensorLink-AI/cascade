@@ -98,6 +98,7 @@ def test_recipe_digest_is_unchanged_without_channels():
     rec = parse_marketcast_recipe(r, MC, has_generator=True)
     d = asdict(rec)
     d.pop("synthetic_channels")
+    d.pop("train_hook")                 # the hook field, absent from the pre-hook digest
     old = hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert L.recipe_digest(rec) == old
     assert L.recipe_digest(_parse()) != old

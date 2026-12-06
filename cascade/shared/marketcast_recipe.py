@@ -46,6 +46,14 @@ Optional:
                         each array is then ONE synthetic sample with its own
                         covariate rows (DEC-CA-0064 open item 5). Absent = every
                         row is a separate target series with NaN covariates.
+* ``train_hook``        ``{"version": 1}`` — the tree's root ``train.py`` supplies the
+                        training loss (+ an optional batch ``transform``), run in the
+                        hardened train-hook sandbox (:mod:`cascade.trainer.train_hook`).
+                        Accepted ONLY when the caller allows it (``allow_train_hook``:
+                        the trainer's local gate, off by default) and the tree ships
+                        ``train.py`` (``has_train_hook``); otherwise the key is unknown
+                        exactly as before it existed. Absent = byte-identical parse,
+                        digest and leg.
 """
 
 from __future__ import annotations
@@ -64,6 +72,13 @@ TOP_KEYS = ("target", "data", "context_length", "horizon_mix", "covariates", "au
             "objective", "optimizer", "trainable", "synthetic_fraction", "leg_hours", "init",
             "synthetic_channels")
 TOP_REQUIRED = TOP_KEYS[:-3]
+# the optional miner train hook (local-only feature, off by default): a key
+# only a caller that allows it accepts — anyone else refuses it as unknown,
+# with the same message as before it existed
+TRAIN_HOOK_KEY = "train_hook"
+TRAIN_HOOK_KEYS = ("version",)
+TRAIN_HOOK_VERSIONS = (1,)
+TRAIN_HOOK_FILE = "train.py"
 DATA_KEYS = ("assets", "class_weights", "frequencies", "start", "end")
 OBJECTIVE_KEYS = ("suite_weights", "quantile_weights", "coverage_penalty")
 OPTIMIZER_KEYS = ("lr", "schedule", "warmup_fraction", "steps", "batch", "weight_decay", "clip",
@@ -113,6 +128,9 @@ class MarketCastRecipe:
     # the row names of each generator (C, L) array: "target" first, then past
     # covariates and "time"; () = rows are separate target series
     synthetic_channels: tuple[str, ...] = ()
+    # the train-hook contract version (0 = no hook; the recipe then parses,
+    # digests and trains byte-identically to a release without the hook)
+    train_hook: int = 0
 
 
 def _obj(v: Any, where: str, keys: tuple[str, ...], required: tuple[str, ...]) -> dict:
@@ -181,7 +199,8 @@ def _iso(v: Any, where: str) -> date:
 
 def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
                             submission_time: float | None = None,
-                            has_generator: bool = False) -> MarketCastRecipe:
+                            has_generator: bool = False, allow_train_hook: bool = False,
+                            has_train_hook: bool = False) -> MarketCastRecipe:
     """Validate a ``marketcast.json`` payload (dict or JSON text) against
     ``cfg`` (a :class:`~cascade.shared.config.marketcast.MarketCastConfig`).
 
@@ -189,13 +208,28 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
     ``submission_time`` (unix seconds, the submission's block time) enforces
     the embargo: ``data.end`` must be at least ``embargo_days`` before it.
     ``has_generator`` says the submission ships a generator tree;
-    ``synthetic_fraction > 0`` without one is refused. Raises ``ValueError``."""
+    ``synthetic_fraction > 0`` without one is refused. ``allow_train_hook``
+    (the trainer's local gate) admits the optional ``train_hook`` key, which
+    then needs ``has_train_hook`` (the tree ships ``train.py``); without the
+    gate the key is unknown, exactly as before. Raises ``ValueError``."""
     if isinstance(obj, (str, bytes, bytearray)):
         try:
             obj = json.loads(obj)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"marketcast recipe is not valid JSON: {e}") from e
-    top = _obj(obj, "", TOP_KEYS, TOP_REQUIRED)
+    top = _obj(obj, "", TOP_KEYS + ((TRAIN_HOOK_KEY,) if allow_train_hook else ()),
+               TOP_REQUIRED)
+    hook = 0
+    if allow_train_hook and TRAIN_HOOK_KEY in top:
+        th = _obj(top[TRAIN_HOOK_KEY], TRAIN_HOOK_KEY, TRAIN_HOOK_KEYS, TRAIN_HOOK_KEYS)
+        v = th["version"]
+        if isinstance(v, bool) or v not in TRAIN_HOOK_VERSIONS:
+            raise ValueError(f"marketcast recipe train_hook.version {v!r} must be one of "
+                             f"{list(TRAIN_HOOK_VERSIONS)}")
+        if not has_train_hook:
+            raise ValueError(f"marketcast recipe train_hook needs a {TRAIN_HOOK_FILE} at the "
+                             "root of the recipe tree")
+        hook = int(v)
     suites = tuple(cfg.suites)
     names = tuple(getattr(cfg, "target_names", suites))
     spec = check_target(str(top["target"]), mkt_suites=names)
@@ -355,8 +389,21 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
         lr=lr, schedule=str(sched), warmup_fraction=wf, steps=steps, batch=batch,
         weight_decay=wd, clip=clip, ema_decay=ema, scope=str(scope), n_blocks=n_blocks,
         lora_rank=lora_rank, synthetic_fraction=syn, leg_hours=leg_hours, init=init,
-        synthetic_channels=chans,
+        synthetic_channels=chans, train_hook=hook,
     )
+
+
+def recipe_fields(recipe: MarketCastRecipe) -> dict:
+    """``asdict(recipe)`` without ``train_hook`` when it is off, so a recipe
+    without a hook writes its ``marketcast_meta.json`` (and, through
+    :func:`cascade.trainer.marketcast_leg.recipe_digest`, its digest)
+    byte-identically to a release without the hook."""
+    from dataclasses import asdict
+
+    d = asdict(recipe)
+    if not d.get("train_hook"):
+        d.pop("train_hook", None)
+    return d
 
 
 # ── the fine-tune's marketcast_meta.json (harvest + validator, one rule) ────
@@ -407,5 +454,6 @@ def covariates_problem(names: Any, cfg: Any) -> str:
     return ""
 
 
-__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "covariates_problem",
-           "meta_problem", "parse_marketcast_recipe"]
+__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "TRAIN_HOOK_FILE",
+           "TRAIN_HOOK_KEY", "covariates_problem", "meta_problem", "parse_marketcast_recipe",
+           "recipe_fields"]
