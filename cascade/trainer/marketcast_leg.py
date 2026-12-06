@@ -47,7 +47,7 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -265,6 +265,24 @@ class MktSampler:
                 return key, k, c, y
         return None
 
+    # train hook (cascade.trainer.train_hook): record each batch's per-sample
+    # info + target end times (off by default)
+    track_times = False
+    last_samples: list = []
+    last_t_end = None
+
+    def _sample_times(self, samples, suite: str, steps: int):
+        info, t_end = [], np.full(len(samples), np.nan)
+        for i, (key, k, _c, _y) in enumerate(samples):
+            if key is None:
+                info.append({"synthetic": True, "cls": "", "asset": ""})
+                continue
+            _s, cls, a, f = key
+            t0 = int(self.snap.bank(cls, a, suite, f)[1])
+            t_end[i] = float(t0 + 60 * int(f) * (int(k) + int(steps)))
+            info.append({"synthetic": False, "cls": str(cls), "asset": str(a)})
+        return info, t_end
+
     # generator arrays held back for another bar size (per size, bounded)
     SYN_HOLD = 64
     # arrays drawn looking for one that fits a batch's bar size
@@ -443,6 +461,11 @@ class MktSampler:
                                                                         ())))
                     past.append(p)
                     known.append(kn)
+        if self.track_times:
+            # train hook: what each sample is and when its target ends (the
+            # trusted side re-checks the embargo on these before the hook
+            # sees the batch); off = nothing computed (byte-identical)
+            self.last_samples, self.last_t_end = self._sample_times(samples, suite, steps)
         T = max(c.size for c in out_c)
         C = np.full((len(out_c), T), np.nan)
         for i, c in enumerate(out_c):
@@ -540,12 +563,31 @@ class FinetuneResult:
 
 
 def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: Sequence[float],
-             max_seconds: float, clock=time.monotonic, continuation=None) -> FinetuneResult:
+             max_seconds: float, clock=time.monotonic, continuation=None, hook=None,
+             hook_cutoff: float | None = None) -> FinetuneResult:
     """The recipe's fine-tune of ``model`` (a Timestral-shaped module):
     ``forward(contexts, steps, past, known) -> (B, steps, K)`` torch.
     Raises :class:`MktNonFiniteTraining` on a non-finite loss or gradient
-    norm (operator fault: the recipe is bounded at parse time)."""
+    norm (operator fault: the recipe is bounded at parse time).
+
+    ``hook`` (a :class:`cascade.trainer.train_hook.HookSession`; None = the
+    built-in loss, byte-identical): the miner's sandboxed ``train.py``
+    supplies each micro-batch's loss and its gradient w.r.t. the forecast
+    (applied here as ``pred.backward(grad)``) and optionally transforms each
+    batch's context / target; every batch is embargo-checked against
+    ``hook_cutoff`` and digested before the hook sees it. The loop, the
+    model, the optimizer, the caps and the forward stay ours."""
     import torch
+
+    if hook is not None:
+        if hook_cutoff is None:
+            raise ValueError("a train hook needs its embargo cutoff")
+        sampler.track_times = True
+
+    def _hook_info(b, step):
+        return {"levels": tuple(levels), "suite": b.suite, "horizon": b.horizon,
+                "freq_minutes": int(b.freq_minutes), "step": int(step),
+                "samples": list(sampler.last_samples)}
 
     from ..eval.timestral_adapter import select_trainable
 
@@ -571,8 +613,11 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
         completed = int(restored['step'])
         if completed < 1 or completed > total or not math.isfinite(restored['elapsed']) or restored['elapsed'] < 0:
             raise ValueError('invalid MarketCast continuation cursor/budget')
-        for _ in range(completed):
+        for k_step in range(completed):
             batch = sampler.batch(int(recipe.batch))
+            if hook is not None:
+                hook.note_batch(batch.contexts, batch.targets, sampler.last_t_end,
+                                _hook_info(batch, k_step), cutoff=hook_cutoff)
             input_hash = hashlib.sha256((input_hash + batch_digest(batch)).encode()).hexdigest()
         if input_hash != restored['input_hash']:
             raise ValueError('MarketCast continuation input replay differs')
@@ -592,6 +637,14 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
             input_hash = hashlib.sha256((input_hash + batch_digest(b)).encode()).hexdigest()
         syn += b.synthetic
         real += b.contexts.shape[0] - b.synthetic
+        if hook is not None:
+            from dataclasses import replace as _replace
+
+            h_info, h_t = _hook_info(b, step), sampler.last_t_end
+            hook.note_batch(b.contexts, b.targets, h_t, h_info, cutoff=hook_cutoff)
+            if hook.has_transform:
+                c2, y2 = hook.transform(b.contexts, b.targets, h_t, h_info, cutoff=hook_cutoff)
+                b = _replace(b, contexts=c2, targets=y2)
         sn = getattr(sampler.mc, "crps_scale", "seasonal_naive") == "seasonal_naive"
         n = int(b.contexts.shape[0])
         # gradient accumulation: one optimizer step per recipe batch, at most
@@ -605,9 +658,12 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
             pred = forward(b.contexts[i:j], b.steps,
                            None if b.past is None else b.past[i:j],
                            None if b.known is None else b.known[i:j])
-            part = quantile_loss(pred, b.targets[i:j], b.contexts[i:j], levels,
-                                 recipe.quantile_weights, recipe.coverage_penalty,
-                                 freq_minutes=(b.freq_minutes or None) if sn else None)
+            if hook is None:
+                part = quantile_loss(pred, b.targets[i:j], b.contexts[i:j], levels,
+                                     recipe.quantile_weights, recipe.coverage_penalty,
+                                     freq_minutes=(b.freq_minutes or None) if sn else None)
+            else:
+                part = _hook_part(hook, pred, b, i, j, h_t, h_info, hook_cutoff, step)
             if not torch.isfinite(part):
                 raise MktNonFiniteTraining(f"{NONFINITE_TRAINING_MARKER} loss at step {step}")
             part = part * ((j - i) / n) if (i, j) != (0, n) else part
@@ -617,6 +673,10 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
         if not torch.isfinite(gnorm):
             # a NaN/inf gradient would poison every weight on opt.step();
             # stop before it (the next loss would be NaN anyway)
+            if hook is not None and hook.has_transform:
+                # the miner's transform shaped the inputs: theirs, not ours
+                raise MktLegError(f"train hook transform gave a {NONFINITE_TRAINING_MARKER} "
+                                  f"gradient at step {step}")
             raise MktNonFiniteTraining(f"{NONFINITE_TRAINING_MARKER} gradient at step {step}")
         opt.step()
         if ema is not None:
@@ -641,11 +701,34 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
     return FinetuneResult(completed, loss_v, clock() - t0, syn, real)
 
 
+def _hook_part(hook, pred, b, i: int, j: int, t_end, info: dict, cutoff: float, step: int):
+    """One micro-batch's loss through the train hook: the sandbox returns
+    ``(loss, dloss/dpred)`` for the detached forecast; the returned tensor
+    has the hook's value and back-propagates exactly that gradient. A
+    non-finite forecast is ours (:class:`MktNonFiniteTraining`) unless the
+    miner's transform produced its inputs."""
+    import torch
+
+    if not bool(torch.isfinite(pred).all()):
+        if hook.has_transform:
+            raise MktLegError(f"train hook transform gave a non-finite forecast at step {step}")
+        raise MktNonFiniteTraining(f"{NONFINITE_TRAINING_MARKER} forecast at step {step}")
+    sub = {**info, "samples": list(info["samples"])[i:j]}
+    val, g = hook.loss(pred.detach().to("cpu", torch.float64).numpy(), b.targets[i:j],
+                       b.contexts[i:j], np.asarray(t_end)[i:j], sub, cutoff=cutoff)
+    gt = torch.as_tensor(g, dtype=pred.dtype, device=pred.device)
+    sur = (pred * gt).sum()
+    return sur - sur.detach() + torch.as_tensor(float(val), dtype=pred.dtype,
+                                                device=pred.device)
+
+
 # ── the leg ──────────────────────────────────────────────────────────────────
 
 
 def recipe_digest(recipe) -> str:
-    d = asdict(recipe)
+    from ..shared.marketcast_recipe import recipe_fields
+
+    d = recipe_fields(recipe)               # no train_hook key when the hook is off
     for k in ("synthetic_channels", "eval_context"):
         if not d.get(k):
             d.pop(k, None)                  # recipes without it keep their digest
@@ -912,11 +995,16 @@ def load_init_weights(model, ckpt_dir, *, base_dir, sha256: str) -> None:
 
 def run_mkt_leg(*, recipe, mc: MarketCastConfig, base_dir, base_fc_inner, train_snap,
                 out_dir, seed: int, max_seconds: float, synthetic=None,
-                meta_extra: dict | None = None, clock=time.monotonic, continuation=None) -> dict:
+                meta_extra: dict | None = None, clock=time.monotonic, continuation=None,
+                hook=None, hook_cutoff: float | None = None, hook_sha256: str = "") -> dict:
     """Fine-tune + export. ``base_fc_inner`` is the library forecaster of
     the (digest-verified) base; returns the receipt fields
     ``{checkpoint_sha256, data_digest, recipe_digest, steps, final_loss,
-    ...}``."""
+    ...}``. With a train ``hook`` (:mod:`cascade.trainer.train_hook`) the
+    snapshot is first checked clipped at ``hook_cutoff`` and
+    ``data_digest`` folds in the cutoff, ``train.py``'s sha256 and every
+    batch the hook saw (:func:`~cascade.trainer.train_hook.
+    hook_data_digest`); without one, nothing changes."""
     import torch
 
     from ..eval.timestral_adapter import export_checkpoint, forward_block
@@ -926,6 +1014,10 @@ def run_mkt_leg(*, recipe, mc: MarketCastConfig, base_dir, base_fc_inner, train_
     if continuation is not None:
         from .continuation import marketcast_data_files
         continuation.data_files = marketcast_data_files(train_snap)
+    if hook is not None:
+        from .train_hook import assert_snapshot_clipped
+
+        assert_snapshot_clipped(train_snap, float(hook_cutoff))
     sampler = MktSampler(recipe, mc, train_snap, seed=seed, synthetic=synthetic)
 
     def _fwd(ctx, steps, past, known):
@@ -933,13 +1025,30 @@ def run_mkt_leg(*, recipe, mc: MarketCastConfig, base_dir, base_fc_inner, train_
                              known_covariates=known)
 
     res = finetune(base_fc_inner.model, _fwd, sampler, recipe, levels=tuple(mc.quantile_knots),
-                   max_seconds=max_seconds, clock=clock, continuation=continuation)
+                   max_seconds=max_seconds, clock=clock, continuation=continuation,
+                   **({"hook": hook, "hook_cutoff": float(hook_cutoff)}
+                      if hook is not None else {}))
+    from ..shared.marketcast_recipe import recipe_fields
+
+    data_digest = str(train_snap.digest)
+    hook_meta = {}
+    if hook is not None:
+        from .train_hook import hook_data_digest
+
+        data_digest = hook_data_digest(train_snap.digest, float(hook_cutoff), hook_sha256,
+                                       hook.input_digest)
+        # additive meta fields, present only on a hook leg
+        hook_meta = {"train_hook": {"version": int(recipe.train_hook),
+                                    "train_py_sha256": str(hook_sha256),
+                                    "snapshot_digest": str(train_snap.digest),
+                                    "cutoff": int(hook_cutoff),
+                                    "input_digest": hook.input_digest}}
     meta = {"base_ref": mc.base_ref, "base_sha256": mc.base_sha256,
             "target": recipe.target, "covariates": list(recipe.covariates),
-            "recipe": asdict(recipe), "data_digest": str(train_snap.digest),
-            **dict(meta_extra or {})}
+            "recipe": recipe_fields(recipe), "data_digest": data_digest,
+            **hook_meta, **dict(meta_extra or {})}
     sha = export_checkpoint(base_fc_inner.model, out_dir, base_dir=base_dir, meta=meta)
-    return {"checkpoint_sha256": sha, "data_digest": str(train_snap.digest),
+    return {"checkpoint_sha256": sha, "data_digest": data_digest,
             "recipe_digest": recipe_digest(recipe), "steps": int(res.steps),
             "final_loss": float(res.final_loss), "seconds": float(res.seconds),
             "synthetic_samples": int(res.synthetic_samples),

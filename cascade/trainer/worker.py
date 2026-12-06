@@ -401,15 +401,35 @@ def mkt_generator_config(gen, recipe):
     return gen if want <= int(gen.max_length) else replace(gen, max_length=want)
 
 
+def _refuse_unused_train_py(tree, recipe) -> None:
+    """Leg-start guard (owner 2026-12-12): a fetched recipe tree that ships
+    ``train.py`` while this leg runs WITHOUT the hook is refused as the
+    miner's (rc 3) — a ``train.py`` is never silently ignored. The trainer
+    already refuses it at intake (:func:`~cascade.trainer.marketcast_runner.
+    read_mkt_recipe`), before anything is rented."""
+    from ..shared.marketcast_recipe import TRAIN_HOOK_FILE
+    from .marketcast_leg import MktLegError
+
+    p = Path(tree) / TRAIN_HOOK_FILE
+    if not getattr(recipe, "train_hook", 0) and (p.is_file() or p.is_symlink()):
+        raise MktLegError(f"the recipe tree ships {TRAIN_HOOK_FILE} but this leg runs without "
+                          "a train hook (no train_hook key, or train hooks are not enabled); "
+                          "refusing rather than ignoring it")
+
+
 def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
-                   base_loader=None, init_fetch=None) -> int:
+                   base_loader=None, init_fetch=None, hook_tree_fn=None, hook_launch=None) -> int:
     """``--role mkt_finetune`` (DEC-CA-0064): fine-tune the PINNED Timestral
     base from the miner's MarketCast recipe on this credential-free pod and
     print a ``--local-only`` receipt (the orchestrator harvests). rc 2 =
     bad invocation / not armed, 3 = the miner's recipe or data (miner
     fault), 1 = anything else — including a non-finite training loss or
     gradient (:class:`MktNonFiniteTraining`, OUR side, 2026-11-28). ``post`` / ``get`` / ``synthetic_fn`` /
-    ``base_loader`` are injectable (tests)."""
+    ``base_loader`` / ``hook_tree_fn`` / ``hook_launch`` are injectable
+    (tests). A recipe with a ``train_hook`` (only ever relayed with the
+    trainer-scanned ``train_hook_sha256``) trains with the miner's loss in
+    the train-hook sandbox (:mod:`cascade.trainer.train_hook`), started only
+    after the training snapshot is staged and clipped."""
     from ..shared.marketcast_recipe import parse_marketcast_recipe
     from .marketcast_leg import (
         MktDataUnavailable,
@@ -456,9 +476,12 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
         # review M12: the trainer-signed dispatch time — the embargo re-checked
         # against it here, every fetched bar clipped to before it below
         train_time = float(wrap.get("train_time", 0.0) or 0.0) or None
+        hook_sha = str(wrap.get("train_hook_sha256", "") or "")
         recipe = parse_marketcast_recipe(wrap["marketcast"], mc,
                                          has_generator=bool(wrap.get("has_generator")),
-                                         submission_time=train_time)
+                                         submission_time=train_time,
+                                         allow_train_hook=bool(hook_sha),
+                                         has_train_hook=bool(hook_sha))
     except (ValueError, KeyError, TypeError) as e:
         log.error("miner submission rejected: marketcast recipe: %s", e)
         return 3
@@ -529,6 +552,43 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
                               sha256=str(wrap.get("init_sha256", "")))
         continuation = worker_context(args, cfg, {**binding, "data": snap.digest})
 
+        import contextlib
+
+        stack = contextlib.ExitStack()
+        hook_kw: dict = {}
+        if recipe.train_hook:
+            # the miner's train.py — fetched (the same trainer-scanned tree,
+            # its sha256 re-checked) and started ONLY NOW: every byte of
+            # training data is already staged and clipped above, and the
+            # sandbox child has no network to fetch more
+            from .marketcast_leg import training_span
+            from .train_hook import HookLimits, TrainHookMinerError, launch_hook, static_problem
+
+            if train_time is None:
+                raise RuntimeError("a train-hook leg needs the dispatch train_time")
+            tree = work / "recipe_tree"
+            if hook_tree_fn is not None:
+                hook_tree_fn(tree)
+            else:  # pragma: no cover — the Hub on a pod
+                from ..shared.hippius import HubConfig, fetch_from_hub
+
+                fetch_from_hub(args.gen_ref, tree, HubConfig.from_storage(cfg.storage))
+            from ..shared.marketcast_recipe import TRAIN_HOOK_FILE, train_py_problem
+
+            hp = tree / TRAIN_HOOK_FILE
+            why = ((f"{TRAIN_HOOK_FILE} is missing from the recipe tree"
+                    if not hp.is_file() or hp.is_symlink() else train_py_problem(hp.read_bytes()))
+                   or static_problem(tree, tuple(getattr(getattr(cfg, "static_guard", None),
+                                                         "blocked", ()) or ())))
+            if why:
+                raise TrainHookMinerError(why)
+            cutoff = float(training_span(recipe, train_time)[1])
+            hook = (hook_launch or launch_hook)(tree, work / "_train_hook",
+                                                limits=HookLimits.for_leg(max_s),
+                                                expect_sha256=hook_sha)
+            stack.enter_context(hook)
+            hook_kw = {"hook": hook, "hook_cutoff": cutoff, "hook_sha256": hook_sha}
+
         def _run(synthetic):
             return run_mkt_leg(recipe=recipe, mc=mc, base_dir=base_dir,
                                base_fc_inner=getattr(base, "inner", base), train_snap=snap,
@@ -536,25 +596,28 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
                                synthetic=synthetic,
                                meta_extra={"hotkey": args.hotkey, "gen_ref": args.gen_ref,
                                            **({"init_pointer": init_ptr} if init_ptr else {})},
-                               **({"continuation": continuation} if continuation is not None else {}))
+                               **({"continuation": continuation} if continuation is not None else {}),
+                               **hook_kw)
 
-        if recipe.synthetic_fraction > 0:
-            if synthetic_fn is not None:
-                with synthetic_fn() as it:
-                    res = _run(it)
-            else:  # pragma: no cover — sandboxed miner code on a pod
-                from ..shared.hippius import HubConfig, fetch_from_hub
-                from .sandbox import stream_series
+        with stack:
+            if recipe.synthetic_fraction > 0:
+                if synthetic_fn is not None:
+                    with synthetic_fn() as it:
+                        res = _run(it)
+                else:  # pragma: no cover — sandboxed miner code on a pod
+                    from ..shared.hippius import HubConfig, fetch_from_hub
+                    from .sandbox import stream_series
 
-                gen_dir = work / "generator"
-                fetch_from_hub(args.gen_ref, gen_dir, HubConfig.from_storage(cfg.storage))
-                budget = int(recipe.steps) * int(recipe.batch) * int(recipe.context_length)
-                with stream_series(gen_dir, int(args.base_seed),
-                                   mkt_generator_config(cfg.generator, recipe), budget,
-                                   max_wall_seconds=int(max_s)) as it:
-                    res = _run(it)
-        else:
-            res = _run(None)
+                    gen_dir = work / "generator"
+                    fetch_from_hub(args.gen_ref, gen_dir, HubConfig.from_storage(cfg.storage))
+                    _refuse_unused_train_py(gen_dir, recipe)
+                    budget = int(recipe.steps) * int(recipe.batch) * int(recipe.context_length)
+                    with stream_series(gen_dir, int(args.base_seed),
+                                       mkt_generator_config(cfg.generator, recipe), budget,
+                                       max_wall_seconds=int(max_s)) as it:
+                        res = _run(it)
+            else:
+                res = _run(None)
     except MktNonFiniteTraining as e:
         # operator fault (our adapter / pipeline), never a miner rejection
         log.error("marketcast leg failed (operator fault): %s", e)

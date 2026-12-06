@@ -80,7 +80,7 @@ Directions, not a recipe — the field is open:
 |---|---|
 | Target | `mkt:market` — one composite slot over 7 suites (`ohlcv`, `returns`, `vol`, `high`, `low`, `range`, `liquidity`) |
 | Model you fine-tune | `mistralai/Timestral-28M@180698bbf5a50dda3516aa6419798437fb03a430` (pinned; never the lane-A king) |
-| What you submit | A tree with `marketcast.json` (+ optional `generator.py`) |
+| What you submit | A tree with `marketcast.json` (+ optional `generator.py`, + optional `train.py` once train hooks are enabled) |
 | Who pays | You pay the training pod (your provider key). The main validator pays for forecasting and scoring |
 | Leg length | Your `leg_hours` (≤ 12), default `[lane_c] leg_hours` = 1 h |
 | Training data | Public market bars the trainer fetches itself, ending ≥ 30 days before you submit |
@@ -106,7 +106,7 @@ Bounds are the shipped `[marketcast]` values; the live `chain.toml` wins.
 | Context | `context_length` 32 – 32768 steps (the eval feeds up to 32768: as much of that as the bar's recorded history holds, so longer contexts pay off more as the recording grows) |
 | Inputs | `covariates` ⊆ `volume`, `funding`, `open_interest`, `spread`, `cross_asset`, `cross_eth`, `cross_equity`, `cross_gold`, `cross_fx`, `calendar`, `session`, `events` |
 | Augmentations | Up to the allowed set — `scale`, `jitter`, `crop`, `time_warp`, `mixup` — each with a probability and numeric params |
-| Loss | `objective.suite_weights`, optional `quantile_weights` (one per each of the 21 quantile knots, 1 %…99 %), `coverage_penalty` 0 – 10 |
+| Loss | `objective.suite_weights`, optional `quantile_weights` (one per each of the 21 quantile knots, 1 %…99 %), `coverage_penalty` 0 – 10; or your own loss in `train.py` (below) |
 | Optimiser | `lr` ≤ 1e-3; `cosine` / `linear` / `constant`; warmup ≤ 0.2; `steps` ≤ 100 000; `batch` ≤ 512; weight decay 0 – 1; clip ≤ 10; optional EMA |
 | What trains | `full`, `last_n_blocks` (1 – 12 of Timestral's 12 blocks), `frozen_embeddings`, or `lora` (rank ≤ 64) |
 | Synthetic data | Your own `generator.py`, mixed at `synthetic_fraction` 0 – 1 (1 = generator only); `synthetic_channels` gives its samples their own covariates and bar size |
@@ -230,6 +230,17 @@ The full schema with every key is in
   carry their own covariates instead of missing ones. The clock's step sets
   the bar size the array is used at, so 1 m and 1 h series can differ. Units and an example
   are in [§14](MINER.md#what-you-submit).
+
+- **`train_hook`** (optional, off until the operator enables train hooks)
+  — `{"version": 1}` plus a root `train.py` that defines
+  `loss(pred, target, context, ctx_info)` (torch, returns a scalar tensor)
+  or `loss_and_grad(...)` (numpy, returns `(loss, dloss/dpred)`), and
+  optionally `transform(context, target, ctx_info)`. It runs in a sandbox
+  with no network, GPU or files, CPU / memory limits and 120 s per call; the
+  trainer keeps the loop, optimizer, caps and export. A `train.py` without
+  the key, with hooks disabled, or defining `param_groups` / `optimizer` /
+  `mask` / `on_step` / `on_end` is refused before a pod is rented. Details:
+  [MINER.md](MINER.md#optional-trainpy-your-own-training-loss-dec-ca-0069).
 
 ### 3. Check, upload, commit
 

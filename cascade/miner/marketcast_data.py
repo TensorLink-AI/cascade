@@ -207,7 +207,9 @@ def cmd_snapshot(args):
     try:
         recipe = parse_marketcast_recipe(json.loads((args.repo_dir / "marketcast.json").read_text()),
                                         cfg.marketcast, submission_time=now,
-                                        has_generator=has_generator_tree(args.repo_dir))
+                                        has_generator=has_generator_tree(args.repo_dir),
+                                        allow_train_hook=True,
+                                        has_train_hook=(args.repo_dir / "train.py").is_file())
     except (ValueError, OSError) as exc:
         return out.fail("bad_recipe", str(exc), USAGE)
     # Fetch only the recipe universe, rather than every asset configured live.

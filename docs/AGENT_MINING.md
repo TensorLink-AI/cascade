@@ -272,6 +272,12 @@ compares the fine-tune with the untouched pinned base on later windows, includin
 coverage/tail gates. Repeat over fixed seeds/settings. `confirmation=not_tested`
 is intentional: a later live settlement must confirm the entry for a paid slot.
 
+A recipe may also ship `train.py` with `"train_hook": {"version": 1}` to supply
+its own training loss (`loss` / `loss_and_grad`, optional `transform`; see
+[MINER.md](MINER.md#optional-trainpy-your-own-training-loss-dec-ca-0069)). It runs
+only in the trainer's sandbox once the operator enables train hooks: `lane-c test`
+refuses such a tree, and `lane-c check` validates it.
+
 Local tests can run before activation. The `check`, upload, commitment and
 funding commands still enforce the selected configuration's admission rules.
 When activated, the human-authorized workflow is:

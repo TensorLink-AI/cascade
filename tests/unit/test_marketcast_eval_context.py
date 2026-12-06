@@ -100,6 +100,7 @@ def test_recipes_without_eval_context_keep_their_digest():
     d = asdict(plain)
     d.pop("eval_context")
     d.pop("synthetic_channels")
+    d.pop("train_hook")                 # the hook field, absent from the pre-hook digest
     import hashlib
     import json
 
