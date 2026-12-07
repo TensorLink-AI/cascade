@@ -377,7 +377,7 @@ class HostJudge:
 
     def __init__(self, eval_host: Any, *, boundary: int, pins: list[dict], need: dict,
                  bars: frozenset, cap: int, bound_lo, block_hash: str, pinned: dict,
-                 armed: list[int], score_ns):
+                 armed: list[int], score_ns, guard: dict | None = None):
         self._eval_host = eval_host
         self.boundary = int(boundary)
         self.request = {"schema": SETTLE_REQUEST_SCHEMA, "pins": list(pins),
@@ -386,8 +386,11 @@ class HostJudge:
                         "bound_lo": None if bound_lo is None else float(bound_lo),
                         "block_hash": str(block_hash), "pinned": dict(pinned),
                         "armed": list(armed), "score_ns": score_ns}
-        # owner 2026-12-07: the old-window guard the last settle reply carried
-        # (cascade/validator/lane_d_guard.py); None until a reply names one.
+        if guard is not None:
+            # owner 2026-12-07: the eval pool guard bundle the box put on the
+            # host (cascade/validator/lane_d_guard.py)
+            self.request["guard"] = dict(guard)
+        # the guard record the last settle reply carried; None until one does
         self.guard: dict | None = None
 
     def __call__(self, judge: dict) -> dict:
@@ -445,8 +448,11 @@ class LaneDInputsSource:
                  scoring_envs=None, score_cache=None,
                  cfg_at: Callable[[int], Any] | None = None,
                  settle_on_host: bool = False,
-                 box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES):
+                 box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
+                 guard_pool_root=None):
         self.cfg = cfg
+        # owner 2026-12-07: the eval pool snapshot history the guard draws from
+        self._guard_pool_root = None if not guard_pool_root else Path(guard_pool_root)
         # W-OFFBOX: the pools, windows, forecasts and scores on the eval host
         self._settle_on_host = bool(settle_on_host)
         self._box_pool_budget = int(box_pool_budget_bytes)
@@ -1040,7 +1046,8 @@ class LaneDInputsSource:
             {"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])} for p in pins],
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
-            armed=[int(c) for c in ctxs], score_ns=host_ns)
+            armed=[int(c) for c in ctxs], score_ns=host_ns,
+            guard=self._guard_request(b, block_hash))
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1048,6 +1055,18 @@ class LaneDInputsSource:
                            host=host, eval_identity=self._eval_identity,
                            public_indexes=public_indexes, public_scores=public_scores,
                            pool_phase=judge)
+
+    def _guard_request(self, b: int, block_hash: str) -> dict | None:
+        """Owner 2026-12-07: draw the eval pool guard bundle for boundary
+        ``b`` and put it on the eval host (:func:`~.lane_d_guard.
+        prepare_guard`); ``None`` when the guard is off."""
+        from .lane_d_guard import guard_on, prepare_guard
+
+        if not guard_on(self.cfg.lane_d):
+            return None
+        put = getattr(self._eval_host, "put_guard", None)
+        return prepare_guard(self._guard_pool_root, boundary=int(b), block_hash=block_hash,
+                             cfg=self.cfg.lane_d, put=put if callable(put) else None)
 
     @staticmethod
     def _fault(ids: list[str], horizon: int, per: list[int] | None = None) -> dict:
@@ -1117,7 +1136,8 @@ def build_lane_d_inputs(cfg: Any, *, state_dir, intake_state_dir,
                         score_cache=None, public_indexes: Mapping | None = None,
                         cfg_at: Callable[[int], Any] | None = None,
                         always: bool = False, settle_on_host: bool = False,
-                        box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES
+                        box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
+                        guard_pool_root=None
                         ) -> LaneDInputsSource | None:
     """The lane D inputs source for ``cfg`` (the full ``ChainConfig``), or
     ``None`` while ``[lane_d] from_block = 0`` (nothing is called, read or
@@ -1143,7 +1163,8 @@ def build_lane_d_inputs(cfg: Any, *, state_dir, intake_state_dir,
                              scoring_envs=scoring_envs, score_cache=score_cache,
                              public_indexes=public_indexes, cfg_at=cfg_at,
                              settle_on_host=settle_on_host,
-                             box_pool_budget_bytes=box_pool_budget_bytes)
+                             box_pool_budget_bytes=box_pool_budget_bytes,
+                             guard_pool_root=guard_pool_root)
 
 
 # ── the production collaborators ─────────────────────────────────────────────
@@ -1427,6 +1448,18 @@ class SSHEvalHost:
         return np.asarray(reply["quantiles"], dtype=np.float64)
 
 
+    def put_guard(self, data: bytes, sha256: str) -> None:
+        """Owner 2026-12-07: put one eval pool guard bundle in the host's
+        ``<cache_dir>/guard/`` (``guard-put``; the host refuses bytes that do
+        not hash to ``sha256``)."""
+        host = self._host
+        if host is None:
+            raise RuntimeError("lane D eval host: guard-put before a matching hello")
+        got = json.loads(self._ssh(host, ["guard-put", "--cache-dir", self.cache_dir,
+                                          "--sha256", str(sha256)], bytes(data)))
+        if not isinstance(got, dict) or got.get("sha256") != sha256:
+            raise RuntimeError(f"lane D eval host: guard-put answered {got!r}")
+
     def settle(self, request: dict) -> dict:
         """W-OFFBOX: one settlement's pool phase on the host (``settle``
         request, JSON both ways): the host loads the pins from ``pool_root``,
@@ -1509,7 +1542,9 @@ INPUTS_FILE_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_sig
                     "eval_public_cache_dir", "eval_public_cache_budget_bytes",
                     "scoring_envs", "score_cache_dir",
                     # W-OFFBOX (2026-11-28)
-                    "eval_pool_root", "eval_score_cache_dir", "box_pool_budget_bytes")
+                    "eval_pool_root", "eval_score_cache_dir", "box_pool_budget_bytes",
+                    # owner 2026-12-07: the eval pool guard's snapshot history
+                    "guard_pool_root")
 _REQUIRED_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_signer_ss58",
                   "eval_hosts", "eval_cache_dir", "eval_cache_budget_bytes", "readiness", "t7")
 
@@ -1594,6 +1629,8 @@ def load_inputs_services(cfg: Any, path) -> dict:
                                                   # set = the pool phase runs ON the host
         eval_score_cache_dir = "/root/lane_d_score_cache"  # optional: the host's B6 cache
         box_pool_budget_bytes = 67108864          # optional: the in-process load cap
+        guard_pool_root = "/root/cascade/_eval_pool"  # optional (owner 2026-12-07): the eval
+                                                  # pool snapshots the guard draws from
 
     The vault key is checked once here (:func:`report_vault_readable`): a key
     that cannot read ``[lane_d_ops] vault_bucket`` is one ERROR line
@@ -1679,7 +1716,8 @@ def load_inputs_services(cfg: Any, path) -> dict:
             "scoring_envs": envs, "score_cache": score_cache,
             "settle_on_host": bool(raw.get("eval_pool_root")),
             "box_pool_budget_bytes": int(raw.get("box_pool_budget_bytes",
-                                                 BOX_POOL_BUDGET_BYTES))}
+                                                 BOX_POOL_BUDGET_BYTES)),
+            "guard_pool_root": raw.get("guard_pool_root") or None}
 
 
 __all__ = ["BOX_POOL_BUDGET_BYTES", "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
