@@ -192,6 +192,7 @@ from .lane_d_draw import draw_band_windows, draw_windows, freq_class
 from .lane_d_forward import eligible_windows, seen_on, seen_pick_ids, window_horizon
 from .lane_d_frozen import advance_frozen_set
 from .lane_d_gate import gate_record
+from .lane_d_guard import GUARD_EXTENSION, guard_on, merge_into_gate
 from .lane_d_house import check_house
 from .lane_d_queue import select_queue
 from .lane_d_report import (
@@ -762,7 +763,7 @@ def _save_bench_rows(state_path, texts: dict[str, str]) -> None:
 
 def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
               block_hash: str | None, sentinel: str | None, bench,
-              texts: dict[str, str] | None = None
+              texts: dict[str, str] | None = None, guard: dict | None = None
               ) -> tuple[dict | None, dict[str, str]]:
     """``(gate record, {digest: outcome})`` for this settlement's crowning
     candidates. No candidate: ``(None, {})`` and no host call. No ``bench``
@@ -775,7 +776,13 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     ``bench_hold`` (infrastructure, never the miner's fault). Held first
     (owner 2026-12-01): the held candidates are swept first; when one passes
     the new clears are not swept (``bench_hold``: undecided, re-queued by
-    :func:`settle_lane_d`). Results stay in max-T order."""
+    :func:`settle_lane_d`). Results stay in max-T order.
+
+    ``guard`` (owner 2026-12-07, :mod:`.lane_d_guard`): the old-window guard
+    record the eval host returned, ``None`` where none was computed (the
+    in-process path). Given, each decided result's LCBs fold in the guard's
+    (:func:`~.lane_d_guard.merge_into_gate`); a candidate the guard could
+    not judge is ``bench_hold`` (infrastructure: held, never crowned)."""
     if not cands:
         return None, {}
     if bench is None or block_hash is None:
@@ -814,8 +821,14 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
                 bound[role] = digest
                 if texts is not None:
                     texts[digest] = text
-        outcomes[dg] = str(res["outcome"])
         result = _gate_result(res, dg)
+        if guard is not None and result["outcome"] in ("pass", "gate_regression"):
+            g = (guard.get("results") or {}).get(dg)
+            if g is None:
+                result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            else:
+                result = merge_into_gate(result, g, float(cfg.tau_public))
+        outcomes[dg] = str(result["outcome"])
         if bound is not None:
             result["rows"] = bound
         if "held_from" in c:
@@ -2410,6 +2423,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,
              "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar}
+    guard = None
     if pool_phase is None:
         # The in-process reference path (tests, tools): the pools load here.
         # The validator runs it only under the box pool budget
@@ -2423,6 +2437,11 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # on the lane D eval host; the box gets the judged record back.
         judged = remote_judge(pool_phase, phase)
         state = judged["state"]
+        # owner 2026-12-07: the old-window guard the eval host computed with
+        # the judged record (lane_d_guard); required when the guard is on.
+        guard = getattr(pool_phase, "guard", None)
+        if guard is None and guard_on(cfg):
+            guard = {"windows": 0, "feeds": 0, "results": {}, "error": "no guard in the reply"}
     skipped = judged["skipped"]
     held, house_held = judged["held"], judged["house_held"]
     seed, rows, windows_out = judged["seed"], judged["rows"], judged["windows_out"]
@@ -2461,7 +2480,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     bench_texts: dict[str, str] = {}
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
-                                        sentinel, bench, bench_texts)
+                                        sentinel, bench, bench_texts, guard=guard)
     else:
         # Recovery: the outcomes the persisted, verified report recorded.
         gate, gate_outcomes = _adopted_gate(candidates, persisted, rp)
@@ -2552,6 +2571,8 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # here and the report's two root lists agree.
     for c in cohorts:
         c["first_seen_roots"] = list(pool_rec["first_seen_roots"])
+    guard_ext = (plain_json(guard, "guard") if guard is not None else None) \
+        if persisted is None else (persisted.get("extensions") or {}).get(GUARD_EXTENSION)
     report = {
         "schema": REPORT_SCHEMA, "boundary": boundary, "scoring_method": SCORING_METHOD,
         "params": _params(cfg), "seed": seed,
@@ -2576,6 +2597,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # RV7 B1: the state this settlement ran from, under the signature, so
         # recovery can check a persisted report against the state as loaded.
         "extensions": {PRIOR_STATE_EXTENSION: prior_sha,
+                       # owner 2026-12-07: the old-window guard's numbers
+                       # (never consensus; the gate's signed LCBs carry its
+                       # effect). Recovery keeps the persisted record.
+                       **({GUARD_EXTENSION: guard_ext} if guard_ext is not None else {}),
                        # W7c: the one settlement that migrated a legacy
                        # confirm_pending state (never consensus).
                        **({CONFIRM_MIGRATION_EXTENSION: {"tag": CONFIRM_MIGRATION_TAG,

@@ -145,6 +145,19 @@ class LaneDConfig:
     # overlay key (the report keeps the released format). The fresh share
     # above counts every window that is not an embargo window, seen included.
     min_unseen_window_share: float = 1.0
+    # Owner 2026-12-07 (settlement 9668700, the old-window guard,
+    # cascade/validator/lane_d_guard.py): a crowning candidate must not be
+    # worse than KING_D or the house (paired LCB >= -tau_public, folded into
+    # the §1.3b gate's signed LCBs) on a random sample of OLD windows, cut from
+    # the newest snapshot's histories with targets ending guard_days to
+    # guard_min_age_hours before the boundary, at most guard_per_feed per feed
+    # and guard_windows in all (0 = off, the rule before; the deployed
+    # chain.toml arms it). Old data is trainable, so it guards and never
+    # scores. Main validator only: not signed parameters, not overlay keys.
+    guard_windows: int = 0
+    guard_days: float = 120.0
+    guard_min_age_hours: float = 48.0
+    guard_per_feed: int = 12
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -428,6 +441,11 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
     if not 0.0 <= public_weight < 1.0:
         raise ValueError(f"[lane_d] public_weight must be in [0, 1); got {public_weight!r}")
     ratio_floor = _open_unit(ld.get("window_ratio_floor", 0.5), "window_ratio_floor")
+    guard_days = _float(ld.get("guard_days", 120.0), "guard_days")
+    guard_age = _float(ld.get("guard_min_age_hours", 48.0), "guard_min_age_hours")
+    if not (0.0 <= guard_age < 24.0 * guard_days):
+        raise ValueError(f"[lane_d] guard_min_age_hours={guard_age} must be >= 0 and below "
+                         f"guard_days={guard_days} (in hours)")
     notes = ld.get("notes", {})
     from ..rules_menu import parse_lane_menu
 
@@ -447,6 +465,9 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         bootstrap_B=_int(ld.get("bootstrap_B", 10_000), "bootstrap_B", lo=100),
         embargo_hours=embargo, max_windows_per_settlement=max_windows,
         min_fresh_window_share=fresh, min_unseen_window_share=unseen,
+        guard_windows=_int(ld.get("guard_windows", 0), "guard_windows", lo=0),
+        guard_days=guard_days, guard_min_age_hours=guard_age,
+        guard_per_feed=_int(ld.get("guard_per_feed", 12), "guard_per_feed", lo=1),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

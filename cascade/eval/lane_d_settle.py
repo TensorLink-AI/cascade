@@ -104,8 +104,8 @@ def _check_request(req) -> None:
 
 
 def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
-                      ) -> tuple[dict, str | None, list[str], int]:
-    """``(judged record, channel_block_hash, snapshot digests, windows)`` of
+                      ) -> tuple[dict, str | None, list[str], int, dict | None]:
+    """``(judged record, channel_block_hash, snapshot digests, windows, guard)`` of
     one settle request (module docstring). Raises
     :class:`~cascade.validator.lane_d_inputs.LaneDInputsError` (typed, the
     box re-raises it) or ``ValueError`` (a malformed request)."""
@@ -160,7 +160,37 @@ def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
     forecasts = forecast_windows(forecaster, dict(req["need"]), frozenset(req["bars"]),
                                  windows, int(cfg.horizon), ns, score_cache)
     judged = _judge_pools(forecasts=forecasts, pools=judge_pools, **phase)
-    return judged_record(judged), chb, [p["sha256"] for p in seq], len(windows)
+    guard = _guard(forecaster, judged, judge_pools[-1], phase, req)
+    return judged_record(judged), chb, [p["sha256"] for p in seq], len(windows), guard
+
+
+def _guard(forecaster, judged: dict, pool: dict, phase: dict, req: Mapping) -> dict | None:
+    """Owner 2026-12-07: the old-window guard
+    (:mod:`cascade.validator.lane_d_guard`) for the settlement's crowning
+    candidates, on the newest pin, seeded by the settlement and its block
+    hash. Forecast here, where the checkpoints and the pools are."""
+    from ..validator.lane_d_guard import compute_guard, guard_on
+
+    if not guard_on(phase["cfg"]):
+        return None
+    st = judged["state"]
+    house = str(st["house"]["digest"])
+    # the first clears, then the held candidates the box re-gates
+    cands = [str(c["digest"]) for c in judged.get("candidates") or []]
+    cands += [str(d) for d in judged.get("held") or []]
+    if judged.get("house_held"):
+        cands.append(house)
+    cands = list(dict.fromkeys(cands))
+    try:
+        return compute_guard(forecaster, pool=pool, cfg=phase["cfg"],
+                             boundary_ts=phase["boundary_ts"],
+                             seed=f"lane-d/1:guard:{int(phase['boundary'])}:{req['block_hash']}",
+                             candidates=cands, king_d=str(st["king"]["digest"]), house=house,
+                             need=dict(req["need"]))
+    except Exception as e:  # noqa: BLE001 — infrastructure: the box holds, never crowns
+        log.warning("lane_d_guard_failed %s", e)
+        return {"windows": 0, "feeds": 0, "results": {d: None for d in cands},
+                "error": str(e)[:300]}
 
 
 def serve_settle(raw: bytes, *, pool_root, forecaster, score_cache=None) -> dict:
@@ -175,7 +205,7 @@ def serve_settle(raw: bytes, *, pool_root, forecaster, score_cache=None) -> dict
         raise ValueError(f"malformed settle request ({e})") from e
     _check_request(req)
     try:
-        judged, chb, shas, n = settle_pool_phase(req, pool_root=pool_root,
+        judged, chb, shas, n, guard = settle_pool_phase(req, pool_root=pool_root,
                                                  forecaster=forecaster,
                                                  score_cache=score_cache)
     except LaneDInputsError as e:
@@ -184,7 +214,7 @@ def serve_settle(raw: bytes, *, pool_root, forecaster, score_cache=None) -> dict
     log.info("lane_d_settle_ok boundary=%s pins=%d windows=%d digests=%d",
              judged.get("seed"), len(shas), n, len(req["need"]))
     return {"schema": SETTLE_REPLY_SCHEMA, "ok": True, "judged": judged,
-            "channel_block_hash": chb, "snapshots": shas, "windows": n}
+            "channel_block_hash": chb, "snapshots": shas, "windows": n, "guard": guard}
 
 
 __all__ = ["LocalForecaster", "serve_settle", "settle_pool_phase"]
