@@ -386,6 +386,9 @@ class HostJudge:
                         "bound_lo": None if bound_lo is None else float(bound_lo),
                         "block_hash": str(block_hash), "pinned": dict(pinned),
                         "armed": list(armed), "score_ns": score_ns}
+        # owner 2026-12-07: the old-window guard the last settle reply carried
+        # (cascade/validator/lane_d_guard.py); None until a reply names one.
+        self.guard: dict | None = None
 
     def __call__(self, judge: dict) -> dict:
         if int(judge.get("boundary", -1)) != self.boundary:
@@ -423,6 +426,9 @@ class HostJudge:
         if reply.get("channel_block_hash") not in (None, self.request["block_hash"]):
             raise LaneDInputsError("chain_unavailable",
                                    "the eval host picked channels by another block hash")
+        guard = reply.get("guard")
+        self.guard = guard if isinstance(guard, dict) and isinstance(
+            guard.get("results"), dict) else None
         return judged
 
 

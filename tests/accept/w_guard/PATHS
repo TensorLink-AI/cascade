@@ -1,0 +1,15 @@
+# Lane D fresh score + old-window guard (owner 2026-12-07, settlement 9668700):
+# the guard draw, scores and its fold into the §1.3b gate's signed LCBs.
+cascade/validator/lane_d_guard.py
+# _run_gate folds the guard in; settle_lane_d reads it off the eval host's
+# reply and records it in the report's open extensions.
+cascade/validator/lane_d.py
+# HostJudge keeps the guard the settle reply carried.
+cascade/validator/lane_d_inputs.py
+# The eval host computes the guard after the pool phase.
+cascade/eval/lane_d_settle.py
+# [lane_d] guard_windows / guard_days / guard_min_age_hours / guard_per_feed.
+cascade/shared/config/lane_d.py
+# The fresh-only live set is the existing e = 0 rule (overlay keys); its
+# released-checker proof uses the forward rule as is.
+cascade/validator/lane_d_forward.py
