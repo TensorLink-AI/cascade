@@ -42,8 +42,12 @@ from tests.accept.w_hz.helpers import (
 )
 
 RELEASED = ("890fe6d1", "0445a442")
-FRESH = {"embargo_hours": 0.0, "forward_margin_hours": 1.0,
+# Owner 2026-12-07 ("add 24 hour delay from when someone gets eval too, so
+# there [are] more live windows"): eval_delay_hours 6 -> 24 (overlay key).
+FRESH = {"embargo_hours": 0.0, "forward_margin_hours": 1.0, "eval_delay_hours": 24.0,
          "min_fresh_window_share": 0.2, "max_windows_per_settlement": 5000}
+# the seq 13 [lane_d] values (the fixtures keep their small window floor)
+SEQ13 = {**FRESH, "min_windows": 300}
 DAY = 86_400
 
 
@@ -101,8 +105,9 @@ def test_the_deployed_embargo_still_admits_pre_reveal_targets(tmp_path):
 
 @pytest.mark.parametrize("release", RELEASED)
 def test_the_released_checker_pays_a_fresh_only_report(tmp_path, release):
-    """Frozen satellites read embargo_hours / forward_margin_hours from the
-    overlay: no burn, no finding on a report judged under them."""
+    """Frozen satellites read embargo_hours / forward_margin_hours /
+    eval_delay_hours / min_windows from the overlay: no burn, no finding on a
+    report judged under them (eval delay 24 h)."""
     rep, *_ = _fresh_report(tmp_path)
     _has(release)
     tree = old_tree(tmp_path, release)
@@ -111,6 +116,44 @@ def test_the_released_checker_pays_a_fresh_only_report(tmp_path, release):
     assert res["transient"] == "", res
     assert res["burn"] is None, res
     assert res["findings"] == [], res
+
+
+def test_an_entry_is_first_judged_24_hours_after_its_reveal():
+    from cascade.validator.lane_d import _judging_start_skip
+
+    cfg = band_cfg(**FRESH)
+    assert cfg.eval_delay_hours == 24.0
+    delay = 3600.0 * cfg.eval_delay_hours
+    t = T0
+    assert _judging_start_skip(t + 23 * HOUR, t, None, delay) == "before_eval_delay"
+    assert _judging_start_skip(t + 24 * HOUR, t, None, delay) is None
+
+
+@pytest.mark.parametrize("release", RELEASED)
+def test_the_released_config_loader_takes_the_seq13_lane_d_keys(tmp_path, release):
+    """The frozen satellites parse the seq 13 [lane_d] keys (eval_delay_hours
+    24, embargo 0, margin 1, min_windows 300) as their own config."""
+    _has(release)
+    tree = old_tree(tmp_path, release)
+    code = ("import json,sys; sys.path.insert(0, sys.argv[1]); import cascade; "
+            "assert cascade.__file__.startswith(sys.argv[1]); "
+            "from cascade.shared.config.lane_d import parse_lane_d; "
+            "c = parse_lane_d(json.loads(sys.argv[2]), era_blocks_at=lambda _b: 3600); "
+            "print(json.dumps([c.eval_delay_hours, c.embargo_hours, c.forward_margin_hours, "
+            "c.min_windows]))")
+    raw = {**BAND_RAW, **LIVE_ONLY, **SEQ13}
+    out = subprocess.run([sys.executable, "-I", "-c", code, str(tree), json.dumps(raw)],
+                         capture_output=True, text=True, cwd=str(tmp_path))
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == [24.0, 0.0, 1.0, 300]
+
+
+def test_the_overlay_bounds_admit_the_seq13_lane_d_keys():
+    """The owner's publish tool (plan_overlay) runs these envelopes."""
+    from cascade.shared.netconfig_bounds import value_refusals
+
+    keys = ("embargo_hours", "forward_margin_hours", "min_windows", "eval_delay_hours")
+    assert value_refusals({"lane_d": {k: SEQ13[k] for k in keys}}) == []
 
 
 # ── 2. the old-window guard ─────────────────────────────────────────────────
