@@ -36,13 +36,21 @@ Rule, per crowning candidate against KING_D on the windows both score:
 * not regressed on the LCB: the paired LCB per metric (``crps``, ``mase``;
   the §1.3b gate's statistic) is >= ``-tau_public``.
 
-How it reaches the signed report: the LCBs fold into the gate's signed
-``king_d`` LCBs (elementwise minimum), so the frozen satellites' released
-``paired_gate`` rule re-derives a regression from the signed numbers. The
-"better on average" rule has no field in the frozen gate format: it is
-recorded in ``extensions.eval_pool_guard`` and NOT enforced
-(:func:`merge_into_gate`); see the PR for the owner's options. A candidate
-the guard cannot score is ``bench_hold``.
+How it reaches the signed report (owner 2026-12-07: "no satellite
+updates"): per metric the guard's FOLDED value is
+
+    g_m = min(LCB_m, mean_gain - tau_public - 1e-9)
+
+with ``mean_gain = 1 - exp(-mean clipped log ratio)`` (+ = the challenger is
+better). ``g_m < -tau_public`` exactly when ``LCB_m < -tau_public`` (regressed
+on the LCB) or ``mean_gain <= 0`` (not better on average). ``g`` folds into
+the gate's signed ``king_d`` LCBs (elementwise minimum), so the frozen
+satellites' released ``paired_gate`` rule ("any LCB below -tau blocks that
+reference") re-derives the block from the signed numbers. The signed
+``king_d`` value is therefore the guard's folded value, not a bare LCB, when
+the guard binds; the bare LCBs, the mean and the folded values are all
+recorded separately in ``extensions.eval_pool_guard``. A candidate the guard
+cannot score is ``bench_hold``.
 
 Main validator only: ``guard_*`` are not signed parameters and not overlay
 keys. ``guard_windows = 0`` (the default) is off.
@@ -317,10 +325,19 @@ def guard_result(scores: Mapping[str, tuple], candidate: str, king: str, feeds: 
                                        B=int(cfg.bootstrap_B), seed=f"{_SEED_TAG}|{seed}|{m}"))
            for j, m in enumerate(GUARD_METRICS)}
     tau = float(cfg.tau_public)
+    gain = log_gain(mean)
     return {"n": n, "feeds": len({f for f, o in zip(feeds, ok, strict=True) if o}),
-            "mean_log_ratio": mean, "mean_gain": log_gain(mean),
+            "mean_log_ratio": mean, "mean_gain": gain,
             "better_on_average": bool(mean > 0.0), "lcb": lcb,
-            "lcb_ok": bool(all(v >= -tau for v in lcb.values()))}
+            "lcb_ok": bool(all(v >= -tau for v in lcb.values())),
+            "folded": folded_values(lcb, gain, tau)}
+
+
+def folded_values(lcb: Mapping[str, float], mean_gain: float, tau: float) -> dict[str, float]:
+    """Per metric ``min(LCB_m, mean_gain - tau - 1e-9)`` (module docstring):
+    below ``-tau`` exactly when the LCB regressed or the mean gain is <= 0."""
+    return {m: float(min(float(lcb[m]), float(mean_gain) - float(tau) - 1e-9))
+            for m in GUARD_METRICS}
 
 
 def compute_guard(forecaster, *, guard_dir, guard: Mapping | None, cfg, seed: str,
@@ -351,17 +368,17 @@ def compute_guard(forecaster, *, guard_dir, guard: Mapping | None, cfg, seed: st
 
 
 def merge_into_gate(result: dict, guard: Mapping | None, tau: float) -> dict:
-    """One signed ``gate.results[]`` item with the guard's KING_D LCBs folded
-    in (elementwise minimum); outcome and ``blocked_by`` re-derived by the
-    released rule (any LCB below ``-tau`` blocks that reference). The
-    "better on average" rule is not representable in the frozen gate format
-    and is not applied here. ``bench_hold`` / ``checkpoint_fault`` results
-    and a missing guard come back unchanged."""
+    """One signed ``gate.results[]`` item with the guard's folded KING_D
+    values (:func:`folded_values`: the LCB and "better on average" rules in
+    one number) folded in (elementwise minimum); outcome and ``blocked_by``
+    re-derived by the released rule (any value below ``-tau`` blocks that
+    reference). ``bench_hold`` / ``checkpoint_fault`` results and a missing
+    guard come back unchanged."""
     if guard is None or result.get("outcome") not in ("pass", "gate_regression") \
             or not isinstance(result.get("lcb"), dict):
         return result
     lcb = {r: dict(v) for r, v in result["lcb"].items()}
-    lcb["king_d"] = {m: float(min(float(lcb["king_d"][m]), float(guard["lcb"][m])))
+    lcb["king_d"] = {m: float(min(float(lcb["king_d"][m]), float(guard["folded"][m])))
                      for m in GUARD_METRICS}
     below = sorted(r for r in lcb if any(float(lcb[r][m]) < -float(tau) for m in GUARD_METRICS))
     return {**result, "lcb": lcb, "outcome": "gate_regression" if below else "pass",
@@ -369,6 +386,6 @@ def merge_into_gate(result: dict, guard: Mapping | None, tau: float) -> dict:
 
 
 __all__ = ["GUARD_EXTENSION", "GUARD_METRICS", "GUARD_SUBDIR", "build_guard_bundle",
-           "compute_guard", "draw_guard_set", "guard_on", "guard_result", "guard_scores",
+           "compute_guard", "draw_guard_set", "folded_values", "guard_on", "guard_result", "guard_scores",
            "guard_seed", "guard_snapshots", "load_guard_windows", "max_guard_block",
            "merge_into_gate", "prepare_guard", "store_bundle"]

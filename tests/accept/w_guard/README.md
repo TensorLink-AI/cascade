@@ -29,8 +29,10 @@ The fix has two parts.
    each crowning candidate and KING_D on it. The candidate's per-metric paired
    LCBs fold into the gate's signed `king_d` LCBs (elementwise minimum), so
    the frozen satellites' `paired_gate` rule re-derives a regression
-   (LCB < -tau_public). "Better on average" (mean clipped log ratio > 0) has
-   no field in the frozen gate format: it is computed and recorded in
-   `extensions.eval_pool_guard`, not enforced (owner decision). A candidate
+   (LCB < -tau_public). "Better on average" (mean clipped log ratio > 0) is
+   enforced with no satellite update through the folded value
+   `g_m = min(LCB_m, mean_gain - tau_public - 1e-9)`, which is below -tau
+   exactly when the LCB regressed or the mean gain is <= 0; LCB, mean and
+   folded values are recorded in `extensions.eval_pool_guard`. A candidate
    the guard cannot score is `bench_hold`. Main validator only;
    `guard_windows = 0` (the default) is off.

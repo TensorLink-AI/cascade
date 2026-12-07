@@ -329,6 +329,10 @@ def test_guard_rule_better_on_average_and_not_regressed_on_the_lcb(tmp_path):
     assert good["better_on_average"] and good["mean_log_ratio"] > 0 and good["lcb_ok"]
     assert not bad["better_on_average"] and bad["mean_log_ratio"] < 0 and not bad["lcb_ok"]
     assert all(v < -0.01 for v in bad["lcb"].values())
+    # LCB, mean and the folded value are all recorded, nothing hidden
+    assert set(good) >= {"lcb", "mean_log_ratio", "mean_gain", "folded"}
+    assert all(v >= -0.01 for v in good["folded"].values())
+    assert all(v < -0.01 for v in bad["folded"].values())
     json.dumps(g)  # plain JSON: it travels in the settle reply and the report
 
 
@@ -350,8 +354,12 @@ def _res(outcome="pass", v=0.02):
             "blocked_by": [], "session": "s1"}
 
 
-def _g(c, m, better=True):
-    return {"lcb": {"crps": c, "mase": m}, "better_on_average": better}
+def _g(c, m, mean_gain=0.05, tau=0.01):
+    from cascade.validator.lane_d_guard import folded_values
+
+    lcb = {"crps": c, "mase": m}
+    return {"lcb": lcb, "mean_gain": mean_gain, "better_on_average": mean_gain > 0,
+            "folded": folded_values(lcb, mean_gain, tau)}
 
 
 def test_merge_folds_the_king_lcbs_and_leaves_the_house_alone():
@@ -368,13 +376,20 @@ def test_merge_folds_the_king_lcbs_and_leaves_the_house_alone():
     assert merge_into_gate(_res(), None, 0.01) == _res()
 
 
-def test_better_on_average_is_recorded_not_enforced_in_the_frozen_gate_format():
-    """The frozen gate result has no field a mean can live in honestly (its
-    outcome is re-derived from LCBs alone): a candidate worse on average but
-    not regressed on the LCB passes the gate. Owner decision (PR)."""
-    from cascade.validator.lane_d_guard import merge_into_gate
+def test_better_on_average_is_enforced_through_the_folded_value():
+    """Owner ("better on average ... no satellite updates"): mean gain <= 0
+    blocks even with the LCB above -tau; mean gain > 0 with the LCB above -tau
+    passes; the folded value is below -tau exactly then."""
+    from cascade.validator.lane_d_guard import folded_values, merge_into_gate
 
-    assert merge_into_gate(_res(), _g(0.0, 0.0, better=False), 0.01)["outcome"] == "pass"
+    for mean_gain in (0.0, -0.001, -0.2):
+        got = merge_into_gate(_res(), _g(0.0, -0.005, mean_gain=mean_gain), 0.01)
+        assert got["outcome"] == "gate_regression" and got["blocked_by"] == ["king_d"]
+    for mean_gain in (1e-6, 0.03):
+        assert merge_into_gate(_res(), _g(0.0, -0.005, mean_gain=mean_gain), 0.01) \
+            ["outcome"] == "pass"
+    f = folded_values({"crps": 0.5, "mase": -0.009}, 0.02, 0.01)
+    assert f == {"crps": 0.02 - 0.01 - 1e-9, "mase": -0.009}
 
 
 class _Bench:
@@ -438,17 +453,22 @@ print(json.dumps([_result_problem(i, r, 0.01) for i, r in enumerate(json.loads(s
 @pytest.mark.parametrize("release", RELEASED)
 def test_the_released_gate_rule_rederives_every_merged_outcome(tmp_path, release):
     """The frozen checker's own ``paired_gate`` re-derivation agrees with the
-    merged results (pass, regression, hold): no ld_crown burn."""
+    merged results (pass, LCB regression, mean <= 0, hold): no ld_crown burn,
+    no satellite update."""
     from cascade.validator.lane_d import _gate_result
     from cascade.validator.lane_d_guard import merge_into_gate
 
     _has(release)
     tree = old_tree(tmp_path, release)
-    guards = [_g(0.3, 0.3), _g(-0.02, 0.3), _g(0.3, -0.011), _g(-0.5, -0.5)]
+    guards = [_g(0.3, 0.3), _g(-0.02, 0.3), _g(0.3, -0.011), _g(-0.5, -0.5),
+              _g(0.0, 0.0, mean_gain=-0.001),        # not better on average, LCB fine
+              _g(-0.005, 0.0, mean_gain=0.0),        # mean exactly 0
+              _g(-0.005, -0.009, mean_gain=0.001)]   # better on average, LCB fine
     results = [merge_into_gate(_res(), g, 0.01) for g in guards]
     results.append(_gate_result({"outcome": "bench_hold", "session": "s1"}, GOOD))
     assert [r["outcome"] for r in results] == ["pass", "gate_regression", "gate_regression",
-                                               "gate_regression", "bench_hold"]
+                                               "gate_regression", "gate_regression",
+                                               "gate_regression", "pass", "bench_hold"]
     out = subprocess.run([sys.executable, "-I", "-c", _OLD_RULE, str(tree), json.dumps(results)],
                          capture_output=True, text=True, cwd=str(tmp_path))
     assert out.returncode == 0, out.stderr[-2000:]
