@@ -184,6 +184,7 @@ def build_guard_bundle(root, picks: Sequence[tuple[str, str, str]], cfg
         if feeds.get(f, 0) >= per:
             continue
         try:
+            # incident-ok: IR010 one drawn series (<= 4,160 float32), guard_windows at most
             a = np.load(Path(root) / snap / f"{stem}.npy", allow_pickle=False)
         except (OSError, ValueError):
             continue
@@ -253,6 +254,7 @@ def load_guard_windows(guard_dir, guard: Mapping, horizon: int) -> list[dict]:
         raise ValueError(f"guard bundle {sha[:12]} does not hash to its name")
     h = int(horizon)
     out = []
+    # incident-ok: IR010 the eval host (lane_d_settle), one ~9 MB guard bundle
     with np.load(io.BytesIO(data), allow_pickle=False) as z:
         for i, w in enumerate(guard["windows"]):
             a = np.asarray(z[f"w{i}"], dtype=np.float64)
