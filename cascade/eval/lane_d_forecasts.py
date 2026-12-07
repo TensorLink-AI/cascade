@@ -676,6 +676,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="this host's B6 score cache (default: none)")
     s.add_argument("--chain-toml", type=Path, default=None,
                    help="this host's chain.toml (the contract a cache miss ingests against)")
+    g = sub.add_parser("guard-put", help="cache one eval pool guard bundle read from stdin "
+                       "under <cache-dir>/guard/ (owner 2026-12-07)")
+    g.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
+    g.add_argument("--sha256", required=True, help="the bundle's sha256 (refused otherwise)")
     w = sub.add_parser("warm-public", help="fill the public blob cache with whole source "
                        "mirrors ahead of a settlement (resumable)")
     w.add_argument("--index", action="append", required=True, metavar="SOURCE=INDEX_SHA256",
@@ -755,6 +759,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return warm_public(mirror, sources, workers=int(args.workers),
                            budget_bytes=args.fill_bytes, dry_run=bool(args.dry_run))
+    if args.cmd == "guard-put":
+        from ..validator.lane_d_guard import GUARD_SUBDIR, store_bundle
+
+        data = sys.stdin.buffer.read()
+        try:
+            store_bundle(Path(args.cache_dir) / GUARD_SUBDIR, data, str(args.sha256))
+        except (OSError, ValueError) as e:
+            print(f"lane D guard-put refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps({"sha256": str(args.sha256), "bytes": len(data)}, sort_keys=True))
+        return 0
     if args.cmd == "hello":
         from .lane_d_handshake import probe_environment, worker_hello
 

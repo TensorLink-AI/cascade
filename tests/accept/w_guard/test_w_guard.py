@@ -1,12 +1,13 @@
-"""Lane D fresh-only score + old-window guard (owner 2026-12-07; README.md).
+"""Lane D fresh-only score + eval pool guard (owner 2026-12-07; README.md).
 
 Settlement 9668700: 537ba5ab cleared KING_D c6d4b61f by +4.95 % on live
 windows that were mostly targets observed BEFORE its reveal (+18.3 % there,
 -3.3 % on targets after it). These tests pin (1) that ``embargo_hours = 0``
 with a forward margin judges only post-reveal targets and that the frozen
-satellite checker pays such a report, and (2) the old-window guard: its draw,
-its statistic and its fold into the gate's signed LCBs, which the frozen
-checker's own rule re-derives.
+satellite checker pays such a report, and (2) the guard on the prior cascade
+eval pool ("from beginning to up to 2 weeks ago ... better on average and not
+regressed on the lcb"): its draw, transfer, statistic and its fold into the
+gate's signed LCBs, which the frozen checker's own rule re-derives.
 """
 
 from __future__ import annotations
@@ -156,78 +157,138 @@ def test_the_overlay_bounds_admit_the_seq13_lane_d_keys():
     assert value_refusals({"lane_d": {k: SEQ13[k] for k in keys}}) == []
 
 
-# ── 2. the old-window guard ─────────────────────────────────────────────────
+# ── 2. the eval pool guard ──────────────────────────────────────────────────
+
+TWO_WEEKS_BLOCKS = 100_800
+BOUNDARY = 9_668_700
 
 
 def _cfg(**over):
     from cascade.shared.config.lane_d import parse_lane_d
 
-    raw = {**BAND_RAW, **LIVE_ONLY, "guard_windows": 50, "guard_days": 120.0,
-           "guard_min_age_hours": 48.0, "guard_per_feed": 3, **over}
+    raw = {**BAND_RAW, **LIVE_ONLY, "guard_windows": 30, "guard_per_feed": 3,
+           "bootstrap_B": 300, **over}
     return parse_lane_d(raw, era_blocks_at=lambda _b: 3600)
 
 
-def _pool(n_series=30, n_feeds=6, hist_n=6000, step=3600, end_ts=T0):
-    rng = np.random.default_rng(3)
-    ws = []
-    for i in range(n_series):
-        h = 20 + np.sin(np.arange(hist_n) * 2 * np.pi / 24) + rng.normal(0, 0.1, hist_n)
-        ts = np.asarray([end_ts + k * step for k in range(64)], dtype=np.int64)
-        ws.append({"window_id": f"s{i}~f{i % n_feeds}.c0:{int(ts[0])}:h64", "series_id": f"s{i}",
-                   "feed": f"f{i % n_feeds}", "source": f"f{i % n_feeds}", "history": h,
-                   "target_ts": ts, "seasonal_period": 24})
-    return {"windows": ws}
+def _eval_pool(root, blocks, n_feeds=12, per_feed=3, length=1200):
+    """Eval pool snapshots ``snapshot-<block>-<sha12>/``: one ``.npy`` per
+    series (last 64 points the target) and a ``metadata.json``."""
+    rng = np.random.default_rng(5)
+    for b in blocks:
+        d = root / f"snapshot-{b}-{b:012x}"
+        d.mkdir(parents=True)
+        meta = {}
+        for f in range(n_feeds):
+            for k in range(per_feed):
+                stem = f"tsforge__feed{f}__S_{k}"
+                t = np.arange(length)
+                a = 20 + np.sin(2 * np.pi * t / 24) + rng.normal(0, 0.1, length)
+                np.save(d / f"{stem}.npy", a.astype(np.float32))
+                meta[stem] = {"source": f"feed{f}", "seasonal_period": 24, "freq": "H"}
+        np.save(d / "tsforge__multi__X.npy", np.ones((2, length), dtype=np.float32))
+        (d / "metadata.json").write_text(json.dumps(meta))
+    return root
+
+
+OLD = [8_622_922, 9_000_000, BOUNDARY - TWO_WEEKS_BLOCKS]
+RECENT = [BOUNDARY - TWO_WEEKS_BLOCKS + 900, BOUNDARY - 900]
 
 
 def test_guard_knobs_parse_default_off_and_round_trip_the_judge_request():
     from cascade.shared.config.lane_d import LaneDConfig, parse_lane_d
-    from cascade.validator.lane_d import lane_d_config_from_record, lane_d_config_record
+    from cascade.validator.lane_d import _params, lane_d_config_from_record, lane_d_config_record
 
     assert LaneDConfig().guard_windows == 0, "the guard must default off (the rule before)"
-    base = parse_lane_d({**BAND_RAW, **LIVE_ONLY}, era_blocks_at=lambda _b: 3600)
-    assert base.guard_windows == 0
+    assert LaneDConfig().guard_min_age_hours == 336.0, "two weeks"
+    assert parse_lane_d({**BAND_RAW, **LIVE_ONLY}, era_blocks_at=lambda _b: 3600) \
+        .guard_windows == 0
     cfg = _cfg()
-    assert (cfg.guard_windows, cfg.guard_days, cfg.guard_min_age_hours, cfg.guard_per_feed) == \
-        (50, 120.0, 48.0, 3)
+    assert (cfg.guard_windows, cfg.guard_min_age_hours, cfg.guard_per_feed) == (30, 336.0, 3)
     assert lane_d_config_from_record(lane_d_config_record(cfg)) == cfg
-    with pytest.raises(ValueError):
-        _cfg(guard_min_age_hours=24.0 * 200)
+    assert not any(k.startswith("guard") for k in _params(cfg)), "never a signed parameter"
 
 
-def test_guard_params_are_not_signed_parameters():
-    from cascade.validator.lane_d import _params
+def test_two_weeks_is_100800_blocks_at_the_chain_pace():
+    from cascade.shared.config.chain_config import BLOCK_SECONDS
+    from cascade.validator.lane_d_guard import BLOCK_SECONDS as G
+    from cascade.validator.lane_d_guard import max_guard_block
 
-    assert not any(k.startswith("guard") for k in _params(_cfg()))
+    assert G == BLOCK_SECONDS == 12.0
+    assert max_guard_block(BOUNDARY, _cfg()) == BOUNDARY - TWO_WEEKS_BLOCKS
 
 
-def test_guard_draw_is_deterministic_old_capped_and_univariate():
-    from cascade.validator.lane_d_guard import draw_guard_windows
+def test_the_draw_uses_snapshots_from_the_first_to_two_weeks_ago_only(tmp_path):
+    from cascade.validator.lane_d_guard import build_guard_bundle, draw_guard_set
 
-    cfg, pool = _cfg(), _pool()
-    pool["windows"].append({**pool["windows"][0], "window_id": "mc:1:h64", "series_id": "mc",
-                            "history": np.ones((2, 6000))})
-    bts = T0 + 6 * HOUR
-    a = draw_guard_windows(pool, cfg, boundary_ts=bts, seed="x")
-    b = draw_guard_windows(pool, cfg, boundary_ts=bts, seed="x")
-    assert [w["window_id"] for w in a] == [w["window_id"] for w in b]
-    assert a and len(a) <= cfg.guard_windows
-    assert [w["window_id"] for w in draw_guard_windows(pool, cfg, boundary_ts=bts, seed="y")] \
-        != [w["window_id"] for w in a]
-    feeds = [w["feed"] for w in a]
+    root = _eval_pool(tmp_path / "pool", OLD + RECENT)
+    cfg = _cfg()
+    picks = draw_guard_set(root, boundary=BOUNDARY, block_hash="0xaa", cfg=cfg)
+    snaps = {int(s.split("-")[1]) for s, _, _ in picks}
+    assert snaps <= set(OLD) and snaps == set(OLD), snaps
+    again = draw_guard_set(root, boundary=BOUNDARY, block_hash="0xaa", cfg=cfg)
+    assert again == picks, "the draw is not deterministic"
+    assert draw_guard_set(root, boundary=BOUNDARY, block_hash="0xbb", cfg=cfg) != picks
+    data, wins = build_guard_bundle(root, picks, cfg)
+    assert len(wins) == cfg.guard_windows
+    feeds = [w["feed"] for w in wins]
     assert max(feeds.count(f) for f in set(feeds)) <= cfg.guard_per_feed
-    for w in a:
-        assert bts - cfg.guard_days * DAY < w["t_end"] <= bts - cfg.guard_min_age_hours * HOUR
-        assert w["target"].shape == (64,) and w["history"].ndim == 1
-        assert w["history"].size >= 512
-    assert not any(w["window_id"].startswith("guard:mc:") for w in a), "multichannel drawn"
-    assert draw_guard_windows(pool, _cfg(guard_windows=0), boundary_ts=bts, seed="x") == []
+    assert not any("multi" in w["id"] for w in wins), "a multichannel array was drawn"
+    assert all(w["sp"] == 24 for w in wins)
+
+
+def test_prepare_guard_puts_one_bundle_named_by_its_sha(tmp_path):
+    import hashlib
+
+    from cascade.validator.lane_d_guard import prepare_guard
+
+    root = _eval_pool(tmp_path / "pool", OLD)
+    got = []
+    req = prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                        put=lambda data, sha: got.append((data, sha)))
+    assert len(got) == 1 and hashlib.sha256(got[0][0]).hexdigest() == got[0][1] == req["sha256"]
+    assert len(req["windows"]) == 30 and len(got[0][0]) < 1_000_000
+    json.dumps(req)
+    assert "error" in prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                                    put=None)
+    assert "error" in prepare_guard(None, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                                    put=lambda *a: None)
+
+    def boom(*a):
+        raise RuntimeError("ssh down")
+
+    assert "ssh down" in prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                                       put=boom)["error"]
+    young = _eval_pool(tmp_path / "young", RECENT)
+    assert "error" in prepare_guard(young, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                                    put=lambda *a: None)
+
+
+def test_the_host_caches_only_bytes_that_hash_to_their_name(tmp_path, monkeypatch):
+    import hashlib
+    import io
+
+    from cascade.eval import lane_d_forecasts
+    from cascade.validator.lane_d_guard import store_bundle
+
+    with pytest.raises(ValueError):
+        store_bundle(tmp_path / "g", b"abc", "0" * 64)
+    data = b"bundle"
+    sha = hashlib.sha256(data).hexdigest()
+
+    class _In:
+        buffer = io.BytesIO(data)
+
+    monkeypatch.setattr(sys, "stdin", _In)
+    assert lane_d_forecasts.main(["guard-put", "--cache-dir", str(tmp_path), "--sha256", sha]) == 0
+    assert (tmp_path / "guard" / f"{sha}.npz").read_bytes() == data
 
 
 class _Forecaster:
     """Forecasts each history's last value, shifted by a per-digest bias."""
 
-    def __init__(self, bias):
-        self.bias, self.calls = bias, []
+    def __init__(self, bias, cache_dir=None):
+        self.bias, self.calls, self.cache_dir = bias, [], cache_dir
 
     def forecast(self, digest, *, context, horizon, windows):
         self.calls.append(digest)
@@ -242,33 +303,45 @@ class _Forecaster:
 K, H, GOOD, BAD = "k" * 64, "h" * 64, "a" * 64, "b" * 64
 
 
-def _guard(bias):
-    from cascade.validator.lane_d_guard import compute_guard
+def _guard(tmp_path, bias, cands=(GOOD, BAD)):
+    from cascade.validator.lane_d_guard import (
+        GUARD_SUBDIR,
+        compute_guard,
+        prepare_guard,
+        store_bundle,
+    )
 
+    root = _eval_pool(tmp_path / "pool", OLD)
+    gdir = tmp_path / "cache" / GUARD_SUBDIR
+    req = prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
+                        put=lambda data, sha: store_bundle(gdir, data, sha))
     fc = _Forecaster(bias)
-    g = compute_guard(fc, pool=_pool(), cfg=_cfg(), boundary_ts=T0 + 6 * HOUR, seed="s",
-                      candidates=[GOOD, BAD], king_d=K, house=H,
-                      need={K: 4096, H: 4096, GOOD: 4096, BAD: 4096})
-    return g, fc
+    need = {d: 4096 for d in (K, *cands)}
+    return compute_guard(fc, guard_dir=gdir, guard=req, cfg=_cfg(), seed="s",
+                         candidates=list(cands), king_d=K, need=need), fc
 
 
-def test_guard_blocks_a_candidate_worse_than_the_king_on_old_windows():
-    g, fc = _guard({K: 0.0, H: 0.0, GOOD: 0.0, BAD: 3.0})
-    assert g["windows"] > 0 and set(g["results"]) == {GOOD, BAD}
-    assert sorted(set(fc.calls)) == sorted({K, H, GOOD, BAD})
-    bad, good = g["results"][BAD], g["results"][GOOD]
-    assert all(bad["lcb"][r][m] < -0.01 for r in ("king_d", "house") for m in ("crps", "mase"))
-    assert all(good["lcb"][r][m] >= -0.01 for r in ("king_d", "house") for m in ("crps", "mase"))
+def test_guard_rule_better_on_average_and_not_regressed_on_the_lcb(tmp_path):
+    g, fc = _guard(tmp_path, {K: 0.6, GOOD: 0.0, BAD: 1.5})
+    assert g["windows"] == 30 and set(g["results"]) == {GOOD, BAD}
+    assert sorted(set(fc.calls)) == sorted({K, GOOD, BAD}), "KING_D is the reference"
+    good, bad = g["results"][GOOD], g["results"][BAD]
+    assert good["better_on_average"] and good["mean_log_ratio"] > 0 and good["lcb_ok"]
+    assert not bad["better_on_average"] and bad["mean_log_ratio"] < 0 and not bad["lcb_ok"]
+    assert all(v < -0.01 for v in bad["lcb"].values())
     json.dumps(g)  # plain JSON: it travels in the settle reply and the report
 
 
-def test_guard_without_scores_is_none():
+def test_guard_holds_when_the_bundle_is_missing_or_unscoreable(tmp_path):
     from cascade.validator.lane_d_guard import compute_guard
 
-    g = compute_guard(_Forecaster({K: 0.0, H: 0.0, GOOD: 0.0}), pool=_pool(), cfg=_cfg(),
-                      boundary_ts=T0 + 6 * HOUR, seed="s", candidates=[GOOD], king_d=K,
-                      house=H, need={K: 4096, GOOD: 4096})          # no house context
-    assert g["results"] == {GOOD: None}
+    fc = _Forecaster({K: 0.0, GOOD: 0.0})
+    for req in (None, {"error": "put failed"}, {"sha256": "0" * 64, "windows": []}):
+        g = compute_guard(fc, guard_dir=tmp_path, guard=req, cfg=_cfg(), seed="s",
+                          candidates=[GOOD], king_d=K, need={K: 4096, GOOD: 4096})
+        assert g["results"] == {GOOD: None} and g["error"]
+    assert compute_guard(fc, guard_dir=tmp_path, guard=None, cfg=_cfg(guard_windows=0),
+                         seed="s", candidates=[GOOD], king_d=K, need={}) is None
 
 
 def _res(outcome="pass", v=0.02):
@@ -277,20 +350,31 @@ def _res(outcome="pass", v=0.02):
             "blocked_by": [], "session": "s1"}
 
 
-def test_merge_takes_the_worst_lcb_and_rederives_the_outcome():
+def _g(c, m, better=True):
+    return {"lcb": {"crps": c, "mase": m}, "better_on_average": better}
+
+
+def test_merge_folds_the_king_lcbs_and_leaves_the_house_alone():
     from cascade.validator.lane_d_guard import merge_into_gate
 
-    bad = {"lcb": {"king_d": {"crps": -0.05, "mase": 0.01}, "house": {"crps": 0.03, "mase": 0.04}}}
-    got = merge_into_gate(_res(), bad, 0.01)
+    got = merge_into_gate(_res(), _g(-0.05, 0.01), 0.01)
     assert got["outcome"] == "gate_regression" and got["blocked_by"] == ["king_d"]
     assert got["lcb"]["king_d"] == {"crps": -0.05, "mase": 0.01}
     assert got["lcb"]["house"] == {"crps": 0.02, "mase": 0.02}
-    ok = {"lcb": {r: {"crps": 0.5, "mase": 0.5} for r in ("king_d", "house")}}
-    assert merge_into_gate(_res(), ok, 0.01) == _res()
+    assert merge_into_gate(_res(), _g(0.5, 0.5), 0.01) == _res()
     hold = {"digest": GOOD, "outcome": "bench_hold", "lcb": None, "blocked_by": [],
             "session": "s1"}
-    assert merge_into_gate(hold, bad, 0.01) == hold
+    assert merge_into_gate(hold, _g(-0.5, -0.5), 0.01) == hold
     assert merge_into_gate(_res(), None, 0.01) == _res()
+
+
+def test_better_on_average_is_recorded_not_enforced_in_the_frozen_gate_format():
+    """The frozen gate result has no field a mean can live in honestly (its
+    outcome is re-derived from LCBs alone): a candidate worse on average but
+    not regressed on the LCB passes the gate. Owner decision (PR)."""
+    from cascade.validator.lane_d_guard import merge_into_gate
+
+    assert merge_into_gate(_res(), _g(0.0, 0.0, better=False), 0.01)["outcome"] == "pass"
 
 
 class _Bench:
@@ -314,20 +398,31 @@ def _gate(monkeypatch, guard):
 
 
 def test_run_gate_folds_the_guard_in(monkeypatch):
-    bad = {"lcb": {r: {"crps": -0.2, "mase": -0.2} for r in ("king_d", "house")}}
-    rec, out = _gate(monkeypatch, {"results": {GOOD: bad}})
-    assert out == {GOOD: "gate_regression"}
-    assert rec["results"][0]["blocked_by"] == ["house", "king_d"]
+    rec, out = _gate(monkeypatch, {"results": {GOOD: _g(-0.2, -0.2)}})
+    assert out == {GOOD: "gate_regression"} and rec["results"][0]["blocked_by"] == ["king_d"]
     rec, out = _gate(monkeypatch, None)
     assert out == {GOOD: "pass"}, "no guard record (in-process path): the gate as before"
 
 
-def test_run_gate_holds_a_candidate_the_guard_could_not_judge(monkeypatch):
+def test_run_gate_holds_a_candidate_the_guard_could_not_score(monkeypatch):
     rec, out = _gate(monkeypatch, {"results": {GOOD: None}})
     assert out == {GOOD: "bench_hold"}
     assert rec["results"][0]["lcb"] is None and rec["results"][0]["blocked_by"] == []
     rec, out = _gate(monkeypatch, {"results": {}, "error": "no guard in the reply"})
     assert out == {GOOD: "bench_hold"}
+
+
+def test_the_settle_request_names_the_bundle():
+    from cascade.validator.lane_d_inputs import HostJudge
+
+    g = {"sha256": "a" * 64, "windows": [{"id": "snapshot-1-000000000001/s", "feed": "f",
+                                           "sp": 24}]}
+    j = HostJudge(object(), boundary=1, pins=[], need={}, bars=frozenset(), cap=1,
+                  bound_lo=None, block_hash="0x1", pinned={}, armed=[], score_ns=None, guard=g)
+    assert j.request["guard"] == g
+    j2 = HostJudge(object(), boundary=1, pins=[], need={}, bars=frozenset(), cap=1,
+                   bound_lo=None, block_hash="0x1", pinned={}, armed=[], score_ns=None)
+    assert "guard" not in j2.request
 
 
 _OLD_RULE = r"""
@@ -343,17 +438,13 @@ print(json.dumps([_result_problem(i, r, 0.01) for i, r in enumerate(json.loads(s
 @pytest.mark.parametrize("release", RELEASED)
 def test_the_released_gate_rule_rederives_every_merged_outcome(tmp_path, release):
     """The frozen checker's own ``paired_gate`` re-derivation agrees with the
-    merged results (pass, regression on either ref, hold): no ld_crown burn."""
+    merged results (pass, regression, hold): no ld_crown burn."""
     from cascade.validator.lane_d import _gate_result
     from cascade.validator.lane_d_guard import merge_into_gate
 
     _has(release)
     tree = old_tree(tmp_path, release)
-    guards = [{"lcb": {r: {"crps": c, "mase": m} for r, (c, m) in g.items()}} for g in (
-        {"king_d": (0.3, 0.3), "house": (0.3, 0.3)},
-        {"king_d": (-0.02, 0.3), "house": (0.3, 0.3)},
-        {"king_d": (0.3, 0.3), "house": (0.3, -0.011)},
-        {"king_d": (-0.5, -0.5), "house": (-0.5, -0.5)})]
+    guards = [_g(0.3, 0.3), _g(-0.02, 0.3), _g(0.3, -0.011), _g(-0.5, -0.5)]
     results = [merge_into_gate(_res(), g, 0.01) for g in guards]
     results.append(_gate_result({"outcome": "bench_hold", "session": "s1"}, GOOD))
     assert [r["outcome"] for r in results] == ["pass", "gate_regression", "gate_regression",
@@ -367,12 +458,11 @@ def test_the_released_gate_rule_rederives_every_merged_outcome(tmp_path, release
 # ── 3. offloaded end to end: the eval host computes it, the box applies it ──
 
 
-def test_offloaded_guard_failure_holds_the_crown(tmp_path):
-    """W-OFFBOX rig with the guard on: W8c's table forecaster cannot forecast
-    the guard's windows (or the fixture's short histories give none), so the
-    guard cannot judge the candidate on the eval host and the box holds it
-    (bench_hold), recording the guard in the open extension. With the guard
-    off (the default) the same rig crowns (w_offbox identity test)."""
+def test_offloaded_guard_without_a_bundle_holds_the_crown(tmp_path):
+    """W-OFFBOX rig with the guard on and no eval pool root on the box: no
+    bundle reaches the host, so the guard cannot score the candidate and the
+    box holds it (bench_hold), recording why in the open extension. With the
+    guard off (the default) the same rig crowns (w_offbox identity test)."""
     import dataclasses
 
     from cascade.validator.lane_d_guard import GUARD_EXTENSION
@@ -387,7 +477,7 @@ def test_offloaded_guard_failure_holds_the_crown(tmp_path):
     store = h.w8b.Store()
     h.step(off, store)(h.B1)
     rep = json.loads(store.objects[report_key(h.B1)])
-    assert rep["crowned"] is None, "a candidate the guard could not judge crowned"
+    assert rep["crowned"] is None, "a candidate the guard could not score crowned"
     assert [r["outcome"] for r in rep["gate"]["results"]] == ["bench_hold"]
     ext = rep["extensions"][GUARD_EXTENSION]
-    assert ext["results"] == {fx["x"]: None}
+    assert ext["results"] == {fx["x"]: None} and ext["error"]

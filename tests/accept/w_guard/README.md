@@ -18,11 +18,19 @@ The fix has two parts.
    restate would mismatch the satellites' `ld_params`: a burn).
    `test_the_released_checker_pays_a_fresh_only_report` proves the old checker
    pays such a report.
-2. **Old windows guard, never score** (`cascade/validator/lane_d_guard.py`).
-   A crowning candidate must not be worse than KING_D or the house
-   (paired LCB `>= -tau_public`) on a random sample of old windows cut from the
-   newest snapshot's histories. The guard's LCBs fold into the §1.3b gate's
-   signed result (elementwise minimum), so the released `paired_gate` rule
-   re-derives the same outcome from the signed numbers. A candidate the guard
-   cannot judge is `bench_hold`. Main validator only; `guard_windows = 0`
-   (the default) is off.
+2. **Guard on the prior cascade eval pool** (owner: "a guard on prior cascade
+   eval pool (from beginning to up to 2 weeks ago) and it must be better on
+   average and not regressed on the lcb"; `cascade/validator/lane_d_guard.py`).
+   The box draws `guard_windows` windows from its eval pool snapshots
+   (`snapshot-<block>-<sha12>/`, the first one to `boundary - 100800` blocks),
+   seeded by the settlement's block hash, at most `guard_per_feed` per feed;
+   it reads only the drawn arrays (~9 MB for 1,000) and puts them on the
+   eval host as one bundle cached by its sha256 (`guard-put`). The host scores
+   each crowning candidate and KING_D on it. The candidate's per-metric paired
+   LCBs fold into the gate's signed `king_d` LCBs (elementwise minimum), so
+   the frozen satellites' `paired_gate` rule re-derives a regression
+   (LCB < -tau_public). "Better on average" (mean clipped log ratio > 0) has
+   no field in the frozen gate format: it is computed and recorded in
+   `extensions.eval_pool_guard`, not enforced (owner decision). A candidate
+   the guard cannot score is `bench_hold`. Main validator only;
+   `guard_windows = 0` (the default) is off.

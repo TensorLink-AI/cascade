@@ -778,7 +778,7 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     the new clears are not swept (``bench_hold``: undecided, re-queued by
     :func:`settle_lane_d`). Results stay in max-T order.
 
-    ``guard`` (owner 2026-12-07, :mod:`.lane_d_guard`): the old-window guard
+    ``guard`` (owner 2026-12-07, :mod:`.lane_d_guard`): the eval pool guard
     record the eval host returned, ``None`` where none was computed (the
     in-process path). Given, each decided result's LCBs fold in the guard's
     (:func:`~.lane_d_guard.merge_into_gate`); a candidate the guard could
@@ -2437,7 +2437,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # on the lane D eval host; the box gets the judged record back.
         judged = remote_judge(pool_phase, phase)
         state = judged["state"]
-        # owner 2026-12-07: the old-window guard the eval host computed with
+        # owner 2026-12-07: the eval pool guard the eval host computed with
         # the judged record (lane_d_guard); required when the guard is on.
         guard = getattr(pool_phase, "guard", None)
         if guard is None and guard_on(cfg):
@@ -2597,7 +2597,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # RV7 B1: the state this settlement ran from, under the signature, so
         # recovery can check a persisted report against the state as loaded.
         "extensions": {PRIOR_STATE_EXTENSION: prior_sha,
-                       # owner 2026-12-07: the old-window guard's numbers
+                       # owner 2026-12-07: the eval pool guard's numbers
                        # (never consensus; the gate's signed LCBs carry its
                        # effect). Recovery keeps the persisted record.
                        **({GUARD_EXTENSION: guard_ext} if guard_ext is not None else {}),
