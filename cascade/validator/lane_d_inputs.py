@@ -449,10 +449,10 @@ class LaneDInputsSource:
                  cfg_at: Callable[[int], Any] | None = None,
                  settle_on_host: bool = False,
                  box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
-                 guard_pool_root=None):
+                 guard_vm=None):
         self.cfg = cfg
-        # owner 2026-12-07: the eval pool snapshot history the guard draws from
-        self._guard_pool_root = None if not guard_pool_root else Path(guard_pool_root)
+        # owner 2026-12-08: the archive host (builder VM) the guard draws on
+        self._guard_vm = guard_vm
         # W-OFFBOX: the pools, windows, forecasts and scores on the eval host
         self._settle_on_host = bool(settle_on_host)
         self._box_pool_budget = int(box_pool_budget_bytes)
@@ -1047,7 +1047,7 @@ class LaneDInputsSource:
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
             armed=[int(c) for c in ctxs], score_ns=host_ns,
-            guard=self._guard_request(b, block_hash))
+            guard=self._guard_request(b, block_hash, ctxs))
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1056,17 +1056,25 @@ class LaneDInputsSource:
                            public_indexes=public_indexes, public_scores=public_scores,
                            pool_phase=judge)
 
-    def _guard_request(self, b: int, block_hash: str) -> dict | None:
-        """Owner 2026-12-07: draw the eval pool guard bundle for boundary
-        ``b`` and put it on the eval host (:func:`~.lane_d_guard.
-        prepare_guard`); ``None`` when the guard is off."""
+    def _guard_request(self, b: int, block_hash: str, ctxs) -> dict | None:
+        """Owner 2026-12-07/08: have the archive host draw and pack the eval
+        pool guard bundle for boundary ``b`` (each window cut to the longest
+        armed context plus the horizon) and pipe it to the eval host
+        (:func:`~.lane_d_guard.prepare_guard`); ``None`` when the guard is off."""
         from .lane_d_guard import guard_on, prepare_guard
 
-        if not guard_on(self.cfg.lane_d):
+        ld = self.cfg.lane_d
+        if not guard_on(ld):
             return None
-        put = getattr(self._eval_host, "put_guard", None)
-        return prepare_guard(self._guard_pool_root, boundary=int(b), block_hash=block_hash,
-                             cfg=self.cfg.lane_d, put=put if callable(put) else None)
+        vm = self._guard_vm
+        relay = getattr(self._eval_host, "put_guard_stream", None)
+        if vm is None or not callable(relay):
+            return prepare_guard(pack=None, relay=None)
+        max_points = max(int(c) for c in ctxs) + int(ld.horizon)
+        return prepare_guard(
+            pack=lambda: vm.pack(boundary=int(b), block_hash=block_hash, cfg=ld,
+                                 max_points=max_points),
+            relay=lambda meta: relay(vm.cat_argv(str(meta["path"])), str(meta["sha256"])))
 
     @staticmethod
     def _fault(ids: list[str], horizon: int, per: list[int] | None = None) -> dict:
@@ -1137,7 +1145,7 @@ def build_lane_d_inputs(cfg: Any, *, state_dir, intake_state_dir,
                         cfg_at: Callable[[int], Any] | None = None,
                         always: bool = False, settle_on_host: bool = False,
                         box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
-                        guard_pool_root=None
+                        guard_vm=None
                         ) -> LaneDInputsSource | None:
     """The lane D inputs source for ``cfg`` (the full ``ChainConfig``), or
     ``None`` while ``[lane_d] from_block = 0`` (nothing is called, read or
@@ -1164,7 +1172,7 @@ def build_lane_d_inputs(cfg: Any, *, state_dir, intake_state_dir,
                              public_indexes=public_indexes, cfg_at=cfg_at,
                              settle_on_host=settle_on_host,
                              box_pool_budget_bytes=box_pool_budget_bytes,
-                             guard_pool_root=guard_pool_root)
+                             guard_vm=guard_vm)
 
 
 # ── the production collaborators ─────────────────────────────────────────────
@@ -1448,15 +1456,33 @@ class SSHEvalHost:
         return np.asarray(reply["quantiles"], dtype=np.float64)
 
 
-    def put_guard(self, data: bytes, sha256: str) -> None:
-        """Owner 2026-12-07: put one eval pool guard bundle in the host's
-        ``<cache_dir>/guard/`` (``guard-put``; the host refuses bytes that do
-        not hash to ``sha256``)."""
+    def put_guard_stream(self, src_argv: list[str], sha256: str) -> None:
+        """Owner 2026-12-08: pipe one guard bundle from ``src_argv`` (the
+        archive host's ``cat``) straight into this host's ``guard-put``: one
+        OS pipe, nothing held in the box's memory; the host refuses bytes
+        that do not hash to ``sha256``."""
+        from ..trainer.remote import build_ssh_argv
+
         host = self._host
         if host is None:
             raise RuntimeError("lane D eval host: guard-put before a matching hello")
-        got = json.loads(self._ssh(host, ["guard-put", "--cache-dir", self.cache_dir,
-                                          "--sha256", str(sha256)], bytes(data)))
+        cmd = self.remote_command(host, ["guard-put", "--cache-dir", self.cache_dir,
+                                         "--sha256", str(sha256)])
+        src = subprocess.Popen(src_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            proc = subprocess.run(build_ssh_argv(host, cmd), stdin=src.stdout,
+                                  capture_output=True, timeout=self.timeout_s, check=False)
+        finally:
+            src.stdout.close()
+            src_rc = src.wait(timeout=60)
+        if src_rc != 0:
+            raise RuntimeError(f"guard archive host: cat exited {src_rc}: "
+                               f"{stderr_excerpt(src.stderr.read() if src.stderr else b'')}")
+        if proc.returncode != 0:
+            raise RuntimeError(f"{host.name}: guard-put exited {proc.returncode}: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8").splitlines() if ln.strip()]
+        got = json.loads(lines[-1]) if lines else None
         if not isinstance(got, dict) or got.get("sha256") != sha256:
             raise RuntimeError(f"lane D eval host: guard-put answered {got!r}")
 
@@ -1543,8 +1569,8 @@ INPUTS_FILE_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_sig
                     "scoring_envs", "score_cache_dir",
                     # W-OFFBOX (2026-11-28)
                     "eval_pool_root", "eval_score_cache_dir", "box_pool_budget_bytes",
-                    # owner 2026-12-07: the eval pool guard's snapshot history
-                    "guard_pool_root")
+                    # owner 2026-12-08: the guard archive host (builder VM)
+                    "guard_vm_hosts", "guard_vm_root")
 _REQUIRED_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_signer_ss58",
                   "eval_hosts", "eval_cache_dir", "eval_cache_budget_bytes", "readiness", "t7")
 
@@ -1629,8 +1655,11 @@ def load_inputs_services(cfg: Any, path) -> dict:
                                                   # set = the pool phase runs ON the host
         eval_score_cache_dir = "/root/lane_d_score_cache"  # optional: the host's B6 cache
         box_pool_budget_bytes = 67108864          # optional: the in-process load cap
-        guard_pool_root = "/root/cascade/_eval_pool"  # optional (owner 2026-12-07): the eval
-                                                  # pool snapshots the guard draws from
+        guard_vm_hosts = "/abs/lane_d_guard_vm.toml"  # optional (owner 2026-12-08): [[host]]
+                                                  # (trainer.remote) of the guard archive host
+                                                  # (the pool_d builder VM); its workdir holds
+                                                  # code/ and the python runs the pack
+        guard_vm_root = "/home/shadeform/guard_pool"  # the rebuilt eval pool archive there
 
     The vault key is checked once here (:func:`report_vault_readable`): a key
     that cannot read ``[lane_d_ops] vault_bucket`` is one ERROR line
@@ -1717,11 +1746,65 @@ def load_inputs_services(cfg: Any, path) -> dict:
             "settle_on_host": bool(raw.get("eval_pool_root")),
             "box_pool_budget_bytes": int(raw.get("box_pool_budget_bytes",
                                                  BOX_POOL_BUDGET_BYTES)),
-            "guard_pool_root": raw.get("guard_pool_root") or None}
+            "guard_vm": (GuardVM(raw["guard_vm_hosts"], raw.get("guard_vm_root")
+                                 or "/home/shadeform/guard_pool")
+                         if raw.get("guard_vm_hosts") else None)}
+
+
+class GuardVM:
+    """Owner 2026-12-08: the guard archive host (the pool_d builder VM) over
+    SSH. ``pack`` runs :func:`~.lane_d_guard.pack_main` there (niced, bounded)
+    and returns its JSON; ``cat_argv`` is the ssh argv that streams one packed
+    bundle to stdout (relayed by :meth:`SSHEvalHost.put_guard_stream`)."""
+
+    def __init__(self, hosts_path, root: str, *, timeout_s: float = 600.0, run=subprocess.run):
+        self.hosts_path = hosts_path
+        self.root = str(root)
+        self.timeout_s = float(timeout_s)
+        self._run = run
+
+    def _host(self):
+        from ..trainer.remote import load_hosts
+
+        hosts = load_hosts(self.hosts_path)
+        if not hosts:
+            raise RuntimeError(f"{self.hosts_path}: no guard archive host")
+        return hosts[0]
+
+    def pack(self, *, boundary: int, block_hash: str, cfg, max_points: int) -> dict:
+        from ..trainer.remote import build_ssh_argv
+
+        host = self._host()
+        bound = max(1, int(self.timeout_s) - REMOTE_KILL_GRACE_S)
+        args = ["pack", "--root", self.root, "--out-dir", f"{self.root}/bundles",
+                "--boundary", str(int(boundary)), "--block-hash", str(block_hash),
+                "--windows", str(int(cfg.guard_windows)),
+                "--per-feed", str(int(cfg.guard_per_feed)),
+                "--max-block", str(int(cfg.guard_pool_max_block)),
+                "--horizon", str(int(cfg.horizon)), "--max-points", str(int(max_points))]
+        cmd = (f"cd {shlex.quote(host.workdir)} && PYTHONPATH=code timeout -k "
+               f"{REMOTE_KILL_GRACE_S} {bound} nice -n 19 ionice -c3 "
+               + " ".join(shlex.quote(a) for a in
+                          [host.remote_python, "-P", "-m", "cascade.validator.lane_d_guard",
+                           *args]))
+        proc = self._run(build_ssh_argv(host, cmd), capture_output=True,
+                         timeout=self.timeout_s, check=False)
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8").splitlines() if ln.strip()]
+        if proc.returncode not in (0, 3) or not lines:
+            raise RuntimeError(f"guard archive host: pack exited {proc.returncode}: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        return json.loads(lines[-1])
+
+    def cat_argv(self, path: str) -> list[str]:
+        from ..trainer.remote import build_ssh_argv
+
+        if not path.startswith(self.root.rstrip("/") + "/"):
+            raise RuntimeError(f"guard bundle {path!r} is outside {self.root}")
+        return build_ssh_argv(self._host(), f"cat {shlex.quote(path)}")
 
 
 __all__ = ["BOX_POOL_BUDGET_BYTES", "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
-           "SETTLE_REQUEST_SCHEMA", "DocumentFile", "HostJudge", "LaneDInputsConfigError",
+           "SETTLE_REQUEST_SCHEMA", "DocumentFile", "GuardVM", "HostJudge", "LaneDInputsConfigError",
            "LaneDInputsError", "LaneDInputsSource", "PinFilePool", "RemoteForecasts",
            "SSHEvalHost", "VaultGetGrants", "build_lane_d_inputs", "forecast_windows",
            "load_inputs_services", "pinned_windows", "pool_dir_bytes",
