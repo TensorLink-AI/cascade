@@ -741,12 +741,13 @@ def test_driver_records_report_arbiters_and_requeues_infra_drops(tmp_path):
     assert not published
 
 
-def test_candidate_less_carry_round_times_out_as_warning_not_error(tmp_path, caplog):
+def test_candidate_less_carry_round_times_out_as_info_not_error(tmp_path, caplog):
     """Live 11-27 → 12-02: a settlement with no MarketCast entry of its own is
     still awaited while an earlier round is (the carry), but its entry count
     was dropped when 0, so its timeout logged an ERROR "? MarketCast entr(ies)
     defer as infra" at nearly every settlement. The count is now kept (0):
-    the timeout is a WARNING and the manifest still records "absent"."""
+    the timeout is an INFO line (live 12-08: expected, not an alert) and the
+    manifest still records "absent"."""
     import logging
     from dataclasses import replace
 
@@ -789,12 +790,12 @@ def test_candidate_less_carry_round_times_out_as_warning_not_error(tmp_path, cap
     # r2 has no entry of its own: awaited only as a carry behind r1, count kept as 0
     drv.settle(round_id="r2", block=FROM + 2 * 7200, era_index=1, base_pointer=king)
     assert {"rid": "r2", "age": 0, "entries": 0} in drv.st.mkt_await
-    with caplog.at_level(logging.WARNING, logger="cascade.trainer.lane_c"):
+    with caplog.at_level(logging.INFO, logger="cascade.trainer.lane_c"):
         for i, rid in enumerate(("r3", "r4", "r5"), start=3):
             drv.settle(round_id=rid, block=FROM + i * 7200, era_index=1, base_pointer=king)
     absent = [r for r in caplog.records if "absent after" in r.getMessage()]
     r2 = [r for r in absent if " r2 " in r.getMessage()]
-    assert r2 and all(r.levelno == logging.WARNING for r in r2)
+    assert r2 and all(r.levelno == logging.INFO for r in r2)
     assert not any(r.levelno >= logging.ERROR and " r2 " in r.getMessage() for r in absent)
     # r1 HAD an entry: its timeout is still the ERROR alert
     assert any(r.levelno == logging.ERROR and " r1 " in r.getMessage() for r in absent)
@@ -802,6 +803,129 @@ def test_candidate_less_carry_round_times_out_as_warning_not_error(tmp_path, cap
     for _, text in published:
         recorded.update(load_lane_c_manifest(text).mkt_reports or {})
     assert recorded.get("r2") == "absent" and recorded.get("r1") == "absent"
+
+
+def _mkt_carry_driver(tmp_path, reports):
+    """A MarketCast-live lane C driver (timeout 2 settlements) whose report
+    reads come from ``reports`` (rid → text; missing ⇒ a confirmed 404)."""
+    from dataclasses import replace
+
+    from cascade.funding.queue import LaneCQueue
+    from cascade.shared.config.lane_c import LaneCConfig
+    from cascade.shared.manifest import format_trained_pointer
+    from cascade.trainer.lane_c_driver import LaneCDriver
+
+    FROM = 9000
+    king = format_trained_pointer("cascade/ckpt@sha256:" + "a" * 64)
+    ref = "alfa/recipe@sha256:" + "1" * 64
+    mc = replace(MC, from_block=FROM, report_timeout_settlements=2)
+    cfg = SimpleNamespace(lane_c=LaneCConfig(from_block=FROM, targets=("mkt:returns",),
+                                             legs_per_target=1), marketcast=mc)
+    published: list = []
+
+    class Ops:
+        q = LaneCQueue(tmp_path / "q.json", clock=lambda: 1_000_000.0)
+
+        def queue(self):
+            return self.q
+
+        def sign(self, m):
+            return replace(m, signature="ab" * 32)
+
+        def publish(self, key, text):
+            published.append((key, text))
+
+        def read_mkt_report(self, rid):
+            return reports.get(rid)
+
+    drv = LaneCDriver(cfg, Ops(), tmp_path / "drv.json")
+
+    def finish(hk, n):
+        drv.st.finished.append({
+            "leg": {"hotkey": hk, "uid": n, "target": "mkt:returns", "ref": ref,
+                    "entry_ref": "", "started_block": FROM + n},
+            "trained_pointer": format_trained_pointer(f"cascade/ckpt@sha256:{n:064x}"),
+            "train_block": FROM + n})
+
+    def settle(i):
+        return drv.settle(round_id=f"r{i}", block=FROM + i * 7200, era_index=1,
+                          base_pointer=king)
+
+    return drv, published, finish, settle
+
+
+def test_zero_entry_chain_does_not_self_perpetuate(tmp_path, caplog):
+    """Live 12-08: every candidate-less settlement joined the await list only
+    because an earlier candidate-less round was still awaited (``keep``) or
+    had just been recorded absent (``out``) — an "absent after 8
+    settlement(s)" line at EVERY settlement, forever. A chain made only of
+    zero-entry rounds now dies out once its members age out."""
+    import logging
+
+    drv, _, _, settle = _mkt_carry_driver(tmp_path, {})
+    # the live shape: a zero-entry round already awaited (left behind by an
+    # older chain), nothing else
+    drv.st.mkt_await = [{"rid": "r0", "age": 0, "entries": 0}]
+    with caplog.at_level(logging.INFO, logger="cascade.trainer.lane_c"):
+        for i in range(1, 8):
+            settle(i)
+    assert drv.st.mkt_await == [], "a zero-entry chain is still carried"
+    absent = [r for r in caplog.records if "absent after" in r.getMessage()]
+    assert [r.getMessage().split()[5] for r in absent] == ["r0"]
+    assert all(r.levelno == logging.INFO for r in absent)
+
+
+def test_round_after_candidate_round_still_joins_as_carry(tmp_path):
+    """The validator-side carry is kept: a zero-entry round joins while a
+    candidate-bearing round is awaited, and the round where its real report
+    is recorded joins too (its confirms / deferrals carry into it) — then the
+    chain stops once only zero-entry rounds remain."""
+    from cascade.shared.lane_c_manifest import load_lane_c_manifest
+    from cascade.shared.marketcast_report import MktEntryRows, MktReport, mkt_text_digest
+
+    reports: dict = {}
+    drv, published, finish, settle = _mkt_carry_driver(tmp_path, reports)
+    finish("BRAVO", 1)
+    assert settle(1)
+    settle(2)                          # r1 (1 entry) still awaited: r2 may carry
+    assert [(a["rid"], a["entries"]) for a in drv.st.mkt_await] == [("r1", 1), ("r2", 0)]
+    ft = drv.st.settled["r1"]["submission_identities"][0]["trained_pointer"]
+    reports["r1"] = MktReport("r1", 1, {}, (
+        MktEntryRows("BRAVO", ft, "mkt:returns", "judge", 1.0),)).to_json()
+    settle(3)                          # r1's real report recorded here: r3 carries
+    assert load_lane_c_manifest(published[-1][1]).mkt_reports == {
+        "r1": mkt_text_digest(reports["r1"])}
+    assert [(a["rid"], a["entries"]) for a in drv.st.mkt_await] == [("r2", 0), ("r3", 0)]
+    settle(4)                          # only zero-entry rounds awaited: r4 does not join
+    assert [a["rid"] for a in drv.st.mkt_await] == ["r3"]
+    settle(5)                          # r3 ages out; nothing left to carry
+    assert drv.st.mkt_await == []
+    for i in (6, 7):
+        assert settle(i) == ""
+    assert drv.st.mkt_await == []
+
+
+def test_candidate_round_absent_is_still_an_error_and_carries(tmp_path, caplog):
+    """Unchanged: a round WITH MarketCast entries whose report never appears
+    logs the ERROR alert, is recorded absent, and the settlement recording
+    it joins the await list (its candidates defer as infra into it)."""
+    import logging
+
+    from cascade.shared.lane_c_manifest import load_lane_c_manifest
+
+    drv, published, finish, settle = _mkt_carry_driver(tmp_path, {})
+    finish("BRAVO", 1)
+    finish("CHARLIE", 2)
+    settle(1)
+    with caplog.at_level(logging.INFO, logger="cascade.trainer.lane_c"):
+        settle(2)
+        settle(3)                      # r1 times out here
+    r1 = [r for r in caplog.records if "absent after" in r.getMessage()
+          and " r1 " in r.getMessage()]
+    assert len(r1) == 1 and r1[0].levelno == logging.ERROR
+    assert "its 2 MarketCast entr(ies) defer as infra" in r1[0].getMessage()
+    assert load_lane_c_manifest(published[-1][1]).mkt_reports == {"r1": "absent"}
+    assert "r3" in [a["rid"] for a in drv.st.mkt_await]
 
 
 def test_marketcast_continuation_preserves_optimizer_sampler_and_ema(tmp_path):

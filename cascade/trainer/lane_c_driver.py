@@ -708,13 +708,20 @@ class LaneCDriver:
         (404 / NoSuchKey) at ``report_timeout_settlements`` settlements as
         ``"absent"`` — a read ERROR (a Hippius outage) is not a miss and never
         ages the wait; ``rid`` itself joins the awaited list (its report is
-        published while the validators judge it) unless the main validator
-        can have no MarketCast candidate for it: none of its ``entries`` is a
-        MarketCast entry, this settlement records no report (no carry) and no
-        earlier round is still awaited (no validator-side expiry carry). The
-        validator only queues a round with candidates, so an arbiter of a
-        candidate-less round is never read — skipping it changes no verdict.
-        Inert ⇒ ``({}, [])`` and nothing is read. Caller holds the lock."""
+        published while the validators judge it) only when the main validator
+        can have a MarketCast candidate for it: ``entries`` > 0 (its own), an
+        earlier candidate-bearing round (``entries`` > 0 or unknown) is still
+        awaited (the validator-side carry once it is arbitrated), or this
+        settlement records a real report or the ``"absent"`` of a round that
+        had candidates (their confirms / deferrals carry into ``rid``). The
+        validator only queues a round with candidates, and a candidate-less
+        round's carries come only from an arbiter recorded in it, so an
+        arbiter of any other round is never read — skipping it changes no
+        verdict. A chain of zero-entry rounds is NOT carried (live 12-08: each
+        one joined only because the previous one was still awaited or had
+        just been recorded absent — an "absent" at every settlement, forever);
+        such a round's timeout is an INFO line. Inert ⇒ ``({}, [])`` and
+        nothing is read. Caller holds the lock."""
         from ..shared.marketcast_report import REPORT_ABSENT, mkt_text_digest
 
         mc = getattr(self.cfg, "marketcast", None)
@@ -751,11 +758,21 @@ class LaneCDriver:
                               "offload (mkt pod / snapshot / block hash)", r, age,
                               "?" if n is None else int(n))
                 else:
-                    log.warning("lane C: MarketCast report of %s absent after %d settlement(s) "
-                                "— recorded absent (no MarketCast entry of its own)", r, age)
+                    # expected: the validator publishes no report for a round
+                    # without candidates — not an alert (live 12-08)
+                    log.info("lane C: MarketCast report of %s absent after %d settlement(s) "
+                             "— recorded absent (no MarketCast entry of its own)", r, age)
             else:
                 keep.append({**a, "rid": r, "age": age})
-        if (entries > 0 or out or keep) and not any(a["rid"] == str(rid) for a in keep):
+        absent_n = {str(a["rid"]): a.get("entries") for a in self.st.mkt_await}
+
+        def _candidates(n) -> bool:
+            return n is None or int(n) > 0
+
+        carry = (any(_candidates(a.get("entries")) for a in keep)
+                 or any(v != REPORT_ABSENT or _candidates(absent_n.get(r))
+                        for r, v in out.items()))
+        if (entries > 0 or carry) and not any(a["rid"] == str(rid) for a in keep):
             # the count is recorded even when 0: a round awaited only as a carry
             # behind an earlier one has no MarketCast entry of its own, and its
             # absence must not read as "?" entries deferred (live 11-27 → 12-02:
