@@ -10,10 +10,12 @@ challenger against KING_D on the eval pool history the subnet has built
 from the first snapshot up to 25 Nov 2026 (owner 22:2x: "we use cascade eval
 pools up to 25 Nov"), i.e. before lane D went live at block 9590400.
 
-Source: the signed eval pool snapshots on the validator box
-(``<root>/snapshot-<block>-<sha12>/``: one ``<series>.npy`` per series, its
-last ``horizon`` points the target, everything before the history, and a
-``metadata.json`` with each series' ``source`` and ``seasonal_period``).
+Source: the cascade eval pool snapshots (``<root>/snapshot-<block>-<sha12>/``:
+one ``<series>.npy`` per series, its last ``horizon`` points the target,
+everything before the history, and a ``metadata.json`` with each series'
+``source`` and ``seasonal_period``), rebuilt on the archive host with each
+snapshot's own provenance config, as_of and selection seed but the longest
+history the forge archive holds up to that as_of (no context cap).
 Every snapshot from the first one to the FIXED block ``guard_pool_max_block``
 is eligible (default 9587260, the last block of 25 Nov 2026 UTC by the
 chain's own Timestamp.Now: 2026-11-25T23:59:48Z; 9587261 is
@@ -23,13 +25,17 @@ the settlement and its block hash) and keeps the lowest, at most
 ``guard_per_feed`` per feed and ``guard_windows`` in all (a bounded heap:
 the box streams the listing, ~5 s and well under 100 MB).
 
-Transfer: the box reads ONLY the drawn files (about 1,000 arrays of at most
-4,160 float32, ~17 MB), packs them into one ``.npz``, and puts it on the
-lane D eval host once per settlement (``guard-put``), where it is cached by
-its sha256 under ``<cache_dir>/guard/``. The settle request names the
-bundle's sha256 and each window's id, feed and seasonal period; the host
-refuses a bundle whose bytes do not hash to it. Nothing else of the 14 GB
-history leaves the box, and nothing is loaded whole.
+Archive and transfer (owner 2026-12-08): the snapshots are rebuilt with the
+LONGEST history the forge archive holds up to each snapshot's as_of and kept
+on the pool_d builder VM (the box has no room). Per settlement the box asks
+the VM to draw and pack the bundle there (:func:`pack_main`; each window cut
+to its last ``max(armed contexts) + horizon`` points, so the bundle scales
+with the armed contexts, not the archive), then relays the bytes VM -> box
+-> eval host as one OS pipe into ``guard-put`` (nothing held in box memory),
+where it is cached by its sha256 under ``<cache_dir>/guard/`` and refused
+unless the bytes hash to it. The settle request names the sha256 and each
+window's id, feed, seasonal period and length. Each model is then forecast
+at its own declared context.
 
 Rule, per crowning candidate against KING_D on the windows both score:
 
@@ -179,11 +185,14 @@ def _picked_meta(root, picks: Sequence[tuple[str, str, str]]) -> dict[tuple[str,
     return out
 
 
-def build_guard_bundle(root, picks: Sequence[tuple[str, str, str]], cfg
-                       ) -> tuple[bytes, list[dict]]:
+def build_guard_bundle(root, picks: Sequence[tuple[str, str, str]], cfg,
+                       max_points: int | None = None) -> tuple[bytes, list[dict]]:
     """``(npz bytes, windows)``: up to ``guard_windows`` scoreable 1-D series
-    from ``picks`` (rank order), at most ``guard_per_feed`` per feed. Array
-    ``w<i>`` is window ``i``; ``windows[i]`` is ``{"id", "feed", "sp"}``."""
+    from ``picks`` (rank order), at most ``guard_per_feed`` per feed, each
+    kept to its last ``max_points`` points (the longest armed context plus
+    the horizon: the bundle scales with the armed contexts, never with the
+    archive). Array ``w<i>`` is window ``i``; ``windows[i]`` is ``{"id",
+    "feed", "sp", "n"}`` (``n`` = the points the bundle holds)."""
     h = int(cfg.horizon)
     n_max, per = int(cfg.guard_windows), int(cfg.guard_per_feed)
     arrays, wins, feeds = {}, [], {}
@@ -194,8 +203,8 @@ def build_guard_bundle(root, picks: Sequence[tuple[str, str, str]], cfg
         if feeds.get(f, 0) >= per:
             continue
         try:
-            # incident-ok: IR010 one drawn series (<= 4,160 float32), guard_windows at most
-            a = np.load(Path(root) / snap / f"{stem}.npy", allow_pickle=False)
+            # incident-ok: IR010 one drawn series, memory-mapped and cut to max_points
+            a = np.load(Path(root) / snap / f"{stem}.npy", mmap_mode="r", allow_pickle=False)
         except (OSError, ValueError):
             continue
         if a.ndim != 1 or a.size < MIN_HISTORY + h:
@@ -204,33 +213,76 @@ def build_guard_bundle(root, picks: Sequence[tuple[str, str, str]], cfg
         if not np.isfinite(tgt).all() or float(np.abs(tgt).sum()) <= 0.0:
             continue
         rec = metas.get((snap, stem)) or {}
-        arrays[f"w{len(wins)}"] = np.asarray(a, dtype=np.float32)
+        keep = np.asarray(a if max_points is None else a[-int(max_points):], dtype=np.float32)
+        arrays[f"w{len(wins)}"] = keep
         wins.append({"id": f"{snap}/{stem}", "feed": str(rec.get("source") or f),
-                     "sp": int(rec.get("seasonal_period") or 1)})
+                     "sp": int(rec.get("seasonal_period") or 1), "n": int(keep.size)})
         feeds[f] = feeds.get(f, 0) + 1
     buf = io.BytesIO()
     np.savez(buf, **arrays)
     return buf.getvalue(), wins
 
 
-def prepare_guard(root, *, boundary: int, block_hash: str, cfg,
-                  put: Callable[[bytes, str], None] | None) -> dict:
-    """The settle request's ``guard`` record: ``{"sha256", "windows"}`` once
-    the bundle is on the eval host, else ``{"error"}`` (the host then holds
-    every candidate)."""
-    if root is None or put is None:
-        return {"error": "no eval pool root or no guard upload on this eval host"}
+def prepare_guard(*, pack: Callable[[], Mapping] | None,
+                  relay: Callable[[Mapping], None] | None) -> dict:
+    """Box: the settle request's ``guard`` record ``{"sha256", "windows"}``.
+    ``pack()`` draws and packs the bundle ON the archive host (the builder VM,
+    :func:`pack_main`) and returns its ``{"sha256", "windows", "path"}``;
+    ``relay(meta)`` streams those bytes to the eval host's ``guard-put``
+    (sha-checked there). Any failure, or no archive host, is ``{"error"}``:
+    the eval host then holds every candidate (never crowns)."""
+    if pack is None or relay is None:
+        return {"error": "no guard archive host or no guard upload on this eval host"}
     try:
-        picks = draw_guard_set(root, boundary=boundary, block_hash=block_hash, cfg=cfg)
-        data, wins = build_guard_bundle(root, picks, cfg)
-        if not wins:
+        meta = dict(pack())
+        if not meta.get("windows"):
             return {"error": "no scoreable eval pool window at or before the cutoff block"}
-        sha = hashlib.sha256(data).hexdigest()
-        put(data, sha)
+        if not _SHA_RE.match(str(meta.get("sha256") or "")):
+            return {"error": "the archive host named no bundle sha256"}
+        relay(meta)
     except Exception as e:  # noqa: BLE001 — infrastructure: hold, never crown
         log.warning("lane_d_guard_prepare_failed %s", e)
         return {"error": str(e)[:300]}
-    return {"sha256": sha, "windows": wins}
+    return {"sha256": str(meta["sha256"]), "windows": list(meta["windows"])}
+
+
+def pack_bundle(root, out_dir, *, boundary: int, block_hash: str, cfg,
+                max_points: int, keep: int = 8) -> dict:
+    """Archive host: draw, pack and write ``<out_dir>/<sha256>.npz`` (atomic;
+    the ``keep`` newest kept); ``{"sha256", "bytes", "windows", "path"}``."""
+    picks = draw_guard_set(root, boundary=boundary, block_hash=block_hash, cfg=cfg)
+    data, wins = build_guard_bundle(root, picks, cfg, max_points=max_points)
+    sha = hashlib.sha256(data).hexdigest()
+    path = store_bundle(out_dir, data, sha, keep=keep) if wins else None
+    return {"sha256": sha, "bytes": len(data), "windows": wins,
+            "path": None if path is None else str(path)}
+
+
+def pack_main(argv: Sequence[str] | None = None) -> int:
+    """``python -P -m cascade.validator.lane_d_guard pack ...`` on the archive
+    host: one JSON line (:func:`pack_bundle`) on stdout."""
+    import argparse
+    from types import SimpleNamespace
+
+    p = argparse.ArgumentParser(prog="lane_d_guard")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    k = sub.add_parser("pack", help="draw + pack one settlement's guard bundle")
+    k.add_argument("--root", type=Path, required=True, help="the guard eval pool archive")
+    k.add_argument("--out-dir", type=Path, required=True)
+    k.add_argument("--boundary", type=int, required=True)
+    k.add_argument("--block-hash", required=True)
+    k.add_argument("--windows", type=int, required=True)
+    k.add_argument("--per-feed", type=int, required=True)
+    k.add_argument("--max-block", type=int, required=True)
+    k.add_argument("--horizon", type=int, required=True)
+    k.add_argument("--max-points", type=int, required=True)
+    a = p.parse_args(argv)
+    cfg = SimpleNamespace(guard_windows=a.windows, guard_per_feed=a.per_feed,
+                          guard_pool_max_block=a.max_block, horizon=a.horizon)
+    out = pack_bundle(a.root, a.out_dir, boundary=a.boundary, block_hash=a.block_hash,
+                      cfg=cfg, max_points=a.max_points)
+    print(json.dumps(out, sort_keys=True))
+    return 0 if out["path"] else 3
 
 
 def store_bundle(guard_dir, data: bytes, sha: str, keep: int = 8) -> Path:
@@ -387,7 +439,13 @@ def merge_into_gate(result: dict, guard: Mapping | None, tau: float) -> dict:
             "blocked_by": below}
 
 
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(pack_main(sys.argv[1:]))
+
+
 __all__ = ["GUARD_EXTENSION", "GUARD_METRICS", "GUARD_SUBDIR", "build_guard_bundle",
            "compute_guard", "draw_guard_set", "folded_values", "guard_on", "guard_result", "guard_scores",
            "guard_seed", "guard_snapshots", "load_guard_windows", "max_guard_block",
-           "merge_into_gate", "prepare_guard", "store_bundle"]
+           "merge_into_gate", "pack_bundle", "pack_main", "prepare_guard", "store_bundle"]

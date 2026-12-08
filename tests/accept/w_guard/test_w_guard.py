@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -234,7 +235,7 @@ def test_the_draw_uses_snapshots_up_to_the_cutoff_and_never_after(tmp_path):
     again = draw_guard_set(root, boundary=BOUNDARY, block_hash="0xaa", cfg=cfg)
     assert again == picks, "the draw is not deterministic"
     assert draw_guard_set(root, boundary=BOUNDARY, block_hash="0xbb", cfg=cfg) != picks
-    data, wins = build_guard_bundle(root, picks, cfg)
+    data, wins = build_guard_bundle(root, picks, cfg, max_points=16384 + 64)
     assert len(wins) == cfg.guard_windows
     feeds = [w["feed"] for w in wins]
     assert max(feeds.count(f) for f in set(feeds)) <= cfg.guard_per_feed
@@ -242,31 +243,112 @@ def test_the_draw_uses_snapshots_up_to_the_cutoff_and_never_after(tmp_path):
     assert all(w["sp"] == 24 for w in wins)
 
 
-def test_prepare_guard_puts_one_bundle_named_by_its_sha(tmp_path):
+def _pack(root, out, max_points=16384 + 64, **kw):
+    from cascade.validator.lane_d_guard import pack_bundle
+
+    return pack_bundle(root, out, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(**kw),
+                       max_points=max_points)
+
+
+def test_the_archive_host_packs_one_sha_named_bundle_sized_to_the_armed_context(tmp_path):
     import hashlib
 
+    root = _eval_pool(tmp_path / "pool", OLD, length=40_000)
+    meta = _pack(root, tmp_path / "bundles", max_points=8192 + 64)
+    data = Path(meta["path"]).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == meta["sha256"] and meta["bytes"] == len(data)
+    assert len(meta["windows"]) == 30
+    assert all(w["n"] == 8192 + 64 for w in meta["windows"]), "cut to max(armed) + horizon"
+    big = _pack(root, tmp_path / "b2", max_points=131072 + 64)
+    assert all(w["n"] == 40_000 for w in big["windows"]), "never longer than the archive"
+    assert [w["id"] for w in big["windows"]] == [w["id"] for w in meta["windows"]]
+    json.dumps(meta)
+    young = _eval_pool(tmp_path / "young", RECENT)
+    assert _pack(young, tmp_path / "b3")["path"] is None, "nothing after the cutoff is packed"
+
+
+def test_pack_main_prints_one_json_line(tmp_path, capsys):
+    from cascade.validator.lane_d_guard import pack_main
+
+    root = _eval_pool(tmp_path / "pool", OLD)
+    rc = pack_main(["pack", "--root", str(root), "--out-dir", str(tmp_path / "out"),
+                    "--boundary", str(BOUNDARY), "--block-hash", "0xaa", "--windows", "30",
+                    "--per-feed", "3", "--max-block", str(CUTOFF), "--horizon", "64",
+                    "--max-points", str(16384 + 64)])
+    got = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert rc == 0 and len(got["windows"]) == 30 and got["path"].endswith(".npz")
+
+
+def test_prepare_guard_relays_the_packed_bundle_and_fails_closed(tmp_path):
     from cascade.validator.lane_d_guard import prepare_guard
 
     root = _eval_pool(tmp_path / "pool", OLD)
-    got = []
-    req = prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                        put=lambda data, sha: got.append((data, sha)))
-    assert len(got) == 1 and hashlib.sha256(got[0][0]).hexdigest() == got[0][1] == req["sha256"]
-    assert len(req["windows"]) == 30 and len(got[0][0]) < 1_000_000
-    json.dumps(req)
-    assert "error" in prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                                    put=None)
-    assert "error" in prepare_guard(None, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                                    put=lambda *a: None)
+    relayed = []
+    req = prepare_guard(pack=lambda: _pack(root, tmp_path / "out"),
+                        relay=lambda meta: relayed.append(meta["path"]))
+    assert len(relayed) == 1 and set(req) == {"sha256", "windows"}
+    assert "error" in prepare_guard(pack=None, relay=None)
 
     def boom(*a):
-        raise RuntimeError("ssh down")
+        raise RuntimeError("builder VM unreachable")
 
-    assert "ssh down" in prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                                       put=boom)["error"]
+    assert "unreachable" in prepare_guard(pack=boom, relay=lambda m: None)["error"]
+    assert "unreachable" in prepare_guard(pack=lambda: _pack(root, tmp_path / "o2"),
+                                          relay=boom)["error"]
     young = _eval_pool(tmp_path / "young", RECENT)
-    assert "error" in prepare_guard(young, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                                    put=lambda *a: None)
+    assert "error" in prepare_guard(pack=lambda: _pack(young, tmp_path / "o3"),
+                                    relay=lambda m: None)
+
+
+def test_guard_vm_runs_the_pack_niced_on_the_archive_host(tmp_path):
+    from types import SimpleNamespace
+
+    from cascade.validator.lane_d_inputs import GuardVM
+
+    hosts = tmp_path / "vm.toml"
+    hosts.write_text('[[host]]\nname = "builder"\nhost = "198.51.100.7"\nuser = "shadeform"\n'
+                     'workdir = "/home/shadeform/guard_pool"\n'
+                     'remote_python = "/home/shadeform/cascade/.venv/bin/python"\n')
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=b'{"sha256": "x", "windows": []}\n',
+                               stderr=b"")
+
+    vm = GuardVM(hosts, "/home/shadeform/guard_pool", run=run)
+    got = vm.pack(boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(), max_points=16448)
+    assert got == {"sha256": "x", "windows": []}
+    cmd = calls[0][-1]
+    assert "nice -n 19" in cmd and "ionice -c3" in cmd and "cascade.validator.lane_d_guard" in cmd
+    assert f"--max-block {CUTOFF}" in cmd and "--max-points 16448" in cmd
+    assert vm.cat_argv("/home/shadeform/guard_pool/bundles/a.npz")[-1].startswith("cat ")
+    with pytest.raises(RuntimeError):
+        vm.cat_argv("/etc/passwd")
+
+
+def test_the_relay_pipes_the_archive_bytes_into_guard_put(tmp_path, monkeypatch):
+    """The box streams VM -> eval host as one OS pipe (here both ends local)."""
+    import hashlib
+    from types import SimpleNamespace
+
+    import cascade.trainer.remote as remote
+    from cascade.validator.lane_d_inputs import SSHEvalHost
+
+    data = b"guard bundle bytes" * 1000
+    src = tmp_path / "bundle.npz"
+    src.write_bytes(data)
+    sha = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(remote, "build_ssh_argv", lambda host, cmd: ["sh", "-c", cmd])
+    monkeypatch.setenv("PYTHONPATH", str(REPO))
+    host = SimpleNamespace(name="pod", workdir=str(tmp_path), remote_python=sys.executable,
+                           cuda_device=None)
+    eh = SSHEvalHost.__new__(SSHEvalHost)
+    eh._host, eh.cache_dir, eh.timeout_s = host, str(tmp_path / "cache"), 120.0
+    eh.put_guard_stream(["cat", str(src)], sha)
+    assert (tmp_path / "cache" / "guard" / f"{sha}.npz").read_bytes() == data
+    with pytest.raises(RuntimeError):
+        eh.put_guard_stream(["cat", str(src)], "0" * 64)
 
 
 def test_the_host_caches_only_bytes_that_hash_to_their_name(tmp_path, monkeypatch):
@@ -318,8 +400,9 @@ def _guard(tmp_path, bias, cands=(GOOD, BAD)):
 
     root = _eval_pool(tmp_path / "pool", OLD)
     gdir = tmp_path / "cache" / GUARD_SUBDIR
-    req = prepare_guard(root, boundary=BOUNDARY, block_hash="0xaa", cfg=_cfg(),
-                        put=lambda data, sha: store_bundle(gdir, data, sha))
+    req = prepare_guard(pack=lambda: _pack(root, tmp_path / "vm"),
+                        relay=lambda m: store_bundle(gdir, Path(m["path"]).read_bytes(),
+                                                     m["sha256"]))
     fc = _Forecaster(bias)
     need = {d: 4096 for d in (K, *cands)}
     return compute_guard(fc, guard_dir=gdir, guard=req, cfg=_cfg(), seed="s",

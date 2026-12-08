@@ -5,7 +5,8 @@ cascade/validator/lane_d_guard.py
 # _run_gate folds the guard in; settle_lane_d reads it off the eval host's
 # reply and records it in the report's open extensions.
 cascade/validator/lane_d.py
-# The box draws and puts the bundle (inputs key guard_pool_root, put_guard);
+# The box has the archive host (GuardVM, inputs keys guard_vm_hosts / guard_vm_root)
+# pack the bundle and pipes it to the eval host (put_guard_stream);
 # HostJudge names it in the settle request and keeps the reply's guard.
 cascade/validator/lane_d_inputs.py
 # The eval host's guard-put command (caches a bundle by its sha256).
