@@ -7,14 +7,17 @@ Why: settlement 9668700 crowned 537ba5ab on live windows whose targets were
 observed before its reveal. The live score is now post-reveal targets only
 (``[lane_d] embargo_hours = 0``, overlay keys). The guard checks the
 challenger against KING_D on the eval pool history the subnet has built
-since lane A began, excluding the last two weeks.
+from the first snapshot up to 25 Nov 2026 (owner 22:2x: "we use cascade eval
+pools up to 25 Nov"), i.e. before lane D went live at block 9590400.
 
 Source: the signed eval pool snapshots on the validator box
 (``<root>/snapshot-<block>-<sha12>/``: one ``<series>.npy`` per series, its
 last ``horizon`` points the target, everything before the history, and a
 ``metadata.json`` with each series' ``source`` and ``seasonal_period``).
-Every snapshot from the first one to ``boundary - guard_min_age_hours`` (in
-blocks at the chain's 12 s pace) is eligible. The draw ranks every
+Every snapshot from the first one to the FIXED block ``guard_pool_max_block``
+is eligible (default 9587260, the last block of 25 Nov 2026 UTC by the
+chain's own Timestamp.Now: 2026-11-25T23:59:48Z; 9587261 is
+2026-11-26T00:00:00Z). The draw ranks every
 ``(snapshot, series)`` by ``sha256(seed, snapshot, series)`` (``seed`` holds
 the settlement and its block hash) and keeps the lowest, at most
 ``guard_per_feed`` per feed and ``guard_windows`` in all (a bounded heap:
@@ -75,7 +78,6 @@ log = logging.getLogger("cascade.validator.lane_d_guard")
 GUARD_METRICS = ("crps", "mase")
 GUARD_EXTENSION = "eval_pool_guard"
 GUARD_SUBDIR = "guard"
-BLOCK_SECONDS = 12.0          # the chain pace (cascade.shared.config.chain_config.BLOCK_SECONDS)
 MIN_HISTORY = 256             # the eval pool builder's min_context
 _SEED_TAG = "cascade|lane_d|eval_pool_guard|v1"
 _SNAPSHOT_RE = re.compile(r"^snapshot-(\d+)-([0-9a-f]{12})$")
@@ -91,9 +93,9 @@ def guard_seed(boundary: int, block_hash: str) -> str:
 
 
 def max_guard_block(boundary: int, cfg) -> int:
-    """The newest snapshot block the guard may draw from: the boundary less
-    ``guard_min_age_hours`` at the chain's pace (two weeks = 100,800 blocks)."""
-    return int(boundary) - int(round(3600.0 * float(cfg.guard_min_age_hours) / BLOCK_SECONDS))
+    """The newest snapshot block the guard may draw from: the fixed
+    ``guard_pool_max_block`` (never later than the boundary itself)."""
+    return min(int(cfg.guard_pool_max_block), int(boundary))
 
 
 def _feed(stem: str) -> str:
@@ -222,7 +224,7 @@ def prepare_guard(root, *, boundary: int, block_hash: str, cfg,
         picks = draw_guard_set(root, boundary=boundary, block_hash=block_hash, cfg=cfg)
         data, wins = build_guard_bundle(root, picks, cfg)
         if not wins:
-            return {"error": "no scoreable eval pool window two weeks old"}
+            return {"error": "no scoreable eval pool window at or before the cutoff block"}
         sha = hashlib.sha256(data).hexdigest()
         put(data, sha)
     except Exception as e:  # noqa: BLE001 — infrastructure: hold, never crown

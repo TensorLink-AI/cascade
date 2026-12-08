@@ -22,7 +22,8 @@ The fix has two parts.
    eval pool (from beginning to up to 2 weeks ago) and it must be better on
    average and not regressed on the lcb"; `cascade/validator/lane_d_guard.py`).
    The box draws `guard_windows` windows from its eval pool snapshots
-   (`snapshot-<block>-<sha12>/`, the first one to `boundary - 100800` blocks),
+   (`snapshot-<block>-<sha12>/`, the first one to the fixed block
+   `guard_pool_max_block` = 9587260, the last block of 25 Nov 2026 UTC),
    seeded by the settlement's block hash, at most `guard_per_feed` per feed;
    it reads only the drawn arrays (~9 MB for 1,000) and puts them on the
    eval host as one bundle cached by its sha256 (`guard-put`). The host scores
