@@ -18,3 +18,5 @@ cascade/shared/config/lane_d.py
 # The fresh-only live set is the existing e = 0 rule (overlay keys); its
 # released-checker proof uses the forward rule as is.
 cascade/validator/lane_d_forward.py
+# Audit 2026-12-08: hosts files may carry pinned_host_key (the guard VM requires it).
+cascade/trainer/remote.py
