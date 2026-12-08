@@ -72,6 +72,7 @@ import heapq
 import io
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -304,6 +305,43 @@ def store_bundle(guard_dir, data: bytes, sha: str, keep: int = 8) -> Path:
     return path
 
 
+MAX_BUNDLE_BYTES = 256 * 1024 * 1024     # audit 2026-12-08: guard-put byte cap
+
+
+def store_bundle_stream(guard_dir, stream, sha: str, *, max_bytes: int = MAX_BUNDLE_BYTES,
+                        keep: int = 8, chunk: int = 1 << 20) -> tuple[Path, int]:
+    """Eval host: hash and write ``stream`` in chunks to ``guard_dir/<sha>.npz``
+    (never held whole in memory); refused (nothing kept) above ``max_bytes``
+    or unless the bytes hash to ``sha``. ``(path, bytes)``."""
+    if not _SHA_RE.match(str(sha)):
+        raise ValueError("guard bundle sha256 is not 64 lowercase hex digits")
+    d = Path(guard_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    path, tmp = d / f"{sha}.npz", d / f".{sha}.{os.getpid()}.tmp"
+    h, n = hashlib.sha256(), 0
+    try:
+        with open(tmp, "wb") as f:
+            while True:
+                b = stream.read(chunk)
+                if not b:
+                    break
+                n += len(b)
+                if n > int(max_bytes):
+                    raise ValueError(f"guard bundle over the {int(max_bytes)} byte cap")
+                h.update(b)
+                f.write(b)
+        if h.hexdigest() != sha:
+            raise ValueError("guard bundle bytes do not hash to the named sha256")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    olds = sorted(d.glob("*.npz"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for p in olds[keep:]:
+        if p != path:
+            p.unlink(missing_ok=True)
+    return path, n
+
+
 def load_guard_windows(guard_dir, guard: Mapping, horizon: int) -> list[dict]:
     """Eval host: the request's guard windows from the cached bundle
     (``ValueError`` when it is absent or does not hash to its sha256)."""
@@ -326,23 +364,32 @@ def load_guard_windows(guard_dir, guard: Mapping, horizon: int) -> list[dict]:
 
 
 def guard_scores(forecaster, digests: Sequence[str], need: Mapping[str, int],
-                 windows: Sequence[Mapping], horizon: int) -> dict[str, tuple[list, list]]:
+                 windows: Sequence[Mapping], horizon: int,
+                 errors: dict[str, str] | None = None) -> dict[str, tuple[list, list]]:
     """``{digest: (crps list, mase list)}`` on ``windows`` (``nan`` where a
     window does not score). A digest without a context in ``need`` is left
-    out; a forecaster failure propagates."""
+    out. Audit 2026-12-08: a forecaster failure (or a malformed forecast) is
+    that digest's alone: it is left out and its reason goes in ``errors``,
+    never failing the other digests."""
     from ..eval.lane_d_scorer import score_window
 
     out = {}
     for dg in dict.fromkeys(digests):
         if dg not in need or not windows:
             continue
-        arr = np.asarray(forecaster.forecast(dg, context=int(need[dg]), horizon=int(horizon),
-                                             windows=[{"window_id": w["window_id"],
-                                                       "history": w["history"]}
-                                                      for w in windows]), dtype=np.float64)
-        if arr.shape[0] != len(windows):
-            raise ValueError(f"guard forecast of {dg[:12]}: {arr.shape[0]} rows for "
-                             f"{len(windows)} windows")
+        try:
+            arr = np.asarray(forecaster.forecast(
+                dg, context=int(need[dg]), horizon=int(horizon),
+                windows=[{"window_id": w["window_id"], "history": w["history"]}
+                         for w in windows]), dtype=np.float64)
+            if arr.ndim < 1 or arr.shape[0] != len(windows):
+                raise ValueError(f"{arr.shape[0] if arr.ndim else 0} rows for "
+                                 f"{len(windows)} windows")
+        except Exception as e:  # noqa: BLE001 — this digest's own failure
+            if errors is not None:
+                errors[dg] = f"guard forecast of {dg[:12]} failed: {str(e)[:200]}"
+            log.warning("lane_d_guard_forecast_failed %s %s", dg[:16], str(e)[:200])
+            continue
         crps, mase = [], []
         for k, w in enumerate(windows):
             try:
@@ -380,6 +427,8 @@ def guard_result(scores: Mapping[str, tuple], candidate: str, king: str, feeds: 
            for j, m in enumerate(GUARD_METRICS)}
     tau = float(cfg.tau_public)
     gain = log_gain(mean)
+    if not all(math.isfinite(v) for v in (mean, gain, *lcb.values())):
+        return None        # audit 2026-12-08: a non-finite statistic holds, never passes
     return {"n": n, "feeds": len({f for f, o in zip(feeds, ok, strict=True) if o}),
             "mean_log_ratio": mean, "mean_gain": gain,
             "better_on_average": bool(mean > 0.0), "lcb": lcb,
@@ -389,9 +438,23 @@ def guard_result(scores: Mapping[str, tuple], candidate: str, king: str, feeds: 
 
 def folded_values(lcb: Mapping[str, float], mean_gain: float, tau: float) -> dict[str, float]:
     """Per metric ``min(LCB_m, mean_gain - tau - 1e-9)`` (module docstring):
-    below ``-tau`` exactly when the LCB regressed or the mean gain is <= 0."""
+    below ``-tau`` exactly when the LCB regressed or the mean gain is <= 0.
+    ``ValueError`` on any non-finite input (``min(x, nan)`` is ``x``)."""
+    vals = [float(mean_gain), float(tau), *(float(lcb[m]) for m in GUARD_METRICS)]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError("guard statistic is not finite")
     return {m: float(min(float(lcb[m]), float(mean_gain) - float(tau) - 1e-9))
             for m in GUARD_METRICS}
+
+
+def guard_usable(g) -> bool:
+    """A guard result the gate may fold: present, with finite folded values
+    (audit 2026-12-08: anything else holds)."""
+    try:
+        return isinstance(g, Mapping) and all(
+            math.isfinite(float(g["folded"][m])) for m in GUARD_METRICS)
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 def compute_guard(forecaster, *, guard_dir, guard: Mapping | None, cfg, seed: str,
@@ -412,13 +475,27 @@ def compute_guard(forecaster, *, guard_dir, guard: Mapping | None, cfg, seed: st
         return {**empty, "error": str(why or "the settle request carries no guard bundle")}
     try:
         wins = load_guard_windows(guard_dir, guard, int(cfg.horizon))
-        scores = guard_scores(forecaster, [*cands, king_d], need, wins, int(cfg.horizon))
     except Exception as e:  # noqa: BLE001 — infrastructure: the box holds, never crowns
         log.warning("lane_d_guard_failed %s", e)
         return {**empty, "sha256": guard.get("sha256"), "error": str(e)[:300]}
+    errors: dict[str, str] = {}
+    # KING_D first: without its scores no candidate can be compared
+    scores = guard_scores(forecaster, [king_d, *cands], need, wins, int(cfg.horizon),
+                          errors=errors)
     feeds = [w["feed"] for w in wins]
-    return {"sha256": guard["sha256"], "windows": len(wins), "feeds": len(set(feeds)),
-            "results": {d: guard_result(scores, d, king_d, feeds, cfg, seed) for d in cands}}
+    out = {"sha256": guard["sha256"], "windows": len(wins), "feeds": len(set(feeds))}
+    if king_d not in scores:
+        why = errors.get(king_d) or f"KING_D {king_d[:12]} has no guard context or scores"
+        return {**out, "results": {d: None for d in cands}, "king_error": why,
+                "errors": errors}
+    res = {}
+    for d in cands:
+        r = guard_result(scores, d, king_d, feeds, cfg, seed) if d in scores else None
+        if r is None and d not in errors:
+            errors[d] = (f"guard statistic of {d[:12]} is missing or not finite"
+                         if d in scores else f"no guard scores for {d[:12]}")
+        res[d] = r
+    return {**out, "results": res, **({"errors": errors} if errors else {})}
 
 
 def merge_into_gate(result: dict, guard: Mapping | None, tau: float) -> dict:
@@ -431,6 +508,8 @@ def merge_into_gate(result: dict, guard: Mapping | None, tau: float) -> dict:
     if guard is None or result.get("outcome") not in ("pass", "gate_regression") \
             or not isinstance(result.get("lcb"), dict):
         return result
+    if not guard_usable(guard):
+        raise ValueError("an unusable guard result reached the gate fold")
     lcb = {r: dict(v) for r, v in result["lcb"].items()}
     lcb["king_d"] = {m: float(min(float(lcb["king_d"][m]), float(guard["folded"][m])))
                      for m in GUARD_METRICS}
@@ -446,6 +525,7 @@ if __name__ == "__main__":
 
 
 __all__ = ["GUARD_EXTENSION", "GUARD_METRICS", "GUARD_SUBDIR", "build_guard_bundle",
-           "compute_guard", "draw_guard_set", "folded_values", "guard_on", "guard_result", "guard_scores",
+           "compute_guard", "draw_guard_set", "folded_values", "guard_on", "guard_usable",
+           "store_bundle_stream", "MAX_BUNDLE_BYTES", "guard_result", "guard_scores",
            "guard_seed", "guard_snapshots", "load_guard_windows", "max_guard_block",
            "merge_into_gate", "pack_bundle", "pack_main", "prepare_guard", "store_bundle"]

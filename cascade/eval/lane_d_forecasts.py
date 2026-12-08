@@ -760,15 +760,17 @@ def main(argv: list[str] | None = None) -> int:
         return warm_public(mirror, sources, workers=int(args.workers),
                            budget_bytes=args.fill_bytes, dry_run=bool(args.dry_run))
     if args.cmd == "guard-put":
-        from ..validator.lane_d_guard import GUARD_SUBDIR, store_bundle
+        from ..validator.lane_d_guard import GUARD_SUBDIR, store_bundle_stream
 
-        data = sys.stdin.buffer.read()
+        # audit 2026-12-08: hashed and written in chunks under a byte cap, never
+        # read whole into memory
         try:
-            store_bundle(Path(args.cache_dir) / GUARD_SUBDIR, data, str(args.sha256))
+            _, n = store_bundle_stream(Path(args.cache_dir) / GUARD_SUBDIR, sys.stdin.buffer,
+                                       str(args.sha256))
         except (OSError, ValueError) as e:
             print(f"lane D guard-put refused: {e}", file=sys.stderr)
             return 2
-        print(json.dumps({"sha256": str(args.sha256), "bytes": len(data)}, sort_keys=True))
+        print(json.dumps({"sha256": str(args.sha256), "bytes": n}, sort_keys=True))
         return 0
     if args.cmd == "hello":
         from .lane_d_handshake import probe_environment, worker_hello

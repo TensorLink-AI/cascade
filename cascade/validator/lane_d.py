@@ -192,7 +192,7 @@ from .lane_d_draw import draw_band_windows, draw_windows, freq_class
 from .lane_d_forward import eligible_windows, seen_on, seen_pick_ids, window_horizon
 from .lane_d_frozen import advance_frozen_set
 from .lane_d_gate import gate_record
-from .lane_d_guard import GUARD_EXTENSION, guard_on, merge_into_gate
+from .lane_d_guard import GUARD_EXTENSION, guard_on, guard_usable, merge_into_gate
 from .lane_d_house import check_house
 from .lane_d_queue import select_queue
 from .lane_d_report import (
@@ -824,7 +824,8 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
         result = _gate_result(res, dg)
         if guard is not None and result["outcome"] in ("pass", "gate_regression"):
             g = (guard.get("results") or {}).get(dg)
-            if g is None:
+            if not guard_usable(g):
+                # missing, failed or non-finite (audit 2026-12-08): hold, never crown
                 result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
             else:
                 result = merge_into_gate(result, g, float(cfg.tau_public))
@@ -836,6 +837,20 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
             result["held_from"] = dict(c["held_from"])
         by_dg[dg] = result
     return {**record, "results": [by_dg[c["digest"]] for c in _ranked(cands)]}, outcomes
+
+
+def page_guard_king(guard: dict | None, boundary: int) -> str:
+    """Audit 2026-12-08: KING_D's own guard forecast failed, so every crowning
+    candidate holds. That is an ops fault, never a silent hold: one
+    ``PERMANENT FAULT`` page line (cascade-ops CRIT). ``""`` when nothing to page."""
+    if not guard or not guard.get("king_error"):
+        return ""
+    from ..shared.permanent_fault import PermanentFault, page
+
+    return page(f"lane D guard, settlement {int(boundary)}",
+                PermanentFault(kind="guard_king_unscored", rule="lane_d_guard",
+                               detail=str(guard["king_error"])[:300]),
+                action="every crowning candidate held (bench_hold)")
 
 
 def _adopted_gate(cands: list[dict], persisted: dict, where) -> tuple[dict | None, dict[str, str]]:
@@ -2432,6 +2447,11 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         judged = _judge_pools(  # incident-ok: IR010 reference path, budget-guarded upstream
             forecasts=forecasts, pools=_load_pools(  # incident-ok: IR010 same call
                 pool_dir, prior_pool_dirs, cfg), **phase)
+        if guard_on(cfg):
+            # audit 2026-12-08: the in-process path has no guard host (an inputs
+            # file without eval_pool_root): with the guard on, candidates hold.
+            guard = {"windows": 0, "feeds": 0, "results": {},
+                     "error": "in-process settlement: no guard host"}
     else:
         # W-OFFBOX (2026-11-28): the pools, windows, forecasts and scores stay
         # on the lane D eval host; the box gets the judged record back.
@@ -2442,6 +2462,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         guard = getattr(pool_phase, "guard", None)
         if guard is None and guard_on(cfg):
             guard = {"windows": 0, "feeds": 0, "results": {}, "error": "no guard in the reply"}
+    page_guard_king(guard, boundary)
     skipped = judged["skipped"]
     held, house_held = judged["held"], judged["house_held"]
     seed, rows, windows_out = judged["seed"], judged["rows"], judged["windows_out"]

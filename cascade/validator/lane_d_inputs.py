@@ -77,6 +77,7 @@ import os
 import shlex
 import subprocess
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -1469,15 +1470,22 @@ class SSHEvalHost:
         cmd = self.remote_command(host, ["guard-put", "--cache-dir", self.cache_dir,
                                          "--sha256", str(sha256)])
         src = subprocess.Popen(src_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        src_err: list[bytes] = []
+        t_err = _drain(src.stderr, GUARD_STDERR_CAP, src_err)   # audit: never blocks the pipe
         try:
             proc = subprocess.run(build_ssh_argv(host, cmd), stdin=src.stdout,
                                   capture_output=True, timeout=self.timeout_s, check=False)
         finally:
             src.stdout.close()
-            src_rc = src.wait(timeout=60)
+            try:
+                src_rc = src.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                src.kill()
+                src_rc = src.wait(timeout=10)
+            t_err.join(timeout=5)
         if src_rc != 0:
             raise RuntimeError(f"guard archive host: cat exited {src_rc}: "
-                               f"{stderr_excerpt(src.stderr.read() if src.stderr else b'')}")
+                               f"{stderr_excerpt(b''.join(src_err))}")
         if proc.returncode != 0:
             raise RuntimeError(f"{host.name}: guard-put exited {proc.returncode}: "
                                f"{stderr_excerpt(proc.stderr)}")
@@ -1751,24 +1759,88 @@ def load_inputs_services(cfg: Any, path) -> dict:
                          if raw.get("guard_vm_hosts") else None)}
 
 
+GUARD_PACK_STDOUT_CAP = 4 * 1024 * 1024    # audit 2026-12-08: the pack's JSON line
+GUARD_STDERR_CAP = 64 * 1024
+
+
+def _drain(pipe, cap: int, sink: list) -> threading.Thread:
+    """Read ``pipe`` to EOF on a thread, keeping at most ``cap`` bytes."""
+    def run():
+        kept = 0
+        try:
+            while True:
+                b = pipe.read(65536)
+                if not b:
+                    break
+                if kept < cap:
+                    sink.append(b[:cap - kept])
+                    kept += len(sink[-1])
+        except (OSError, ValueError):
+            pass
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def run_capped(argv: list[str], *, timeout: float, stdout_cap: int = GUARD_PACK_STDOUT_CAP,
+               stderr_cap: int = GUARD_STDERR_CAP):
+    """``subprocess.run``-like (returncode / stdout / stderr) with bounded
+    capture (audit 2026-12-08): stdout over ``stdout_cap`` kills the process
+    (``RuntimeError``); stderr keeps its first ``stderr_cap`` bytes; both
+    pipes drain concurrently. ``TimeoutExpired`` past ``timeout``."""
+    from types import SimpleNamespace
+
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out, err = [], []
+    t_err = _drain(proc.stderr, stderr_cap, err)
+    got, over = 0, False
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise subprocess.TimeoutExpired(argv, timeout)
+            b = proc.stdout.read(65536)
+            if not b:
+                break
+            got += len(b)
+            if got > int(stdout_cap):
+                over = True
+                proc.kill()
+                break
+            out.append(b)
+    finally:
+        rc = proc.wait(timeout=30)
+        t_err.join(timeout=5)
+    if over:
+        raise RuntimeError(f"output over the {int(stdout_cap)} byte cap")
+    return SimpleNamespace(returncode=rc, stdout=b"".join(out), stderr=b"".join(err))
+
+
 class GuardVM:
     """Owner 2026-12-08: the guard archive host (the pool_d builder VM) over
     SSH. ``pack`` runs :func:`~.lane_d_guard.pack_main` there (niced, bounded)
     and returns its JSON; ``cat_argv`` is the ssh argv that streams one packed
     bundle to stdout (relayed by :meth:`SSHEvalHost.put_guard_stream`)."""
 
-    def __init__(self, hosts_path, root: str, *, timeout_s: float = 600.0, run=subprocess.run):
+    def __init__(self, hosts_path, root: str, *, timeout_s: float = 600.0, run=None):
         self.hosts_path = hosts_path
         self.root = str(root)
         self.timeout_s = float(timeout_s)
         self._run = run
 
     def _host(self):
+        """The archive host; refused without a ``pinned_host_key`` (audit
+        2026-12-08: only a pin makes ssh strict, since its accept-new default
+        comes before, and so beats, any ``ssh_options`` value)."""
         from ..trainer.remote import load_hosts
 
         hosts = load_hosts(self.hosts_path)
         if not hosts:
             raise RuntimeError(f"{self.hosts_path}: no guard archive host")
+        if not hosts[0].pinned_host_key:
+            raise RuntimeError(f"{self.hosts_path}: the guard archive host has no "
+                               "pinned_host_key (strict host-key checking required)")
         return hosts[0]
 
     def pack(self, *, boundary: int, block_hash: str, cfg, max_points: int) -> dict:
@@ -1787,8 +1859,11 @@ class GuardVM:
                + " ".join(shlex.quote(a) for a in
                           [host.remote_python, "-P", "-m", "cascade.validator.lane_d_guard",
                            *args]))
-        proc = self._run(build_ssh_argv(host, cmd), capture_output=True,
-                         timeout=self.timeout_s, check=False)
+        argv = build_ssh_argv(host, cmd)
+        if self._run is not None:
+            proc = self._run(argv, capture_output=True, timeout=self.timeout_s, check=False)
+        else:
+            proc = run_capped(argv, timeout=self.timeout_s)
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8").splitlines() if ln.strip()]
         if proc.returncode not in (0, 3) or not lines:
             raise RuntimeError(f"guard archive host: pack exited {proc.returncode}: "

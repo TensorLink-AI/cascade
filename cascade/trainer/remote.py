@@ -273,6 +273,7 @@ def load_hosts(path: Path | str) -> list[RemoteHost]:
                 chain_toml=h.get("chain_toml"),
                 forward_env=tuple(str(x) for x in h.get("forward_env", ())),
                 ssh_options=tuple(str(x) for x in h.get("ssh_options", ())),
+                pinned_host_key=str(h.get("pinned_host_key", "") or ""),
                 stage=stage,
                 static_env=tuple(sorted(
                     (str(k), str(v)) for k, v in dict(h.get("static_env", {})).items())),

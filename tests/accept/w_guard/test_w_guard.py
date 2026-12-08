@@ -308,7 +308,9 @@ def test_guard_vm_runs_the_pack_niced_on_the_archive_host(tmp_path):
     hosts = tmp_path / "vm.toml"
     hosts.write_text('[[host]]\nname = "builder"\nhost = "198.51.100.7"\nuser = "shadeform"\n'
                      'workdir = "/home/shadeform/guard_pool"\n'
-                     'remote_python = "/home/shadeform/cascade/.venv/bin/python"\n')
+                     'remote_python = "/home/shadeform/cascade/.venv/bin/python"\n'
+                     'pinned_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGuardVmTestKey"\n'
+                     'ssh_options = ["StrictHostKeyChecking=accept-new"]\n')
     calls = []
 
     def run(argv, **kw):
@@ -323,6 +325,12 @@ def test_guard_vm_runs_the_pack_niced_on_the_archive_host(tmp_path):
     assert "nice -n 19" in cmd and "ionice -c3" in cmd and "cascade.validator.lane_d_guard" in cmd
     assert f"--max-block {CUTOFF}" in cmd and "--max-points 16448" in cmd
     assert vm.cat_argv("/home/shadeform/guard_pool/bundles/a.npz")[-1].startswith("cat ")
+    argv = calls[0]
+    # audit 2026-12-08: the pin makes ssh strict; ssh takes the FIRST value, so
+    # the hosts file's accept-new can never loosen it
+    first = next(argv[i + 1] for i, x in enumerate(argv)
+                 if x == "-o" and argv[i + 1].startswith("StrictHostKeyChecking="))
+    assert first == "StrictHostKeyChecking=yes"
     with pytest.raises(RuntimeError):
         vm.cat_argv("/etc/passwd")
 
@@ -610,3 +618,138 @@ def test_each_model_is_forecast_at_its_own_declared_context(tmp_path):
                  {K: 4096, GOOD: 8192, BAD: 16384}, wins, 64)
     assert {d: c for d, (c, _) in seen.items()} == {K: 4096, GOOD: 8192, BAD: 16384}
     assert len({tuple(h) for _, h in seen.values()}) == 1, "models got different windows"
+
+
+# ── audit 2026-12-08 fixes ──────────────────────────────────────────────────
+
+
+def test_guard_vm_refuses_an_archive_host_without_a_pinned_key(tmp_path):
+    from cascade.trainer.remote import load_hosts
+    from cascade.validator.lane_d_inputs import GuardVM
+
+    hosts = tmp_path / "vm.toml"
+    hosts.write_text('[[host]]\nname = "b"\nhost = "198.51.100.7"\nuser = "s"\n'
+                     'ssh_options = ["StrictHostKeyChecking=yes"]\n')
+    assert load_hosts(hosts)[0].pinned_host_key == ""
+    with pytest.raises(RuntimeError, match="pinned_host_key"):
+        GuardVM(hosts, "/x", run=lambda *a, **k: None).pack(
+            boundary=1, block_hash="0x1", cfg=_cfg(), max_points=16448)
+
+
+class _Flaky(_Forecaster):
+    """Raises for some digests, returns a malformed array for others."""
+
+    def __init__(self, bias, raise_for=(), short_for=()):
+        super().__init__(bias)
+        self.raise_for, self.short_for = set(raise_for), set(short_for)
+
+    def forecast(self, digest, *, context, horizon, windows):
+        if digest in self.raise_for:
+            raise RuntimeError("CUDA error: device-side assert")
+        arr = super().forecast(digest, context=context, horizon=horizon, windows=windows)
+        return arr[:-1] if digest in self.short_for else arr
+
+
+def _guard_with(tmp_path, fc, cands=(GOOD, BAD)):
+    from cascade.validator.lane_d_guard import (
+        GUARD_SUBDIR,
+        compute_guard,
+        prepare_guard,
+        store_bundle,
+    )
+
+    root = _eval_pool(tmp_path / "pool", OLD)
+    gdir = tmp_path / "cache" / GUARD_SUBDIR
+    req = prepare_guard(pack=lambda: _pack(root, tmp_path / "vm"),
+                        relay=lambda m: store_bundle(gdir, Path(m["path"]).read_bytes(),
+                                                     m["sha256"]))
+    return compute_guard(fc, guard_dir=gdir, guard=req, cfg=_cfg(), seed="s",
+                         candidates=list(cands), king_d=K,
+                         need={d: 4096 for d in (K, *cands)})
+
+
+def test_one_candidates_forecast_failure_holds_only_that_candidate(tmp_path):
+    for flaky in (dict(raise_for={BAD}), dict(short_for={BAD})):
+        g = _guard_with(tmp_path / str(len(flaky)) / next(iter(flaky)),
+                        _Flaky({K: 0.6, GOOD: 0.0, BAD: 0.0}, **flaky))
+        assert g["results"][GOOD] is not None and g["results"][GOOD]["better_on_average"]
+        assert g["results"][BAD] is None and BAD in g["errors"]
+        assert "king_error" not in g
+
+
+def test_king_forecast_failure_holds_all_and_pages_crit(tmp_path, caplog):
+    import logging
+
+    from cascade.validator.lane_d import page_guard_king
+
+    g = _guard_with(tmp_path, _Flaky({K: 0.0, GOOD: 0.0, BAD: 0.0}, raise_for={K}))
+    assert g["results"] == {GOOD: None, BAD: None} and "CUDA error" in g["king_error"]
+    with caplog.at_level(logging.CRITICAL):
+        line = page_guard_king(g, 9675900)
+    assert line.startswith("PERMANENT FAULT [guard_king_unscored] lane D guard, settlement 9675900")
+    assert "owner paged" in line and any(r.levelno == logging.CRITICAL for r in caplog.records)
+    assert page_guard_king({"results": {}}, 1) == ""
+    json.dumps(g)
+
+
+def test_non_finite_statistics_hold_never_pass(monkeypatch):
+    from cascade.validator.lane_d_guard import folded_values, guard_result, guard_usable
+
+    nan = float("nan")
+    with pytest.raises(ValueError):
+        folded_values({"crps": nan, "mase": 0.1}, 0.05, 0.01)
+    with pytest.raises(ValueError):
+        folded_values({"crps": 0.1, "mase": 0.1}, nan, 0.01)
+    assert not guard_usable({"folded": {"crps": nan, "mase": 0.1}})
+    assert not guard_usable(None) and not guard_usable({"lcb": {}})
+    assert guard_usable(_g(0.1, 0.1))
+    import cascade.eval.expert_lane as el
+    monkeypatch.setattr(el, "paired_geomean_lcb", lambda *a, **k: nan)
+    scores = {K: ([1.0, 1.1, 0.9], [1.0, 1.0, 1.0]), GOOD: ([0.9, 1.0, 0.8], [0.9, 0.9, 0.9])}
+    assert guard_result(scores, GOOD, K, ["f", "f", "g"], _cfg(), "s") is None
+
+
+def test_run_gate_holds_a_non_finite_guard(monkeypatch):
+    nan = float("nan")
+    rec, out = _gate(monkeypatch, {"results": {GOOD: {"folded": {"crps": nan, "mase": nan}}}})
+    assert out == {GOOD: "bench_hold"}
+
+
+def test_in_process_settlement_with_the_guard_on_records_why_candidates_hold(tmp_path):
+    """No guard host in-process (an inputs file without eval_pool_root): the
+    guard record says so and no candidate can pass the gate on it."""
+    from cascade.validator.lane_d_guard import GUARD_EXTENSION
+
+    rep, *_ = _fresh_report(tmp_path, guard_windows=50)
+    ext = rep["extensions"][GUARD_EXTENSION]
+    assert ext["results"] == {} and "in-process" in ext["error"]
+    if rep.get("gate"):
+        assert all(r["outcome"] != "pass" for r in rep["gate"]["results"])
+    assert rep["crowned"] is None
+
+
+def test_guard_put_streams_under_a_byte_cap(tmp_path):
+    import hashlib
+    import io
+
+    from cascade.validator.lane_d_guard import store_bundle_stream
+
+    data = b"x" * (3 << 20)
+    sha = hashlib.sha256(data).hexdigest()
+    path, n = store_bundle_stream(tmp_path / "g", io.BytesIO(data), sha, chunk=1 << 16)
+    assert n == len(data) and path.read_bytes() == data
+    with pytest.raises(ValueError, match="cap"):
+        store_bundle_stream(tmp_path / "h", io.BytesIO(data), sha, max_bytes=1 << 20)
+    with pytest.raises(ValueError):
+        store_bundle_stream(tmp_path / "i", io.BytesIO(data), "0" * 64)
+    assert not list((tmp_path / "h").iterdir()) and not list((tmp_path / "i").iterdir())
+
+
+def test_run_capped_bounds_stdout_and_drains_stderr():
+    from cascade.validator.lane_d_inputs import run_capped
+
+    got = run_capped(["sh", "-c", "head -c 400000 /dev/zero >&2; echo '{\"ok\": 1}'"],
+                     timeout=60, stderr_cap=1000)
+    assert got.returncode == 0 and got.stdout.strip() == b'{"ok": 1}' and len(got.stderr) == 1000
+    with pytest.raises(RuntimeError, match="cap"):
+        run_capped(["sh", "-c", "head -c 200000 /dev/zero"], timeout=60, stdout_cap=1000)
