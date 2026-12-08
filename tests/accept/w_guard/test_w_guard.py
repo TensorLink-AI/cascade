@@ -159,7 +159,7 @@ def test_the_overlay_bounds_admit_the_seq13_lane_d_keys():
 
 # ── 2. the eval pool guard ──────────────────────────────────────────────────
 
-TWO_WEEKS_BLOCKS = 100_800
+CUTOFF = 9_587_260          # the last block of 25 Nov 2026 UTC (the default)
 BOUNDARY = 9_668_700
 
 
@@ -191,8 +191,8 @@ def _eval_pool(root, blocks, n_feeds=12, per_feed=3, length=1200):
     return root
 
 
-OLD = [8_622_922, 9_000_000, BOUNDARY - TWO_WEEKS_BLOCKS]
-RECENT = [BOUNDARY - TWO_WEEKS_BLOCKS + 900, BOUNDARY - 900]
+OLD = [8_622_922, 9_000_000, CUTOFF]
+RECENT = [CUTOFF + 1, 9_587_700, 9_590_400, BOUNDARY - 900]
 
 
 def test_guard_knobs_parse_default_off_and_round_trip_the_judge_request():
@@ -200,32 +200,37 @@ def test_guard_knobs_parse_default_off_and_round_trip_the_judge_request():
     from cascade.validator.lane_d import _params, lane_d_config_from_record, lane_d_config_record
 
     assert LaneDConfig().guard_windows == 0, "the guard must default off (the rule before)"
-    assert LaneDConfig().guard_min_age_hours == 336.0, "two weeks"
+    assert LaneDConfig().guard_pool_max_block == CUTOFF, "the last block of 25 Nov"
     assert parse_lane_d({**BAND_RAW, **LIVE_ONLY}, era_blocks_at=lambda _b: 3600) \
         .guard_windows == 0
     cfg = _cfg()
-    assert (cfg.guard_windows, cfg.guard_min_age_hours, cfg.guard_per_feed) == (30, 336.0, 3)
+    assert (cfg.guard_windows, cfg.guard_pool_max_block, cfg.guard_per_feed) == (30, CUTOFF, 3)
+    assert not hasattr(cfg, "guard_min_age_hours"), "the rolling two-week cutoff is gone"
     assert lane_d_config_from_record(lane_d_config_record(cfg)) == cfg
     assert not any(k.startswith("guard") for k in _params(cfg)), "never a signed parameter"
 
 
-def test_two_weeks_is_100800_blocks_at_the_chain_pace():
-    from cascade.shared.config.chain_config import BLOCK_SECONDS
-    from cascade.validator.lane_d_guard import BLOCK_SECONDS as G
+def test_the_cutoff_is_fixed_not_rolling():
     from cascade.validator.lane_d_guard import max_guard_block
 
-    assert G == BLOCK_SECONDS == 12.0
-    assert max_guard_block(BOUNDARY, _cfg()) == BOUNDARY - TWO_WEEKS_BLOCKS
+    for b in (BOUNDARY, BOUNDARY + 10**6):
+        assert max_guard_block(b, _cfg()) == CUTOFF
+    assert max_guard_block(9_000_000, _cfg()) == 9_000_000, "never later than the boundary"
+    assert max_guard_block(BOUNDARY, _cfg(guard_pool_max_block=9_000_000)) == 9_000_000
 
 
-def test_the_draw_uses_snapshots_from_the_first_to_two_weeks_ago_only(tmp_path):
+def test_the_draw_uses_snapshots_up_to_the_cutoff_and_never_after(tmp_path):
     from cascade.validator.lane_d_guard import build_guard_bundle, draw_guard_set
 
     root = _eval_pool(tmp_path / "pool", OLD + RECENT)
     cfg = _cfg()
     picks = draw_guard_set(root, boundary=BOUNDARY, block_hash="0xaa", cfg=cfg)
     snaps = {int(s.split("-")[1]) for s, _, _ in picks}
-    assert snaps <= set(OLD) and snaps == set(OLD), snaps
+    assert snaps == set(OLD), snaps
+    assert not snaps & set(RECENT), "a snapshot after the cutoff was drawn"
+    # a much later boundary draws from the same fixed set
+    later = draw_guard_set(root, boundary=BOUNDARY + 10**6, block_hash="0xaa", cfg=cfg)
+    assert {int(s.split("-")[1]) for s, _, _ in later} == set(OLD)
     again = draw_guard_set(root, boundary=BOUNDARY, block_hash="0xaa", cfg=cfg)
     assert again == picks, "the draw is not deterministic"
     assert draw_guard_set(root, boundary=BOUNDARY, block_hash="0xbb", cfg=cfg) != picks
@@ -501,3 +506,24 @@ def test_offloaded_guard_without_a_bundle_holds_the_crown(tmp_path):
     assert [r["outcome"] for r in rep["gate"]["results"]] == ["bench_hold"]
     ext = rep["extensions"][GUARD_EXTENSION]
     assert ext["results"] == {fx["x"]: None} and ext["error"]
+
+
+def test_each_model_is_forecast_at_its_own_declared_context(tmp_path):
+    """Owner 22:4x: a 4096 entry sees the last 4096 points, an 8192 / 16384
+    one up to that; the same window history goes to every model."""
+    from cascade.validator.lane_d_guard import guard_scores
+
+    seen = {}
+
+    class _Ctx(_Forecaster):
+        def forecast(self, digest, *, context, horizon, windows):
+            seen[digest] = (context, [len(w["history"]) for w in windows])
+            return super().forecast(digest, context=context, horizon=horizon, windows=windows)
+
+    wins = [{"window_id": f"w{i}", "history": np.arange(n, dtype=float) + 1.0,
+             "target": np.ones(64), "seasonal_period": 1, "feed": "f"}
+            for i, n in enumerate((3000, 9000, 20000))]
+    guard_scores(_Ctx({K: 0.0, GOOD: 0.0, BAD: 0.0}), [K, GOOD, BAD],
+                 {K: 4096, GOOD: 8192, BAD: 16384}, wins, 64)
+    assert {d: c for d, (c, _) in seen.items()} == {K: 4096, GOOD: 8192, BAD: 16384}
+    assert len({tuple(h) for _, h in seen.values()}) == 1, "models got different windows"

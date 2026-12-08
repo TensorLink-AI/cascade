@@ -12,7 +12,7 @@ cascade/validator/lane_d_inputs.py
 cascade/eval/lane_d_forecasts.py
 # The eval host computes the guard after the pool phase.
 cascade/eval/lane_d_settle.py
-# [lane_d] guard_windows / guard_min_age_hours / guard_per_feed.
+# [lane_d] guard_windows / guard_pool_max_block / guard_per_feed.
 cascade/shared/config/lane_d.py
 # The fresh-only live set is the existing e = 0 rule (overlay keys); its
 # released-checker proof uses the forward rule as is.
