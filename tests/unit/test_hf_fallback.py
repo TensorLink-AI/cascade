@@ -4,6 +4,7 @@ reads/writes the HF mirror."""
 
 from __future__ import annotations
 
+from datetime import UTC
 from types import SimpleNamespace
 
 import pytest
@@ -188,3 +189,62 @@ def test_hf_read_failure_for_newer_key_falls_back_to_s3():
         raise RuntimeError("hf 503")
     s._hf_get = boom
     assert s.get_text("k.json") == "s3-old"
+
+
+class _MtimeS3(_WriteRefusingS3):
+    """Write-refusing S3 that reports LastModified (like boto3's get_object)."""
+
+    def __init__(self):
+        super().__init__()
+        self.mtimes: dict[str, float] = {}
+
+    def get_bytes_mtime(self, key):
+        return self.get_bytes(key), self.mtimes.get(key, 0.0)
+
+
+def _with_hf_mtimes(s, mtimes):
+    from datetime import datetime
+
+    def get_paths_info(repo, paths, **k):
+        return [SimpleNamespace(last_commit=SimpleNamespace(
+            date=datetime.fromtimestamp(mtimes[p], tz=UTC)))
+            for p in paths if p in mtimes]
+    s._api.get_paths_info = get_paths_info
+
+
+def test_restarted_process_reads_newer_hf_copy_it_never_wrote():
+    # S3 latest.json stuck at a pre-outage receipt; HF has the newer one,
+    # written by the process before the restart. After one refused put the
+    # store compares copies and serves the newer.
+    s, api, hf = _store()
+    s.primary = _MtimeS3()
+    s.primary.objects["lane-d/receipts/latest.json"] = b"9679500"
+    s.primary.mtimes["lane-d/receipts/latest.json"] = 100.0
+    hf["lane-d/receipts/latest.json"] = b"9681300"
+    _with_hf_mtimes(s, {"lane-d/receipts/latest.json": 200.0})
+    assert s.get_text("lane-d/receipts/latest.json") == "9679500"   # healthy: S3, no HF
+    s.put_text("status/chain.json", "x")                            # refused -> degraded
+    assert s.get_text("lane-d/receipts/latest.json") == "9681300"
+
+
+def test_degraded_keeps_s3_when_its_copy_is_newer_or_hf_absent():
+    s, api, hf = _store()
+    s.primary = _MtimeS3()
+    s.primary.objects.update({"a.json": b"s3-new", "b.json": b"s3-only"})
+    s.primary.mtimes.update({"a.json": 300.0, "b.json": 300.0})
+    hf["a.json"] = b"hf-old"
+    _with_hf_mtimes(s, {"a.json": 200.0})
+    s.put_text("status/chain.json", "x")
+    assert s.get_text("a.json") == "s3-new"
+    assert s.get_text("b.json") == "s3-only"
+
+
+def test_degraded_hf_check_failure_reads_s3():
+    s, api, hf = _store()
+    s.primary = _MtimeS3()
+    s.primary.objects["a.json"] = b"s3"
+    s.put_text("status/chain.json", "x")
+    def boom(*a, **k):
+        raise RuntimeError("hf 429")
+    s._api.get_paths_info = boom
+    assert s.get_text("a.json") == "s3"
