@@ -1262,7 +1262,9 @@ class HFFallbackStore:
     # wrote the key itself, yet S3 still holds a pre-outage copy (2026-12-09:
     # S3 lane-d/receipts/latest.json stuck at 9679500 while 9680400..9681300
     # landed on HF only).
-    _degraded: bool = False
+    # Process-wide (class attribute, see ``_set_degraded``): every call site
+    # opens its own store, and S3 refusing writes is an account condition.
+    _degraded = False
 
     def _token(self) -> str | None:
         return os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
@@ -1306,7 +1308,7 @@ class HFFallbackStore:
         try:
             self.primary.put_bytes(key, data, content_type=content_type, acl=acl)
             self._hf_newer.discard(key)
-            self._degraded = False
+            HFFallbackStore._degraded = False
             return
         except StorageError as e:
             import logging
@@ -1317,7 +1319,7 @@ class HFFallbackStore:
         except Exception as e:  # noqa: BLE001
             raise StorageError(f"both S3 and HF put failed for {key}: {e}") from e
         self._hf_newer.add(key)
-        self._degraded = True
+        HFFallbackStore._degraded = True
 
     def put_text(self, key: str, text: str, *,
                  content_type: str = "text/plain", acl: str | None = None) -> None:
@@ -1345,7 +1347,7 @@ class HFFallbackStore:
                 "S3 get failed for %s (%s); reading HF fallback %s", key, e, self.hf_repo)
             primary_missing = isinstance(e, ObjectNotFound)
         try:
-            return self._hf_get(key)
+            data = self._hf_get(key)
         except Exception as e:  # noqa: BLE001
             if primary_missing and _hf_not_found(e):
                 # Absent on BOTH layers is a verdict ("not published"), not an
@@ -1355,6 +1357,11 @@ class HFFallbackStore:
                 # a permanent reject.
                 raise ObjectNotFound(f"{key}: absent on S3 and HF fallback") from e
             raise StorageError(f"both S3 and HF get failed for {key}: {e}") from e
+        if primary_missing:
+            # HF holds an object S3 lacks: S3 is behind HF (writes landed on
+            # HF only), so S3's other copies may be stale too.
+            HFFallbackStore._degraded = True
+        return data
 
     def get_text(self, key: str) -> str:
         return self.get_bytes(key).decode("utf-8")

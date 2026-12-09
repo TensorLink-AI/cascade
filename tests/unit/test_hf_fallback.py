@@ -53,6 +53,13 @@ class _FakeHFApi:
         self.store[path_in_repo] = path_or_fileobj.read()
 
 
+@pytest.fixture(autouse=True)
+def _reset_degraded():
+    HFFallbackStore._degraded = False
+    yield
+    HFFallbackStore._degraded = False
+
+
 def _store(primary_up=True):
     s = HFFallbackStore(_FakeS3(up=primary_up), "acct/cascade-mirror")
     hf_objs: dict[str, bytes] = {}
@@ -198,6 +205,11 @@ class _MtimeS3(_WriteRefusingS3):
         super().__init__()
         self.mtimes: dict[str, float] = {}
 
+    def get_bytes(self, key):
+        if key not in self.objects:
+            raise ObjectNotFound(f"s3_get_missing: {key}")
+        return self.objects[key]
+
     def get_bytes_mtime(self, key):
         return self.get_bytes(key), self.mtimes.get(key, 0.0)
 
@@ -248,3 +260,20 @@ def test_degraded_hf_check_failure_reads_s3():
         raise RuntimeError("hf 429")
     s._api.get_paths_info = boom
     assert s.get_text("a.json") == "s3"
+
+
+def test_hf_only_read_latches_compare_mode_for_every_store_in_the_process():
+    # 2026-12-09 restart: the lane D store never put before reading latest;
+    # another store read a report S3 lacks from HF -> compare mode for all.
+    reader, _, hf_a = _store()
+    reader.primary = _MtimeS3()
+    hf_a["lane-d/reports/r_9681300.json"] = b"report"
+    lane_d, _, hf_b = _store()
+    lane_d.primary = _MtimeS3()
+    lane_d.primary.objects["lane-d/receipts/latest.json"] = b"9679500"
+    lane_d.primary.mtimes["lane-d/receipts/latest.json"] = 100.0
+    hf_b["lane-d/receipts/latest.json"] = b"9681300"
+    _with_hf_mtimes(lane_d, {"lane-d/receipts/latest.json": 200.0})
+    assert lane_d.get_text("lane-d/receipts/latest.json") == "9679500"
+    assert reader.get_text("lane-d/reports/r_9681300.json") == "report"
+    assert lane_d.get_text("lane-d/receipts/latest.json") == "9681300"
