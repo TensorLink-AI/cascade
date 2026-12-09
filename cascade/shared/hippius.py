@@ -43,7 +43,7 @@ import shutil
 import tarfile
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -1241,6 +1241,11 @@ class HFFallbackStore:
     hf_repo: str
     _api: object = None
     _ensured: bool = False
+    # Keys this process wrote to HF because S3 refused the put. S3 may still
+    # hold an OLDER copy of such a key (S3 refusing writes, not reads — the
+    # 2026-12-09 "storage quota or payment required" outage), so these read
+    # HF first; a later successful S3 put drops the key again.
+    _hf_newer: set = field(default_factory=set)
 
     def _token(self) -> str | None:
         return os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
@@ -1283,6 +1288,7 @@ class HFFallbackStore:
                   content_type: str = "application/octet-stream", acl: str | None = None) -> None:
         try:
             self.primary.put_bytes(key, data, content_type=content_type, acl=acl)
+            self._hf_newer.discard(key)
             return
         except StorageError as e:
             import logging
@@ -1292,12 +1298,23 @@ class HFFallbackStore:
             self._hf_put(key, data)
         except Exception as e:  # noqa: BLE001
             raise StorageError(f"both S3 and HF put failed for {key}: {e}") from e
+        self._hf_newer.add(key)
 
     def put_text(self, key: str, text: str, *,
                  content_type: str = "text/plain", acl: str | None = None) -> None:
         self.put_bytes(key, text.encode("utf-8"), content_type=content_type, acl=acl)
 
     def get_bytes(self, key: str) -> bytes:
+        if key in self._hf_newer:
+            # The S3 copy (if any) predates the HF write: reading S3 first
+            # would serve the stale object (lane D re-published 9681300 forty
+            # times against an old S3 latest receipt, 2026-12-09).
+            try:
+                return self._hf_get(key)
+            except Exception as e:  # noqa: BLE001 — fall through to S3
+                import logging
+                logging.getLogger("cascade.storage").warning(
+                    "HF read failed for %s, newer than S3 (%s); reading S3", key, e)
         try:
             return self.primary.get_bytes(key)
         except StorageError as e:

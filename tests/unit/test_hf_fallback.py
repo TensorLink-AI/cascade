@@ -148,3 +148,43 @@ def test_absent_on_both_layers_reads_as_object_not_found():
     with pytest.raises(StorageError) as ei:
         s2.get_bytes("benchmarks/round-1.json")
     assert not isinstance(ei.value, ObjectNotFound)
+
+
+class _WriteRefusingS3(_FakeS3):
+    """S3 that serves reads but refuses writes (2026-12-09: "storage quota or
+    payment required") — it keeps returning the OLD copy of a key."""
+
+    def put_bytes(self, key, data, *, content_type="application/octet-stream", acl=None):
+        raise StorageError(f"s3_put_failed: {key}: UploadNotPermitted")
+
+
+def test_write_refused_reads_back_the_newer_hf_copy_not_stale_s3():
+    s, api, hf = _store()
+    s.primary = _WriteRefusingS3()
+    s.primary.objects["lane-d/receipts/latest.json"] = b"old-9680400"
+    s.put_text("lane-d/receipts/latest.json", "new-9681300")
+    assert hf["lane-d/receipts/latest.json"] == b"new-9681300"
+    assert s.get_text("lane-d/receipts/latest.json") == "new-9681300"
+    # keys never written to HF still read S3 first (no HF traffic)
+    s.primary.objects["other.json"] = b"s3"
+    assert s.get_text("other.json") == "s3"
+
+
+def test_successful_s3_put_makes_s3_authoritative_again():
+    s, api, hf = _store()
+    s.primary.up = False
+    s.put_text("k.json", "hf-copy")
+    s.primary.up = True
+    s.put_text("k.json", "s3-copy")
+    assert s.get_text("k.json") == "s3-copy"
+
+
+def test_hf_read_failure_for_newer_key_falls_back_to_s3():
+    s, api, hf = _store()
+    s.primary = _WriteRefusingS3()
+    s.primary.objects["k.json"] = b"s3-old"
+    s.put_text("k.json", "hf-new")
+    def boom(key):
+        raise RuntimeError("hf 503")
+    s._hf_get = boom
+    assert s.get_text("k.json") == "s3-old"
