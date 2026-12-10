@@ -385,6 +385,22 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def mkt_generator_config(gen, recipe):
+    """The ``[generator]`` bounds a MarketCast leg streams its miner
+    generator under: the global table, but ``max_length`` at least twice the
+    recipe's ``context_length`` (owner 2026-12-10: lane C trains at up to
+    32k context like Timestral; the global 4096 cap is lane A's
+    ``[training]`` lockstep and capped every synthetic series at 4096 points,
+    so a sample's context, cut before a random origin, was mostly NaN
+    padding). The recipe's context is already bounded by ``[marketcast]
+    max_context_length``. Never lower than the global cap; trainer-side only
+    (no satellite reads ``[generator] max_length``)."""
+    from dataclasses import replace
+
+    want = 2 * int(getattr(recipe, "context_length", 0) or 0)
+    return gen if want <= int(gen.max_length) else replace(gen, max_length=want)
+
+
 def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
                    base_loader=None, init_fetch=None) -> int:
     """``--role mkt_finetune`` (DEC-CA-0064): fine-tune the PINNED Timestral
@@ -533,7 +549,8 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
                 gen_dir = work / "generator"
                 fetch_from_hub(args.gen_ref, gen_dir, HubConfig.from_storage(cfg.storage))
                 budget = int(recipe.steps) * int(recipe.batch) * int(recipe.context_length)
-                with stream_series(gen_dir, int(args.base_seed), cfg.generator, budget,
+                with stream_series(gen_dir, int(args.base_seed),
+                                   mkt_generator_config(cfg.generator, recipe), budget,
                                    max_wall_seconds=int(max_s)) as it:
                     res = _run(it)
         else:
