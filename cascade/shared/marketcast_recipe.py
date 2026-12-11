@@ -62,8 +62,8 @@ from .config.marketcast import TIMESTRAL_BLOCKS, TIMESTRAL_PATCH, TRAINABLE_SCOP
 MARKETCAST_RECIPE_FILE = "marketcast.json"
 TOP_KEYS = ("target", "data", "context_length", "horizon_mix", "covariates", "augmentations",
             "objective", "optimizer", "trainable", "synthetic_fraction", "leg_hours", "init",
-            "synthetic_channels")
-TOP_REQUIRED = TOP_KEYS[:-3]
+            "synthetic_channels", "eval_context")
+TOP_REQUIRED = TOP_KEYS[:-4]
 DATA_KEYS = ("assets", "class_weights", "frequencies", "start", "end")
 OBJECTIVE_KEYS = ("suite_weights", "quantile_weights", "coverage_penalty")
 OPTIMIZER_KEYS = ("lr", "schedule", "warmup_fraction", "steps", "batch", "weight_decay", "clip",
@@ -113,6 +113,13 @@ class MarketCastRecipe:
     # the row names of each generator (C, L) array: "target" first, then past
     # covariates and "time"; () = rows are separate target series
     synthetic_channels: tuple[str, ...] = ()
+    # owner 2026-12-11: the fine-tune's OWN eval context per bar frequency
+    # (``{"4h": 1024, ...}``, each in [TIMESTRAL_PATCH, [marketcast]
+    # eval_context_length]). The validator feeds this fine-tune only the
+    # last n points of each window at that bar (and its covariate rows
+    # alike); windows, the base and every satellite check stay at the full
+    # eval_context_length. () = the full context everywhere.
+    eval_context: tuple[tuple[str, int], ...] = ()
 
 
 def _obj(v: Any, where: str, keys: tuple[str, ...], required: tuple[str, ...]) -> dict:
@@ -341,6 +348,7 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
                         ("target", "time", *(c for c in covs if c in PAST_COVARIATES)))
         if not chans or chans[0] != "target":
             raise ValueError('marketcast recipe synthetic_channels must start with "target"')
+    ectx = _eval_context(top.get("eval_context"), cfg)
     leg_hours = 0.0
     if top.get("leg_hours") is not None:
         leg_hours = _f(top["leg_hours"], "leg_hours", 0.0, float(cfg.max_leg_hours),
@@ -355,8 +363,42 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
         lr=lr, schedule=str(sched), warmup_fraction=wf, steps=steps, batch=batch,
         weight_decay=wd, clip=clip, ema_decay=ema, scope=str(scope), n_blocks=n_blocks,
         lora_rank=lora_rank, synthetic_fraction=syn, leg_hours=leg_hours, init=init,
-        synthetic_channels=chans,
+        synthetic_channels=chans, eval_context=ectx,
     )
+
+
+def _eval_context(v: Any, cfg: Any) -> tuple[tuple[str, int], ...]:
+    """The recipe's ``eval_context`` (``None`` / ``{}`` = none), sorted."""
+    if v is None:
+        return ()
+    if not isinstance(v, dict):
+        raise ValueError("marketcast recipe eval_context must be an object {frequency: steps}")
+    freqs = tuple(sorted({f for fs in cfg.frequencies_map.values() for f in fs}))
+    bad = sorted(k for k in v if k not in freqs)
+    if bad:
+        raise ValueError(f"marketcast recipe eval_context frequencies {bad} are not enabled "
+                         f"(enabled {list(freqs)})")
+    hi = int(getattr(cfg, "eval_context_length", 0) or 0)
+    return tuple(sorted((str(k), _i(n, f"eval_context.{k}", int(TIMESTRAL_PATCH), hi))
+                        for k, n in v.items()))
+
+
+def eval_context_map(meta: Any, cfg: Any) -> dict[int, int]:
+    """``{bar minutes: steps}`` a fine-tune's ``marketcast_meta.json``
+    declares (its recipe's ``eval_context``); ``{}`` for none. Raises
+    ``ValueError`` for a malformed one (the miner's fault)."""
+    from .config.marketcast import duration_minutes
+
+    rec = meta.get("recipe") if isinstance(meta, dict) else None
+    raw = rec.get("eval_context") if isinstance(rec, dict) else None
+    if raw in (None, [], {}, ()):
+        return {}
+    pairs = raw.items() if isinstance(raw, dict) else raw
+    try:
+        d = {str(k): n for k, n in pairs}
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"marketcast_meta.json eval_context is malformed: {raw!r}") from e
+    return {duration_minutes(k): n for k, n in _eval_context(d, cfg)}
 
 
 # ── the fine-tune's marketcast_meta.json (harvest + validator, one rule) ────
@@ -388,6 +430,10 @@ def meta_problem(meta: Any, cfg: Any, *, size: int | None = None) -> str:
     if not t.startswith("mkt:") or t.split(":", 1)[1] not in tuple(
             getattr(cfg, "target_names", cfg.suites)):
         return f"marketcast_meta.json target {t!r} is not an enabled MarketCast suite"
+    try:
+        eval_context_map(meta, cfg)
+    except ValueError as e:
+        return str(e)
     return covariates_problem(meta["covariates"], cfg)
 
 
@@ -408,4 +454,5 @@ def covariates_problem(names: Any, cfg: Any) -> str:
 
 
 __all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "covariates_problem",
+           "eval_context_map",
            "meta_problem", "parse_marketcast_recipe"]
