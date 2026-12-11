@@ -646,8 +646,9 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
 
 def recipe_digest(recipe) -> str:
     d = asdict(recipe)
-    if not d.get("synthetic_channels"):
-        d.pop("synthetic_channels", None)   # recipes without it keep their digest
+    for k in ("synthetic_channels", "eval_context"):
+        if not d.get(k):
+            d.pop(k, None)                  # recipes without it keep their digest
     return hashlib.sha256(json.dumps(d, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
 

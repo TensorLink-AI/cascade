@@ -432,7 +432,9 @@ class Worker:
                 raise MktFault(str(sp["fault"]))
             if "error" in sp:
                 raise MktRemoteError(str(sp["error"]), str(sp.get("msg", "")))
-            return self._pod_fc(sp["model"]), tuple(sp.get("covariates") or ())
+            fc = self._pod_fc(sp["model"])
+            fc.eval_context = {int(k): int(v) for k, v in (sp.get("eval_context") or {}).items()}
+            return fc, tuple(sp.get("covariates") or ())
 
         return load_ft
 
