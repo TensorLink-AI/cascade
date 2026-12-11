@@ -43,7 +43,7 @@ import shutil
 import tarfile
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 
@@ -1198,6 +1198,16 @@ class S3Store:
     def get_text(self, key: str) -> str:
         return self.get_bytes(key).decode("utf-8")
 
+    def get_bytes_mtime(self, key: str) -> tuple[bytes, float]:
+        """``get_bytes`` plus the object's LastModified as a POSIX timestamp."""
+        try:
+            resp = self.client().get_object(Bucket=self.cfg.bucket, Key=key)
+            return resp["Body"].read(), float(resp["LastModified"].timestamp())
+        except Exception as e:  # noqa: BLE001
+            if _is_missing_object(e):
+                raise ObjectNotFound(f"s3_get_missing: {key}") from e
+            raise StorageError(f"s3_get_failed: {key}: {e}") from e
+
 
 def _hf_not_found(e: BaseException) -> bool:
     """True when a huggingface_hub read failed because the object/repo/revision
@@ -1241,6 +1251,20 @@ class HFFallbackStore:
     hf_repo: str
     _api: object = None
     _ensured: bool = False
+    # Keys this process wrote to HF because S3 refused the put. S3 may still
+    # hold an OLDER copy of such a key (S3 refusing writes, not reads — the
+    # 2026-12-09 "storage quota or payment required" outage), so these read
+    # HF first; a later successful S3 put drops the key again.
+    _hf_newer: set = field(default_factory=set)
+    # Set while S3 refuses puts (cleared by a successful one). While set, a
+    # key read from S3 is compared with its HF copy and the NEWER one wins:
+    # a restarted process, or another process (trainer -> validator), never
+    # wrote the key itself, yet S3 still holds a pre-outage copy (2026-12-09:
+    # S3 lane-d/receipts/latest.json stuck at 9679500 while 9680400..9681300
+    # landed on HF only).
+    # Process-wide (class attribute, see ``_set_degraded``): every call site
+    # opens its own store, and S3 refusing writes is an account condition.
+    _degraded = False
 
     def _token(self) -> str | None:
         return os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
@@ -1283,6 +1307,8 @@ class HFFallbackStore:
                   content_type: str = "application/octet-stream", acl: str | None = None) -> None:
         try:
             self.primary.put_bytes(key, data, content_type=content_type, acl=acl)
+            self._hf_newer.discard(key)
+            HFFallbackStore._degraded = False
             return
         except StorageError as e:
             import logging
@@ -1292,13 +1318,28 @@ class HFFallbackStore:
             self._hf_put(key, data)
         except Exception as e:  # noqa: BLE001
             raise StorageError(f"both S3 and HF put failed for {key}: {e}") from e
+        self._hf_newer.add(key)
+        HFFallbackStore._degraded = True
 
     def put_text(self, key: str, text: str, *,
                  content_type: str = "text/plain", acl: str | None = None) -> None:
         self.put_bytes(key, text.encode("utf-8"), content_type=content_type, acl=acl)
 
     def get_bytes(self, key: str) -> bytes:
+        if key in self._hf_newer:
+            # The S3 copy (if any) predates the HF write: reading S3 first
+            # would serve the stale object (lane D re-published 9681300 forty
+            # times against an old S3 latest receipt, 2026-12-09).
+            try:
+                return self._hf_get(key)
+            except Exception as e:  # noqa: BLE001 — fall through to S3
+                import logging
+                logging.getLogger("cascade.storage").warning(
+                    "HF read failed for %s, newer than S3 (%s); reading S3", key, e)
         try:
+            if self._degraded and hasattr(self.primary, "get_bytes_mtime"):
+                data, s3_mtime = self.primary.get_bytes_mtime(key)
+                return self._newer_of(key, data, s3_mtime)
             return self.primary.get_bytes(key)
         except StorageError as e:
             import logging
@@ -1306,7 +1347,7 @@ class HFFallbackStore:
                 "S3 get failed for %s (%s); reading HF fallback %s", key, e, self.hf_repo)
             primary_missing = isinstance(e, ObjectNotFound)
         try:
-            return self._hf_get(key)
+            data = self._hf_get(key)
         except Exception as e:  # noqa: BLE001
             if primary_missing and _hf_not_found(e):
                 # Absent on BOTH layers is a verdict ("not published"), not an
@@ -1316,9 +1357,42 @@ class HFFallbackStore:
                 # a permanent reject.
                 raise ObjectNotFound(f"{key}: absent on S3 and HF fallback") from e
             raise StorageError(f"both S3 and HF get failed for {key}: {e}") from e
+        if primary_missing:
+            # HF holds an object S3 lacks: S3 is behind HF (writes landed on
+            # HF only), so S3's other copies may be stale too.
+            HFFallbackStore._degraded = True
+        return data
 
     def get_text(self, key: str) -> str:
         return self.get_bytes(key).decode("utf-8")
+
+    def _hf_mtime(self, key: str) -> float | None:
+        """The HF copy's last-commit time, ``None`` when absent/unknown."""
+        infos = self._hf().get_paths_info(self.hf_repo, [key], expand=True,
+                                          repo_type="dataset")
+        for info in infos:
+            commit = getattr(info, "last_commit", None)
+            date = getattr(commit, "date", None)
+            if date is not None:
+                return float(date.timestamp())
+        return None
+
+    def _newer_of(self, key: str, s3_data: bytes, s3_mtime: float) -> bytes:
+        """While S3 refuses puts: the HF copy when it is newer than S3's."""
+        import logging
+
+        log = logging.getLogger("cascade.storage")
+        try:
+            hf_mtime = self._hf_mtime(key)
+            if hf_mtime is None or hf_mtime <= s3_mtime:
+                return s3_data
+            data = self._hf_get(key)
+        except Exception as e:  # noqa: BLE001 — HF unknown: S3 as before
+            log.warning("HF newer-copy check failed for %s (%s); reading S3", key, e)
+            return s3_data
+        log.info("S3 copy of %s is older than HF's; reading HF %s", key, self.hf_repo)
+        self._hf_newer.add(key)
+        return data
 
 
 @dataclass
