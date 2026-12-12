@@ -153,7 +153,8 @@ def ensure_pinned(repo: str, revision: str, files: dict, cache: Path, *,
         if not fetch:
             raise ValueError(f"{repo}: {name} missing or not the pinned sha256")
         if not re.fullmatch(r"[0-9a-f]{40}", str(revision or "")):
-            raise ValueError(f"{repo}: cannot fetch {name}: the pin has no 40-hex revision")
+            raise ValueError(f"{repo}: {name} missing or not the pinned sha256, and the pin "
+                             "has no 40-hex revision to fetch it at")
         url = f"{HF_ENDPOINT}/{repo}/resolve/{revision}/{name}"
         f.parent.mkdir(parents=True, exist_ok=True)
         tmp = f.with_name(f.name + ".part")

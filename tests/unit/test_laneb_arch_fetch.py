@@ -61,7 +61,7 @@ def test_a_mismatched_cached_file_is_replaced(tmp_path):
 
 
 def test_no_revision_or_fetch_off_fails_closed(tmp_path):
-    with pytest.raises(ValueError, match="40-hex revision"):
+    with pytest.raises(ValueError, match="no 40-hex revision"):
         ensure_pinned("org/model", "main", {"config.json": SHA}, tmp_path, fetch=True,
                       opener=_Opener())
     with pytest.raises(ValueError, match="missing"):
