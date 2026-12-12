@@ -230,6 +230,12 @@ class LaneBMixin:
 
         rid, block = str(manifest.round_id), self._epoch_start_block(manifest)
         sha = str(getattr(manifest, "expert_manifest_sha256", "") or "")
+        from ..laneb_arch import SLOT as ARCH_SLOT
+
+        if tuple(self.cfg.lane_b.domains) == (ARCH_SLOT,):
+            # lane B v2 (Track A): the one slot is judged by cascade.laneb_arch
+            # only; a lane B v1 expert leg is never judged against it
+            return _LaneBRound(rid, block, [], [])
         if not sha:
             # no expert manifest named ⇒ no lane-B legs this round (for every node)
             return _LaneBRound(rid, block, [], [])
@@ -389,7 +395,7 @@ class LaneBMixin:
                 if complete_ledger:
                     # Each later init must see earlier acceptance identities,
                     # including when rebuilding a validator from no state.
-                    self._lane_b_commit([result])
+                    self._lane_b_commit([result], arch=False)
                 else:
                     rounds.append(result)
         return rounds
@@ -410,7 +416,8 @@ class LaneBMixin:
         rounds.append(self._lane_b_judge_round(manifest))
         return rounds
 
-    def _lane_b_commit(self, rounds: list[_LaneBRound] | None) -> list[dict] | None:
+    def _lane_b_commit(self, rounds: list[_LaneBRound] | None, *,
+                       arch: bool = True) -> list[dict] | None:
         """Fold prepared rounds into the state (idempotent per round id),
         persist atomically, and return the CURRENT round's receipt rows."""
         if rounds is None:
@@ -418,6 +425,10 @@ class LaneBMixin:
         from .expert_lane import apply_judgements
 
         st = self._lane_b()
+        # Track A folds ONLY on the direct path (this settlement's receipt
+        # carries the rows); catch-up / startup commits never fold
+        arch_rows = (self._laneb_arch_fold(rounds[-1].round_id, rounds[-1].block)
+                     if arch else [])
         for r in rounds:
             if not r.apply:
                 continue
@@ -435,7 +446,52 @@ class LaneBMixin:
                              w.domain, r.round_id, w.target_lcb)
             st.mark_applied(r.round_id, r.block)
         self._persist_lane_b()
-        return list(rounds[-1].rows)
+        return list(rounds[-1].rows) + arch_rows
+
+    # ── lane B v2, Track A ("arch"; cascade.laneb_arch) ─────────────────────
+
+    def _laneb_arch_runtime(self):
+        """The Track A runtime (knobs + lane D king reader), built once;
+        None while the track is off (``laneb_arch.toml`` absent or
+        ``enabled = false``) — then nothing below runs and every receipt is
+        byte-identical to the pre-v2 validator."""
+        rt = getattr(self, "_laneb_arch_rt", False)
+        if rt is False:
+            from ..laneb_arch.runtime import build_runtime
+
+            rt = build_runtime(self.cfg, Path(str(self.cfg.validator.state_db_path)).parent)
+            self._laneb_arch_rt = rt
+        return rt
+
+    def _laneb_arch_fold(self, round_id: str, block: int) -> list[dict]:
+        """Fold the judged arch jobs at this settlement into lane B's state
+        (single-target rows, KOTH; :func:`cascade.laneb_arch.crown.fold`).
+        Refuses to fold (rows stay judged in the ledger, nothing paid) while
+        ``[lane_b]`` is not the one-slot v2 layout the frozen checker pays."""
+        rt = self._laneb_arch_runtime()
+        if rt is None:
+            return []
+        from ..laneb_arch.config import arch_slot_problems
+        from ..laneb_arch.crown import fold
+        from ..laneb_arch.events import emit
+
+        with self._settlement_cfg(block):
+            problems = arch_slot_problems(self.cfg.lane_b)
+            if problems:
+                emit("fold", "fail", "", reason="lane_b_layout", n=len(problems))
+                log.error("lane B arch: not folding at %d: %s", block, "; ".join(problems))
+                return []
+            king_d = rt.lane_d_king_digest()
+            if not king_d:
+                emit("fold", "fail", "", reason="lane_d_king_unreadable")
+                return []
+            rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
+                        lane_d_king_digest=king_d, terms=rt.terms(self.cfg.lane_b),
+                        strikes=rt.cfg.bar_fault_strikes)
+        if rows:
+            emit("fold", "ok", "", rows=len(rows),
+                 crowned=sum(1 for r in rows if r.get("crowned")))
+        return rows
 
     def _lane_b_catch_up_startup(self) -> None:  # pragma: no cover — live-loop glue
         """Rebuild a missing / torn lane-B state at startup (best-effort; a
@@ -454,7 +510,7 @@ class LaneBMixin:
             log.warning("lane B: startup catch-up deferred (%s)", e)
             return
         if rounds:
-            self._lane_b_commit(rounds)
+            self._lane_b_commit(rounds, arch=False)
 
     def _lane_b_fold_on_demand(self, round_id: str) -> None:
         """Judge and fold one settlement out of chain order (a merged era init

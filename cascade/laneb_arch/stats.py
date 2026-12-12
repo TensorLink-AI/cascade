@@ -1,0 +1,498 @@
+"""Lane B Track A paired judging and the single-target verdict row (box
+side, numpy only; targets, baseline and scoring never leave the box).
+
+Statistic (the lane D one, reused): per window the clamped log-ratio of the
+geomean score ``sqrt(crps * mase)`` of the bar (sitting arch king, else the
+lane D king) over the entry (``cascade.eval.bootstrap.clamped_log_ratios``),
+the cluster bootstrap by source with the studentised LCB
+(``parts_maxt_lcbs``, one member, one part), on the gain scale
+``1 - exp(-L)``.
+
+BASE-MODEL SCORE (owner 2026-12-09, ``statistic = "base_skill"``): per window
+``x = 0.5 * clip((crps_bar - crps_ent) / max(crps_base, base_floor * crps_bar))
++ 0.5 * clip(mase_bar - mase_ent)`` (both terms clipped to ``± base_clip``):
+the CRPS gain in units of the pinned base model's CRPS on that window, and the
+MASE gain in units of seasonal-naive error (MASE is already naive-scaled, so
+it is never divided again). The gain scale is linear (``mean x``; the LCB is
+the same cluster bootstrap, studentised, without the ``1 - exp(-L)`` map), so
+``gain_margin`` 0.03 reads "3 % of the base model's error". The bar fault
+rule is unchanged (``x = +base_clip``). The base model is ours: a non-finite
+base forecast is a hard fail (retried), never a dropped window.
+
+* GAIN (owner 2026-12-12) is the COMBINED statistic ``(1 - w) live + w
+  public`` with ``w = [lane_b_arch] public_weight`` (0.75): ``target_lcb``
+  is its two-part cluster-bootstrap LCB (:func:`combined_stat`, lane D
+  rev6.18 A3's rule); the entry passes iff ``target_lcb >= gain_margin``
+  (signed ``[lane_b] gain_margin``, 0.03) with a positive combined point
+  gain. ``w = 0`` is the earlier live-only rule. The live half's own LCB is
+  reported as ``live_lcb``;
+* the PUBLIC half is ALSO a guard: its own LCB must be ``>= -tau_public``
+  (the frozen satellite rule checks it);
+* below ``min_target_windows`` windows / ``min_target_clusters`` sources the
+  row is inconclusive (never passes);
+* BLAME: the entry's own fault (NaN / inf, malformed output, timeout,
+  build, MoE rule, caps) is a CHARGED LOSS (a conclusive failing row, never
+  retried); a bar fault on a window counts as the bar losing that window at
+  the clamp floor; "nobody judged" is never an outcome;
+* HARD FAILS (no verdict row; our side, retried): ``n = 0`` live windows, an
+  empty or partial public suite, an unscorable shape from the pod.
+
+WINDOWS AS LANE D JUDGES THEM (owner 2026-12-11): every window is scored at
+its own horizon ``h`` (lane D's GIFT bands, :func:`window_h`) over every
+kept channel (a ``(C, h, 9)`` forecast of a ``(C, h)`` target through lane
+D's ``score_window``: per-channel CRPS / MASE, then the channel mean), its
+missing target points masked by lane D's scorers. Forecasts are ragged
+(:func:`window_shapes`) and travel flat (:func:`pack` / :func:`unpack`).
+
+The row is a frozen-format SINGLE-TARGET lane B verdict row (no
+``targets`` / ``gain_bar`` keys), so the frozen 890fe6d1
+``_lane_b_row_verdict`` checks exactly ``passed => target_lcb >=
+gain_margin and every guard / public LCB >= -tau``. :func:`frozen_row_problem`
+re-runs that rule locally before a row is ever emitted.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+
+import numpy as np
+
+from . import SLOT
+from .config import ConsensusTerms
+
+N_LEVELS = 9
+
+
+class JobFailed(RuntimeError):
+    """A hard fail: nothing is judged, nothing is paid; the job is retried
+    (bounded by ``max_attempts``). ``code`` is stable for cascade-ops."""
+
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class HalfScores:
+    """Per-window clamped log-ratios ``x`` (positive = the entry better) on
+    the windows that could be scored, their clusters, the windows dropped
+    (target without scale: nobody's fault) and the bar's window faults."""
+
+    x: np.ndarray
+    clusters: list
+    dropped: int
+    bar_faults: int
+    statistic: str = "log_ratio"
+
+
+STATISTICS = ("log_ratio", "base_skill")
+
+
+def window_h(w: Mapping, default: int | None = None) -> int:
+    """A window's own horizon: its ``h`` (lane D's GIFT band rule, every
+    band window carries one), else ``default`` (the fixed ``horizon`` rule
+    of a pool loaded without bands)."""
+    h = w.get("h", default)
+    if h is None:
+        raise ValueError(f"window {w.get('window_id')!r} has no h and no default horizon")
+    return int(h)
+
+
+def forecast_shape(history, h: int) -> tuple[int, ...]:
+    """The forecast a window is scored from, as lane D's
+    (:func:`cascade.eval.lane_d_channels.forecast_shape`): ``(h, 9)`` for a
+    univariate history, ``(C, h, 9)`` for a ``(C, L)`` one (C >= 2). The
+    row count is lane D's own :func:`~cascade.eval.lane_d_scorer.forecast_rows`."""
+    from ..eval.lane_d_scorer import forecast_rows
+
+    rows = forecast_rows([history])[0]
+    return (int(h), N_LEVELS) if rows == 1 else (rows, int(h), N_LEVELS)
+
+
+def window_shapes(windows: Sequence[Mapping], default_h: int | None = None
+                  ) -> list[tuple[int, ...]]:
+    return [forecast_shape(w["history"], window_h(w, default_h)) for w in windows]
+
+
+def pack(qs) -> np.ndarray:
+    """Ragged per-window forecasts -> ONE ``(R, 9)`` float64 array (the
+    ``forecasts.npz`` layout, ``laneb-arch-reply/2``): every window's
+    ``(h, 9)`` or ``(C, h, 9)`` block flattened row-major (channel-major),
+    in window order; ``R = sum C_i * h_i``. The box knows every window's
+    shape (it built the request), so the flat array carries no index."""
+    blocks = [np.asarray(q, dtype=np.float64).reshape(-1, N_LEVELS) for q in qs]
+    return np.concatenate(blocks, axis=0) if blocks else np.zeros((0, N_LEVELS))
+
+
+def unpack(flat, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarray] | None:
+    """:func:`pack` inverted for ``shapes``; ``None`` when ``flat`` does not
+    hold exactly those blocks."""
+    try:
+        a = np.asarray(flat, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    sizes = [int(np.prod(s[:-1])) for s in shapes]
+    if a.ndim != 2 or a.shape[1] != N_LEVELS or a.shape[0] != sum(sizes):
+        return None
+    out, at = [], 0
+    for s, k in zip(shapes, sizes, strict=True):
+        out.append(a[at:at + k].reshape(s))
+        at += k
+    return out
+
+
+def _windowed(fc, shapes) -> list[np.ndarray] | None:
+    """``fc`` as per-window arrays of ``shapes``: a sequence of per-window
+    arrays (a stacked ``(n, h, 9)`` array is one), or the flat
+    :func:`pack` layout. ``None`` when it does not fit."""
+    if isinstance(fc, np.ndarray) and fc.ndim == 2:
+        return unpack(fc, shapes)
+    try:
+        if len(fc) != len(shapes):
+            return None
+        out = [np.asarray(q, dtype=np.float64) for q in fc]
+    except (TypeError, ValueError):
+        return None
+    if any(q.shape != tuple(s) for q, s in zip(out, shapes, strict=True)):
+        return None
+    return out
+
+
+def check_shape(fc, shapes: Sequence[tuple[int, ...]], what: str) -> list[np.ndarray]:
+    a = _windowed(fc, shapes)
+    if a is None:
+        raise JobFailed("forecast_malformed", f"{what}: not the {len(shapes)} windows' shapes")
+    return a
+
+
+def entry_forecast_problem(fc, shapes: Sequence[tuple[int, ...]]) -> str | None:
+    """Why the ENTRY's own forecasts are unusable (a charged loss), else
+    None. Never a retry: an entry that emits NaN / inf or malformed output
+    when the regime looks bad for it must not get a fresh draw. ``shapes``:
+    every window's :func:`forecast_shape` (its own ``h`` and channels)."""
+    a = _windowed(fc, shapes)
+    if a is None:
+        return "forecast_malformed"
+    if not all(np.isfinite(q).all() for q in a):
+        return "forecast_nonfinite"
+    return None
+
+
+def _cut(q: np.ndarray, n: int) -> np.ndarray:
+    """A ``(h, 9)`` / ``(C, h, 9)`` forecast cut to a target of ``n`` steps."""
+    return q[..., :int(n), :]
+
+
+def base_skill_x(c0: float, m0: float, c1: float, m1: float, cb: float, *,
+                 base_floor: float, clip: float) -> float:
+    """One window's base-model score (module docstring): bar ``(c0, m0)``,
+    entry ``(c1, m1)``, base CRPS ``cb``. Positive = the entry better."""
+    den = max(float(cb), float(base_floor) * float(c0), 1e-12)
+    t_crps = min(max((float(c0) - float(c1)) / den, -clip), clip)
+    t_mase = min(max(float(m0) - float(m1), -clip), clip)
+    return 0.5 * t_crps + 0.5 * t_mase
+
+
+def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floor: float,
+               horizon: int | None = None, fc_base=None, statistic: str = "log_ratio",
+               base_floor: float = 0.1, base_clip: float = 2.0) -> HalfScores:
+    """Paired per-window log-ratios, each window scored as lane D scores it
+    (owner 2026-12-11): at its OWN horizon ``h`` (:func:`window_h`;
+    ``horizon`` is only the fixed-rule default) over every kept channel
+    (``(C, h, 9)`` forecast of a ``(C, h)`` target: lane D's
+    ``score_window`` multichannel mean), NaN target points MASKED by the
+    lane D scorers (never a reason to drop). ``fc_*``: per-window arrays
+    (:func:`window_shapes`) or the flat :func:`pack` layout.
+
+    BLAME (security audit 2026-12-08): a window where the BAR's forecast is
+    non-finite or unscorable counts as the bar losing it at the clamp floor
+    (``x = +log(1/floor)``), so a bar that faults on chosen windows only
+    helps its challengers. The entry's forecasts must already be clean
+    (:func:`entry_forecast_problem`)."""
+    from ..eval.bootstrap import clamped_log_ratios
+    from ..eval.lane_d_scorer import score_window
+
+    n = len(windows)
+    if n == 0:
+        raise JobFailed("no_windows", "public" if public else "live")
+    if statistic not in STATISTICS:
+        raise ValueError(f"statistic {statistic!r} not in {STATISTICS}")
+    shapes = window_shapes(windows, horizon)
+    a = check_shape(fc_bar, shapes, "bar")
+    b = check_shape(fc_ent, shapes, "entry")
+    if not all(np.isfinite(q).all() for q in b):
+        raise ValueError("score_half needs the entry's clean forecasts")
+    base = statistic == "base_skill"
+    if base:
+        if fc_base is None:
+            raise JobFailed("base_forecast_missing", "public" if public else "live")
+        z = check_shape(fc_base, shapes, "base")
+        if not all(np.isfinite(q).all() for q in z):
+            raise JobFailed("base_forecast_nonfinite", "the pinned base model")
+        if not 0.0 < float(base_floor) <= 1.0 or not float(base_clip) > 0.0:
+            raise ValueError("base_floor must be in (0, 1] and base_clip > 0")
+    scale = None
+    if public:
+        from ..validator.lane_d_public import scale_history as scale
+    lim = float(base_clip) if base else math.log(1.0 / float(floor))
+    xs, cl = [], []
+    dropped = faults = 0
+    for i, w in enumerate(windows):
+        hist = scale(w["history"]) if scale is not None else w["history"]
+        tgt = np.asarray(w["target"], dtype=np.float64)[..., :shapes[i][-2]]
+        k = tgt.shape[-1]
+        sp = int(w["seasonal_period"])
+        try:
+            c1, m1 = score_window(_cut(b[i], k), tgt, hist, sp)
+        except ValueError:
+            dropped += 1                 # the target has no scale: nobody's fault
+            continue
+        bar_ok = bool(np.isfinite(a[i]).all())
+        if bar_ok:
+            try:
+                c0, m0 = score_window(_cut(a[i], k), tgt, hist, sp)
+                bar_ok = math.isfinite(c0) and math.isfinite(m0)
+            except ValueError:
+                bar_ok = False
+        if not (math.isfinite(c1) and math.isfinite(m1)):
+            raise JobFailed("score_nonfinite", str(w.get("window_id")))
+        if bar_ok and base:
+            try:
+                cb, _ = score_window(_cut(z[i], k), tgt, hist, sp)
+            except ValueError as e:
+                raise JobFailed("base_forecast_unscorable", str(w.get("window_id"))) from e
+            xs.append(base_skill_x(c0, m0, c1, m1, cb, base_floor=base_floor, clip=lim))
+        elif bar_ok:
+            xs.append(float(clamped_log_ratios([c0], [m0], [c1], [m1], floor=floor)[0]))
+        else:
+            faults += 1
+            xs.append(lim)
+        src = str(w.get("source") or "")
+        cl.append(f"{src}|{w.get('family', '')}" if public else src)
+    return HalfScores(np.asarray(xs, dtype=np.float64), cl, dropped, faults, statistic)
+
+
+def half_stat(h: HalfScores, *, alpha: float, B: int, seed: str
+              ) -> tuple[float, float, int, int]:
+    """``(lcb, point gain, n, clusters)`` of the entry over the bar."""
+    from ..eval.bootstrap import log_gain, parts_maxt_lcbs
+
+    n = int(h.x.size)
+    if n == 0:
+        return float("nan"), float("nan"), 0, 0
+    if h.statistic == "base_skill":
+        lcb = linear_lcb(h.x, h.clusters, alpha=alpha, B=B, seed=seed)
+        return lcb, float(np.mean(h.x)), n, len(set(h.clusters))
+    lcb = parts_maxt_lcbs([([h.x], list(h.clusters), 1.0)], alpha=alpha, B=B, seed=seed)[0]
+    return float(lcb), log_gain(float(np.mean(h.x))), n, len(set(h.clusters))
+
+
+def linear_lcb(x: np.ndarray, clusters: list, *, alpha: float, B: int, seed: str) -> float:
+    """The studentised cluster-bootstrap LCB of ``mean x`` on the LINEAR
+    scale: the one-member, one-part case of ``parts_maxt_lcbs`` (the same
+    seeded cluster draw) without the ``1 - exp(-T)`` map."""
+    return parts_linear_lcb([(x, clusters, 1.0)], alpha=alpha, B=B, seed=seed)
+
+
+def parts_linear_lcb(parts, *, alpha: float, B: int, seed: str) -> float:
+    """The weighted multi-part form of :func:`linear_lcb` (owner 2026-12-12,
+    lane B's combined live + public statistic): ``parts`` is ``[(x,
+    clusters, w)]`` in a fixed order; each replicate resamples clusters
+    WITHIN each part (one ``(B, g_p)`` draw per part, parts in order, from
+    one generator seeded by ``seed``) and combines ``T = sum_p w_p M_p``.
+    One part of weight 1 is exactly :func:`linear_lcb`'s draw. A part with
+    ``w == 0`` or no windows is left out (no draw)."""
+    from ..eval.bootstrap import _seed_to_int, cluster_codes
+
+    used = [(np.asarray(x, dtype=np.float64), list(c), float(w)) for x, c, w in parts
+            if float(w) > 0.0 and np.asarray(x).size > 0]
+    if not used:
+        return float("nan")
+    rng = np.random.default_rng(_seed_to_int(seed))
+    T = np.zeros(int(B))
+    t = 0.0
+    for x, clusters, w in used:
+        n = x.size
+        codes = cluster_codes(clusters, n)
+        g = int(codes.max()) + 1
+        idx = rng.integers(0, g, size=(int(B), g))
+        cnt = np.bincount(codes, minlength=g).astype(np.float64)
+        bag_n = np.maximum(cnt[idx].sum(axis=1), 1.0)
+        s_c = np.bincount(codes, weights=x, minlength=g)
+        T += w * (s_c[idx].sum(axis=1) / bag_n)
+        t += w * float(x.sum() / n)
+    se = max(float(np.std(T, ddof=1)), 1e-12)
+    crit = float(np.quantile((t - T) / se, 1.0 - alpha))
+    return float(t - crit * se)
+
+
+def combined_stat(live: HalfScores, public: HalfScores, w: float, *, alpha: float, B: int,
+                  seed: str) -> tuple[float, float]:
+    """``(lcb, point gain)`` of the combined statistic ``(1 - w) live + w
+    public`` (owner 2026-12-12): the two-part cluster bootstrap of
+    :func:`parts_linear_lcb` (``base_skill``) or lane D's
+    :func:`~cascade.eval.bootstrap.parts_maxt_lcbs` (log ratios)."""
+    from ..eval.bootstrap import log_gain, parts_maxt_lcbs
+
+    wl, wp = 1.0 - float(w), float(w)
+    m = wl * float(np.mean(live.x)) + wp * float(np.mean(public.x))
+    if live.statistic == "base_skill":
+        lcb = parts_linear_lcb([(live.x, live.clusters, wl), (public.x, public.clusters, wp)],
+                               alpha=alpha, B=B, seed=seed)
+        return float(lcb), m
+    lcb = parts_maxt_lcbs([([live.x], list(live.clusters), wl),
+                           ([public.x], list(public.clusters), wp)],
+                          alpha=alpha, B=B, seed=seed)[0]
+    return float(lcb), log_gain(m)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    passed: bool
+    target_lcb: float | None
+    live_gain: float | None
+    public_lcb: float | None
+    public_gain: float | None
+    n_live: int
+    n_live_clusters: int
+    n_public: int
+    inconclusive: str
+    guard_reason: str
+    bar_faults: int = 0
+    live_lcb: float | None = None       # the live half alone (target_lcb is the combined LCB)
+    public_weight: float = 0.0
+
+
+def judge(live: HalfScores, public: HalfScores, terms: ConsensusTerms, *,
+          seed: str, public_expected: int, public_weight: float = 0.0) -> Verdict:
+    """The arch verdict (module docstring). Raises :class:`JobFailed` on
+    ``n = 0`` live windows or an empty / partial public suite."""
+    if live.x.size == 0:
+        raise JobFailed("no_live_windows", "n = 0 after scoring")
+    n_pub = int(public.x.size) + int(public.dropped)
+    if n_pub == 0:
+        raise JobFailed("public_suite_empty")
+    if n_pub != int(public_expected):
+        raise JobFailed("public_suite_partial", f"{n_pub} of {public_expected}")
+    lcb, gain, n, k = half_stat(live, alpha=terms.alpha, B=terms.bootstrap_B,
+                                seed=f"{seed}|live")
+    plcb, pgain, pn, _ = half_stat(public, alpha=terms.alpha, B=terms.bootstrap_B,
+                                   seed=f"{seed}|public")
+    faults = int(live.bar_faults) + int(public.bar_faults)
+    if pn == 0:
+        raise JobFailed("public_suite_empty", "every public window dropped")
+    if n < terms.min_target_windows or k < terms.min_target_clusters:
+        return Verdict(False, None, None, None, None, n, k, pn,
+                       f"floors: {n} windows / {k} sources < {terms.min_target_windows} / "
+                       f"{terms.min_target_clusters}", "", faults)
+    guard_ok = plcb >= -terms.tau_public
+    guard_reason = "" if guard_ok else f"public LCB {plcb:.4f} < -{terms.tau_public}"
+    w = float(public_weight)
+    if w > 0.0:
+        clcb, cgain = combined_stat(live, public, w, alpha=terms.alpha, B=terms.bootstrap_B,
+                                    seed=f"{seed}|combined")
+    else:
+        clcb, cgain = lcb, gain
+    passed = bool(clcb >= terms.gain_margin and cgain > 0.0 and guard_ok)
+    return Verdict(passed, float(clcb), float(gain), float(plcb), float(pgain), n, k, pn, "",
+                   guard_reason, faults, live_lcb=float(lcb), public_weight=w)
+
+
+def judge_both(v_arch: Verdict, v_lane_d: Verdict) -> tuple[Verdict, dict]:
+    """Owner 2026-12-09: a challenger paired against the sitting arch king
+    (the current lane B king) must ALSO beat the current lane D king on the
+    same windows. Passes iff both verdicts pass; ``target_lcb`` is the
+    smaller LCB (so the frozen ``passed => target_lcb >= gain_margin`` holds
+    for the binding comparison); inconclusive if either is; the public guard
+    is the weaker of the two. Returns ``(verdict, additive row fields)``."""
+    extra = {"lcb_vs_arch": v_arch.target_lcb, "lcb_vs_lane_d": v_lane_d.target_lcb,
+             "gain_vs_arch": v_arch.live_gain, "gain_vs_lane_d": v_lane_d.live_gain}
+    if v_arch.inconclusive or v_lane_d.inconclusive:
+        why = v_arch.inconclusive or f"vs lane D: {v_lane_d.inconclusive}"
+        return Verdict(False, None, None, None, None, v_arch.n_live, v_arch.n_live_clusters,
+                       v_arch.n_public, why, "", v_arch.bar_faults), extra
+    pick = v_arch if float(v_arch.target_lcb) <= float(v_lane_d.target_lcb) else v_lane_d
+    plcb = min(float(v_arch.public_lcb), float(v_lane_d.public_lcb))
+    reason = v_arch.guard_reason or (f"vs lane D: {v_lane_d.guard_reason}"
+                                     if v_lane_d.guard_reason else "")
+    return Verdict(bool(v_arch.passed and v_lane_d.passed), float(pick.target_lcb),
+                   float(pick.live_gain), plcb, float(pick.public_gain), v_arch.n_live,
+                   v_arch.n_live_clusters, v_arch.n_public, "", reason,
+                   int(v_arch.bar_faults), live_lcb=pick.live_lcb,
+                   public_weight=v_arch.public_weight), extra
+
+
+def defence_verdict(live: HalfScores, terms: ConsensusTerms, *, seed: str) -> dict:
+    """The arch king's re-check against the current lane D king. ``live``
+    is scored with the KING in the bar position and the lane D king in the
+    entry position (``x > 0`` = the lane D king better; a king window fault
+    counts as the king losing that window). The king LOSES iff the floors
+    hold and the lane D king is better at the signed alpha: ``LCB > 0``.
+    Floors short = inconclusive (the king holds)."""
+    if live.x.size == 0:
+        raise JobFailed("no_live_windows", "defence: n = 0 after scoring")
+    lcb, gain, n, k = half_stat(live, alpha=terms.alpha, B=terms.bootstrap_B, seed=f"{seed}|def")
+    if n < terms.min_target_windows or k < terms.min_target_clusters:
+        return {"defence": True, "lost": False, "inconclusive": f"floors: {n} / {k}",
+                "lcb_lane_d_over_king": None, "n_live": n, "n_live_clusters": k,
+                "bar_faults": int(live.bar_faults)}
+    return {"defence": True, "lost": bool(lcb > 0.0), "inconclusive": "",
+            "lcb_lane_d_over_king": float(lcb), "gain_lane_d_over_king": float(gain),
+            "n_live": n, "n_live_clusters": k, "bar_faults": int(live.bar_faults)}
+
+
+def entry_fault_verdict(code: str) -> Verdict:
+    """A CHARGED LOSS: the entry's own fault (build, MoE rule, its NaN /
+    inf / malformed output, timeout, wall or memory cap). Conclusive, never
+    passes, never retried."""
+    return Verdict(False, None, None, None, None, 0, 0, 0, "", f"entry_fault:{code}", 0)
+
+
+def verdict_row(v: Verdict, *, hotkey: str, uid: int, provenance: Mapping) -> dict:
+    """The receipt's single-target lane B verdict row for slot ``arch``."""
+    row = {
+        "domain": SLOT, "stage": "verdict", "hotkey": str(hotkey), "uid": int(uid),
+        "passed": bool(v.passed),
+        "target_lcb": v.target_lcb,
+        "guard_lcbs": {},
+        "public_lcbs": {} if v.public_lcb is None else {"public": float(v.public_lcb)},
+        "guard_reason": v.guard_reason,
+        "inconclusive": v.inconclusive,
+        "track": "arch",
+        "live_gain": v.live_gain, "public_gain": v.public_gain,
+        "n_live": v.n_live, "n_live_clusters": v.n_live_clusters, "n_public": v.n_public,
+        "bar_faults": v.bar_faults,
+        "live_lcb": v.live_lcb, "public_weight": v.public_weight,
+    }
+    for k, val in provenance.items():
+        if k in row:
+            raise ValueError(f"provenance key {k!r} collides with a verdict field")
+        row[k] = val
+    return row
+
+
+def frozen_row_problem(row: Mapping, terms: ConsensusTerms) -> str | None:
+    """The frozen 890fe6d1 single-target rule, restated (G2 runs the real
+    frozen code; this keeps the main validator from ever emitting a row the
+    satellites would burn on)."""
+    if "targets" in row or "gain_bar" in row:
+        return "arch rows must be single-target rows"
+    if row.get("domain") != SLOT or row.get("stage") not in ("verdict", "stale"):
+        return "arch row must be a verdict- or stale-stage row for slot 'arch'"
+    if not row.get("passed"):
+        return None
+    if row.get("stage") != "verdict":
+        return "only a verdict-stage row may pass"
+    lcb = row.get("target_lcb")
+    if lcb is None or not math.isfinite(float(lcb)) or float(lcb) < terms.gain_margin:
+        return f"passed with target_lcb {lcb!r} below {terms.gain_margin}"
+    if any(float(x) < -terms.tau_domain for x in (row.get("guard_lcbs") or {}).values()):
+        return "passed below a guard"
+    if any(float(x) < -terms.tau_public for x in (row.get("public_lcbs") or {}).values()):
+        return "passed below a public guard"
+    if SLOT in (row.get("guard_lcbs") or {}):
+        return "the slot is also a guard"
+    return None

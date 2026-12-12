@@ -1,0 +1,160 @@
+"""Box <-> judge pod: the rental interface and the ssh transport (box side,
+stdlib only).
+
+Policy (owner 2026-12-03 + PLAN §5, security audit 2026-12-08):
+
+* one Lium pod per JOB, rented on demand, terminated right after the job
+  (success, fault or crash; a restart terminates any pod the ledger still
+  records as alive) — never reused, never standing, never the lane D eval
+  pod, never the validator box; GPU = Lium only;
+* the pinned SKU (``laneb_arch.toml pod_sku``, sm_80 / sm_89 for torch
+  2.4.1+cu124) and the pinned image digest;
+* ZERO credentials on the pod: the box pushes only the release code (git
+  bundle of the release HEAD), the job request (histories, never targets),
+  the bar checkpoint(s) and the entry files; the pod reaches nothing;
+* the box pulls ``reply.json`` + ``forecasts.npz`` only.
+
+Renting is an injected :class:`PodProvider` (this build ships no live
+provider and rents nothing; the Lium adapter is wired by the operator).
+"""
+
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol
+
+SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+               "-o", "UserKnownHostsFile=/dev/null",      # Lium reuses ip:port (2026-09-15)
+               "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
+               "-o", "ConnectTimeout=20")
+REMOTE_ROOT = "/workspace/laneb_arch"
+
+
+class PodInfraError(RuntimeError):
+    """Rental / ssh / transfer failure: provably ours, retried."""
+
+
+@dataclass(frozen=True)
+class PodHandle:
+    pod_id: str
+    host: str
+    port: int
+    user: str = "root"
+    key_paths: tuple[str, ...] = ("/root/.ssh/id_ed25519", "/root/.ssh/lium_cascade_ed25519")
+
+    def record(self) -> dict:
+        d = asdict(self)
+        d["key_paths"] = list(self.key_paths)
+        return d
+
+    @classmethod
+    def from_record(cls, d: dict) -> PodHandle:
+        return cls(pod_id=str(d["pod_id"]), host=str(d["host"]), port=int(d["port"]),
+                   user=str(d.get("user") or "root"),
+                   key_paths=tuple(d.get("key_paths") or cls.key_paths))
+
+
+class PodProvider(Protocol):
+    def rent(self, *, sku: str, image: str, label: str) -> PodHandle: ...
+
+    def terminate(self, pod_id: str) -> None: ...
+
+
+Runner = Callable[..., subprocess.CompletedProcess]
+
+
+class Transport:
+    """ssh / tar transport to one pod. ``run`` is ``subprocess.run`` (tests
+    inject a fake)."""
+
+    def __init__(self, pod: PodHandle, *, run: Runner = subprocess.run,
+                 remote_root: str = REMOTE_ROOT) -> None:
+        self.pod = pod
+        self._run = run
+        self.remote_root = remote_root
+
+    def _ssh_argv(self, remote_cmd: str) -> list[str]:
+        argv = ["ssh", *SSH_OPTIONS, "-p", str(self.pod.port)]
+        for k in self.pod.key_paths:
+            argv += ["-i", k]
+        return [*argv, f"{self.pod.user}@{self.pod.host}", remote_cmd]
+
+    def ssh(self, remote_cmd: str, *, timeout: float, input_bytes: bytes | None = None
+            ) -> subprocess.CompletedProcess:
+        try:
+            out = self._run(self._ssh_argv(remote_cmd), input=input_bytes, capture_output=True,
+                            timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise PodInfraError(f"ssh: {type(e).__name__}") from e
+        if out.returncode != 0:
+            raise PodInfraError(f"ssh rc={out.returncode}")
+        return out
+
+    def hello(self) -> dict:
+        out = self.ssh(f"cd {self.remote_root}/code && .venv/bin/python -P -m "
+                       "cascade.laneb_arch.pod_job hello", timeout=180)
+        try:
+            return json.loads(out.stdout.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError) as e:
+            raise PodInfraError("hello unparseable") from e
+
+    def push_code(self, bundle: bytes, head: str) -> None:
+        """The release code as a git bundle checked out at ``head`` (the
+        handshake then proves the tree)."""
+        r = shlex.quote(self.remote_root)
+        cmd = (f"mkdir -p {r} && cat > {r}/code.bundle && rm -rf {r}/code.git && "
+               f"git clone -q --no-checkout {r}/code.bundle {r}/code.git && "
+               f"git -C {r}/code.git checkout -q {shlex.quote(head)} && "
+               f"mkdir -p {r}/code && cp -a {r}/code.git/. {r}/code/ && "
+               f"(test -x {r}/code/.venv/bin/python || ln -s /opt/cascade/.venv {r}/code/.venv)")
+        self.ssh(cmd, timeout=600, input_bytes=bundle)
+
+    def push_dir(self, local: Path, remote_name: str) -> None:
+        """``local`` streamed as tar straight into the pod (``tar | ssh``):
+        never held in box memory. A job dir carries two ~2.5 GB weight files
+        (the lane D king + the entry); buffering them OOMs the 7 GB box."""
+        r = shlex.quote(f"{self.remote_root}/{remote_name}")
+        remote = self._ssh_argv(f"rm -rf {r} && mkdir -p {r} && tar -C {r} -xf -")
+        pipe = (f"set -o pipefail; tar -C {shlex.quote(str(local))} -cf - . | "
+                f"{shlex.join(remote)}")
+        try:
+            out = self._run(["bash", "-c", pipe], capture_output=True, timeout=1800)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise PodInfraError(f"push_dir: {type(e).__name__}") from e
+        if out.returncode != 0:
+            raise PodInfraError(f"push_dir rc={out.returncode}")
+
+    def run_job(self, *, timeout: float) -> None:
+        r = self.remote_root
+        self.ssh(f"cd {r}/code && .venv/bin/python -P -m cascade.laneb_arch.pod_job run "
+                 f"--req {r}/req --out {r}/out", timeout=timeout)
+
+    def pull(self, local: Path) -> None:
+        r = shlex.quote(f"{self.remote_root}/out")
+        out = self.ssh(f"tar -C {r} -cf - reply.json $(test -f {r}/forecasts.npz && "
+                       "echo forecasts.npz)", timeout=1800)
+        local.mkdir(parents=True, exist_ok=True)
+        x = subprocess.run(["tar", "-C", str(local), "-xf", "-", "--no-same-owner",
+                            "--no-same-permissions", "reply.json", "forecasts.npz"],
+                           input=out.stdout, capture_output=True, check=False)
+        if not (local / "reply.json").is_file():
+            raise PodInfraError(f"pull: no reply.json (tar rc={x.returncode})")
+        names = sorted(p.name for p in local.iterdir())
+        if any(n not in ("reply.json", "forecasts.npz") for n in names):
+            raise PodInfraError(f"pull: unexpected files {names}")
+
+
+def release_bundle(release_root: Path, *, run: Runner = subprocess.run) -> tuple[bytes, str]:
+    """``(git bundle bytes, HEAD)`` of the box's release tree."""
+    head = run(["git", "-C", str(release_root), "rev-parse", "HEAD"], capture_output=True,
+               text=True, check=False)
+    b = run(["git", "-C", str(release_root), "bundle", "create", "-", "HEAD"],
+            capture_output=True, check=False)
+    if head.returncode != 0 or b.returncode != 0:
+        raise PodInfraError("cannot bundle the release tree")
+    return b.stdout, head.stdout.strip()

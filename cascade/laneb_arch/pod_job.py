@@ -1,0 +1,644 @@
+"""The judge pod's job entry point (pod only; torch is imported by the
+sandboxed children, never by this trusted parent).
+
+    python -P -m cascade.laneb_arch.pod_job hello
+    python -P -m cascade.laneb_arch.pod_job run --req <dir> --out <dir>
+
+``<req>`` (pushed by the box; NO targets, NO scores, NO credentials)::
+
+    request.json    the job spec (:data:`REQUEST_SCHEMA`)
+    histories.npz   h0..h{n-1}: every window's history, live, public and the
+                    smoke set MIXED in the box's shuffled order, so a model
+                    cannot tell a smoke batch from a scored one; ``(L,)`` or
+                    ``(C, L)`` (lane D's channel pick already applied)
+
+Owner 2026-12-11 (judged like lane D): ``request.json`` ``horizons`` gives
+every window its own ``h`` (lane D's GIFT bands); each batch of ``order``
+holds ONE ``h`` and one model call forecasts it jointly (a ``(C, L)``
+window is C rows of the recipe's output, :func:`split_batch`). Every
+model's forecasts are written to ``forecasts.npz`` FLAT (``(sum C_i * h_i,
+9)``, :func:`.stats.pack`); the box unpacks them with the shapes it built.
+The smoke (export / verifier) windows stay univariate at ONE horizon
+(``smoke_horizon``): the exported graph is traced at one shape.
+    ref/            the lane D king checkpoint (wall reference; the bar
+                    while the arch slot is vacant)
+    king/           the sitting arch king's entry files (only when one sits)
+    entry/          the entry's model/ package, weights.safetensors, config.json
+
+Three SEPARATE sandbox launches, one model each:
+
+1. the lane D king (repo code): the wall reference, and the bar while the
+   slot is vacant; then, when an arch king sits, the arch king (its own
+   launch) as the bar; per-batch walls measured by this parent;
+2. the entry: forecasts every batch under the hard wall bound (per batch
+   ``<= batch_slack x k_arch x`` the bar's wall on the same batch, plus the
+   ``k_arch`` bound on the total), GPU memory measured outside; then exports
+   its graph on the smoke windows;
+3. the trusted verifier (``which = verify``, no miner code): the MoE rule
+   on the exported graph (:mod:`.verify`).
+
+Blame (security audit 2026-12-08, incentive audit): an entry fault — build,
+MoE rule, timeout, its own NaN / inf, malformed output, wall or memory cap —
+is a CHARGED LOSS (``entry.ok = false``, never retried). A bar fault on a
+window is kept as a non-finite row (the box scores it as the bar losing that
+window); a bar that cannot run at all is ``king.ok = false`` (the box
+strikes / vacates it and re-pairs against the lane D king). Only provably
+OUR faults (``SandboxInfraError``: isolation, spawn, nvidia-smi) are
+``infra`` and retried.
+
+Re-attach: a finished ``<out>/reply.json`` for the same job key is returned
+as is (a restarted box never re-runs a judged job on the pod).
+
+Owner 2026-12-09 additions:
+
+* ``ref_q`` (the lane D king's forecasts) is returned whenever an arch king
+  sits: the box judges the entry against BOTH kings.
+* Window independence: after its scored batches every MINER model (entry
+  and arch king) re-forecasts the box-chosen hidden ``audit`` windows one at
+  a time; a relative difference above ``audit_tol`` (or a different
+  finite / non-finite pattern) is ``batch_coupled`` — a charged loss for the
+  entry, a bar fault for the king.
+* ``defence``: the entry slot holds the sitting arch king (re-check against
+  the lane D king): its window faults are kept as rows, no wall cap / export
+  / verifier (all passed when it was crowned).
+* Side information (``req/side.json``): ``graph/1`` is computed here (numpy,
+  :func:`.side.graph_features`, misaligned cohorts refused); ``text/1`` /
+  ``vision/1`` by the pinned encoders in their own trusted sandbox launch
+  (``which = encode``) from :data:`ENCODER_CACHE` (files staged only when
+  their sha256 equals the pin; else ``infra``). Every miner model gets the
+  same arrays, only for its declared channels.
+
+Owner 2026-12-10 (option A): ``request.json`` ``base`` (the
+``base_model`` pin: repo, files, runtime, params) makes the pod run the
+base model (e.g. Chronos-3, torch >= 2.7) in ITS OWN pinned runtime image
+(``runtime = <repo>@sha256:...``, :func:`compute_base`, the standalone
+:mod:`.base_runner`), from :data:`BASE_CACHE` (files staged only when their
+sha256 equals the pin), no network. Its forecasts are ``base_q``; any base
+failure is ``infra`` (ours, retried). Contestant models keep the pinned
+torch 2.4.1 environment.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import numpy as np
+
+from .stats import pack
+
+# /3 + /2 (owner 2026-12-11, judged like lane D): every window its own
+# horizon (``horizons``, batches of one h) and maybe (C, L) multichannel;
+# forecasts.npz holds each model's ragged forecasts flat (.stats.pack).
+REQUEST_SCHEMA = "laneb-arch-request/3"
+REPLY_SCHEMA = "laneb-arch-reply/2"
+# POD-TIME TODO (owner): the pod image (or the job push) carries the pinned
+# encoder files at <ENCODER_CACHE>/<repo with "/" -> "__">/<file>.
+ENCODER_CACHE = os.environ.get("CASCADE_LANEB_ENCODERS", "/opt/cascade-encoders")
+# Owner 2026-12-10 (option A): the base model's pinned files live at
+# <BASE_CACHE>/<repo with "/" -> "__">/<file>; it runs in its own pinned
+# runtime image (base_model.runtime) through this container CLI.
+BASE_CACHE = os.environ.get("CASCADE_LANEB_BASE_MODELS", "/opt/cascade-base-models")
+BASE_DOCKER = os.environ.get("CASCADE_LANEB_BASE_DOCKER", "docker")
+BASE_TIMEOUT_S = 3600
+# The container's read-only inputs are staged HERE, never under the job dir:
+# Lium pods mount /root as gocryptfs (FUSE) and dockerd cannot bind-mount
+# from it ("change mount propagation ... no such file", 2026-12-10 e2e).
+BASE_STAGE = os.environ.get("CASCADE_LANEB_BASE_STAGE", "/tmp")
+
+
+class BaseModelError(RuntimeError):
+    """The base model could not produce finite forecasts: always OUR fault
+    (``infra``, retried), never charged to a miner."""
+
+
+# Production pods (2026-12-12): a freshly rented judge pod has no model
+# files. The TRUSTED parent (never the sandbox) fetches each pinned public
+# file from the Hugging Face Hub at the pin's ``revision`` when it is missing
+# or not the pinned sha256, writes it atomically and re-checks the sha256.
+# No credential is used (public, Apache-2.0 repos). 0 = never fetch.
+FETCH_PINNED = os.environ.get("CASCADE_LANEB_FETCH_PINNED", "1") != "0"
+HF_ENDPOINT = os.environ.get("CASCADE_LANEB_HF_ENDPOINT", "https://huggingface.co")
+
+
+def _sha256_file(f: Path) -> str:
+    h = hashlib.sha256()
+    with f.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def ensure_pinned(repo: str, revision: str, files: dict, cache: Path, *,
+                  fetch: bool | None = None, opener=None) -> list[str]:
+    """Make ``cache/<repo with "/" -> "__">/<name>`` hold every pinned file
+    at its sha256: fetch a missing or mismatched one from the Hub at the
+    pinned ``revision`` (a 40-hex commit, never a branch). Returns the names
+    fetched. Raises ``ValueError`` when a file cannot be brought to its pin."""
+    import re
+    import urllib.request
+
+    fetch = FETCH_PINNED if fetch is None else fetch
+    src = cache / str(repo).replace("/", "__")
+    got = []
+    for name, sha in sorted(files.items()):
+        f = src / name
+        if f.is_file() and _sha256_file(f) == sha:
+            continue
+        if not fetch:
+            raise ValueError(f"{repo}: {name} missing or not the pinned sha256")
+        if not re.fullmatch(r"[0-9a-f]{40}", str(revision or "")):
+            raise ValueError(f"{repo}: cannot fetch {name}: the pin has no 40-hex revision")
+        url = f"{HF_ENDPOINT}/{repo}/resolve/{revision}/{name}"
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f.name + ".part")
+        try:
+            with (opener or urllib.request.urlopen)(url, timeout=600) as r, tmp.open("wb") as out:
+                shutil.copyfileobj(r, out, 1 << 22)
+        except OSError as e:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"{repo}: fetch {name} failed ({type(e).__name__})") from e
+        if _sha256_file(tmp) != sha:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"{repo}: fetched {name} is not the pinned sha256")
+        tmp.replace(f)
+        got.append(name)
+    return got
+
+
+def _stage_base(base: dict, dest: Path, cache: Path) -> None:
+    """Copy the base model's pinned files (sha256-checked) into ``dest``."""
+    try:
+        ensure_pinned(str(base["repo"]), str(base.get("revision") or ""), base["files"], cache)
+    except ValueError as e:
+        raise BaseModelError(f"base model: {e}") from e
+    src = cache / str(base["repo"]).replace("/", "__")
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, sha in sorted(base["files"].items()):
+        f = src / name
+        if not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest() != sha:
+            raise BaseModelError(f"base model: {name} missing or not the pinned sha256")
+        (dest / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(f, dest / name)
+
+
+def base_docker_argv(runtime: str, bin_dir: Path, in_dir: Path, *,
+                     docker: str = BASE_DOCKER, gpu: bool = True) -> list[str]:
+    """The container launch: the pinned image by digest, no network, a
+    read-only root, the runner + inputs mounted read-only and NO writable
+    host path (the reply is the npz on stdout)."""
+    argv = [docker, "run", "--rm", "--network", "none", "--read-only",
+            "--tmpfs", "/tmp", "--ipc", "host",
+            "-v", f"{bin_dir}:/job/bin:ro", "-v", f"{in_dir}:/job/in:ro",
+            "-e", "HF_HUB_OFFLINE=1", "-e", "TRANSFORMERS_OFFLINE=1"]
+    if gpu:
+        argv += ["--gpus", "all"]
+    return argv + ["--entrypoint", "python", runtime, "/job/bin/base_runner.py", "/job/in"]
+
+
+def _tail(b) -> str:
+    return (b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b or ""))[-300:]
+
+
+def base_rows(hists, horizons) -> tuple[list[np.ndarray], list[int]]:
+    """The base model's univariate rows: a univariate window is one row, a
+    ``(C, L)`` window its C channels as C independent rows (owner
+    2026-12-11: the base model is a univariate forecaster and lane D has no
+    univariate-model path; each kept channel is forecast on its own
+    history), each at its window's ``h``. Row order = window order,
+    channels ascending, so the rows' ``(h, 9)`` blocks concatenated are the
+    windows' :func:`.stats.pack` layout. Pure."""
+    from ..eval.lane_d_scorer import forecast_rows
+
+    rows, hs = [], []
+    for hist, h in zip(hists, horizons, strict=True):
+        a = np.asarray(hist, dtype=np.float64)
+        if forecast_rows([a])[0] == 1:
+            rows.append(a.reshape(-1))
+            hs.append(int(h))
+        else:
+            rows += [a[c] for c in range(a.shape[0])]
+            hs += [int(h)] * a.shape[0]
+    return rows, hs
+
+
+def compute_base(work: Path, base: dict, hists, horizons, *, run=None,
+                 cache: Path | None = None, docker: str | None = None,
+                 stage: str | None = None) -> np.ndarray:
+    """The pinned base model's forecasts of every window at its own ``h``
+    (:func:`base_rows`), flat ``(sum C_i * h_i, 9)`` (the
+    :func:`.stats.pack` layout), from its own runtime image (trusted, no
+    miner code). ``horizons``: one ``h`` per window (an int = every window).
+    Any failure, a wrong shape or a non-finite value is :class:`BaseModelError`."""
+    import subprocess
+    import tempfile
+
+    root = work / "base"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    st = Path(tempfile.mkdtemp(prefix="laneb-base-", dir=stage or BASE_STAGE))
+    try:
+        hz = ([int(horizons)] * len(hists) if np.ndim(horizons) == 0
+              else [int(h) for h in horizons])
+        rows, row_h = base_rows(hists, hz)
+        return _run_base(root, st, base, rows, row_h, run=run or subprocess.run,
+                         cache=cache, docker=docker)
+    finally:
+        shutil.rmtree(st, ignore_errors=True)
+
+
+def _run_base(root: Path, st: Path, base: dict, hists, row_h: list[int], *, run, cache,
+              docker) -> np.ndarray:
+    import subprocess
+
+    runtime = str(base["runtime"])
+    bin_dir, in_dir = st / "bin", st / "in"
+    for d in (bin_dir, in_dir):
+        d.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).with_name("base_runner.py"), bin_dir / "base_runner.py")
+    _stage_base(base, in_dir / "model", Path(cache or BASE_CACHE))
+    np.savez(in_dir / "histories.npz", **{f"h{i}": np.asarray(h) for i, h in enumerate(hists)})
+    (in_dir / "spec.json").write_text(json.dumps(
+        {"n": len(hists), "prediction_lengths": [int(h) for h in row_h], "device": "cuda",
+         "quantile_levels": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9],
+         "params": dict(base.get("params") or {})}, sort_keys=True), encoding="utf-8")
+    dk = docker or BASE_DOCKER
+    try:
+        pull = run([dk, "pull", "-q", runtime], capture_output=True, timeout=1800)
+        if pull.returncode != 0:
+            raise BaseModelError(f"base model: pull {runtime} failed: {_tail(pull.stderr)}")
+        res = run(base_docker_argv(runtime, bin_dir, in_dir, docker=dk),
+                  capture_output=True, timeout=BASE_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise BaseModelError(f"base model: container failed: {e}") from e
+    if res.returncode != 0:
+        raise BaseModelError(f"base model: exit {res.returncode}: {_tail(res.stderr)}")
+    import io
+
+    try:
+        with np.load(io.BytesIO(res.stdout or b""), allow_pickle=False) as z:
+            q = np.array(z["base_q"])
+            (root / "meta.json").write_text(str(z["meta"]), encoding="utf-8")
+    except (ValueError, KeyError, OSError, EOFError) as e:
+        raise BaseModelError(f"base model: no readable reply ({type(e).__name__})") from e
+    if q.shape != (int(sum(row_h)), 9):
+        raise BaseModelError(f"base model: shape {q.shape} != {(int(sum(row_h)), 9)}")
+    if not np.isfinite(q).all():
+        raise BaseModelError("base model: non-finite forecasts")
+    return q.astype(np.float64)
+
+
+def audit_problem(batch_q: np.ndarray, single_q: np.ndarray, tol: float) -> float | None:
+    """Relative mean-absolute difference of a window's batched forecast vs
+    its singleton re-run; ``inf`` when the finite pattern differs; None
+    when both are entirely non-finite (nothing to compare). Pure."""
+    a, b = np.asarray(batch_q, dtype=np.float64), np.asarray(single_q, dtype=np.float64)
+    if a.shape != b.shape:
+        return float("inf")
+    fa, fb = np.isfinite(a), np.isfinite(b)
+    if not np.array_equal(fa, fb):
+        return float("inf")
+    if not fa.any():
+        return None
+    den = float(np.mean(np.abs(a[fa]))) or 1e-12
+    return float(np.mean(np.abs(a[fa] - b[fb])) / den)
+
+
+def _stage_encoders(side: dict, dest: Path, cache: Path) -> None:
+    """Copy each used encoder's pinned files (sha256-checked) into ``dest``."""
+    from .side import ENCODED
+
+    for ch in side["channels"]:
+        if ch not in ENCODED:
+            continue
+        pin = side["pins"][ch]
+        try:
+            ensure_pinned(str(pin["repo"]), str(pin.get("revision") or ""), pin["files"], cache)
+        except ValueError as e:
+            from .sandbox import SandboxInfraError
+
+            raise SandboxInfraError(f"encoder {ch}: {e}") from e
+        src = cache / str(pin["repo"]).replace("/", "__")
+        sub = dest / ch.split("/")[0]
+        sub.mkdir(parents=True, exist_ok=True)
+        for name, sha in pin["files"].items():
+            f = src / name
+            if not f.is_file() or hashlib.sha256(f.read_bytes()).hexdigest() != sha:
+                from .sandbox import SandboxInfraError
+
+                raise SandboxInfraError(f"encoder {ch}: {name} missing or not the pinned sha256")
+            shutil.copyfile(f, sub / name)
+
+
+def compute_side(work: Path, code_root: Path, req: Path, hists, lim) -> dict:
+    """The per-window side arrays of the job (trusted; no miner code):
+    ``anchor_ts`` / ``step_s`` (calendar), ``graph`` (numpy, here), ``text``
+    / ``vision`` (the encode launch). ``{}`` when no side request exists."""
+    path = req / "side.json"
+    if not path.is_file():
+        return {}
+    from .side import ENCODED, GRAPH, graph_features
+
+    side = json.loads(path.read_text(encoding="utf-8"))
+    n = len(hists)
+    if any(len(side[k]) != n for k in ("anchor_ts", "step_s", "cohort")):
+        raise ValueError("side request is not window-aligned")
+    out = {"anchor_ts": np.asarray(side["anchor_ts"], dtype=np.int64),
+           "step_s": np.asarray(side["step_s"], dtype=np.int64)}
+    if GRAPH in side["channels"]:
+        out["graph"] = graph_features(hists, side["cohort"], side["anchor_ts"], side["step_s"])
+    if set(side["channels"]) & set(ENCODED):
+        from .sandbox import launch
+
+        edir = work / "encode_in"
+        shutil.rmtree(edir, ignore_errors=True)
+        edir.mkdir(parents=True)
+        shutil.copyfile(path, edir / "side.json")
+        shutil.copyfile(req / "histories.npz", edir / "histories.npz")
+        _stage_encoders(side, edir, Path(ENCODER_CACHE))
+        es = launch(work, code_root=code_root, model_dir=edir,
+                    spec={"which": "encode", "n": n}, limits=lim, gpu=side.get("device") == "cuda")
+        try:
+            got = dict(es.ready_arrays)
+        finally:
+            es.close()
+        for k in ("text", "vision"):
+            if k in got:
+                if got[k].shape[0] != n or not np.isfinite(got[k]).all():
+                    raise ValueError(f"encoder {k}: bad output {got[k].shape}")
+                out[k] = got[k]
+    return out
+
+
+def model_side(side_arrays: dict, side_inputs, idx) -> dict | None:
+    """One batch's side arrays for a model's declared channels."""
+    if not side_inputs:
+        return None
+    from .sandbox_child import side_payload
+
+    return side_payload(tuple(side_inputs), side_arrays, idx)
+
+
+def _batches(order: list[list[int]], n: int, horizons: list[int]) -> list[list[int]]:
+    seen = sorted(i for b in order for i in b)
+    if seen != list(range(n)):
+        raise ValueError("batch order must cover every window exactly once")
+    if any(len({horizons[i] for i in b}) != 1 for b in order):
+        raise ValueError("every batch must hold windows of one horizon")
+    return [list(b) for b in order]
+
+
+def split_batch(out: np.ndarray, hists, h: int) -> list[np.ndarray] | None:
+    """One batch's forecast (the recipe's rows: 1 per univariate window, C
+    per ``(C, L)`` one, ``(rows, h, 9)``) as per-window ``(h, 9)`` /
+    ``(C, h, 9)`` arrays; ``None`` when the row count or shape is wrong."""
+    from ..eval.lane_d_scorer import forecast_rows
+
+    rows = forecast_rows(hists)
+    out = np.asarray(out, dtype=np.float64)
+    if out.shape != (sum(rows), int(h), 9):
+        return None
+    res, at = [], 0
+    for r in rows:
+        blk = out[at:at + r]
+        res.append(blk[0] if r == 1 else blk)
+        at += r
+    return res
+
+
+def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, order,
+               horizons: list[int], *, limits, gpu_mem_cap_mb: int, timeouts=None,
+               side_arrays: dict | None = None, audit=(), audit_tol: float = 0.0,
+               audit_timeout: float | None = None):
+    from .sandbox import EntryFault, launch
+    from .stats import window_shapes
+
+    sess = launch(work, code_root=code_root, model_dir=model_dir, spec=spec, limits=limits,
+                  gpu_mem_cap_mb=gpu_mem_cap_mb)
+    side_inputs = tuple(spec.get("side_inputs") or ())
+    try:
+        shapes = window_shapes([{"history": hh, "h": h}
+                                for hh, h in zip(hists, horizons, strict=True)])
+        q = [np.full(s, np.nan) for s in shapes]
+        for j, b in enumerate(order):
+            t = None if timeouts is None else timeouts[j]
+            h = horizons[b[0]]
+            out = sess.forecast([hists[i] for i in b], h, timeout=t,
+                                side=model_side(side_arrays or {}, side_inputs, b))
+            got = split_batch(out, [hists[i] for i in b], h)
+            if got is None:
+                raise EntryFault("forecast_malformed", f"batch {j}: shape {out.shape}")
+            for i, g in zip(b, got, strict=True):
+                q[i] = g
+        worst = 0.0
+        for i in audit:                     # hidden singleton re-runs (window independence)
+            one = sess.forecast([hists[i]], horizons[i], timeout=audit_timeout,
+                                record_wall=False,
+                                side=model_side(side_arrays or {}, side_inputs, [i]))
+            d = audit_problem(q[i], one.reshape(q[i].shape) if one.size == q[i].size else one,
+                              audit_tol)
+            if d is None:
+                continue
+            worst = max(worst, d)
+            if not d <= audit_tol:
+                raise EntryFault("batch_coupled", f"a window's forecast depends on its batch "
+                                                  f"({d:.3g} > {audit_tol})")
+        sess.audit_max_rel = worst if len(audit) else None
+        return sess, q
+    except BaseException:
+        sess.close()
+        raise
+
+
+def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
+    from .sandbox import EntryFault, Limits, SandboxInfraError
+
+    spec = json.loads((req / "request.json").read_text(encoding="utf-8"))
+    if spec.get("schema") != REQUEST_SCHEMA:
+        raise ValueError("not a laneb-arch request")
+    done = out / "reply.json"
+    if done.is_file():
+        prev = json.loads(done.read_text(encoding="utf-8"))
+        if prev.get("job_key") == spec["job_key"]:
+            return prev                                        # re-attach, never re-run
+    out.mkdir(parents=True, exist_ok=True)
+    work = out / "work"
+    with np.load(req / "histories.npz", allow_pickle=False) as z:
+        hists = [np.array(z[f"h{i}"], dtype=np.float64) for i in range(int(spec["n"]))]
+    horizons = [int(h) for h in spec["horizons"]]
+    if len(horizons) != len(hists):
+        raise ValueError("one horizon per window")
+    order = _batches(spec["order"], len(hists), horizons)
+    defence = bool(spec.get("defence"))
+    audit = [int(i) for i in spec.get("audit") or ()]
+    audit_tol = float(spec.get("audit_tol") or 0.0)
+    lim = Limits(mem_mb=int(spec["host_mem_cap_mb"]))
+    common = {"pyramid_sha256": spec["pyramid_sha256"], "base_moe": spec["base_moe"],
+              "contexts": spec["contexts"], "device": "cuda", "param_cap": spec["param_cap"]}
+    reply: dict = {"schema": REPLY_SCHEMA, "job_key": spec["job_key"]}
+    arrays: dict = {}
+    # 0. the side information (trusted; computed once, identical for every model)
+    try:
+        side_arrays = compute_side(work, code_root, req, hists, lim)
+    except (SandboxInfraError, EntryFault, ValueError) as e:
+        reply["infra"] = f"side: {e}"
+        return _write(out, reply, arrays)
+    # 0b. the pinned base model (owner 2026-12-10, option A): its own runtime
+    #     image, no miner code; the box's base_skill statistic needs base_q
+    if spec.get("base"):
+        try:
+            arrays["base_q"] = compute_base(work, spec["base"], hists, horizons)
+        except BaseModelError as e:
+            reply["infra"] = str(e)
+            return _write(out, reply, arrays)
+    # 1. the lane D king: the wall REFERENCE always (k_arch is "x the lane D
+    #    king forward"), and the bar while the arch slot is vacant. Repo code
+    #    only (which = king): a fault here is ours.
+    ref_spec = {**common, "which": "king", "context": spec["ref"]["context"]}
+    try:
+        sess, rq = _run_model(work, code_root, req / "ref", ref_spec, hists, order, horizons,
+                              limits=lim, gpu_mem_cap_mb=0)
+        reply["ref"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb}
+        sess.close()
+    except (SandboxInfraError, EntryFault) as e:
+        reply["infra"] = f"ref: {e}"
+        return _write(out, reply, arrays)
+    kw = np.asarray(reply["ref"]["walls"], dtype=np.float64)
+    k_arch, slack = float(spec["k_arch"]), float(spec["batch_slack"])
+    timeouts = [max(float(spec["min_batch_timeout"]), slack * k_arch * float(w) + 30.0)
+                for w in kw]
+    a_timeout = max(float(spec["min_batch_timeout"]), float(max(timeouts)) if timeouts else 0.0)
+    # 1b. the sitting arch king (miner code, its own launch), when there is one
+    if spec.get("king"):
+        king_spec = {**common, "which": "entry", "context": spec["king"]["context"],
+                     "side_inputs": list(spec["king"].get("side_inputs") or ())}
+        try:
+            sess, kq = _run_model(work, code_root, req / "king", king_spec, hists, order,
+                                  horizons, limits=lim,
+                                  gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=timeouts,
+                                  side_arrays=side_arrays, audit=audit, audit_tol=audit_tol,
+                                  audit_timeout=a_timeout)
+            reply["king"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb,
+                             "audit_max_rel": sess.audit_max_rel}
+            sess.close()
+            arrays["bar_q"] = pack(kq)            # non-finite rows = the bar's window faults
+            arrays["ref_q"] = pack(rq)            # the entry must beat BOTH kings
+        except SandboxInfraError as e:
+            reply["infra"] = f"king: {e}"
+            return _write(out, reply, arrays)
+        except EntryFault as e:
+            reply["king"] = {"ok": False, "code": e.code, "detail": e.detail}
+            return _write(out, reply, arrays)
+    else:
+        arrays["bar_q"] = pack(rq)
+    # 2. the entry (defence: the sitting arch king itself)
+    ent_spec = {**common, "which": "entry", "context": spec["entry"]["context"],
+                "side_inputs": list(spec["entry"].get("side_inputs") or ())}
+    try:
+        sess, eq = _run_model(work, code_root, req / "entry", ent_spec, hists, order, horizons,
+                              limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
+                              timeouts=timeouts, side_arrays=side_arrays, audit=audit,
+                              audit_tol=audit_tol, audit_timeout=a_timeout)
+        try:
+            ew = np.asarray(sess.walls, dtype=np.float64)
+            ratio = float(ew.sum() / max(kw.sum(), 1e-9))
+            worst = float(np.max(ew / np.maximum(kw, 1e-9)))
+            reply["entry"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb,
+                              "report": sess.report, "wall_ratio": ratio,
+                              "worst_batch_ratio": worst, "audit_max_rel": sess.audit_max_rel}
+            if defence:
+                graph = None
+            else:
+                if not all(np.isfinite(x).all() for x in eq):
+                    raise EntryFault("forecast_nonfinite", "the entry's own forecast")
+                if ratio > k_arch:
+                    raise EntryFault("too_slow", f"wall {ratio:.2f} x the lane D king > k_arch "
+                                                 f"{k_arch}")
+                if worst > slack * k_arch:
+                    raise EntryFault("too_slow", f"a batch ran {worst:.2f} x the lane D king")
+                smoke = [int(i) for i in spec["smoke"]]
+                smoke_h = int(spec["smoke_horizon"])
+                if not smoke or any(np.ndim(hists[i]) != 1 or horizons[i] != smoke_h
+                                    for i in smoke):
+                    raise SandboxInfraError("smoke windows must be univariate at smoke_horizon")
+                graph, consts = sess.export([hists[i] for i in smoke], smoke_h,
+                                            side=model_side(side_arrays,
+                                                            ent_spec["side_inputs"], smoke))
+        finally:
+            sess.close()
+        arrays["entry_q"] = pack(eq)
+        if graph is not None:
+            # 3. the trusted verifier (no miner code)
+            vdir = out / "verify_in"
+            shutil.rmtree(vdir, ignore_errors=True)
+            vdir.mkdir(parents=True)
+            (vdir / "graph.json").write_bytes(graph)
+            np.savez(vdir / "constants.npz", **consts)
+            shutil.copyfile(req / "entry" / "weights.safetensors", vdir / "weights.safetensors")
+            sm = model_side(side_arrays, ent_spec["side_inputs"], smoke) or {}
+            np.savez(vdir / "smoke.npz", entry_q=np.stack([eq[i] for i in smoke]),
+                     **{f"h{j}": hists[i] for j, i in enumerate(smoke)},
+                     **{f"s_{k}": v for k, v in sm.items()})
+            v_spec = {**common, "which": "verify", "context": spec["entry"]["context"],
+                      "horizon": smoke_h, "n_smoke": len(smoke),
+                      "side_inputs": ent_spec["side_inputs"], **spec["verify"]}
+            from .sandbox import launch
+            from .verify import verify_fault_is_entry
+
+            try:
+                vs = launch(work, code_root=code_root, model_dir=vdir, spec=v_spec, limits=lim)
+            except EntryFault as e:
+                if verify_fault_is_entry(e.code):
+                    raise
+                # the verifier runs no miner code: its crash / timeout is ours
+                raise SandboxInfraError(f"verifier {e.code}: {e.detail}") from e
+            reply["verify"] = vs.report
+            vs.close()
+    except SandboxInfraError as e:
+        reply["infra"] = f"entry: {e}"
+    except EntryFault as e:
+        if e.code == "infra_pyramid":
+            reply["infra"] = f"verify: {e}"
+        else:
+            reply["entry"] = {**reply.get("entry", {}), "ok": False, "code": e.code,
+                              "detail": e.detail}
+            arrays.pop("entry_q", None)
+    return _write(out, reply, arrays)
+
+
+def _write(out: Path, reply: dict, arrays: dict) -> dict:
+    out.mkdir(parents=True, exist_ok=True)
+    if arrays:
+        np.savez(out / "forecasts.npz", **arrays)
+    tmp = out / "reply.json.tmp"
+    tmp.write_text(json.dumps(reply, sort_keys=True, allow_nan=False), encoding="utf-8")
+    tmp.replace(out / "reply.json")
+    return reply
+
+
+def main(argv: list[str] | None = None) -> int:  # pragma: no cover — pod CLI
+    ap = argparse.ArgumentParser(prog="cascade.laneb_arch.pod_job")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("hello")
+    r = sub.add_parser("run")
+    r.add_argument("--req", required=True)
+    r.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+    root = Path(__file__).resolve().parents[2]
+    if args.cmd == "hello":
+        from .handshake import pod_hello
+
+        print(json.dumps(pod_hello(str(root)), sort_keys=True))
+        return 0
+    reply = run_job(Path(args.req), Path(args.out), code_root=root)
+    print(json.dumps({"job_key": reply["job_key"], "done": True}))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

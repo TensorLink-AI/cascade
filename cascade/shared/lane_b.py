@@ -94,6 +94,12 @@ class LaneBState:
     qualifications: list[DomainWin] = field(default_factory=list)
     # Durable merge-once clock, including after a paid holder is replaced.
     accepted: dict[str, int] = field(default_factory=dict)
+    # Lane B v2 Track A (cascade.laneb_arch.jobs): the arch job ledger keyed
+    # "<settlement>:<entry digest>:<king digest>" — restarts re-attach, never
+    # re-judge or re-pay. NOT part of the settlement state digest (only
+    # ``wins`` is); serialised only when non-empty, so a state without arch
+    # jobs keeps its exact bytes.
+    arch_jobs: dict[str, dict] = field(default_factory=dict)
 
     def qualify(self, win: DomainWin) -> None:
         if win not in self.qualifications:
@@ -158,13 +164,16 @@ class LaneBState:
         return max(0, (int(block) - int(win.merge_block)) // int(era_blocks))
 
     def to_json(self) -> str:
-        return json.dumps({"wins": {d: asdict(w) for d, w in sorted(self.wins.items())},
-                           "history": [asdict(w) for w in self.history],
-                           "applied": dict(sorted(self.applied.items())),
-                           "settled_block": self.settled_block,
-                           "last_round": self.last_round,
-                           "qualifications": [asdict(w) for w in self.qualifications],
-                           "accepted": dict(sorted(self.accepted.items()))}, sort_keys=True)
+        body = {"wins": {d: asdict(w) for d, w in sorted(self.wins.items())},
+                "history": [asdict(w) for w in self.history],
+                "applied": dict(sorted(self.applied.items())),
+                "settled_block": self.settled_block,
+                "last_round": self.last_round,
+                "qualifications": [asdict(w) for w in self.qualifications],
+                "accepted": dict(sorted(self.accepted.items()))}
+        if self.arch_jobs:
+            body["arch_jobs"] = dict(sorted(self.arch_jobs.items()))
+        return json.dumps(body, sort_keys=True)
 
     @classmethod
     def from_json(cls, text: str) -> LaneBState:
@@ -180,7 +189,8 @@ class LaneBState:
                    settled_block=None if sb is None else int(sb),
                    last_round=obj.get("last_round"),
                    qualifications=[DomainWin(**w) for w in obj.get("qualifications", [])],
-                   accepted={str(k): int(v) for k, v in obj.get("accepted", {}).items()})
+                   accepted={str(k): int(v) for k, v in obj.get("accepted", {}).items()},
+                   arch_jobs={str(k): dict(v) for k, v in (obj.get("arch_jobs") or {}).items()})
 
 
 def save_state_atomic(state: LaneBState, path) -> None:
