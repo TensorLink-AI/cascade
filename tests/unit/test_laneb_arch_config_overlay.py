@@ -201,3 +201,17 @@ def test_event_lines_are_parseable_and_clean():
     assert " " not in line.split("code=")[1].split(" ")[0]
     with pytest.raises(ValueError):
         event_line("bogus", "ok")
+
+
+def test_the_shipped_mainnet_config_is_off_pinned_and_armable():
+    """deploy/laneb_arch.mainnet.toml: OFF as shipped; every pin digest /
+    sha256-shaped, so flipping only `enabled` yields a valid armed config."""
+    from cascade.laneb_arch.config import base_pin_problems, config_problems
+
+    root = Path(__file__).resolve().parents[2]
+    cfg = load_arch_config(root / "deploy" / "laneb_arch.mainnet.toml")
+    assert cfg.enabled is False and cfg.public_weight == 0.75
+    armed = replace(cfg, enabled=True)
+    assert config_problems(armed) == []
+    assert base_pin_problems(armed.base_model) == []
+    assert "@sha256:" in armed.pod_image and "@sha256:" in armed.base_model["runtime"]

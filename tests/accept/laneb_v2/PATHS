@@ -34,3 +34,6 @@ deploy/laneb_base/Dockerfile
 tests/unit/test_laneb_arch_fetch.py
 tests/unit/test_laneb_arch_base_runner.py
 tests/unit/test_laneb_arch_live_panels.py
+deploy/laneb_arch.mainnet.toml
+docs/LANE_B_V2.md
+docs/README.md
