@@ -328,7 +328,7 @@ def test_lane_c(args, cfg):
     if (args.repo_dir / "train.py").exists() or (args.repo_dir / "train.py").is_symlink():
         # never silently train without the miner's train.py (owner 2026-12-12)
         raise ValueError("this recipe tree ships train.py: the local lane-c test does not run "
-                         "train hooks (they run only in the trainer's sandbox); use "
+                         "train hooks (they run only in the trainer's sealed child); use "
                          "`cascade lane-c check` to validate it")
     recipe = parse_marketcast_recipe(json.loads((args.repo_dir / "marketcast.json").read_text()), mc,
                                     target=args.target, has_generator=has_generator_tree(args.repo_dir),

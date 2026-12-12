@@ -141,9 +141,9 @@ def recipe_error(cfg, tree_dir: Path, target: str | None) -> str | None:
     if target not in targets:
         return f"unknown lane-C target {target!r}; choose one of: " + ", ".join(targets)
     try:
-        # allow_train_hook=True: the miner validates the train_hook SPEC
-        # (key + train.py + supported hook names); whether the trainer has
-        # hooks enabled is its own gate, checked at intake before any rental
+        # allow_train_hook=True: validate a train.py (DEC-CA-0069) statically;
+        # whether the trainer has train hooks enabled is its own gate,
+        # checked at intake before anything is rented
         read_mkt_recipe(tree_dir, cfg, target=target, submission_time=_time.time(),
                         allow_train_hook=True)
     except RecipeError as e:

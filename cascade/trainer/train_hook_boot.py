@@ -1,36 +1,38 @@
-"""MarketCast train hook — the sandbox BOOT (trusted; stdlib only).
+"""MarketCast train hooks — the sealed child's BOOT (trusted; stdlib only).
 
-Run by :func:`cascade.trainer.train_hook.launch_hook` as::
+Run by :func:`cascade.trainer.train_hook.launch_child` as::
 
-    unshare --net --mount --pid --ipc --uts --fork --kill-child -- \\
-        <python> -I -S train_hook_boot.py <spec json>
+    [systemd-run --scope -p MemoryMax=…] unshare --net --mount --pid --ipc \\
+        --uts --fork --kill-child -- <python> -I -S train_hook_boot.py <spec json>
 
 so it starts as root inside FRESH network / mount / pid / ipc / uts
 namespaces (the network namespace has only a downed loopback: no route
 anywhere). Before any miner code exists in the process it:
 
 1. makes every mount private (nothing propagates back to the host);
-2. builds a new root on a small tmpfs holding ONLY: read-only binds of the
-   system library dirs and the Python install (``ro_binds``), the hook dir
-   (runner + the miner's recipe tree, read-only), ``/dev/{null,zero,random,
-   urandom}``, a fresh ``/proc`` (this pid namespace only) and a size-capped
-   writable ``/tmp`` — no home dirs, no ``/etc`` beyond the loader cache, no
-   work root, no keys, no eval data, no GPU device nodes;
+2. builds a new root on a small tmpfs holding ONLY the spec's binds —
+   read-only: the system library dirs, the Python install, cascade, the
+   private job dir (``/job``: base weights, recipe tree) and the clipped
+   training snapshot (``/snap``); writable: the one output dir (``/out``) —
+   the spec's device nodes (``/dev/null`` … and, in the GPU profile, the
+   ``/dev/nvidia*`` nodes), a fresh ``/proc`` (this pid namespace only) and
+   a size-capped writable ``/tmp``; no home dirs, no work root, no keys, no
+   eval data;
 3. remounts that root read-only, ``chroot``s into it and drops to the
    unprivileged uid/gid (``nobody``) with no supplementary groups and
-   ``no_new_privs`` set (a non-root process cannot chroot-escape or regain
-   capabilities);
-4. applies the rlimits (address space, CPU seconds, file size, processes,
-   open files, no core dumps);
+   ``no_new_privs`` set;
+4. applies the rlimits (CPU seconds, file size, processes, open files, no
+   core dumps; the address space only when ``mem_mb`` > 0 — the GPU profile
+   leaves it to the memory scope, as the generator sandbox does);
 5. VERIFIES the result — non-root uid, a TCP connect fails, the canary paths
-   (the work root, ``/root/.ssh``, ...) are invisible, ``/`` is not
-   writable, the environment is the scrubbed allowlist — and only then
-   writes ``OK`` on the status fd and ``exec``s the runner.
+   are invisible, ``/`` is not writable, the environment is exactly the
+   allowlist, the interpreter and job are visible — and only then writes
+   ``OK`` on the status fd (kept open for the child's own ``READY``) and
+   ``exec``s the spec's ``exec_argv``.
 
-Any failure before the ``OK`` is written exits 97 with ``FAIL <reason>``:
-the parent books it as OUR infrastructure fault (``sandbox_isolation_
-unavailable``), never the miner's — no miner code has run yet, so the
-miner cannot forge it. There is no degraded mode.
+Any failure before the ``OK`` exits 97 with ``FAIL <reason>``: OUR
+infrastructure fault (``sandbox_isolation_unavailable``), never the
+miner's — no miner code has run yet. There is no degraded mode.
 """
 
 from __future__ import annotations
@@ -96,12 +98,11 @@ def build_root(spec: dict) -> None:
     root = spec["root"]
     _mount(None, "/", None, MS_REC | MS_PRIVATE)
     _mount("tmpfs", root, "tmpfs", MS_NOSUID | MS_NODEV, "size=8m,mode=0755")
-    for src, dst in spec["ro_binds"]:
+    for src, dst, ro in spec["binds"]:
         if os.path.lexists(src):
-            _bind(root, src, dst, ro=True)
-    for dev in ("/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"):
+            _bind(root, src, dst, ro=bool(ro))
+    for dev in spec["devices"]:
         _bind(root, dev, dev, ro=False, dev=True)
-    _bind(root, spec["hook_dir"], "/hook", ro=True)
     tmp = _target(root, "/tmp", is_dir=True)
     _mount("tmpfs", tmp, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC,
            f"size={int(spec['tmp_mb'])}m,mode=1777")
@@ -121,22 +122,24 @@ def drop_privileges(uid: int, gid: int) -> None:
 
 
 def apply_rlimits(lim: dict) -> None:
-    """Every limit is REQUIRED here (unlike the generator sandbox's
-    best-effort preexec): a limit the kernel refuses fails the boot."""
+    """Every limit given is REQUIRED (a limit the kernel refuses fails the
+    boot); ``mem_mb`` 0 = no address-space cap (the GPU profile)."""
     mb = 1024 * 1024
-    for name, val in (
-        (resource.RLIMIT_AS, int(lim["mem_mb"]) * mb),
+    limits = [
         (resource.RLIMIT_CPU, int(lim["cpu_seconds"])),
         (resource.RLIMIT_FSIZE, int(lim["fsize_mb"]) * mb),
         (resource.RLIMIT_NPROC, int(lim["nproc"])),
         (resource.RLIMIT_NOFILE, int(lim["nofile"])),
         (resource.RLIMIT_CORE, 0),
-    ):
+    ]
+    if int(lim.get("mem_mb", 0) or 0) > 0:
+        limits.insert(0, (resource.RLIMIT_AS, int(lim["mem_mb"]) * mb))
+    for name, val in limits:
         resource.setrlimit(name, (val, val))
 
 
 def verify(spec: dict) -> None:
-    """Refuse to start the runner unless the isolation actually holds."""
+    """Refuse to start the child unless the isolation actually holds."""
     if os.getuid() == 0 or os.geteuid() == 0 or os.getuid() != int(spec["uid"]):
         raise RuntimeError("still root after the privilege drop")
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -162,16 +165,20 @@ def verify(spec: dict) -> None:
     extra = sorted(set(os.environ) - set(spec["env_keys"]))
     if extra:
         raise RuntimeError(f"unexpected environment keys {extra}")
-    if not os.access(spec["python"], os.X_OK) or not os.path.isfile("/hook/runner.py"):
-        raise RuntimeError("the interpreter or the runner is not visible inside the sandbox")
+    for p in spec.get("must_see") or ():
+        if not os.path.exists(p):
+            raise RuntimeError(f"{p} is not visible inside the sandbox")
     lim = spec["limits"]
-    if resource.getrlimit(resource.RLIMIT_AS)[1] != int(lim["mem_mb"]) * 1024 * 1024:
+    want = int(lim.get("mem_mb", 0) or 0)
+    if want and resource.getrlimit(resource.RLIMIT_AS)[1] != want * 1024 * 1024:
         raise RuntimeError("address-space limit not in force")
+    if resource.getrlimit(resource.RLIMIT_CPU)[1] != int(lim["cpu_seconds"]):
+        raise RuntimeError("cpu limit not in force")
 
 
 def main(argv: list[str]) -> int:
     spec = json.loads(argv[1])
-    status = os.fdopen(int(spec["status_fd"]), "w")
+    fd = int(spec["status_fd"])
     try:
         build_root(spec)
         drop_privileges(int(spec["uid"]), int(spec["gid"]))
@@ -179,13 +186,11 @@ def main(argv: list[str]) -> int:
         os.umask(0o077)
         verify(spec)
     except BaseException as e:  # noqa: BLE001 — any failure is our infra fault
-        status.write(f"FAIL {type(e).__name__}: {str(e)[:300]}\n")
-        status.flush()
+        os.write(fd, f"FAIL {type(e).__name__}: {str(e)[:300]}\n".encode())
         return FAIL_RC
-    status.write("OK\n")
-    status.close()
-    py = spec["python"]
-    os.execve(py, [py, "-I", "/hook/runner.py", "/hook/tree"], dict(os.environ))
+    os.write(fd, b"OK\n")
+    argv2 = list(spec["exec_argv"])
+    os.execve(argv2[0], argv2, dict(os.environ))
     return FAIL_RC  # pragma: no cover — execve does not return
 
 

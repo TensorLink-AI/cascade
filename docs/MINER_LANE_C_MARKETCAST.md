@@ -27,10 +27,10 @@ after you submit.
   timeframes, covariates, augmentations, learning rate, steps, batch, LoRA
   rank and leg hours. A sandboxed `generator.py` (the lane A interface) is
   optional and is mixed in at a `synthetic_fraction` from 0 to 1. An
-  optional `train.py` (with `"train_hook": {"version": 1}`) supplies your own
-  training loss — `loss` (torch) or `loss_and_grad` (numpy), plus an
-  optional `transform` — run in a sandbox; it is off until the operator
-  enables it. See [MINER.md](MINER.md#optional-trainpy-your-own-training-loss-dec-ca-0069).
+  optional root `train.py` can define your own `param_groups`, `optimizer`,
+  `mask`, `loss`, `on_step` and `on_end`. The whole loop then runs in a
+  sealed GPU child with no network or credentials. It is off until the
+  operator enables train hooks. See [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
 - **One target:** `mkt:market`, the composite of all scored suites.
 - **Your own compute key.** The trainer fine-tunes the base on your provider
   key.
@@ -282,10 +282,11 @@ is skipped and logged.
   `max_steps` (100,000) steps, a batch above `max_batch` (512), LoRA rank
   above `max_lora_rank` (64), context above `max_context_length` (32,768),
   leg hours above 12, or an unknown `marketcast.json` key.
-- **Off-spec `train.py`:** a `train.py` without the `train_hook` key or while
-  train hooks are not enabled, or one that defines `param_groups`,
-  `optimizer`, `mask`, `on_step` or `on_end` (only `loss`, `loss_and_grad`
-  and `transform` are supported). Refused before a pod is rented.
+- **Off-spec `train.py`:** any `train.py` while train hooks are not enabled;
+  one that does not parse, defines none of the six hooks, is over 256 KiB or
+  imports a blocked module. Refused before a pod is rented. During the leg, a
+  hook exception or exported weights that are not the base's structure fail
+  it as your fault.
 - **Embargo:** training data ending less than 30 days before submission, or a
   generator that embeds series from the embargo window
   (`embargo_series_embedded`, checked by the trainer before the leg).
