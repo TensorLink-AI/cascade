@@ -32,7 +32,14 @@ Recipe keys (all required at the top level):
 * ``optimizer``         ``lr`` (0, max_lr], ``schedule``, ``warmup_fraction``
                         [0, 0.2], ``steps`` [1, max_steps], ``batch``
                         [1, max_batch], ``weight_decay`` [0, 1], ``clip`` (0, 10],
-                        optional ``ema_decay`` 0 or [0.9, 1);
+                        optional ``ema_decay`` 0 or [0.9, 1), optional
+                        ``accum_steps`` 1..16 (default 1: each optimizer step
+                        accumulates that many independently drawn batches —
+                        each its own suite / horizon — before one clip + step),
+                        optional ``decay_to`` "zero" (default) | "base"
+                        (decoupled weight decay pulls the trained weights
+                        toward the leg's starting weights instead of 0; LoRA
+                        adapters still decay to 0);
 * ``trainable``         ``scope`` full | last_n_blocks (+ ``n_blocks`` 1..12) |
                         frozen_embeddings | lora (+ ``lora_rank`` 1..max_lora_rank);
 * ``synthetic_fraction`` [0, max_synthetic_fraction]; at 1 (pure synthetic) ``data.assets``
@@ -64,7 +71,8 @@ MARKETCAST_RECIPE_FILE = "marketcast.json"
 # only in the sealed train-hook child (cascade.trainer.train_hook). The file
 # itself is the opt-in (no marketcast.json key); every hook is optional.
 TRAIN_HOOK_FILE = "train.py"
-TRAIN_HOOK_FUNCTIONS = ("param_groups", "optimizer", "mask", "loss", "on_step", "on_end")
+TRAIN_HOOK_FUNCTIONS = ("param_groups", "optimizer", "mask", "forward", "loss", "on_step",
+                        "on_end")
 TRAIN_HOOK_MAX_BYTES = 256 * 1024
 TOP_KEYS = ("target", "data", "context_length", "horizon_mix", "covariates", "augmentations",
             "objective", "optimizer", "trainable", "synthetic_fraction", "leg_hours", "init",
@@ -73,8 +81,15 @@ TOP_REQUIRED = TOP_KEYS[:-4]
 DATA_KEYS = ("assets", "class_weights", "frequencies", "start", "end")
 OBJECTIVE_KEYS = ("suite_weights", "quantile_weights", "coverage_penalty")
 OPTIMIZER_KEYS = ("lr", "schedule", "warmup_fraction", "steps", "batch", "weight_decay", "clip",
-                  "ema_decay")
-OPTIMIZER_REQUIRED = OPTIMIZER_KEYS[:-1]
+                  "ema_decay", "accum_steps", "decay_to")
+OPTIMIZER_REQUIRED = OPTIMIZER_KEYS[:-3]
+MAX_ACCUM_STEPS = 16
+DECAY_TARGETS = ("zero", "base")
+# recipe fields whose default value is left out of every recipe record
+# (digest, marketcast_meta.json, round files): recipes that do not use them
+# keep their bytes
+RECIPE_OMIT_DEFAULTS = {"synthetic_channels": (), "eval_context": (), "accum_steps": 1,
+                        "decay_to": "zero"}
 AUG_KEYS = ("name", "p", "params")
 TRAINABLE_KEYS = ("scope", "n_blocks", "lora_rank")
 MAX_AUGMENTATIONS = 8
@@ -126,6 +141,24 @@ class MarketCastRecipe:
     # alike); windows, the base and every satellite check stay at the full
     # eval_context_length. () = the full context everywhere.
     eval_context: tuple[tuple[str, int], ...] = ()
+    # owner 2026-12-12: optimizer steps accumulate this many sampler batches
+    accum_steps: int = 1
+    # owner 2026-12-12: decoupled weight decay toward "zero" or the leg's
+    # starting weights ("base")
+    decay_to: str = "zero"
+
+
+def recipe_record(recipe: MarketCastRecipe) -> dict:
+    """The recipe as a plain dict for records (digest, meta, round files):
+    :data:`RECIPE_OMIT_DEFAULTS` fields at their default (or empty) are left
+    out, so a recipe that does not use them keeps its bytes."""
+    from dataclasses import asdict
+
+    d = asdict(recipe)
+    for k, dv in RECIPE_OMIT_DEFAULTS.items():
+        if k in d and (not d[k] or d[k] == dv):
+            d.pop(k)
+    return d
 
 
 def _obj(v: Any, where: str, keys: tuple[str, ...], required: tuple[str, ...]) -> dict:
@@ -321,6 +354,11 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
     if ema != 0.0 and not 0.9 <= ema < 1.0:
         raise ValueError(f"marketcast recipe optimizer.ema_decay {ema} must be 0 (off) or "
                          "in [0.9, 1)")
+    accum = _i(op.get("accum_steps", 1), "optimizer.accum_steps", 1, MAX_ACCUM_STEPS)
+    decay_to = op.get("decay_to", "zero")
+    if decay_to not in DECAY_TARGETS:
+        raise ValueError(f"marketcast recipe optimizer.decay_to {decay_to!r} must be one of "
+                         f"{DECAY_TARGETS}")
 
     tr = _obj(top["trainable"], "trainable", TRAINABLE_KEYS, ("scope",))
     scope = tr["scope"]
@@ -369,7 +407,7 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
         lr=lr, schedule=str(sched), warmup_fraction=wf, steps=steps, batch=batch,
         weight_decay=wd, clip=clip, ema_decay=ema, scope=str(scope), n_blocks=n_blocks,
         lora_rank=lora_rank, synthetic_fraction=syn, leg_hours=leg_hours, init=init,
-        synthetic_channels=chans, eval_context=ectx,
+        synthetic_channels=chans, eval_context=ectx, accum_steps=accum, decay_to=str(decay_to),
     )
 
 
@@ -510,7 +548,8 @@ def dataclass_from_json(cls: Any, text: str) -> Any:
     return cls(**{k: _tuplify(v) for k, v in d.items()})
 
 
-__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "TRAIN_HOOK_FILE",
+__all__ = ["DECAY_TARGETS", "MARKETCAST_RECIPE_FILE", "MAX_ACCUM_STEPS", "META_MAX_BYTES",
+           "MarketCastRecipe", "RECIPE_OMIT_DEFAULTS", "TRAIN_HOOK_FILE",
            "TRAIN_HOOK_FUNCTIONS", "TRAIN_HOOK_MAX_BYTES", "covariates_problem",
            "dataclass_from_json", "dataclass_to_json", "eval_context_map",
-           "meta_problem", "parse_marketcast_recipe", "train_py_problem"]
+           "meta_problem", "parse_marketcast_recipe", "recipe_record", "train_py_problem"]

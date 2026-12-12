@@ -1,9 +1,9 @@
 """MarketCast recipe train hooks (DEC-CA-0069) — the TRUSTED parent side.
 
 A MarketCast recipe tree may ship a root ``train.py`` (the file itself is
-the opt-in) defining any of the six hooks of
+the opt-in) defining any of the hooks of
 :class:`cascade.trainer.marketcast_leg.TrainHooks` (``param_groups``,
-``optimizer``, ``mask``, ``loss``, ``on_step``, ``on_end``). Missing hooks
+``optimizer``, ``mask``, ``forward``, ``loss``, ``on_step``, ``on_end``). Missing hooks
 keep the built-in behaviour; a tree without ``train.py`` trains in-process,
 byte-identically to before.
 
@@ -721,8 +721,7 @@ def run_hook_leg(*, recipe, recipe_json: dict, mc, base_dir, train_snap, snap_di
     """A train-hook MarketCast leg (the parent): stage, run the sealed
     child, verify its weights, export. Returns the same receipt fields as
     :func:`cascade.trainer.marketcast_leg.run_mkt_leg`."""
-    from dataclasses import asdict
-
+    from ..shared.marketcast_recipe import recipe_record
     from .marketcast_leg import recipe_digest
 
     tree, work = Path(tree), Path(work)
@@ -752,7 +751,7 @@ def run_hook_leg(*, recipe, recipe_json: dict, mc, base_dir, train_snap, snap_di
                                    summary["input_digest"])
     meta = {"base_ref": mc.base_ref, "base_sha256": mc.base_sha256,
             "target": recipe.target, "covariates": list(recipe.covariates),
-            "recipe": asdict(recipe), "data_digest": data_digest,
+            "recipe": recipe_record(recipe), "data_digest": data_digest,
             # additive, present only on a hook leg (meta_problem ignores it)
             "train_hook": {"train_py_sha256": str(hook_sha),
                            "snapshot_digest": str(train_snap.digest),

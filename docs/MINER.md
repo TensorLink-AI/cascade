@@ -1972,8 +1972,19 @@ an OPTIONAL generator:
 ```
 
 - Every key is required (except `quantile_weights`, `coverage_penalty`,
-  `ema_decay`, `leg_hours`, `init` and `synthetic_channels`). Unknown keys are refused at every level, and every bound
+  `ema_decay`, `accum_steps`, `decay_to`, `leg_hours`, `init` and `synthetic_channels`). Unknown keys are refused at every level, and every bound
   comes from `[marketcast]`.
+- `optimizer.accum_steps` (1 to 16, default 1): each optimizer step draws
+  that many batches, each with its own suite and horizon, and steps once on
+  their mean gradient. `steps`, the schedule, `on_step` and EMA count
+  optimizer steps, so a leg sees `steps × batch × accum_steps` samples and
+  takes about `accum_steps` times as long.
+- `optimizer.decay_to` (`"zero"` default, or `"base"`): AdamW's decoupled
+  weight decay pulls each trained weight toward its value at the start of the
+  leg (the pinned base, or your `init`) instead of toward 0, at the same
+  `lr × weight_decay` rate. LoRA adapters have no start value and still decay
+  to 0. With `"base"` a `train.py` `optimizer` hook is refused; use
+  `info["base_params"]` there instead.
 - `horizon_mix` keys are the target's horizons, written `<bar>x<steps>`: a
   forecast of `steps` bars of `<bar>` ahead. Every suite is scored on every
   timeframe (owner 2026-11-18): `1mx60` (the next hour of minutes), `5mx36`
@@ -2072,6 +2083,7 @@ behaviour:
 def param_groups(model, info) -> list[dict]       # torch param groups ("params" + opt kwargs)
 def optimizer(groups, info) -> torch.optim.Optimizer      # default: AdamW(lr, weight_decay)
 def mask(context, target, rng, info) -> (context, target)  # numpy, same shapes; NaN = missing
+def forward(fwd, context, steps, past, known, info) -> torch.Tensor  # wraps the forward; default: fwd(...)
 def loss(pred, target, context, info) -> torch.Tensor     # 0-dim; default: the built-in loss
 def on_step(step, model, optimizer, info) -> None  # after each step; defining it = you own the lr schedule
 def on_end(model, info) -> None                    # before export, e.g. weight averaging
@@ -2085,10 +2097,25 @@ def on_end(model, info) -> None                    # before export, e.g. weight 
   `levels`, `suite`, `horizon`, `freq_minutes`, per-sample `samples`
   (`synthetic`, `cls`, `asset`) and `metrics` (the built-in
   `quantile_loss`, the eval's `seasonal_naive_scale`).
+- `info["eval_forward"]`, called as `ev(context, steps, past=None,
+  known=None)`, is the verdict's own forecast, differentiable: the `+context` pass and the
+  mirrored `-context` pass averaged, then clamped at 0 for series whose
+  context is non-negative. It costs two forward passes (and their
+  activations).
+- `info["base_params"]` is a read-only `{name: tensor}` view of the weights
+  at leg start (the pinned base or your `init`), held once on the GPU. Use it
+  for anchor regularisers (for example an L2 pull toward the start in
+  `loss`) or an export blend in `on_end`. Names are the export's tensor
+  names; under the `lora` scope the base weights stay frozen, so blend by
+  scaling the adapters instead.
+- `forward` receives the leg's training forward `fwd(context, steps, past,
+  known)` and must return a `(rows, steps, K)` tensor that depends on the
+  weights. For example, returning `ev(context, steps, past, known)` with
+  `ev = info["eval_forward"]` trains on exactly what is scored.
 - Without `on_step`, the recipe's schedule scales each group's starting
   `lr`.
-- The trainer keeps the step loop, `steps` / `batch` / `leg_hours`, gradient
-  clipping, the recipe's EMA, the forward pass and the export.
+- The trainer keeps the step loop, `steps` / `batch` / `accum_steps` /
+  `leg_hours`, gradient clipping, the recipe's EMA and the export.
 - Your exported weights must keep the base's exact tensor names, shapes and
   dtypes. Merge or remove anything you add in `on_end`.
 
@@ -2109,7 +2136,7 @@ Refused as your fault, by `cascade lane-c check` and again by the trainer
 before any rental:
 
 - a `train.py` that is not a regular file, is over 256 KiB, is not UTF-8,
-  does not parse, or defines none of the six hooks;
+  does not parse, or defines none of the hooks;
 - a `train.py` that imports a blocked module (`[static_guard] blocked`, plus
   `socket`, `subprocess`, `ctypes` and similar), and any other `.py` that
   imports a `[static_guard]` one;

@@ -272,11 +272,35 @@ compares the fine-tune with the untouched pinned base on later windows, includin
 coverage/tail gates. Repeat over fixed seeds/settings. `confirmation=not_tested`
 is intentional: a later live settlement must confirm the entry for a paid slot.
 
-A recipe may also ship a root `train.py` with any of six optional training hooks
-(`param_groups`, `optimizer`, `mask`, `loss`, `on_step`, `on_end`; see
+A recipe may also ship a root `train.py` with any of seven optional training hooks
+(`param_groups`, `optimizer`, `mask`, `forward`, `loss`, `on_step`, `on_end`; see
 [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069)). It runs only in the trainer's sealed GPU child, once the
 operator enables train hooks. `lane-c test` refuses such a tree; `lane-c check`
 validates it statically.
+
+A short generic example: train on the scored forecast, and pull the weights
+toward the base with an L2 penalty.
+
+```python
+# train.py
+def forward(fwd, context, steps, past, known, info):
+    return info["eval_forward"](context, steps, past, known)   # train = eval
+
+def loss(pred, target, context, info):
+    base = info["metrics"]["quantile_loss"](pred, target, context, info["levels"],
+                                            (1.0,) * len(info["levels"]), 0.0)
+    return base + 1e-4 * loss.anchor()
+
+def param_groups(model, info):
+    named = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    start = info["base_params"]
+    loss.anchor = lambda: sum(((p - start[n]) ** 2).sum() for n, p in named if n in start)
+    return [{"params": [p for _, p in named]}]
+```
+
+Without code, `optimizer.decay_to: "base"` gives the decoupled form of the same
+pull, and `optimizer.accum_steps` averages several batches (each its own suite
+and horizon) per optimizer step.
 
 Local tests can run before activation. The `check`, upload, commitment and
 funding commands still enforce the selected configuration's admission rules.

@@ -673,6 +673,50 @@ def forward_block(forecaster_inner, contexts, horizon: int, *, past_covariates=N
     return q.reshape(bb, v, hp * ps, -1)[:, 0, :int(horizon)]
 
 
+def _np(a):
+    if a is None:
+        return None
+    if hasattr(a, "detach"):
+        a = a.detach().cpu().numpy()
+    return np.asarray(a, dtype=np.float64)
+
+
+def eval_forward_block(forecaster_inner, contexts, horizon: int, *, past_covariates=None,
+                       known_covariates=None, symmetric_averaging: bool = True,
+                       clip_nonnegative: bool = True):
+    """The verdict's forecast, DIFFERENTIABLE, for one decode block: what
+    :meth:`TimestralQuantileForecaster.forecast_batch` returns with its
+    defaults (the eval path) — the ``+context`` pass and the mirrored
+    ``-context`` pass (covariate rows mirrored by :func:`mirror_rows`, binary
+    rows kept) averaged as ``0.5 · (Q + reflect(-Q_mirror))``, then the
+    non-negative clamp on series whose finite context is all ``>= 0`` —
+    each pass through :func:`forward_block`. Twice the forward compute of
+    :func:`forward_block` (two passes; both hold activations for backward).
+    Contexts / covariates are data (no gradient); returns torch
+    ``(B, horizon, K)``."""
+    import torch
+
+    c = _np(contexts)
+    past, known = _np(past_covariates), _np(known_covariates)
+    q = forward_block(forecaster_inner, c, horizon, past_covariates=past,
+                      known_covariates=known)
+    if symmetric_averaging:
+        levels = tuple(float(x) for x in forecaster_inner.quantile_levels)
+        if not all(abs(lo + hi - 1.0) < 1e-9 for lo, hi in zip(levels, reversed(levels),
+                                                                 strict=True)):
+            raise ValueError(f"symmetric averaging needs symmetric quantile levels, got {levels}")
+        qm = forward_block(forecaster_inner, -c, horizon, past_covariates=mirror_rows(past),
+                           known_covariates=mirror_rows(known))
+        q = 0.5 * (q + (-qm).flip(-1))
+    if clip_nonnegative:
+        fin = np.isfinite(c)
+        ok = fin.any(axis=-1) & ((c >= 0) | ~fin).all(axis=-1)
+        if ok.any():
+            okt = torch.as_tensor(ok, device=q.device)[:, None, None]
+            q = torch.where(okt, q.clamp_min(0.0), q)
+    return q
+
+
 def export_checkpoint(model, out_dir: str | Path, *, base_dir: str | Path,
                       meta: dict) -> str:
     """Write a fine-tuned model as an exported Timestral checkpoint the
@@ -718,7 +762,8 @@ __all__ = [
     "CONFIG_FILE", "META_FILE", "QuantileForecaster", "TIMESTRAL_LIB_COMMIT",
     "TIMESTRAL_LIB_VERSION", "TIMESTRAL_MODULE", "TimestralQuantileForecaster",
     "TimestralUnavailable", "WEIGHTS_FILE", "LoRALinear", "batched_forecasts",
-    "check_base_sha256", "export_checkpoint", "forecast_windows", "forward_block",
+    "check_base_sha256", "eval_forward_block", "export_checkpoint", "forecast_windows",
+    "forward_block",
     "load_pinned_base", "load_timestral", "merge_lora", "read_meta", "resolve_pinned_base",
     "safetensors_all_finite",
     "safetensors_header", "same_structure", "select_trainable", "sha256_file",
