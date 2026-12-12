@@ -434,6 +434,31 @@ def child_spec(*, root: Path, job: Path, snap: Path, out: Path, limits: ChildLim
             "must_see": [sys.executable, "/job/job.json"]}
 
 
+def fs_type(path) -> str:
+    """The filesystem type of the mount holding ``path`` ("" unknown)."""
+    p = os.path.realpath(str(path))
+    best, typ = "", ""
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                left, _, right = line.partition(" - ")
+                mp = left.split()[4].replace("\\040", " ")
+                if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best):
+                    best, typ = mp, right.split()[0]
+    except (OSError, IndexError):
+        return ""
+    return typ
+
+
+def root_parent() -> str:
+    """Where the child's root mountpoint goes: the first of ``/run``,
+    ``/tmp``, ``/var/tmp`` that exists and is not on a FUSE filesystem."""
+    for d in ("/run", "/tmp", "/var/tmp"):
+        if os.path.isdir(d) and os.access(d, os.W_OK) and not fs_type(d).startswith("fuse"):
+            return d
+    raise TrainHookInfraError(f"{ISOLATION_MARKER}: no non-FUSE directory for the sandbox root")
+
+
 def _read_line(fd: int, deadline: float, buf: bytearray) -> str | None:
     """One status line from ``fd`` before ``deadline`` (None = timed out;
     "" = EOF)."""
@@ -490,8 +515,10 @@ def launch_child(*, job: Path, snap: Path, out: Path, work: Path, limits: ChildL
         raise TrainHookInfraError(f"{ISOLATION_MARKER}: train hook sandbox: {why}")
     stage = Path(tempfile.mkdtemp(prefix="_hook_child_", dir=str(work)))
     os.chmod(stage, 0o700)
-    root = stage / "root"
-    root.mkdir(mode=0o700)
+    # the new root is a tmpfs mountpoint: never on a FUSE filesystem (a Lium
+    # pod's gocryptfs /root refuses mounts on top of it)
+    root = Path(tempfile.mkdtemp(prefix="_hook_root_", dir=root_parent()))
+    os.chmod(root, 0o700)
     env = child_env(gpu=gpu)
     st_r, st_w = os.pipe()
     rl_r, rl_w = os.pipe() if synthetic is not None else (-1, -1)
@@ -568,6 +595,8 @@ def launch_child(*, job: Path, snap: Path, out: Path, work: Path, limits: ChildL
         os.close(st_r)
         if relay is not None:
             relay.join(timeout=10)
+        with contextlib.suppress(OSError):
+            root.rmdir()
         _truncate_private(err_path)
 
 

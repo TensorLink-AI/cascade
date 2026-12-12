@@ -8,8 +8,8 @@ Run on a GPU pod (``bash run_gpu_tests.sh`` from the owner's runner bundle):
   same weights;
 * the six hooks on a toy model: ``param_groups`` building state that
   ``loss`` uses, a Muon-style ``optimizer``, ``mask``, an ``on_step`` that
-  owns the schedule, ``on_end`` weight averaging; contract violations are the
-  miner's;
+  owns the schedule, ``on_end`` applying a running average; contract
+  violations are the miner's;
 * the sealed child end to end on the real pinned Timestral base (root +
   namespaces + CUDA): a six-hook recipe trains and exports; the child has no
   network / secrets / host files but has the GPU; a bad exported structure
@@ -74,7 +74,14 @@ def test_golden_no_hook_leg_is_byte_identical_to_main(tmp_path):
         pytest.skip("CASCADE_GOLDEN_LEG (main's marketcast_leg.py) not set")
     spec = importlib.util.spec_from_file_location("cascade.trainer._golden_leg", path)
     gold = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gold)
+    import sys
+
+    sys.modules[spec.name] = gold         # dataclasses resolve their module here
+    try:
+        spec.loader.exec_module(gold)
+    except BaseException:
+        sys.modules.pop(spec.name, None)
+        raise
     for scope in ({"scope": "lora", "lora_rank": 2}, {"scope": "full"}):
         rc = parse_marketcast_recipe(_recipe(trainable=scope), MC)
         r_new, m_new = _run(tmp_path=tmp_path / scope["scope"], recipe=rc)
@@ -101,7 +108,7 @@ def test_loss_hook_reimplementing_the_builtin_gives_the_same_weights(tmp_path):
         torch.testing.assert_close(a, b, rtol=1e-6, atol=1e-6, msg=k)
 
 
-# ── the six hooks (shape of a real miner file) ─────────────────────────────
+# ── the six hooks (a generic example) ──────────────────────────────────────
 
 
 def _ns5(g):
@@ -147,8 +154,8 @@ def _six(calls: dict):
         calls["param_groups"] = info["total_steps"]
         for p in model.parameters():
             p.requires_grad_(True)
-        st = {"anchor": [p.detach().clone() for p in model.parameters()], "snaps": [],
-              "model": model}
+        last = list(model.parameters())[-1]
+        st = {"loss_scale": 0.5, "tracked": last, "avg": last.detach().clone(), "n": 1}
         model._rt = st
         param_groups.state = st
         mats = [p for p in model.parameters() if p.ndim == 2]
@@ -172,24 +179,23 @@ def _six(calls: dict):
         assert len(info["samples"]) == pred.shape[0] and info["recipe"]["target"]
         calls["loss"] = calls.get("loss", 0) + 1
         base = L.quantile_loss(pred, target, context, info["levels"], [1.0] * pred.shape[-1])
-        prox = sum(((p - a) ** 2).sum() for p, a in
-                   zip(st["model"].parameters(), st["anchor"], strict=True))
-        return base + 1e-4 * prox
+        return st["loss_scale"] * base
 
     def on_step(step, model, opt, info):
         calls.setdefault("on_step", []).append(step)
         frac = (step + 1) / info["total_steps"]
         for g in opt.param_groups:                       # the miner owns the schedule
             g["lr"] = g["base_lr"] * (1.0 - frac)
-        model._rt["snaps"].append([p.detach().clone() for p in model.parameters()])
+        st = model._rt                                   # a running average of one tensor
+        st["avg"] = (st["avg"] * st["n"] + st["tracked"].detach()) / (st["n"] + 1)
+        st["n"] += 1
         calls["lrs"] = [g["lr"] for g in opt.param_groups]
 
     def on_end(model, info):
-        snaps = model._rt["snaps"][-3:]
+        st = model._rt
         with torch.no_grad():
-            for i, p in enumerate(model.parameters()):
-                p.copy_(sum(s[i] for s in snaps) / len(snaps))
-        calls["avg"] = [p.detach().clone() for p in model.parameters()]
+            st["tracked"].copy_(st["avg"])
+        calls["avg"] = st["avg"].clone()
         del model._rt
 
     return {"param_groups": param_groups, "optimizer": optimizer, "mask": mask, "loss": loss,
@@ -209,8 +215,7 @@ def test_six_hooks_on_a_toy_model(tmp_path):
     assert calls["param_groups"] == 6 and calls["optimizer"] == 2
     assert calls["mask"] == 6 and calls["loss"] >= 6 and calls["on_step"] == list(range(6))
     assert calls["lrs"] == [0.0, 0.0]                  # on_step's schedule, not the recipe's
-    for p, a in zip(m.parameters(), calls["avg"], strict=True):
-        assert torch.equal(p.detach(), a)               # on_end's average is what is exported
+    assert torch.equal(list(m.parameters())[-1].detach(), calls["avg"])   # on_end applied
     assert len(hooks.input_digest) == 64 and hooks.stage == "train"
 
 
@@ -239,7 +244,7 @@ def test_hooks_refuse_a_post_cutoff_batch(tmp_path):
 needs_child = pytest.mark.skipif(not CUDA or H.isolation_problem() != "",
                                  reason="needs CUDA + root + network/mount/pid namespaces")
 
-REAL_SIX = r'''
+SIX_HOOK_EXAMPLE = r'''
 import math
 import numpy as np
 import torch
@@ -275,14 +280,15 @@ class Muon(torch.optim.Optimizer):
                     p.add_(m.sign(), alpha=-g["lr"])
 
 def param_groups(model, info):
-    PROBE()
+    PG_PROBE()
     for p in model.parameters():
         p.requires_grad_(True)
     layers = list(model.transformer.layers)
     deep = {id(p) for l in layers[len(layers) // 2:] for p in l.parameters()}
     mats = [p for p in model.parameters() if p.ndim == 2 and id(p) in deep]
     rest = [p for p in model.parameters() if not (p.ndim == 2 and id(p) in deep)]
-    model._rt = {"anchor": [p.detach().clone() for p in model.parameters()], "ema": None}
+    last = list(model.parameters())[-1]
+    model._rt = {"loss_scale": 1.0, "tracked": last, "avg": last.detach().clone(), "n": 1}
     param_groups.state = model._rt
     return [{"params": mats, "lr": 2e-5, "base_lr": 2e-5, "muon": True},
             {"params": rest, "lr": 1e-5, "base_lr": 1e-5, "muon": False}]
@@ -304,29 +310,28 @@ def loss(pred, target, context, info):
     ok = torch.isfinite(y)
     d = torch.where(ok, y, torch.zeros_like(y))[..., None] - pred
     pin = torch.maximum(q * d, (q - 1) * d) * ok[..., None]
-    return pin.sum() / ok.sum().clamp_min(1)
+    return st["loss_scale"] * pin.sum() / ok.sum().clamp_min(1)
 
 def on_step(step, model, opt, info):
     f = 0.5 * (1 + math.cos(math.pi * (step + 1) / info["total_steps"]))
     for g in opt.param_groups:
         g["lr"] = g["base_lr"] * f
     st = model._rt
-    cur = [p.detach().clone() for p in model.parameters()]
-    st["ema"] = cur if st["ema"] is None else [0.5 * e + 0.5 * c for e, c in zip(st["ema"], cur)]
+    st["avg"] = (st["avg"] * st["n"] + st["tracked"].detach()) / (st["n"] + 1)
+    st["n"] += 1
 
 def on_end(model, info):
     with torch.no_grad():
-        for p, e in zip(model.parameters(), model._rt["ema"]):
-            p.copy_(e)
+        model._rt["tracked"].copy_(model._rt["avg"])
     END_PROBE(model)
     del model._rt
 '''
 
-NO_PROBE = {"PROBE()": "pass", "LOSS_PROBE()": "pass", "END_PROBE(model)": "pass"}
+NO_PROBE = {"PG_PROBE()": "pass", "LOSS_PROBE()": "pass", "END_PROBE(model)": "pass"}
 
 
-def _real_six(**probes) -> str:
-    src = REAL_SIX
+def _six_hook_example(**probes) -> str:
+    src = SIX_HOOK_EXAMPLE
     for k, v in {**NO_PROBE, **probes}.items():
         src = src.replace(k, v)
     return src
@@ -356,7 +361,7 @@ def _child_leg(tmp_path, train_py: str):
 def test_child_trains_a_six_hook_recipe_on_the_real_base(tmp_path):
     from cascade.eval import timestral_adapter as TA
 
-    res, base_dir = _child_leg(tmp_path, _real_six())
+    res, base_dir = _child_leg(tmp_path, _six_hook_example())
     ck = tmp_path / "ckpt"
     assert res["steps"] == 6 and np.isfinite(res["final_loss"])
     assert TA.same_structure(Path(base_dir) / TA.WEIGHTS_FILE, ck / TA.WEIGHTS_FILE) == []
@@ -372,7 +377,7 @@ def test_child_trains_a_six_hook_recipe_on_the_real_base(tmp_path):
 @needs_child
 def test_child_has_the_gpu_but_no_network_secrets_or_host_files(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_TOKEN", "secret-value")
-    src = _real_six(**{"PROBE()": "_isolation_probe()"}) + r'''
+    src = _six_hook_example(**{"PG_PROBE()": "_isolation_probe()"}) + r'''
 def _isolation_probe():
     import os
     socket = __import__("so" + "cket")          # past the static check: the sandbox holds
@@ -402,7 +407,7 @@ def _isolation_probe():
 
 @needs_child
 def test_child_bad_exported_structure_is_the_miners(tmp_path):
-    src = _real_six(**{"END_PROBE(model)":
+    src = _six_hook_example(**{"END_PROBE(model)":
                        "model.register_buffer('smuggled', torch.ones(3, device='cuda'))"})
     with pytest.raises(H.TrainHookMinerError, match="not the base architecture"):
         _child_leg(tmp_path, src)
@@ -410,6 +415,6 @@ def test_child_bad_exported_structure_is_the_miners(tmp_path):
 
 @needs_child
 def test_child_hook_exception_is_the_miners(tmp_path):
-    src = _real_six(**{"LOSS_PROBE()": "raise ValueError('miner bug')"})
+    src = _six_hook_example(**{"LOSS_PROBE()": "raise ValueError('miner bug')"})
     with pytest.raises(H.TrainHookMinerError, match="failed in loss: ValueError: miner bug"):
         _child_leg(tmp_path, src)

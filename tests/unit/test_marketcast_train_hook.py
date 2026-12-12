@@ -58,7 +58,7 @@ def _recipe(**over):
     return r
 
 
-# the shape of a real six-hook train.py (never executed here)
+# a generic example of the six hooks (never executed here)
 SIX_HOOKS = '''
 import copy, math
 import numpy as np
@@ -519,7 +519,7 @@ def test_run_hook_leg_stages_verifies_and_exports(tmp_path):
     res = H.run_hook_leg(recipe=rc, recipe_json=_recipe(), mc=MC, base_dir=base, train_snap=snap,
                          snap_dir=tmp_path / "s", tree=tree, hook_sha=sha,
                          cutoff=T0 + 2880 * 60, out_dir=tmp_path / "ckpt", seed=7,
-                         max_seconds=60, work=tmp_path / "w", meta_extra={"hotkey": "5M"},
+                         max_seconds=60, work=tmp_path / "w", meta_extra={"hotkey": "hk-test"},
                          device="cpu", launch=_fake_launch(base, seen=seen))
     # the child's job: exact recipe / table, the tree, read-only
     assert dataclass_from_json(MarketCastRecipe, seen["jobj"]["recipe"]) == rc
@@ -532,7 +532,7 @@ def test_run_hook_leg_stages_verifies_and_exports(tmp_path):
     assert res["checkpoint_sha256"] == TA.sha256_file(ck / "model.safetensors")
     assert (ck / "config.json").read_text() == '{"arch": "toy"}'
     meta = TA.read_meta(ck)
-    assert meta["train_hook"]["train_py_sha256"] == sha and meta["hotkey"] == "5M"
+    assert meta["train_hook"]["train_py_sha256"] == sha and meta["hotkey"] == "hk-test"
     assert res["data_digest"] == meta["data_digest"] == H.hook_data_digest(
         snap.digest, T0 + 2880 * 60, sha, "b" * 64)
     assert res["recipe_digest"] == H.hooked_recipe_digest(recipe_digest(rc), sha)
@@ -577,7 +577,7 @@ def _worker_args(tmp_path, train_time, **wrap_extra):
                            recipe_json=json.dumps({"marketcast": _recipe(),
                                                    "has_generator": False,
                                                    "train_time": train_time, **wrap_extra}),
-                           work_root=tmp_path / "w", hotkey="5Miner", uid=4, block=123,
+                           work_root=tmp_path / "w", hotkey="hk-test", uid=4, block=123,
                            base_seed=9, gen_ref="m/r@sha256:" + "a" * 64)
 
 
@@ -767,3 +767,9 @@ def test_live_fault_split(tmp_path):
         _launch(tmp_path / "c", "hang",
                 limits=H.ChildLimits(cpu_seconds=60, boot_seconds=60, wall_seconds=3))
 
+
+
+def test_sandbox_root_never_lands_on_fuse():
+    assert H.fs_type("/proc") == "proc"
+    d = H.root_parent()
+    assert d in ("/run", "/tmp", "/var/tmp") and not H.fs_type(d).startswith("fuse")

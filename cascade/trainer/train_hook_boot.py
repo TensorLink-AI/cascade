@@ -53,7 +53,16 @@ MS_REMOUNT = 32
 MS_BIND = 4096
 MS_REC = 16384
 MS_PRIVATE = 1 << 18
+MS_NOATIME = 1024
+MS_NODIRATIME = 2048
+MS_RELATIME = 1 << 21
+MS_STRICTATIME = 1 << 24
 PR_SET_NO_NEW_PRIVS = 38
+# per-mount flags a bind remount must carry over: inside a container the
+# kernel LOCKS them on the source mount (clearing one = EPERM)
+_KEEP = {"ro": MS_RDONLY, "nosuid": MS_NOSUID, "nodev": MS_NODEV, "noexec": MS_NOEXEC,
+         "noatime": MS_NOATIME, "nodiratime": MS_NODIRATIME, "relatime": MS_RELATIME,
+         "strictatime": MS_STRICTATIME}
 FAIL_RC = 97
 
 _libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
@@ -80,6 +89,26 @@ def _target(root: str, path: str, *, is_dir: bool) -> str:
     return t
 
 
+# binds whose per-mount flags could not be changed (a FUSE source such as a
+# Lium pod's gocryptfs /root refuses MS_REMOUNT|MS_BIND with ENOENT / EPERM):
+# kept only when the mount already carries nosuid + nodev, and for a
+# read-only bind only when :func:`verify` proves it is not writable by the
+# unprivileged child (permission-enforced read-only)
+SOFT_RO: list[str] = []
+
+
+def _mount_opts(path: str) -> set[str]:
+    """The per-mount options of the mount at ``path`` (mountinfo field 6)."""
+    want = os.path.realpath(path)
+    found: set[str] = set()
+    with open("/proc/self/mountinfo") as f:
+        for line in f:
+            parts = line.split()
+            if len(parts) > 5 and parts[4].replace("\\040", " ") == want:
+                found = set(parts[5].split(","))      # the last (topmost) mount wins
+    return found
+
+
 def _bind(root: str, src: str, dst: str, *, ro: bool, dev: bool = False) -> None:
     if os.path.islink(src) and src == dst:
         # e.g. /bin -> usr/bin on a merged-/usr system: keep the link
@@ -89,9 +118,21 @@ def _bind(root: str, src: str, dst: str, *, ro: bool, dev: bool = False) -> None
             os.symlink(os.readlink(src), link)
         return
     t = _target(root, dst, is_dir=os.path.isdir(src))
-    _mount(src, t, None, MS_BIND)
+    # recursive: a GPU container injects the driver libraries (libcuda …) as
+    # file bind mounts INSIDE /usr; a plain bind would show their empty
+    # placeholders. Submounts keep their own (container-locked) flags.
+    _mount(src, t, None, MS_BIND | MS_REC)
     flags = MS_REMOUNT | MS_BIND | MS_NOSUID | (MS_RDONLY if ro else 0) | (0 if dev else MS_NODEV)
-    _mount(None, t, None, flags)
+    for opt in _mount_opts(t):
+        flags |= _KEEP.get(opt, 0)
+    try:
+        _mount(None, t, None, flags)
+    except OSError:
+        opts = _mount_opts(t)
+        if dev or "nosuid" not in opts or "nodev" not in opts:
+            raise
+        if ro and "ro" not in opts:
+            SOFT_RO.append(dst)
 
 
 def build_root(spec: dict) -> None:
@@ -168,12 +209,38 @@ def verify(spec: dict) -> None:
     for p in spec.get("must_see") or ():
         if not os.path.exists(p):
             raise RuntimeError(f"{p} is not visible inside the sandbox")
+    for d in SOFT_RO:
+        _verify_not_writable(d)
     lim = spec["limits"]
     want = int(lim.get("mem_mb", 0) or 0)
     if want and resource.getrlimit(resource.RLIMIT_AS)[1] != want * 1024 * 1024:
         raise RuntimeError("address-space limit not in force")
     if resource.getrlimit(resource.RLIMIT_CPU)[1] != int(lim["cpu_seconds"]):
         raise RuntimeError("cpu limit not in force")
+
+
+def _verify_not_writable(top: str, limit: int = 200_000) -> None:
+    """A read-only bind the kernel would not flag read-only: as the
+    unprivileged child, nothing under ``top`` may be writable."""
+    probe = os.path.join(top, ".cth_probe")
+    try:
+        with open(probe, "w"):
+            pass
+    except OSError:
+        pass
+    else:
+        raise RuntimeError(f"read-only bind {top} is writable")
+    n = 0
+    for d, dirs, files in os.walk(top):
+        for name in [*dirs, *files]:
+            p = os.path.join(d, name)
+            n += 1
+            if n > limit:
+                raise RuntimeError(f"read-only bind {top}: too many entries to verify")
+            if not os.path.islink(p) and os.access(p, os.W_OK):
+                raise RuntimeError(f"read-only bind {top}: {p} is writable")
+    if os.access(top, os.W_OK):
+        raise RuntimeError(f"read-only bind {top} is writable")
 
 
 def main(argv: list[str]) -> int:
