@@ -61,6 +61,9 @@ FORBIDDEN_STEMS = ("cascade.validator.lane_d_", "cascade.eval.lane_d_", "cascade
 # tests/accept/w7d/test_w7d_import_graph.py).
 LANE_D_AUDIT_ALLOWED = ("cascade.eval.bootstrap", "cascade.shared.sr25519",
                         "cascade.shared.lane_d_horizons",
+                        # owner 2026-12-12: the live-panel grouping rule
+                        # ([lane_d] live_multichannel), pure like the bands'
+                        "cascade.shared.lane_d_panels",
                         "cascade.shared.config.lane_d", "cascade.audit.checks",
                         "cascade.audit.lane_d_chain")
 
