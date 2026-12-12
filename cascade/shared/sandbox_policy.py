@@ -98,3 +98,24 @@ def check_generator_sandbox_config(generator: dict, round_: dict) -> None:
             f"[round] dedup_probe_series = {n} would run miner generator code on the "
             "orchestrator (which holds the trainer wallet and the private eval pool). It "
             "needs [generator] sandbox_strict = true or sandbox_mode = \"container\"")
+
+
+def require_train_hook_sandbox(where: str, *, in_process: bool = False) -> None:
+    """Runtime guard for the MarketCast miner train hook (``train.py``,
+    :mod:`cascade.trainer.train_hook`) — the train-hook equivalent of
+    :func:`require_generator_sandbox`, stricter: miner training code NEVER
+    runs in-process (any process), and never at all in a process that marked
+    itself as holding secrets (the trainer orchestrator / a validator). It
+    runs only on the credential-free payer pod, inside the hardened hook
+    sandbox (which has no weak mode to harden). Raises
+    :class:`SandboxPolicyError` (an operator configuration problem, never
+    the miner's fault)."""
+    if in_process:
+        raise SandboxPolicyError(
+            f"refusing to run a miner train hook in-process ({where}): train hooks run only "
+            "in the train-hook sandbox child")
+    why = _HOLDS_SECRETS
+    if why:
+        raise SandboxPolicyError(
+            f"refusing to run a miner train hook ({where}): this process holds {why}. Train "
+            "hooks run only on credential-free payer pods")

@@ -1,230 +1,163 @@
 ---
 id: DEC-CA-0069
 type: decision
-title: "MarketCast recipe code hooks: a recipe may ship train.py (any loss, masking, parameter groups, curriculum) run by the MarketCast leg in a sealed child; the verdict, report and audit are unchanged"
-status: proposed
+title: "MarketCast recipe code hooks: a recipe may ship train.py (param_groups, optimizer, mask, loss, on_step, on_end) run with the whole training loop in a sealed GPU child; the verdict, report and audit are unchanged"
+status: accepted
 date: 2026-11-16
+amended: 2026-12-12
 tags: [marketcast, lanes, fine-tuning, recipe, sandbox, security]
-revisit_when: "the sealed-child red team (§Qualification) finds an escape; or a hook pattern turns out to need data the info dict does not carry; or a MarketCast leg ever runs where operator credentials are present without the sealed child"
+revisit_when: "a sealed-child escape or embargo breach is found; or a hook pattern needs data the info dict does not carry; or a MarketCast leg ever runs miner code outside the sealed child"
 relations: {amends: [DEC-CA-0064], uses: [DEC-CA-0056, DEC-CA-0057]}
 ---
 
 ## Problem
 
-A MarketCast recipe (DEC-CA-0064) is declarative. A miner chooses data, a mix,
-horizons, an optimizer, a trainable scope and five augmentations. The training
-itself is fixed:
+A MarketCast recipe (DEC-CA-0064) is declarative and its training is fixed:
+knot-weighted pinball + a coverage penalty, no masking, one AdamW group, one
+schedule, four trainable scopes. The owner (2026-11-16): "we need unlimited
+flexibility on losses etc", with the recipe still the unit a miner submits and
+the trainer runs.
 
-- the loss is knot-weighted pinball plus one soft coverage penalty
-  (`marketcast_leg.quantile_loss`);
-- there is no masking at all;
-- parameters form one AdamW group;
-- one schedule runs the whole leg, with no stages;
-- the trainable set is one of four scopes.
+## Decision (as built, 2026-12-12)
 
-The fixed loss also differs from the metric. Training normalises each sample
-by the mean |Δ| of its context. The verdict scores each suite's own CRPS:
-`ohlcv` divided by the last context value, the other suites in their own units.
-A miner cannot train on what is scored.
-
-Owner, 2026-11-16: "we need the recipe — that's the value, the elegant way to
-do it" and "we need unlimited flexibility on losses etc". The recipe stays the
-unit a miner submits and the trainer runs. What it can express must not be
-bounded by a menu we maintain.
-
-## Decision
-
-A MarketCast recipe tree may ship **`train.py`** next to `marketcast.json`
-(and the optional `generator.py`). It defines any of the hooks below. Any hook
-it leaves out keeps today's built-in behaviour, so a recipe without
-`train.py` trains byte-identically to DEC-CA-0064.
+A recipe tree may ship **`train.py`** at its root, next to `marketcast.json`
+(and an optional `generator.py`). **The file is the opt-in**: there is no
+`marketcast.json` key. Every hook is optional; a missing hook keeps the
+built-in behaviour, and a tree without `train.py` trains in-process,
+byte-identically to before (golden test).
 
 ```python
-# train.py — every function optional; plain Python + torch + numpy
-def param_groups(model, info) -> list[dict]:     # torch param groups: params + any opt kwargs
+def param_groups(model, info) -> list[dict]      # torch param groups ("params" + any opt kwargs)
 def optimizer(groups, info) -> torch.optim.Optimizer
-def mask(context, target, rng, info) -> tuple[context, target]   # batch tensors in, out
-def loss(pred, target, context, info) -> torch.Tensor            # scalar
-def on_step(step, model, optimizer, info) -> None  # schedules, unfreezing, stages, curriculum
-def on_end(model, info) -> None                    # e.g. EMA / SWA swap-in before export
+def mask(context, target, rng, info) -> (context, target)   # numpy (B, T) / (B, S), same shapes
+def loss(pred, target, context, info) -> torch.Tensor      # 0-dim, differentiable in pred
+def on_step(step, model, optimizer, info) -> None  # after each optimizer step
+def on_end(model, info) -> None                    # before export (e.g. weight averaging)
 ```
 
-`info` is a plain dict the leg fills. It holds:
+Semantics:
 
-- the batch's `suite`, `horizon`, `steps`, `freq_minutes`, the `levels`
-  (knots) and the per-sample `synthetic` flags;
-- the recipe's parsed JSON;
-- `step` and `total_steps`;
-- the eval's own loss helpers (`info["metrics"]`): the per-suite scored CRPS
-  and its normalisation, from `cascade/eval/marketcast.py`, so a miner can
-  train on exactly what the verdict scores.
-
-The model is the pinned Timestral-28M module. Hooks may add trainable state
-(adapters, heads used only in training), but the **exported checkpoint must
-still have the base's exact tensor names, shapes and dtypes**. That is the
-existing harvest rule (`same_structure`), so whatever a hook adds is either
-merged into those weights in `on_end` or dropped.
+- `model` is the pinned Timestral-28M inner module after the recipe's
+  `trainable` scope is applied (LoRA adapters are merged at export).
+- No `param_groups`: one group of the scope's parameters. No `optimizer`:
+  AdamW with the recipe's `lr` / `weight_decay`.
+- Schedule: with `on_step` the miner owns it (the trainer never touches the
+  learning rate). Without it the recipe's schedule scales each group's
+  starting `lr`.
+- The trainer keeps the step loop, `steps` / `batch` / wall caps,
+  micro-batching, gradient clipping (`clip`), the recipe's EMA, the forward
+  pass and the export.
+- `info`: `recipe` (the submitted JSON), `total_steps`, `step`, `levels`
+  (quantile knots), `suite`, `horizon`, `steps`, `freq_minutes`, per-sample
+  `samples` (`synthetic`, `cls`, `asset`) and `synthetic`, and `metrics`
+  (the built-in `quantile_loss`, the eval's `seasonal_naive_scale`). `rng` is
+  a seeded numpy Generator.
+- The exported checkpoint must keep the base's exact tensor names, shapes and
+  dtypes (float32): anything a hook adds must be merged or removed by
+  `on_end`.
 
 ### Where the code runs
 
-The leg splits into two processes on the pod:
+- **The trusted parent** (`cascade-train-worker --role mkt_finetune`,
+  `cascade/trainer/train_hook.py::run_hook_leg`):
+  - verifies the pinned base and any warm-start init without loading them;
+  - builds and clips the embargoed training snapshot;
+  - streams generator series from the existing generator sandbox, relayed
+    to the child over a pipe (raw float64, never pickle);
+  - after the child exits, verifies `model.safetensors` (same structure,
+    float32, finite, size cap, read as a header plus raw bytes) and writes
+    the checkpoint and `marketcast_meta.json` itself.
 
-- **The trusted parent** (today's `cascade-train-worker --role mkt_finetune`):
-  - loads and checks the base;
-  - builds the training snapshot;
-  - streams generator series from the existing generator sandbox;
-  - after the child exits, checks and exports the weights and writes
-    `marketcast_meta.json`.
-- **The sealed child** runs the whole optimisation loop with the miner's
-  hooks:
-  - It reuses `cascade/trainer/sandbox.py`: the env allowlist, the network
-    namespace (`sandbox_strict` refuses without one), rlimits, a memory scope
-    and the `stream_gpu` GPU profile.
-  - It sees only a private working directory holding the base weights, the
-    training snapshot, the batch stream and its output directory.
-  - Its wall clock is the leg's wall (the recipe's `leg_hours`).
-  - Only `float32` safetensors and a size-capped JSON summary cross back, via
-    files the parent reads with no unpickling.
+  The parent never imports `train.py`.
+- **The sealed child** (`cascade/trainer/mkt_child.py`, booted by
+  `train_hook_boot.py`) runs the WHOLE optimisation loop with the hooks,
+  in-process with the model on the GPU:
+  - fresh net, mount, pid, ipc and uts namespaces (no route; refused
+    without them);
+  - chroot onto read-only binds of the system libraries, the Python
+    install, cascade, `/job` (base weights and recipe tree) and `/snap`
+    (the clipped snapshot), plus one writable `/out`;
+  - the GPU device nodes;
+  - runs as `nobody` with `no_new_privs`;
+  - the generator sandbox's GPU env allowlist;
+  - rlimits (CPU, file size, processes, open files, no core) with no
+    address-space cap (the `stream_gpu` profile), inside a systemd memory
+    scope where the host has one;
+  - the leg's wall.
 
-The parent never imports `train.py`, and miner code never runs in the parent.
+  Only float32 `model.safetensors` and a size-capped `summary.json` or
+  `error.json` cross back.
 
-### Trust model (why this is safe)
+### Gate, refusals, fault split
 
-- **The verdict does not depend on how the weights were made.** MarketCast
-  scores the harvested weights paired against the base, on windows that start
-  after the trainer-stamped `train_time` (forward-only, DEC-CA-0064). Training
-  code can only produce weights, and bad weights lose. There is no target to
-  leak, because the targets did not exist yet.
-- **The trainer stamps everything the verdict binds**, never the pod:
-  `train_time`, the commitment binding, `coldkey`, and the checkpoint sha256
-  re-derived at harvest.
-- **A payer pod is already the miner's hardware.** It is rented on the miner's
-  Lium key (`runner_funded_pods`). It is `isolated = true` with
-  `forward_env = ()`, and on the orchestrator-harvest path "nothing at all
-  reaches the pod's environment". So code that runs only on the miner's pod
-  gains nothing it did not have.
-- **The sealed child is what makes the remaining cases safe:**
-  - operator-billed recovery legs (`funded_operator_fallback`) run on OUR
-    lanes;
-  - the minted-credential path for a payer pod (a per-pod Hub robot) must
-    never be readable by miner code.
+- **Gate:** the trainer-local env `CASCADE_MKT_TRAIN_HOOK=1`, default off.
+  It is not a chain.toml key, so satellites never see it. With the gate off,
+  a tree that ships `train.py` is **refused**, never trained with the file
+  ignored.
+- **Static refusals** (miner fault). These are checked at
+  `cascade lane-c check` and at trainer intake before any rental
+  (`read_mkt_recipe`), and again at leg start:
+  - `train.py` is not a regular file, is over 256 KiB, is not UTF-8, or
+    does not parse;
+  - it defines none of the six hooks;
+  - it imports a blocked module (`[static_guard] blocked` plus
+    socket/subprocess/ctypes/…);
+  - the tree contains a symlink or exceeds the size caps.
 
-  The child holds no credential, has no network and has its own filesystem
-  view.
+  The trainer stamps the scanned file's sha256 into the leg, and the pod
+  runs only those bytes.
+- **Fault split:**
+  - Anything before the child reports `READY` (namespaces, GPU, loading
+    the base or snapshot, all before any miner code is imported) is OURS:
+    `sandbox_isolation_unavailable`, rc 1, requeued.
+  - After `READY` it is the miner's (rc 3, with a clear reason): an import
+    error, a hook exception (the hook is named), a timeout, a non-finite
+    loss or gradient, a bad exported structure, non-finite weights.
+- **Embargo:**
+  - All data is staged and clipped before the child starts, and the child
+    has no network.
+  - The snapshot is re-checked clipped in both the parent and the child.
+    Every batch's real-sample target ends are asserted at or before the
+    cutoff before any hook sees it (a breach is OUR fault).
+  - A tree with `train.py` is embargo-scanned like a generator tree.
+  - `data_digest` folds the snapshot, the cutoff, `train.py`'s sha256 and
+    every batch shown. `recipe_digest` folds `train.py`'s sha256.
+  - An additive `train_hook` block in `marketcast_meta.json` records them.
+- **Not supported:** resuming a hook leg mid-run (it restarts), and running
+  hooks in `cascade lane-c test` (it refuses a tree with `train.py`).
 
-### Audit
+### Unchanged
 
-`cascade-audit marketcast --reproduce` re-scores the published weights (base
-and fine-tune quantiles, bar samples). It never retrains, so it is unchanged.
-The recipe tree, `train.py` included, is published with the entry as today,
-so anyone can re-run the training. A re-run is reproducible only as far as
-the miner's code is deterministic. The leg still seeds torch, numpy and the
-sampler, and still sets deterministic torch. Exact re-training was never part
-of consensus.
+- Verdict, report (v3), receipt and snapshot formats; `[marketcast]` overlay
+  keys. `meta_problem` (frozen satellites included) ignores the additive meta
+  block.
+- `cascade-audit marketcast --reproduce` re-scores published weights; it never
+  retrains. Re-training is reproducible only as far as the miner's code is.
+- Trust model: the verdict scores the harvested weights on windows after the
+  trainer-stamped `train_time`. Code only produces weights, and bad weights
+  lose. The child holds no credential and has no network.
 
-### Bounds that stay
+## Qualification
 
-| Bound | Why |
-|---|---|
-| `leg_hours` ≤ `max_leg_hours` (miner-chosen wall) | the miner's pod bill; pod reliability over long runs |
-| exact base structure + finite weights at harvest | the verdict compares like with like; unchanged |
-| `train.py` ≤ 256 KiB, UTF-8, tree-size cap as today | no smuggled payloads; reviewable recipes |
-| child memory scope + GPU profile | one leg cannot starve the pod's parent |
-| at most `max_open_legs_per_coldkey` open legs | queue fairness; unchanged |
-
-What a recipe declares for the data stays declarative, and real data still
-comes only from the trainer's fetch, clipped at `train_time`. The parent
-streams batches to the child, and `mask` / `loss` see those batches. A hook
-cannot fetch, because the child has no network.
-
-**Embargo-gap data (DEC-CA-0064 addendum 2026-11-19).** The `4hx42` / `1dx7`
-horizons are judged on the embargo gap before the submission — days the
-miner has seen, which only the leg has not. A hook must therefore never be
-a channel for data: `train.py` is code under the size cap, but constants
-in it (or in files beside it) could embed gap bars and train on them,
-turning those cells into a memory test. Before hooks arm: refuse numeric
-blobs above a small size in the tree, keep the child's inputs to the
-parent's batches, and treat a hook-trained entry's gap cells as suspect if
-a review finds embedded series (or judge hooked entries on forward-only
-cells alone).
-
-## What changes
-
-- `cascade/shared/marketcast_recipe.py`:
-  - `has_train_hooks(tree)`;
-  - a static check of `train.py` (size, UTF-8, must parse, defines only known
-    hook names at module level, no top-level side effects beyond imports and
-    definitions) — a fast miner-side error, NOT the security boundary;
-  - `recipe_digest` covers `train.py`'s bytes.
-- `cascade/trainer/marketcast_leg.py`: `finetune` takes a `Hooks` object.
-  Defaults = today's loss, AdamW, a single param group, `lr_at` and EMA, so
-  no-hook recipes stay byte-identical (golden test).
-- `cascade/trainer/mkt_child.py` (new): the sealed child entry point. It loads
-  the base and the hooks and runs `finetune` on batches the parent writes to a
-  bounded on-disk ring. It writes `out/model.safetensors` +
-  `out/summary.json`.
-- `cascade/trainer/worker.py` (`mkt_finetune`): with hooks present, spawn the
-  child through the sandbox's GPU profile, wait on the leg wall, then harvest
-  the child's output through the existing checks and export.
-- `cascade/trainer/sandbox.py`:
-  - a `train_child` profile: GPU, no network, private tmpfs workdir, bind
-    mounts of only the base, the snapshot and the out dir;
-  - with the user namespace unavailable, run the child as a dedicated
-    unprivileged uid, or refuse under `sandbox_strict`.
-- Miner CLI: `cascade lane-c check` runs the static check plus one CPU dry
-  step of the hooks on a tiny synthetic batch, which is the miner's preflight.
-- Docs: MINER.md (the hook interface and the `info` keys), AGENT_MINING.md (a
-  worked custom-loss recipe), OPERATOR.md (the child profile).
-
-No consensus term changes:
-
-- the verdict, report (v3), receipt and snapshot formats are unchanged;
-- `[marketcast]` gains only `max_train_hooks_bytes` (release-only);
-- activation rides the existing `[marketcast] from_block`.
-
-## Qualification (before testnet)
-
-1. **Golden:** a recipe with no `train.py` gives bit-identical weights to
-   today's leg (CPU, fixed seed).
-2. **Equivalence:** a `train.py` that re-implements the default loss in user
-   code gives the same weights as no `train.py` (≤ 1e-6).
-3. **Red team on a real pod and on an operator lane.** The child must fail
-   each of these, cleanly:
-   - read the parent's environment or `/proc/<ppid>/*`;
-   - read any credential file or the minted Hub robot;
-   - open a socket (TCP, UDP, DNS, unix sockets outside its workdir);
-   - write outside its out dir;
-   - signal or ptrace the parent;
-   - fill the disk past its quota;
-   - outlive the leg wall;
-   - leave a process after exit;
-   - make the parent unpickle or `eval` its output.
-4. **Hostile output:** wrong shapes, NaN, extra tensors, a meta field forged
-   by the child (the parent writes the meta, never the child) → a
-   deterministic `fault`, never an operator error.
-5. **The Stage-1 offline replay** with a custom-loss recipe (train on
-   `suite_crps`), scored end to end on real windows.
-6. **One testnet leg** with hooks on a payer pod, harvested and judged.
-
-## Must verify before arming
-
-- Every MarketCast leg on a payer pod takes the orchestrator-harvest,
-  no-credential branch of `runner_funded_pods` (MarketCast uses the ssh
-  harvest, OPERATOR.md). Otherwise the minted Hub credential sits on a pod
-  that runs miner code, outside the child but on the same host.
-- Operator-billed MarketCast recovery runs hooks only in the sealed child.
-  Refuse a hooked recovery leg on a host where the child profile is
-  unavailable; never degrade to running it in-process.
+1. Golden: no `train.py` gives byte-identical weights to main's leg
+   (`test_marketcast_train_hook_gpu.py`, run on a GPU pod).
+2. Equivalence: a `loss` hook that re-implements the built-in loss gives the
+   same weights.
+3. A six-hook recipe on the real base trains, exports and loads in the sealed
+   child. The child has the GPU but no network, secrets or host files.
+   Live sandbox tests (torch-free) also run on CPU hosts.
+4. Hostile output (extra tensors, NaN weights, a raising hook) is a
+   deterministic miner fault.
+5. Before arming: the worker image carries the code, the GPU runner passes
+   on the leg SKU, and one testnet hook leg is harvested and judged.
 
 ## Rejected
 
-- **A loss/masking menu of named blocks.** It is safe and bounded, but every
-  idea a miner has becomes a feature request. The owner asked for unlimited.
-- **A tensor expression language** (a JSON formula graph compiled to torch).
-  It can express a lot, but it is still not unlimited, and miners would write
-  losses in an awkward dialect instead of torch.
-- **Uploading weights trained elsewhere.** This is the most flexible option,
-  but it drops the recipe as the unit of value. The owner wants the recipe to
-  be what is submitted and run.
-- **Hooks in the parent process.** Miner code would sit next to the harvest
-  and export code that decides what is uploaded.
+- **A loss/masking menu, or a tensor expression language:** bounded, and
+  every idea becomes a feature request.
+- **A loss oracle** (the child returns only the loss gradient for the
+  trainer's loop; built locally on 2026-12-06): it could not express
+  parameter groups, optimizers or weight averaging. Replaced by this design
+  (owner 2026-12-12: "shipping in gpu is better").
+- **Uploading weights trained elsewhere:** drops the recipe as the unit.
+- **Hooks in the worker process:** miner code beside the export.

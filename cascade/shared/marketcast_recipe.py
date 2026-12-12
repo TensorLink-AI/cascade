@@ -60,6 +60,12 @@ from .config.lane_c import RECIPE_SCHEDULES, check_target
 from .config.marketcast import TIMESTRAL_BLOCKS, TIMESTRAL_PATCH, TRAINABLE_SCOPES
 
 MARKETCAST_RECIPE_FILE = "marketcast.json"
+# DEC-CA-0069: an optional root train.py — the miner's training hooks, run
+# only in the sealed train-hook child (cascade.trainer.train_hook). The file
+# itself is the opt-in (no marketcast.json key); every hook is optional.
+TRAIN_HOOK_FILE = "train.py"
+TRAIN_HOOK_FUNCTIONS = ("param_groups", "optimizer", "mask", "loss", "on_step", "on_end")
+TRAIN_HOOK_MAX_BYTES = 256 * 1024
 TOP_KEYS = ("target", "data", "context_length", "horizon_mix", "covariates", "augmentations",
             "objective", "optimizer", "trainable", "synthetic_fraction", "leg_hours", "init",
             "synthetic_channels", "eval_context")
@@ -453,6 +459,58 @@ def covariates_problem(names: Any, cfg: Any) -> str:
     return ""
 
 
-__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "covariates_problem",
-           "eval_context_map",
-           "meta_problem", "parse_marketcast_recipe"]
+def train_py_problem(source: bytes | str) -> str:
+    """Why a recipe tree's ``train.py`` is refused ("" = fine), checked
+    statically (parsed with :mod:`ast`, NEVER executed): at most
+    :data:`TRAIN_HOOK_MAX_BYTES`, UTF-8, it must parse, and it must define at
+    least one of the DEC-CA-0069 hooks (:data:`TRAIN_HOOK_FUNCTIONS`) at
+    module level — a ``train.py`` that defines none would be silently
+    ignored, so it is refused instead."""
+    import ast
+
+    raw = source.encode("utf-8") if isinstance(source, str) else bytes(source)
+    if len(raw) > TRAIN_HOOK_MAX_BYTES:
+        return f"{TRAIN_HOOK_FILE} is {len(raw)} bytes > {TRAIN_HOOK_MAX_BYTES}"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"{TRAIN_HOOK_FILE} is not UTF-8"
+    try:
+        tree = ast.parse(text, filename=TRAIN_HOOK_FILE)
+    except (SyntaxError, ValueError) as e:
+        return f"{TRAIN_HOOK_FILE} does not parse: {e}"
+    names = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for n in tree.body:
+        if isinstance(n, ast.Assign):
+            names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+    if not names & set(TRAIN_HOOK_FUNCTIONS):
+        return (f"{TRAIN_HOOK_FILE} defines none of the train hooks "
+                f"{list(TRAIN_HOOK_FUNCTIONS)} at module level")
+    return ""
+
+
+def _tuplify(v: Any) -> Any:
+    return tuple(_tuplify(x) for x in v) if isinstance(v, list) else v
+
+
+def dataclass_to_json(obj: Any) -> str:
+    """A frozen config / recipe dataclass of plain values and (nested)
+    tuples as JSON — the pickle-free way the trusted parent hands the
+    train-hook child its exact :class:`MarketCastRecipe` and
+    ``MarketCastConfig`` (:func:`dataclass_from_json` rebuilds it equal)."""
+    from dataclasses import asdict
+
+    return json.dumps(asdict(obj), sort_keys=True)
+
+
+def dataclass_from_json(cls: Any, text: str) -> Any:
+    d = json.loads(text)
+    if not isinstance(d, dict):
+        raise ValueError(f"{cls.__name__}: not a JSON object")
+    return cls(**{k: _tuplify(v) for k, v in d.items()})
+
+
+__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "TRAIN_HOOK_FILE",
+           "TRAIN_HOOK_FUNCTIONS", "TRAIN_HOOK_MAX_BYTES", "covariates_problem",
+           "dataclass_from_json", "dataclass_to_json", "eval_context_map",
+           "meta_problem", "parse_marketcast_recipe", "train_py_problem"]

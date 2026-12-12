@@ -265,6 +265,24 @@ class MktSampler:
                 return key, k, c, y
         return None
 
+    # train hooks (DEC-CA-0069, cascade.trainer.train_hook): record each
+    # batch's per-sample info + target end times (off by default)
+    track_times = False
+    last_samples: list = []
+    last_t_end = None
+
+    def _sample_times(self, samples, suite: str, steps: int):
+        info, t_end = [], np.full(len(samples), np.nan)
+        for i, (key, k, _c, _y) in enumerate(samples):
+            if key is None:
+                info.append({"synthetic": True, "cls": "", "asset": ""})
+                continue
+            _s, cls, a, f = key
+            t0 = int(self.snap.bank(cls, a, suite, f)[1])
+            t_end[i] = float(t0 + 60 * int(f) * (int(k) + int(steps)))
+            info.append({"synthetic": False, "cls": str(cls), "asset": str(a)})
+        return info, t_end
+
     # generator arrays held back for another bar size (per size, bounded)
     SYN_HOLD = 64
     # arrays drawn looking for one that fits a batch's bar size
@@ -443,6 +461,11 @@ class MktSampler:
                                                                         ())))
                     past.append(p)
                     known.append(kn)
+        if self.track_times:
+            # train hooks: what each sample is and when its target ends (the
+            # embargo is re-checked on these before any hook sees the batch);
+            # off = nothing computed (byte-identical)
+            self.last_samples, self.last_t_end = self._sample_times(samples, suite, steps)
         T = max(c.size for c in out_c)
         C = np.full((len(out_c), T), np.nan)
         for i, c in enumerate(out_c):
@@ -540,11 +563,18 @@ class FinetuneResult:
 
 
 def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: Sequence[float],
-             max_seconds: float, clock=time.monotonic, continuation=None) -> FinetuneResult:
+             max_seconds: float, clock=time.monotonic, continuation=None,
+             hooks: TrainHooks | None = None) -> FinetuneResult:
     """The recipe's fine-tune of ``model`` (a Timestral-shaped module):
     ``forward(contexts, steps, past, known) -> (B, steps, K)`` torch.
     Raises :class:`MktNonFiniteTraining` on a non-finite loss or gradient
-    norm (operator fault: the recipe is bounded at parse time)."""
+    norm (operator fault: the recipe is bounded at parse time).
+
+    ``hooks`` (DEC-CA-0069, :class:`TrainHooks`; None = today's leg, byte
+    for byte): the miner's ``train.py`` functions, called ONLY inside the
+    sealed train-hook child (:mod:`cascade.trainer.mkt_child`). Each missing
+    hook keeps the built-in behaviour; a non-finite loss / gradient is then
+    the miner's (:class:`MktLegError`)."""
     import torch
 
     from ..eval.timestral_adapter import select_trainable
@@ -553,7 +583,14 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
                               lora_rank=recipe.lora_rank)
     if not params:
         raise MktLegError("the trainable scope selects no parameter")
-    opt = torch.optim.AdamW(params, lr=recipe.lr, weight_decay=recipe.weight_decay)
+    if hooks is None:
+        opt = torch.optim.AdamW(params, lr=recipe.lr, weight_decay=recipe.weight_decay)
+    else:
+        if continuation is not None:
+            raise ValueError("a train-hook leg does not resume from a continuation")
+        sampler.track_times = True
+        opt, params = hooks.build_optimizer(model, params, recipe, levels)
+    base_lrs = [float(g["lr"]) for g in opt.param_groups]
     ema = [p.detach().clone() for p in params] if recipe.ema_decay else None
     t0 = clock()
     total = int(recipe.steps)
@@ -583,15 +620,24 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
         if clock() - t0 > float(max_seconds):
             log.warning("marketcast leg: wall budget reached at step %d/%d", step, total)
             break
-        for g in opt.param_groups:
-            g["lr"] = lr_at(step, total=total, lr=recipe.lr,
-                            warmup_fraction=recipe.warmup_fraction, schedule=recipe.schedule)
+        if hooks is None or not hooks.has("on_step"):
+            # with an on_step hook the miner owns the schedule; otherwise the
+            # recipe's schedule scales each group's starting lr
+            lr_s = lr_at(step, total=total, lr=recipe.lr,
+                         warmup_fraction=recipe.warmup_fraction, schedule=recipe.schedule)
+            for g, lr0 in zip(opt.param_groups, base_lrs, strict=True):
+                g["lr"] = lr_s if hooks is None or lr0 == recipe.lr else \
+                    lr0 * (lr_s / float(recipe.lr))
         b = sampler.batch(int(recipe.batch))
         if continuation is not None:
             from .continuation import batch_digest
             input_hash = hashlib.sha256((input_hash + batch_digest(b)).encode()).hexdigest()
         syn += b.synthetic
         real += b.contexts.shape[0] - b.synthetic
+        info = None
+        if hooks is not None:
+            info = hooks.batch_info(b, step, sampler)
+            b = hooks.apply_mask(b, info)
         sn = getattr(sampler.mc, "crps_scale", "seasonal_naive") == "seasonal_naive"
         n = int(b.contexts.shape[0])
         # gradient accumulation: one optimizer step per recipe batch, at most
@@ -605,10 +651,16 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
             pred = forward(b.contexts[i:j], b.steps,
                            None if b.past is None else b.past[i:j],
                            None if b.known is None else b.known[i:j])
-            part = quantile_loss(pred, b.targets[i:j], b.contexts[i:j], levels,
-                                 recipe.quantile_weights, recipe.coverage_penalty,
-                                 freq_minutes=(b.freq_minutes or None) if sn else None)
+            if hooks is not None and hooks.has("loss"):
+                part = hooks.loss(pred, b.targets[i:j], b.contexts[i:j], info, i, j)
+            else:
+                part = quantile_loss(pred, b.targets[i:j], b.contexts[i:j], levels,
+                                     recipe.quantile_weights, recipe.coverage_penalty,
+                                     freq_minutes=(b.freq_minutes or None) if sn else None)
             if not torch.isfinite(part):
+                if hooks is not None:
+                    raise MktLegError(f"train hook leg: {NONFINITE_TRAINING_MARKER} loss at "
+                                      f"step {step}")
                 raise MktNonFiniteTraining(f"{NONFINITE_TRAINING_MARKER} loss at step {step}")
             part = part * ((j - i) / n) if (i, j) != (0, n) else part
             part.backward()
@@ -617,6 +669,9 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
         if not torch.isfinite(gnorm):
             # a NaN/inf gradient would poison every weight on opt.step();
             # stop before it (the next loss would be NaN anyway)
+            if hooks is not None:
+                raise MktLegError(f"train hook leg: {NONFINITE_TRAINING_MARKER} gradient at "
+                                  f"step {step}")
             raise MktNonFiniteTraining(f"{NONFINITE_TRAINING_MARKER} gradient at step {step}")
         opt.step()
         if ema is not None:
@@ -625,6 +680,8 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
                     e.mul_(recipe.ema_decay).add_(p.detach(), alpha=1.0 - recipe.ema_decay)
         loss_v = float(loss.detach())
         completed = step + 1
+        if hooks is not None and hooks.has("on_step"):
+            hooks.call("on_step", step, model, opt, info)
         if continuation is not None and continuation.due():
             from .continuation import rng_state, training_runtime
             checkpoint_start = clock()
@@ -637,8 +694,149 @@ def finetune(model, forward: Callable, sampler: MktSampler, recipe, *, levels: S
         with torch.no_grad():
             for e, p in zip(ema, params, strict=True):
                 p.copy_(e)
+    if hooks is not None and hooks.has("on_end"):
+        hooks.call("on_end", model, hooks.base_info())
     model.eval()
     return FinetuneResult(completed, loss_v, clock() - t0, syn, real)
+
+
+class TrainHooks:
+    """The miner's DEC-CA-0069 ``train.py`` functions for :func:`finetune`
+    — every one optional, a missing one keeps the built-in behaviour::
+
+        param_groups(model, info) -> list[dict]          # torch param groups
+        optimizer(groups, info) -> torch.optim.Optimizer
+        mask(context, target, rng, info) -> (context, target)   # numpy, same shapes
+        loss(pred, target, context, info) -> 0-dim torch.Tensor
+        on_step(step, model, optimizer, info) -> None    # after each optimizer step
+        on_end(model, info) -> None                      # before export
+
+    Built ONLY inside the sealed train-hook child; never in the worker or
+    the trainer. :attr:`stage` names the hook being called (the child's
+    fault report). Every batch a hook sees is embargo-checked against
+    ``cutoff`` first and folded into :attr:`input_digest`."""
+
+    NAMES = ("param_groups", "optimizer", "mask", "loss", "on_step", "on_end")
+
+    def __init__(self, fns: dict, *, recipe_json: dict, total_steps: int, levels, cutoff: float,
+                 seed: int) -> None:
+        self.fns = {k: v for k, v in dict(fns).items() if k in self.NAMES and callable(v)}
+        self.recipe_json = dict(recipe_json)
+        self.total_steps = int(total_steps)
+        self.levels = tuple(float(x) for x in levels)
+        self.cutoff = float(cutoff)
+        self.rng = np.random.default_rng([int(seed), 0x7472616E])
+        self.stage = "train"
+        self._digest = hashlib.sha256()
+
+    @classmethod
+    def from_module(cls, mod, **kw) -> TrainHooks:
+        return cls({k: getattr(mod, k, None) for k in cls.NAMES}, **kw)
+
+    def has(self, name: str) -> bool:
+        return name in self.fns
+
+    @property
+    def input_digest(self) -> str:
+        return self._digest.hexdigest()
+
+    def call(self, name: str, *args):
+        self.stage = name
+        out = self.fns[name](*args)
+        self.stage = "train"
+        return out
+
+    def base_info(self, **extra) -> dict:
+        from ..eval.marketcast import seasonal_naive_scale
+
+        return {"recipe": self.recipe_json, "total_steps": self.total_steps,
+                "levels": self.levels, "step": 0,
+                "metrics": {"quantile_loss": quantile_loss,
+                            "seasonal_naive_scale": seasonal_naive_scale}, **extra}
+
+    def batch_info(self, b, step: int, sampler) -> dict:
+        """The batch's ``info`` after the embargo check (every real sample's
+        target ends at or before the cutoff) and the input digest."""
+        from .train_hook import assert_times_before
+
+        t_end = sampler.last_t_end
+        assert_times_before(t_end, self.cutoff)
+        for arr in (b.contexts, b.targets, t_end):
+            a = np.ascontiguousarray(np.asarray(arr, dtype=np.float64))
+            self._digest.update(str(a.shape).encode())
+            self._digest.update(a.tobytes())
+        samples = [dict(x) for x in sampler.last_samples]
+        return self.base_info(step=int(step), suite=b.suite, horizon=b.horizon,
+                              steps=int(b.steps), freq_minutes=int(b.freq_minutes or 0),
+                              samples=samples, synthetic=[bool(x["synthetic"]) for x in samples])
+
+    def apply_mask(self, b, info: dict):
+        if not self.has("mask"):
+            return b
+        from dataclasses import replace as _replace
+
+        c0 = np.array(b.contexts, dtype=np.float64, copy=True)
+        y0 = np.array(b.targets, dtype=np.float64, copy=True)
+        out = self.call("mask", c0, y0, self.rng, info)
+        if not isinstance(out, tuple) or len(out) != 2:
+            raise MktLegError("train.py mask must return (context, target)")
+        c, y = (np.asarray(x, dtype=np.float64) for x in out)
+        if c.shape != np.shape(b.contexts) or y.shape != np.shape(b.targets):
+            raise MktLegError(f"train.py mask changed the batch shape: context {c.shape} / "
+                              f"target {y.shape}")
+        if np.isinf(c).any() or np.isinf(y).any():
+            raise MktLegError("train.py mask returned an infinite value (use NaN for missing)")
+        return _replace(b, contexts=c, targets=y)
+
+    def loss(self, pred, target, context, info: dict, i: int, j: int):
+        import torch
+
+        sub = dict(info)
+        if (i, j) != (0, len(info.get("samples") or ())):
+            sub["samples"] = list(info.get("samples") or ())[i:j]
+            sub["synthetic"] = list(info.get("synthetic") or ())[i:j]
+        out = self.call("loss", pred, target, context, sub)
+        if not isinstance(out, torch.Tensor) or out.dim() != 0:
+            raise MktLegError("train.py loss must return a 0-dim torch tensor")
+        if not out.requires_grad:
+            raise MktLegError("train.py loss does not depend on the forecast (no gradient)")
+        return out
+
+    def build_optimizer(self, model, params: list, recipe, levels):
+        """``(optimizer, trained params)``: ``param_groups`` / ``optimizer``
+        when defined, else one group of the scope's ``params`` / AdamW with
+        the recipe's lr and weight decay."""
+        import torch
+
+        info = self.base_info()
+        if self.has("param_groups"):
+            groups = self.call("param_groups", model, info)
+            if not isinstance(groups, (list, tuple)) or not groups:
+                raise MktLegError("train.py param_groups must return a non-empty list of dicts")
+            for g in groups:
+                if not isinstance(g, dict) or "params" not in g:
+                    raise MktLegError("train.py param_groups: every group is a dict with "
+                                      "'params'")
+                g["params"] = list(g["params"])
+                if not all(isinstance(p, torch.Tensor) for p in g["params"]):
+                    raise MktLegError("train.py param_groups: 'params' must hold tensors")
+        else:
+            groups = [{"params": list(params)}]
+        if self.has("optimizer"):
+            opt = self.call("optimizer", groups, info)
+            if not isinstance(opt, torch.optim.Optimizer):
+                raise MktLegError("train.py optimizer must return a torch.optim.Optimizer")
+        else:
+            opt = torch.optim.AdamW(groups, lr=recipe.lr, weight_decay=recipe.weight_decay)
+        seen, flat = set(), []
+        for g in opt.param_groups:
+            for p in g["params"]:
+                if id(p) not in seen:
+                    seen.add(id(p))
+                    flat.append(p)
+        if not flat:
+            raise MktLegError("train.py: the optimizer holds no parameter")
+        return opt, flat
 
 
 # ── the leg ──────────────────────────────────────────────────────────────────
@@ -882,14 +1080,11 @@ def build_training_snapshot(out_dir, mc: MarketCastConfig, recipe, *, post, get,
                                   for iv, d in native.items() if d} or None)
 
 
-def load_init_weights(model, ckpt_dir, *, base_dir, sha256: str) -> None:
-    """Owner 2026-11-18: warm-start ``model`` (the base, in place) from an
-    earlier MarketCast checkpoint the trainer resolved: its weights' sha256
-    must be ``sha256``, its architecture the base's and every weight finite;
-    ``RuntimeError`` otherwise — an OPERATOR fault (the trainer's own
-    lineage disagrees with the registry), never the miner's: never trained on."""
-    from safetensors.torch import load_file
-
+def verify_init_weights(ckpt_dir, *, base_dir, sha256: str) -> Path:
+    """The warm-start checkpoint's verified ``model.safetensors`` (nothing
+    loaded): its sha256 must be ``sha256``, its architecture the base's and
+    every weight finite; ``RuntimeError`` otherwise — an OPERATOR fault (the
+    trainer's own lineage disagrees with the registry), never the miner's."""
     from ..eval.timestral_adapter import (
         WEIGHTS_FILE,
         safetensors_all_finite,
@@ -905,6 +1100,16 @@ def load_init_weights(model, ckpt_dir, *, base_dir, sha256: str) -> None:
         raise RuntimeError(f"warm-start checkpoint is not the base architecture: {diff[:3]}")
     if not safetensors_all_finite(p):
         raise RuntimeError("warm-start checkpoint weights are not finite")
+    return p
+
+
+def load_init_weights(model, ckpt_dir, *, base_dir, sha256: str) -> None:
+    """Owner 2026-11-18: warm-start ``model`` (the base, in place) from an
+    earlier MarketCast checkpoint the trainer resolved
+    (:func:`verify_init_weights`; never trained on otherwise)."""
+    from safetensors.torch import load_file
+
+    p = verify_init_weights(ckpt_dir, base_dir=base_dir, sha256=sha256)
     sd = load_file(str(p))
     dev = next(model.parameters()).device
     model.load_state_dict({k: v.to(dev) for k, v in sd.items()}, strict=True)
@@ -947,9 +1152,9 @@ def run_mkt_leg(*, recipe, mc: MarketCastConfig, base_dir, base_fc_inner, train_
 
 
 __all__ = [
-    "AUG_DEFAULTS", "Batch", "FinetuneResult", "MktDataUnavailable", "MktLegError",
+    "AUG_DEFAULTS", "Batch", "FinetuneResult", "TrainHooks", "MktDataUnavailable", "MktLegError",
     "MktNonFiniteTraining", "MktSampler", "NONFINITE_TRAINING_MARKER", "augment",
     "build_training_snapshot", "finetune", "lr_at", "quantile_loss", "recipe_digest",
     "clip_training_snapshot", "build_instance_training_snapshot",
-    "run_mkt_leg", "load_init_weights", "training_intervals", "training_relay_plan", "training_span",
+    "run_mkt_leg", "load_init_weights", "verify_init_weights", "training_intervals", "training_relay_plan", "training_span",
 ]

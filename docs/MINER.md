@@ -2059,6 +2059,71 @@ an OPTIONAL generator:
   checkpoint (sha256, base architecture, finite weights). Either way you are
   scored against the pinned base AND, to take the slot, the holder.
 
+#### Optional `train.py`: your own training code (DEC-CA-0069)
+
+A recipe tree may ship `train.py` at its root. The file itself is the opt-in,
+with no `marketcast.json` key. It is OFF until the operator enables train
+hooks on the trainer (`CASCADE_MKT_TRAIN_HOOK=1`). While it is off, a tree that
+ships `train.py` is refused before a pod is rented; it is never trained with
+the file ignored. Every hook is optional, and a missing one keeps the built-in
+behaviour:
+
+```python
+def param_groups(model, info) -> list[dict]       # torch param groups ("params" + opt kwargs)
+def optimizer(groups, info) -> torch.optim.Optimizer      # default: AdamW(lr, weight_decay)
+def mask(context, target, rng, info) -> (context, target)  # numpy, same shapes; NaN = missing
+def loss(pred, target, context, info) -> torch.Tensor     # 0-dim; default: the built-in loss
+def on_step(step, model, optimizer, info) -> None  # after each step; defining it = you own the lr schedule
+def on_end(model, info) -> None                    # before export, e.g. weight averaging
+```
+
+- `model` is the pinned Timestral-28M module after your `trainable` scope.
+- `pred` is `(B, steps, K)` on the GPU (`K` = `info["levels"]`, the quantile
+  knots). `target` is `(B, steps)` and `context` is `(B, T)`, both numpy
+  with NaN where missing.
+- `info` holds `recipe` (your `marketcast.json`), `total_steps`, `step`,
+  `levels`, `suite`, `horizon`, `freq_minutes`, per-sample `samples`
+  (`synthetic`, `cls`, `asset`) and `metrics` (the built-in
+  `quantile_loss`, the eval's `seasonal_naive_scale`).
+- Without `on_step`, the recipe's schedule scales each group's starting
+  `lr`.
+- The trainer keeps the step loop, `steps` / `batch` / `leg_hours`, gradient
+  clipping, the recipe's EMA, the forward pass and the export.
+- Your exported weights must keep the base's exact tensor names, shapes and
+  dtypes. Merge or remove anything you add in `on_end`.
+
+The whole loop runs in a **sealed GPU child**:
+
+- it has the GPU, but no network, no credentials and no host files;
+- it can read only the base weights, your recipe tree and the clipped
+  training data, and can write only its output directory;
+- it runs as an unprivileged user, with CPU / process / file limits and
+  your leg's wall clock;
+- only the weights come back, and the trainer verifies them and writes the
+  checkpoint;
+- every batch your hooks see ends before the embargo cutoff.
+
+A hook leg does not resume mid-run.
+
+Refused as your fault, by `cascade lane-c check` and again by the trainer
+before any rental:
+
+- a `train.py` that is not a regular file, is over 256 KiB, is not UTF-8,
+  does not parse, or defines none of the six hooks;
+- a `train.py` that imports a blocked module (`[static_guard] blocked`, plus
+  `socket`, `subprocess`, `ctypes` and similar), and any other `.py` that
+  imports a `[static_guard]` one;
+- a tree that contains a symlink.
+
+The trainer also refuses any tree with `train.py` while train hooks are
+disabled; `check` cannot see the trainer's setting.
+
+During the leg, the following fail it as your fault, with the failing stage
+named: an import error, an exception in a hook, a non-finite loss or
+gradient, a timeout, or exported weights that differ from the base's
+structure or are not finite. `cascade lane-c test` does not run train hooks
+and refuses a tree with `train.py`.
+
 Local recipe/quality tests are covered in the
 [agent walkthrough](AGENT_MINING.md#lane-c-test-a-marketcast-recipe).
 Once MarketCast is open, check, upload, commit and fund with the human's
