@@ -350,8 +350,6 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     region slice (:func:`~cascade.shared.lane_d_horizons.band_slots`) and its
     history every point before the cut (embargo-held points included: only
     the target must be unseen). Arrays are views of one per-series array."""
-    from ..shared.lane_d_horizons import band_slots
-
     hist_a = np.asarray(hist[sid], dtype=np.float64)
     tgt_a = np.asarray(tgt[sid], dtype=np.float64)
     if clk is not None and sid in clk.files:
@@ -363,10 +361,20 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     if not ts.size or ts.size != seen.size or hist_a.shape[:-1] != tgt_a.shape[:-1]:
         return []
     full = np.concatenate([hist_a, tgt_a], axis=-1)
+    return _band_cands(_base_window(s, sid, d), sid, full, ts, seen, bands,
+                       max_horizon=max_horizon, slots=slots, history_length=history_length)
+
+
+def _band_cands(base: dict, sid: str, full, ts, seen, bands, *, max_horizon: int,
+                slots: int, history_length: int) -> list[dict]:
+    """The band candidates of one series (or one live panel) whose stored
+    points are ``full`` (``(L,)`` or ``(C, L)``) and whose region clocks
+    ``ts`` / ``seen`` are the tail of it."""
+    from ..shared.lane_d_horizons import band_slots
+
     if ts.size > full.shape[-1]:
         return []
     g = full.shape[-1] - ts.size
-    base = _base_window(s, sid, d)
     out = []
     for band, h, start in band_slots(ts, base["freq"], bands, slots=slots,
                                      max_horizon=max_horizon):
@@ -379,8 +387,57 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     return out
 
 
+def _panel_windows(gid: str, members: list[dict], d: Path, hist, tgt, clk, bands, *,
+                   horizon: int, max_horizon: int, slots: int,
+                   history_length: int) -> list[dict] | None:
+    """Owner 2026-12-12 (``[lane_d] live_multichannel``): one live panel's
+    windows as ``(C, L)`` windows (:mod:`cascade.shared.lane_d_panels`), or
+    ``None`` when its channels do not align (they then load as today's
+    per-channel univariate windows)."""
+    from ..shared.lane_d_panels import merge_clocks, merge_frontier, panel_record, stack_right
+
+    sids = [str(m["series_id"]) for m in members]
+    if any(x not in hist.files or x not in tgt.files for x in sids):
+        return None
+    hs = [np.asarray(hist[x], dtype=np.float64) for x in sids]
+    ts_ = [np.asarray(tgt[x], dtype=np.float64) for x in sids]
+    if any(a.ndim != 1 or a.size < 1 for a in hs) or any(t.ndim != 1 for t in ts_):
+        return None
+    if len({t.size for t in ts_}) != 1:
+        return None
+    try:
+        fronts = [_parse_frontier(m.get("frontier"), x, d) for m, x in zip(members, sids,
+                                                                            strict=True)]
+    except ValueError:
+        return None
+    rec = panel_record(gid, members, merge_frontier(fronts))
+    base = _base_window(rec, gid, d)
+    if not bands:
+        tgt_s = np.stack(ts_)
+        return [{"window_id": window_id(gid, rec["target_ts"], horizon), **base,
+                 "target_ts": rec["target_ts"], "first_seen_ts": rec["first_seen_ts"],
+                 "end_ts": rec["end_ts"], "history": stack_right(hs), "target": tgt_s}]
+    clocks = []
+    for m, x in zip(members, sids, strict=True):
+        if clk is not None and x in clk.files:
+            c = np.asarray(clk[x], dtype=np.int64)
+            if c.ndim != 2 or c.shape[0] != 2:
+                return None
+            clocks.append((c[0], c[1]))
+        else:
+            clocks.append((m.get("target_ts") or [], m.get("first_seen_ts") or []))
+    merged = merge_clocks(clocks)
+    if merged is None:
+        return None
+    full = stack_right([np.concatenate([a, t]) for a, t in zip(hs, ts_, strict=True)])
+    if merged[0].size > full.shape[-1]:
+        return None
+    return _band_cands(base, gid, full, merged[0], merged[1], bands, max_horizon=max_horizon,
+                       slots=slots, history_length=history_length)
+
+
 def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
-              slots: int = 1) -> dict:
+              slots: int = 1, multichannel: bool = False) -> dict:
     """One ``pool_d/1`` snapshot: ``{"snapshot", "sha256", "feeds",
     "first_seen_roots", "windows": [...]}`` with each window's history,
     target, both clocks, cluster, feed, frequency and frontier (``None`` when
@@ -390,7 +447,14 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
     ``bands`` (owner 2026-11-27; ``None`` = the fixed ``horizon`` rule, byte
     for byte): each series yields its per-band candidates
     (:func:`_band_windows`), every window carrying its ``h`` and ``band``.
-    A pre-band snapshot loads too: its region is its stored target."""
+    A pre-band snapshot loads too: its region is its stored target.
+
+    ``multichannel`` (owner 2026-12-12, ``[lane_d] live_multichannel``;
+    ``False`` = today's per-channel windows, byte for byte): the channels of
+    a multichannel panel load as ONE ``(C, L)`` window per target
+    (:mod:`cascade.shared.lane_d_panels`; a panel whose channels do not
+    align keeps its per-channel windows). The snapshot and its sha256 are
+    unchanged: the grouping is the loader's."""
     d = Path(pool_dir)
     meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
     if meta.get("schema") != POOL_SCHEMA:
@@ -404,8 +468,29 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
     try:
         # incident-ok: IR010 the pool_d loader itself; its callers are checked
         with np.load(d / "hist.npz") as hist, np.load(d / "tgt.npz") as tgt:
-            for s in meta.get("series", []):
+            series = meta.get("series", [])
+            # owner 2026-12-12: {first member id: panel windows}; the other
+            # members of a grouped panel are skipped
+            panel_at: dict[str, list[dict]] = {}
+            grouped: set[str] = set()
+            if multichannel:
+                from ..shared.lane_d_panels import panel_candidates
+
+                for gid, members in panel_candidates(series):
+                    pw = _panel_windows(
+                        gid, members, d, hist, tgt, clk, tuple(bands) if bands else (),
+                        horizon=int(horizon), max_horizon=int(max_horizon), slots=int(slots),
+                        history_length=int(meta.get("history_length") or 16384))
+                    if pw is None:
+                        continue
+                    ids = [str(m["series_id"]) for m in members]
+                    panel_at[min(ids)] = pw
+                    grouped.update(ids)
+            for s in series:
                 sid = str(s["series_id"])
+                if sid in grouped:
+                    windows += panel_at.get(sid, [])
+                    continue
                 if sid not in hist.files or sid not in tgt.files:
                     continue
                 if bands:
@@ -435,15 +520,18 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
 
 def load_pool_for(pool_dir, cfg) -> dict:
     """:func:`load_pool` under ``[lane_d]`` ``cfg``: the band rule when
-    ``horizon_bands`` is non-empty, else the fixed ``horizon``."""
+    ``horizon_bands`` is non-empty, else the fixed ``horizon``; live panels
+    grouped into ``(C, L)`` windows when ``live_multichannel`` is on."""
     from ..shared.lane_d_horizons import bands_on
 
+    multi = bool(getattr(cfg, "live_multichannel", False))
     if not bands_on(cfg):
         # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
-        return load_pool(pool_dir, int(cfg.horizon))
+        return load_pool(pool_dir, int(cfg.horizon), multichannel=multi)
     # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
     return load_pool(pool_dir, int(cfg.horizon), tuple(cfg.horizon_bands),
-                     max_horizon=int(cfg.max_horizon), slots=int(cfg.band_slots))
+                     max_horizon=int(cfg.max_horizon), slots=int(cfg.band_slots),
+                     multichannel=multi)
 
 
 # ── statistic ───────────────────────────────────────────────────────────────

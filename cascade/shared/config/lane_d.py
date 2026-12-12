@@ -108,6 +108,14 @@ class LaneDConfig:
     max_horizon: int = LANE_D_MAX_BAND_HORIZON
     band_slots: int = 1
     min_cell_windows: int = 50
+    # Owner 2026-12-12 ("live pool should have multivariate too"): the
+    # channels of a multichannel pool_d panel (stored per channel, one
+    # ``pool_series_id``) are judged as ONE (C, L) window
+    # (cascade/shared/lane_d_panels.py); False = one univariate window per
+    # channel (the rule before). Read by the loader on the box AND the eval
+    # host (it travels in the judge request's [lane_d] record); not a signed
+    # report parameter, not an overlay key.
+    live_multichannel: bool = False
     dtypes: tuple[str, ...] = LANE_D_DTYPES
     # Forward-only judging (§1.3, D5). rev6.14 (a): two clocks per entry, T =
     # wall(max(T_E, T_K)): the eligibility / fresh boundary b = T +
@@ -387,6 +395,9 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         raise ValueError(f"[lane_d] max_horizon={max_h} must be >= horizon={horizon}")
     slots = _int(ld.get("band_slots", 1), "band_slots", lo=1, hi=64)
     min_cell = _int(ld.get("min_cell_windows", 50), "min_cell_windows", lo=1)
+    live_mc = ld.get("live_multichannel", False)
+    if not isinstance(live_mc, bool):
+        raise ValueError(f"[lane_d] live_multichannel must be a bool; got {live_mc!r}")
     fwd = _float(ld.get("forward_margin_hours", 0.0), "forward_margin_hours")
     if fwd < 0.0:
         raise ValueError(f"[lane_d] forward_margin_hours must be >= 0; got {fwd!r}")
@@ -449,6 +460,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         from_block=fb, until_block=ub, share=share, takes_from=takes, remainder=rem,
         contexts=contexts, horizon=horizon, dtypes=dtypes,
         horizon_bands=bands, max_horizon=max_h, band_slots=slots, min_cell_windows=min_cell,
+        live_multichannel=live_mc,
         forward_margin_hours=fwd, eval_delay_hours=delay,
         min_windows=min_windows,
         min_clusters=_int(ld.get("min_clusters", 20), "min_clusters", lo=1),
