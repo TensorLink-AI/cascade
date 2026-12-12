@@ -1,0 +1,50 @@
+"""cascade-ops event lines for Track A (PLAN §6 "cascade-ops events per
+stage").
+
+cascade-ops' follower parses log lines by regex
+(``cascade_ops/events.py``). Every Track A stage logs ONE line of the form::
+
+    laneb_arch_event stage=<stage> status=<ok|fail|info> key=<job key> [k=v ...]
+
+on the ``cascade.laneb_arch`` logger (the validator's journal). ``status=fail``
+lines are what the alert rule keys on. The matching cascade-ops rule is a
+one-line addition there (separate repo): pattern ``laneb_arch_event
+stage=(\\S+) status=fail``, severity WARN (CRIT for stage=sandbox_boot /
+stage=handshake, which are our infrastructure faults).
+
+Stages, in order: ``plan``, ``artifact``, ``windows``, ``rent``,
+``handshake``, ``push``, ``run``, ``pull``, ``terminate``, ``score``,
+``verdict``, ``fold``. Values never carry secrets, hosts or miner text.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+
+log = logging.getLogger("cascade.laneb_arch")
+
+STAGES = ("plan", "artifact", "windows", "rent", "handshake", "push", "run", "pull",
+          "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot")
+STATUSES = ("ok", "fail", "info")
+_SAFE = re.compile(r"[^A-Za-z0-9_.:+\-/]")
+PATTERN = re.compile(r"laneb_arch_event stage=(\S+) status=(\S+) key=(\S*)")
+
+
+def _clean(v) -> str:
+    return _SAFE.sub("_", str(v))[:120]
+
+
+def event_line(stage: str, status: str, key: str = "", **fields) -> str:
+    if stage not in STAGES:
+        raise ValueError(f"unknown Track A stage {stage!r}")
+    if status not in STATUSES:
+        raise ValueError(f"unknown status {status!r}")
+    extra = "".join(f" {_clean(k)}={_clean(v)}" for k, v in sorted(fields.items()))
+    return f"laneb_arch_event stage={stage} status={status} key={_clean(key)}{extra}"
+
+
+def emit(stage: str, status: str, key: str = "", **fields) -> str:
+    line = event_line(stage, status, key, **fields)
+    (log.warning if status == "fail" else log.info)(line)
+    return line

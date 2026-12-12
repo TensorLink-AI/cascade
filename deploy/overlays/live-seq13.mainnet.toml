@@ -1,0 +1,38 @@
+# LIVE seq 13 (published 2026-12-08 05:11 UTC, effective 9676800): the overrides of the signed
+# body in force, copied verbatim for the lane B v2 full-snapshot verifier
+# (cascade.laneb_arch.overlay_snapshot). Equal to the box's netconfig_state.json candidate body
+# on 2026-12-08. Not a publish source: re-diff against the newest published body before signing.
+
+[lane_b]
+from_block = 9586800
+share = 0.35
+acceptance_from_block = 0
+open_rule = "tokens"
+open_tokens = 99000000000
+
+[lane_c]
+share = 0.15
+takes_from = "lane_a"
+full_pay_min_days = 30.0
+full_pay_max_days = 30.0
+
+[v2]
+reign_warm_start_blocks = 0
+
+[lane_d]
+from_block = 9590400
+share = 0.5
+takes_from = "lane_a"
+public_weight = 0.6               # unchanged (owner 2026-12-07: leave the public half alone)
+embargo_hours = 0.0               # was 48.0: live score = targets after max(T_E, T_K) + margin only (9668700 fix)
+forward_margin_hours = 1.0        # new key: 1 h margin after the reveal (<= eval_delay_hours 24)
+eval_delay_hours = 24.0           # new key, was the default 6.0: first judged >= 24 h after reveal (owner 2026-12-07 "more live windows")
+min_windows = 300                 # new key, was the default 1000: backstop floor for the fresh-only set
+max_source_share = 0.10
+d_margin = 0.03
+max_judged_per_coldkey_per_settlement = 1
+
+[marketcast]
+backtest_windows_per_cell = 1
+windows_per_cell = 1
+embargo_eval_days = 14

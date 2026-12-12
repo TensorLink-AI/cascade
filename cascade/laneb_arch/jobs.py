@@ -1,0 +1,249 @@
+"""The Track A job ledger (PLAN §6), stored inside lane B's EXISTING state
+file (``LaneBState.arch_jobs``; never a second state file).
+
+A job is keyed ``(settlement, entry_digest, king_digest)``. The key is the
+idempotency unit: a restart re-attaches to the job it finds (resuming at the
+recorded stage), a judged job is never re-judged, a folded job is never
+folded (paid) again. Status machine::
+
+    queued -> running -> judged -> folded
+                 |  ^
+                 v  |   (retry while attempts < max_attempts)
+               failed --> abandoned (never judged, never paid)
+
+``refused`` = the entry's artifact broke the format (a miner fault): closed
+for good, no pod is rented for it.
+
+DEFENCE jobs (owner 2026-12-09, "re-check the arch king every settlement"):
+``role = "defence"``, keyed ``<settlement>:<arch king>:<lane D king>:defence``;
+the sitting arch king (``entry_digest``, the subject) is re-judged against
+the CURRENT lane D king on that settlement's fresh lane B draw. Its row is
+``{"defence": true, "lost": bool, ...}`` and never reaches a receipt or the
+challenger fold; a lost or faulted defence vacates the king at the next fold
+(:func:`cascade.laneb_arch.crown.vacate_reason`).
+
+Plan-time pins (REVIEW 2026-12-09 lesson 5): ``job["pins"]`` holds the pool
+snapshot sha256, the draw seed, the drawn window-id hash, the lane D king and
+the parameter cap the job was planned with; the run re-derives them and
+hard-fails on drift (never judges a different draw).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+
+STATUSES = ("queued", "running", "judged", "failed", "abandoned", "refused", "folded",
+            "bar_fault")
+# bar_fault: the sitting ARCH king could not run at all on this job (its
+# fault, not the entry's): the job closes uncharged, the king is vacated at
+# the next fold and the entry is re-paired against the lane D king.
+TERMINAL = frozenset({"abandoned", "refused", "folded", "bar_fault"})
+_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+DEFENCE = "defence"
+
+
+class LedgerError(RuntimeError):
+    pass
+
+
+def defence_key(settlement: int, king_digest: str, lane_d_digest: str) -> str:
+    return job_key(settlement, king_digest, lane_d_digest) + ":" + DEFENCE
+
+
+def is_defence(job: Mapping) -> bool:
+    return job.get("role") == DEFENCE
+
+
+def subject_of(job: Mapping) -> str:
+    """The arch-king digest a job can strike: the bar of a challenger
+    job, the subject (entry slot) of a defence job."""
+    return str(job["entry_digest"] if is_defence(job) else job["king_digest"])
+
+
+def job_key(settlement: int, entry_digest: str, king_digest: str) -> str:
+    if not _HEX.fullmatch(str(entry_digest)) or not _HEX.fullmatch(str(king_digest)):
+        raise LedgerError("job digests must be 64 lowercase hex")
+    if isinstance(settlement, bool) or int(settlement) <= 0:
+        raise LedgerError("settlement must be a positive block")
+    return f"{int(settlement)}:{entry_digest}:{king_digest}"
+
+
+class Ledger:
+    """A view over ``state.arch_jobs`` (mutates it in place; the caller
+    persists the state atomically after every transition)."""
+
+    def __init__(self, state) -> None:
+        self.state = state
+        self.jobs: dict[str, dict] = state.arch_jobs
+
+    def get(self, key: str) -> dict | None:
+        return self.jobs.get(key)
+
+    def ensure(self, key: str, *, hotkey: str, uid: int, reveal_ts: int,
+               king_kind: str, coldkey: str = "", pins: Mapping | None = None) -> dict:
+        """The job at ``key``, created ``queued`` if absent (re-attach)."""
+        job = self.jobs.get(key)
+        if job is not None:
+            return job
+        parts = key.split(":")
+        role = ""
+        if len(parts) == 4 and parts[3] == DEFENCE:
+            role = DEFENCE
+            parts = parts[:3]
+        settlement, entry, king = parts
+        job = {"settlement": int(settlement), "entry_digest": entry, "king_digest": king,
+               "hotkey": str(hotkey), "coldkey": str(coldkey), "uid": int(uid),
+               "reveal_ts": int(reveal_ts),
+               "king_kind": str(king_kind), "status": "queued", "attempts": 0,
+               "stage": "", "error": "", "row": None, "pod": {}}
+        if role:
+            job["role"] = role
+        if pins:
+            job["pins"] = dict(pins)
+        self.jobs[key] = job
+        return job
+
+    def _job(self, key: str) -> dict:
+        job = self.jobs.get(key)
+        if job is None:
+            raise LedgerError(f"no job {key}")
+        return job
+
+    def start(self, key: str, *, max_attempts: int) -> bool:
+        """Begin (or re-attach to) an attempt; False when the job must not
+        run (terminal, already judged, or out of attempts -> abandoned)."""
+        job = self._job(key)
+        if job["status"] in TERMINAL or job["status"] == "judged":
+            return False
+        if job["status"] == "running":
+            return True                      # re-attach to the attempt in flight
+        if int(job["attempts"]) >= int(max_attempts):
+            job.update(status="abandoned", stage="", error=job["error"] or "max_attempts")
+            return False
+        job["attempts"] = int(job["attempts"]) + 1
+        job.update(status="running", stage="start", error="")
+        return True
+
+    def stage(self, key: str, stage: str, **pod) -> None:
+        job = self._job(key)
+        if job["status"] != "running":
+            raise LedgerError(f"{key}: stage {stage!r} on a {job['status']} job")
+        job["stage"] = str(stage)
+        if pod:
+            job["pod"] = {**job.get("pod", {}), **pod}
+
+    def fail(self, key: str, code: str, *, max_attempts: int) -> str:
+        job = self._job(key)
+        if job["status"] != "running":
+            raise LedgerError(f"{key}: fail on a {job['status']} job")
+        job["error"] = str(code)
+        job["status"] = "abandoned" if int(job["attempts"]) >= int(max_attempts) else "failed"
+        return job["status"]
+
+    def refuse(self, key: str, code: str) -> None:
+        job = self._job(key)
+        if job["status"] in TERMINAL or job["status"] == "judged":
+            raise LedgerError(f"{key}: refuse on a {job['status']} job")
+        job.update(status="refused", error=str(code), stage="")
+
+    def bar_faulted(self, key: str, code: str) -> None:
+        job = self._job(key)
+        if job["status"] != "running":
+            raise LedgerError(f"{key}: bar_fault on a {job['status']} job")
+        job.update(status="bar_fault", error=str(code), stage="")
+
+    def bar_strikes(self, king_digest: str) -> tuple[int, int]:
+        """``(jobs where the king could not run, judged jobs where it faulted
+        on >= 1 window)`` against ``king_digest``."""
+        hard = soft = 0
+        for j in self.jobs.values():
+            if subject_of(j) != king_digest:
+                continue
+            if j["status"] == "bar_fault":
+                hard += 1
+            elif j["status"] in ("judged", "folded") and int((j.get("row") or {})
+                                                             .get("bar_faults") or 0) > 0:
+                soft += 1
+        return hard, soft
+
+    def defence_lost(self, king_digest: str) -> dict | None:
+        """The first judged defence of ``king_digest`` it LOST (its row),
+        else None."""
+        for _k, j in sorted(self.jobs.items()):
+            if (is_defence(j) and j["entry_digest"] == king_digest
+                    and j["status"] in ("judged", "folded") and (j.get("row") or {}).get("lost")):
+                return dict(j["row"])
+        return None
+
+    def defence_at(self, settlement: int, king_digest: str) -> list[tuple[str, dict]]:
+        return [(k, j) for k, j in sorted(self.jobs.items())
+                if is_defence(j) and int(j["settlement"]) == int(settlement)
+                and j["entry_digest"] == king_digest]
+
+    def open_for(self, *, hotkey: str = "", coldkey: str = "") -> int:
+        """Open (queued / running / failed) jobs of a hotkey or coldkey: the
+        rental rate limit (audit item 7)."""
+        n = 0
+        for j in self.jobs.values():
+            if j["status"] not in ("queued", "running", "failed") or is_defence(j):
+                continue
+            if (hotkey and j["hotkey"] == hotkey) or (coldkey and j.get("coldkey") == coldkey):
+                n += 1
+        return n
+
+    def judged(self, key: str, row: Mapping) -> None:
+        """Record the verdict row. Idempotent for the SAME row; a different
+        row for a judged job is refused (never re-judged)."""
+        job = self._job(key)
+        if job["status"] in ("judged", "folded"):
+            if job["row"] != dict(row):
+                raise LedgerError(f"{key}: already judged with a different row")
+            return
+        if job["status"] != "running":
+            raise LedgerError(f"{key}: judged on a {job['status']} job")
+        job.update(status="judged", stage="", row=dict(row), error="")
+
+    def to_fold(self, boundary: int) -> list[tuple[str, dict]]:
+        """Judged, unfolded jobs whose settlement is at or before
+        ``boundary``, in key order (deterministic)."""
+        return [(k, j) for k, j in sorted(self.jobs.items())
+                if j["status"] == "judged" and int(j["settlement"]) <= int(boundary)
+                and not is_defence(j)]
+
+    def defences_to_close(self, boundary: int) -> list[str]:
+        """Judged defence jobs at or before ``boundary`` (closed by the fold
+        after it has read them)."""
+        return [k for k, j in sorted(self.jobs.items())
+                if is_defence(j) and j["status"] == "judged"
+                and int(j["settlement"]) <= int(boundary)]
+
+    def folded(self, key: str, boundary: int) -> None:
+        job = self._job(key)
+        if job["status"] == "folded":
+            raise LedgerError(f"{key}: already folded (never pay twice)")
+        if job["status"] != "judged":
+            raise LedgerError(f"{key}: fold on a {job['status']} job")
+        job.update(status="folded", folded_at=int(boundary))
+
+    def entry_done(self, entry_digest: str, king_digest: str) -> bool:
+        """True when ``entry`` has a conclusive verdict against ``king`` or
+        was refused (it is not queued again). An inconclusive verdict
+        (floors) or an abandoned job leaves it open for a later settlement."""
+        for j in self.jobs.values():
+            if j["entry_digest"] != entry_digest or is_defence(j):
+                continue
+            if j["status"] == "refused":
+                return True
+            if j["king_digest"] == king_digest and j["status"] in ("judged", "folded") \
+                    and not (j.get("row") or {}).get("inconclusive"):
+                return True
+        return False
+
+    def open_pods(self) -> list[tuple[str, dict]]:
+        """Jobs whose recorded pod may still be alive (rented, not recorded
+        terminated): the restart path terminates or re-attaches them."""
+        return [(k, j) for k, j in sorted(self.jobs.items())
+                if j.get("pod", {}).get("pod_id") and not j["pod"].get("terminated")]

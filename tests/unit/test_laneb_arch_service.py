@@ -1,0 +1,570 @@
+"""Lane B v2 Track A job driver on fakes: the pod is always terminated, pod
+faults are retried then abandoned, entry faults are charged losses, a bar
+that cannot run is struck, a judged job re-attaches without a pod, planning
+honours the eval delay, floors and the rate limit (torch-free, no network)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from cascade.laneb_arch import SLOT
+from cascade.laneb_arch.artifact import write_entry_manifest
+from cascade.laneb_arch.config import ArchConfig, ConsensusTerms
+from cascade.laneb_arch.handshake import HELLO_SCHEMA
+from cascade.laneb_arch.jobs import Ledger, defence_key, job_key
+from cascade.laneb_arch.pod import PodHandle, PodInfraError
+from cascade.laneb_arch.pod_job import REPLY_SCHEMA
+from cascade.laneb_arch.service import ArchEntry, Bar, JobContext, plan_jobs, run_job
+from cascade.laneb_arch.stats import pack
+from cascade.shared.lane_b import LaneBState
+
+H = 16
+LEVELS = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+KD = "d" * 64
+TERMS = ConsensusTerms(gain_margin=0.03, alpha=0.05, tau_domain=0.01, tau_public=0.01,
+                       min_target_windows=20, min_target_clusters=4, bootstrap_B=300)
+CFG = ArchConfig(live_windows=60, public_windows=24, batch_windows=16, smoke_windows=4,
+                 max_attempts=2)
+GIT, PKG = "a" * 40, "b" * 64
+
+
+def _win(i: int, n: int, rng, public=False):
+    hist = 10 + np.sin(np.arange(n) / 7.0) + rng.normal(0, 0.1, n)
+    tgt = 10 + np.sin(np.arange(n, n + H) / 7.0) + rng.normal(0, 0.1, H)
+    w = {"window_id": f"{'p' if public else 'l'}{i}", "source": f"s{i % 6}", "history": hist,
+         "target": tgt, "seasonal_period": 1}
+    if public:
+        w["family"] = "f"
+    return w
+
+
+def _data():
+    rng = np.random.default_rng(0)
+    live = [_win(i, 256, rng) for i in range(60)]
+    pub = [_win(i, 4100, rng, public=True) for i in range(24)]
+    return live, pub
+
+
+def _entry(root: Path) -> Path:
+    (root / "model").mkdir(parents=True)
+    (root / "model" / "__init__.py").write_text("def build_model(config, pyramid):\n"
+                                                "    return None\n")
+    (root / "config.json").write_text("{}")
+    raw = json.dumps({"w": {"dtype": "BF16", "shape": [4], "data_offsets": [0, 8]}}).encode()
+    (root / "weights.safetensors").write_bytes(len(raw).to_bytes(8, "little") + raw + b"\0" * 8)
+    write_entry_manifest(root, context=4096, weights_dtype="BF16")
+    return root
+
+
+class FakeProvider:
+    def __init__(self, fail_rent=False):
+        self.rented, self.terminated, self.fail_rent = [], [], fail_rent
+
+    def rent(self, *, sku, image, label):
+        if self.fail_rent:
+            raise RuntimeError("no capacity")
+        h = PodHandle(pod_id=f"pod{len(self.rented)}", host="10.0.0.1", port=22)
+        self.rented.append(h)
+        return h
+
+    def terminate(self, pod_id):
+        self.terminated.append(pod_id)
+
+
+class FakeTransport:
+    """Plays the pod: forecasts from the pushed histories (bar noisy,
+    entry near the truth), or the configured fault."""
+
+    def __init__(self, pod, targets, mode):
+        self.pod, self.targets, self.mode = pod, targets, mode
+        self.req = None
+
+    def push_code(self, bundle, head):
+        pass
+
+    def hello(self):
+        return {"schema": HELLO_SCHEMA, "git_head": GIT, "package_hash": PKG,
+                "torch_build": "2.4.1+cu124/cuda-12.4", "gpu_model": "NVIDIA L40S",
+                "n_gpus": 1, "credentials": [], "sandbox": "", "mem_limit_mb": 65536}
+
+    def push_dir(self, local, name):
+        self.req = Path(local)
+
+    def run_job(self, *, timeout):
+        if self.mode == "ssh":
+            raise PodInfraError("ssh rc=255")
+
+    def pull(self, local):
+        spec = json.loads((self.req / "request.json").read_text())
+        local.mkdir(parents=True, exist_ok=True)
+        reply = {"schema": REPLY_SCHEMA, "job_key": spec["job_key"]}
+        arrays = {}
+        if self.mode == "infra":
+            reply["infra"] = "ref: sandbox_isolation_unavailable"
+        elif self.mode == "bar_fault":
+            reply["king"] = {"ok": False, "code": "child_died"}
+        else:
+            with np.load(self.req / "histories.npz") as z:
+                hs = [z[f"h{i}"] for i in range(spec["n"])]
+            self.hists = hs
+            rng = np.random.default_rng(1)
+            # every window at its own h (spec["horizons"]), (C, h) for a (C, L) one
+            tg = [np.asarray(self.targets[hashlib.sha256(h.tobytes()).hexdigest()],
+                             dtype=np.float64)[..., :hz]
+                  for h, hz in zip(hs, spec["horizons"], strict=True)]
+
+            def fc(noise, r):
+                return [(np.where(np.isfinite(t), t, 10.0) + r.normal(0, noise, t.shape))[..., None]
+                        + (LEVELS - .5) * .5 for t in tg]
+
+            bar = fc(0.6, rng)
+            ent = fc(0.05, rng)
+            if self.mode == "entry_nan":
+                ent[2][..., 3, 4] = np.nan
+            reply["ref"] = {"ok": True, "walls": [1.0]}
+            self.spec = spec
+            if spec.get("king"):
+                # the lane D king (ref): by default as noisy as the bar
+                refn = 0.6 if self.mode != "beats_king_not_lane_d" else 0.02
+                arrays_ref = pack(fc(refn, np.random.default_rng(2)))
+            if spec.get("defence"):
+                # entry slot = the arch king; bar = the lane D king
+                kn = 0.6 if self.mode == "defence_lost" else 0.05
+                ent = fc(kn, rng)
+                bar = fc(0.2, rng)
+            reply["entry"] = {"ok": self.mode != "entry_fault", "code": "moe_immaterial",
+                              "wall_ratio": 1.2, "worst_batch_ratio": 1.4, "peak_mb": 900,
+                              "report": {"unique_params": 123}}
+            reply["verify"] = {"consistency": 1e-4, "graph_state_elements": 120,
+                               "ablate": {"all_experts_zero": 0.3,
+                                          "blocks.1.ffn": {"experts_permuted": 0.01,
+                                                           "router_zero": 0.02}}}
+            arrays = {"bar_q": pack(bar), "entry_q": pack(ent)}
+            if self.mode != "no_base":
+                # the pinned base model (owner 2026-12-09 base-model score)
+                arrays["base_q"] = pack(fc(0.3, np.random.default_rng(3)))
+            if spec.get("king"):
+                arrays["ref_q"] = arrays_ref
+        (local / "reply.json").write_text(json.dumps(reply))
+        if arrays:
+            np.savez(local / "forecasts.npz", **arrays)
+
+
+def _ctx(tmp_path, mode="ok", provider=None, king_kind="lane_d", defence=False):
+    live, pub = _data()
+    targets = {hashlib.sha256(np.asarray(w["history"], dtype=np.float64).tobytes()).hexdigest():
+               w["target"] for w in live + pub}
+    state = LaneBState()
+    ref = tmp_path / "ref"
+    ref.mkdir(parents=True, exist_ok=True)
+    (ref / "config.json").write_text("{}")
+    entry = _entry(tmp_path / "entry")
+    bar = Bar(lane_d_digest=KD, lane_d_dir=ref, lane_d_context=4096, lane_d_reveal_ts=0)
+    if king_kind == "arch":
+        bar.arch_dir, bar.arch_context = _entry(tmp_path / "king"), 4096
+    prov = provider or FakeProvider()
+    ctx = JobContext(state=state, persist=lambda: None, cfg=CFG, terms=TERMS, bar=bar,
+                     contexts=(4096,), horizon=H, base_moe={}, param_cap=10 ** 6,
+                     pyramid_sha256="e" * 64, expected_git_head=GIT,
+                     expected_package_hash=PKG, provider=prov,
+                     transport=lambda pod: FakeTransport(pod, targets, mode),
+                     code_bundle=lambda: (b"bundle", GIT), live=live, public=pub,
+                     block_hash="0x" + "f" * 64, work=tmp_path,
+                     extra={"entry_dir": entry})
+    if defence:
+        bar.arch_dir, bar.arch_context = _entry(tmp_path / "king"), 4096
+        key = defence_key(9680400, "9" * 64, KD)
+        Ledger(state).ensure(key, hotkey="hkK", uid=4, reveal_ts=100, king_kind="lane_d")
+        return ctx, key, prov
+    king = ("9" * 64) if king_kind == "arch" else KD
+    key = job_key(9680400, "1" * 64, king)
+    Ledger(state).ensure(key, hotkey="hk", uid=5, reveal_ts=100, king_kind=king_kind)
+    return ctx, key, prov
+
+
+def test_a_good_entry_is_judged_and_the_pod_terminated(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["domain"] == SLOT and row["passed"] is True and row["target_lcb"] >= 0.03
+    assert row["pod_code_hash"] == PKG and row["image_digest"] == CFG.pod_image
+    assert row["moe_verify"]["ablate_layer_min"] == 0.01 and row["code_hash"]
+    assert prov.terminated == ["pod0"]
+    assert Ledger(ctx.state).get(key)["pod"]["terminated"] is True
+
+
+def test_an_entry_fault_is_a_charged_loss(tmp_path):
+    for mode in ("entry_fault", "entry_nan"):
+        ctx, key, prov = _ctx(tmp_path / mode, mode=mode)
+        assert run_job(ctx, key) == "judged"
+        row = Ledger(ctx.state).get(key)["row"]
+        assert row["passed"] is False and row["guard_reason"].startswith("entry_fault:")
+        assert prov.terminated == ["pod0"]
+        assert run_job(ctx, key) == "judged"            # never re-run
+        assert len(prov.rented) == 1
+
+
+def test_pod_faults_are_retried_then_abandoned_every_pod_terminated(tmp_path):
+    for mode in ("infra", "ssh"):
+        ctx, key, prov = _ctx(tmp_path / mode, mode=mode)
+        assert run_job(ctx, key) == "failed"
+        assert run_job(ctx, key) == "abandoned"
+        assert prov.terminated == ["pod0", "pod1"]
+        assert Ledger(ctx.state).to_fold(10 ** 9) == []
+
+
+def test_a_rental_failure_rents_nothing_to_terminate(tmp_path):
+    ctx, key, prov = _ctx(tmp_path, provider=FakeProvider(fail_rent=True))
+    assert run_job(ctx, key) == "failed"
+    assert prov.terminated == []
+
+
+def test_an_arch_king_that_cannot_run_is_a_bar_fault(tmp_path):
+    ctx, key, prov = _ctx(tmp_path, mode="bar_fault", king_kind="arch")
+    assert run_job(ctx, key) == "bar_fault"
+    assert prov.terminated == ["pod0"]
+
+
+def test_a_refused_artifact_rents_no_pod(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    (ctx.extra["entry_dir"] / "config.json").write_text('{"tampered": 1}')
+    assert run_job(ctx, key) == "refused"
+    assert prov.rented == []
+
+
+def test_a_restart_reattaches_to_the_recorded_pod(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    led = Ledger(ctx.state)
+    led.start(key, max_attempts=2)
+    led.stage(key, "run", **PodHandle(pod_id="old", host="h", port=22).record())
+    assert run_job(ctx, key) == "judged"
+    assert prov.rented == [] and prov.terminated == ["old"]
+
+
+def test_plan_honours_delay_floors_and_rate_limit(tmp_path):
+    live, _ = _data()
+    st = LaneBState()
+    bar = Bar(lane_d_digest=KD, lane_d_dir=tmp_path, lane_d_context=4096, lane_d_reveal_ts=0)
+    e1 = ArchEntry("h1", "c1", 1, 1000, tmp_path, "1" * 64)
+    e2 = ArchEntry("h1", "c1", 1, 1001, tmp_path, "2" * 64)          # same hotkey
+    e3 = ArchEntry("h3", "c3", 3, 10 ** 9, tmp_path, "3" * 64)       # too fresh
+    keys = plan_jobs(st, [e1, e2, e3], settlement=9680400, boundary_ts=1000 + 25 * 3600,
+                     block_hash="0x1", bar=bar, cfg=CFG, terms=TERMS,
+                     live_for=lambda e, t: live)
+    assert keys == [job_key(9680400, "1" * 64, KD)]
+    few = plan_jobs(LaneBState(), [e1], settlement=9680400, boundary_ts=1000 + 25 * 3600,
+                    block_hash="0x1", bar=bar, cfg=CFG, terms=TERMS,
+                    live_for=lambda e, t: live[:5])
+    assert few == []
+    no_bond = plan_jobs(LaneBState(), [e1], settlement=9680400, boundary_ts=1000 + 25 * 3600,
+                        block_hash="0x1", bar=bar, cfg=CFG, terms=TERMS,
+                        live_for=lambda e, t: live, bond_ok=lambda e: False)
+    assert no_bond == []
+
+
+# ── owner decisions 2026-12-09 ──────────────────────────────────────────────
+
+
+def test_an_entry_against_the_arch_king_must_also_beat_the_lane_d_king(tmp_path):
+    ctx, key, _ = _ctx(tmp_path / "a", king_kind="arch")
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] and row["lcb_vs_arch"] >= 0.03 and row["lcb_vs_lane_d"] >= 0.03
+    assert row["target_lcb"] == min(row["lcb_vs_arch"], row["lcb_vs_lane_d"])
+    assert row["lane_d_digest"] == KD
+    ctx, key, _ = _ctx(tmp_path / "b", mode="beats_king_not_lane_d", king_kind="arch")
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["lcb_vs_arch"] >= 0.03 and not row["passed"]
+
+
+def test_the_defence_job_rechecks_the_king_against_lane_d(tmp_path):
+    for mode, lost in (("ok", False), ("defence_lost", True)):
+        ctx, key, prov = _ctx(tmp_path / mode, mode=mode, defence=True)
+        assert run_job(ctx, key) == "judged"
+        job = Ledger(ctx.state).get(key)
+        assert job["role"] == "defence" and job["row"]["lost"] is lost
+        assert prov.terminated == ["pod0"]
+
+
+def test_request_carries_audit_and_one_window_per_series_and_no_targets(tmp_path):
+    ctx, key, _ = _ctx(tmp_path)
+    seen = {}
+    real = ctx.transport
+
+    def spy(pod):
+        tr = real(pod)
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            spec = json.loads((Path(local) / "request.json").read_text())
+            seen["spec"] = spec
+            seen["files"] = sorted(p.name for p in Path(local).iterdir())
+            with np.load(Path(local) / "histories.npz") as z:
+                seen["hists"] = [z[k] for k in z.files]
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx.transport = spy
+    assert run_job(ctx, key) == "judged"
+    spec = seen["spec"]
+    assert spec["audit"] and spec["audit_tol"] == CFG.singleton_tol
+    assert "side.json" not in seen["files"]                 # a /1 entry: no side request
+    targets = [np.asarray(w["target"]) for w in ctx.live + ctx.public]
+    for h in seen["hists"]:
+        for t in targets:
+            assert not (h.size >= t.size and np.allclose(h[-t.size:], t))
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["audit_n"] == len(spec["audit"]) and row["pool_sha256"] == ""
+
+
+def test_request_carries_the_pinned_base_model_for_the_pod(tmp_path):
+    """Owner 2026-12-10 (option A): the pod runs the base model in its own
+    pinned runtime, so the request carries the base_model pin."""
+    from dataclasses import replace
+
+    base = {"repo": "amazon/chronos-3-tiny", "files": {"config.json": "a" * 64,
+                                                      "model.safetensors": "b" * 64},
+            "runtime": "ghcr.io/x/laneb-base@sha256:" + "c" * 64, "license": "Apache-2.0"}
+    ctx, key, _ = _ctx(tmp_path)
+    ctx.cfg = replace(CFG, base_model=base)
+    seen = {}
+    real = ctx.transport
+
+    def spy(pod):
+        tr = real(pod)
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            seen["spec"] = json.loads((Path(local) / "request.json").read_text())
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx.transport = spy
+    assert run_job(ctx, key) == "judged"
+    assert seen["spec"]["base"] == base
+    ctx2, key2, _ = _ctx(tmp_path / "b")
+    ctx2.cfg = replace(CFG, statistic="log_ratio", base_model=base)
+    seen.clear()
+    real2 = ctx2.transport
+
+    def spy2(pod):
+        tr = real2(pod)
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            seen["spec"] = json.loads((Path(local) / "request.json").read_text())
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx2.transport = spy2
+    run_job(ctx2, key2)
+    assert seen["spec"]["base"] is None                   # old statistic: no base run
+
+
+def test_a_drifted_draw_is_a_hard_fail_never_a_verdict(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    Ledger(ctx.state).get(key)["pins"] = {"window_ids_sha256": "0" * 64, "pool_sha256": ""}
+    assert run_job(ctx, key) == "failed"
+    assert prov.rented == []
+
+
+def test_a_side_entry_ships_a_leak_safe_side_request(tmp_path):
+    ctx, key, _ = _ctx(tmp_path)
+    e = ctx.extra["entry_dir"]
+    write_entry_manifest(e, context=4096, weights_dtype="BF16", fmt="laneb-arch/2",
+                         side_inputs=["calendar/1", "graph/1"])
+    for i, w in enumerate(ctx.live):
+        w.update(freq="H", min_target_ts=1_796_547_600 + 3600 * (i % 3), pool_series_id=f"ps{i}")
+    got = {}
+    real = ctx.transport
+
+    def spy(pod):
+        tr = real(pod)
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            got["side"] = json.loads((Path(local) / "side.json").read_text())
+            got["spec"] = json.loads((Path(local) / "request.json").read_text())
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx.transport = spy
+    assert run_job(ctx, key) == "judged"
+    side, spec = got["side"], got["spec"]
+    assert side["channels"] == ["calendar/1", "graph/1"]
+    assert spec["entry"]["side_inputs"] == ["calendar/1", "graph/1"]
+    by = {}
+    for c, a in zip(side["cohort"], side["anchor_ts"], strict=True):
+        if c >= 0:
+            by.setdefault(c, set()).add(a)
+    assert by and all(len(v) == 1 for v in by.values())      # aligned cuts only
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["side_schema"] == "laneb-side/1" and row["side_pins_sha256"]
+
+
+def test_plan_pins_the_draw_and_plans_the_defence(tmp_path):
+    from cascade.shared.lane_b import DomainWin
+
+    live, _ = _data()
+    st = LaneBState()
+    st.record(DomainWin(domain=SLOT, hotkey="hkK", uid=4, round_id="r", merge_block=1,
+                        gen_ref="c", target_lcb=0.05, rebased_pointer="9" * 64,
+                        king_pointer=KD, targets=(SLOT,)))
+    bar = Bar(lane_d_digest=KD, lane_d_dir=tmp_path, lane_d_context=4096, lane_d_reveal_ts=0,
+              arch_dir=tmp_path, arch_context=4096, arch_reveal_ts=500)
+    e1 = ArchEntry("h1", "c1", 1, 1000, tmp_path, "1" * 64)
+    keys = plan_jobs(st, [e1], settlement=9680400, boundary_ts=1000 + 25 * 3600,
+                     block_hash="0x1", bar=bar, cfg=CFG, terms=TERMS,
+                     live_for=lambda e, t: live, pool_sha256="p" * 64, param_cap=777,
+                     lane_d_params=700, defence_live=live, king_hotkey="hkK", king_uid=4)
+    dk = defence_key(9680400, "9" * 64, KD)
+    assert keys == [dk, job_key(9680400, "1" * 64, "9" * 64)]
+    led = Ledger(st)
+    pins = led.get(keys[1])["pins"]
+    assert pins["pool_sha256"] == "p" * 64 and pins["param_cap"] == 777
+    assert pins["window_ids_sha256"] and isinstance(pins["draw_seed"], int)
+    assert led.get(dk)["role"] == "defence" and led.open_for(hotkey="hkK") == 0
+
+
+def test_base_skill_rows_name_the_statistic_and_a_missing_base_is_retried(tmp_path):
+    """Owner 2026-12-09: rows are scored in base-model units and say so; a pod
+    that returns no base forecasts is our fault (retried), never the old
+    statistic and never a charged loss."""
+    ctx, key, prov = _ctx(tmp_path / "ok")
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["statistic"] == "base_skill"
+    ctx, key, prov = _ctx(tmp_path / "nb", mode="no_base")
+    assert run_job(ctx, key) != "judged"
+    j = Ledger(ctx.state).get(key)
+    assert "row" not in j or j.get("row") is None
+    assert "base_q" in str(j.get("last_error") or j.get("error") or j)
+
+
+def test_push_dir_streams_tar_into_ssh_never_buffers(tmp_path):
+    """A job dir holds two ~2.5 GB weight files: push_dir pipes tar into ssh
+    (one bash pipeline) instead of reading the tar into box memory."""
+    import subprocess
+
+    from cascade.laneb_arch.pod import PodInfraError, Transport
+
+    (tmp_path / "w.bin").write_bytes(b"x")
+    seen = []
+
+    def run(argv, **kw):
+        seen.append((argv, kw))
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    tr = Transport(PodHandle(pod_id="p", host="h", port=22), run=run)
+    tr.push_dir(tmp_path, "req")
+    (argv, kw), = seen
+    assert argv[:2] == ["bash", "-c"]
+    assert "pipefail" in argv[2] and "tar -C" in argv[2] and "| ssh " in argv[2]
+    assert "tar -C /" in argv[2].split("| ssh ", 1)[1].replace("'", "")
+    assert kw.get("input") is None
+
+    def bad(argv, **kw):
+        return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+    with pytest.raises(PodInfraError):
+        Transport(PodHandle(pod_id="p", host="h", port=22), run=bad).push_dir(tmp_path, "req")
+
+
+def test_job_staging_hardlinks_weights(tmp_path):
+    from cascade.laneb_arch.service import _place
+
+    src = tmp_path / "a"
+    src.write_bytes(b"w")
+    _place(src, tmp_path / "b")
+    assert (tmp_path / "b").read_bytes() == b"w"
+    assert os.stat(src).st_ino == os.stat(tmp_path / "b").st_ino
+
+
+# ── owner 2026-12-11: windows judged like lane D (per-window h, (C, L)) ──────
+
+
+def _band_win(i: int, n: int, rng, public=False):
+    h, c = (32, 64, 480)[i % 3], (1, 1, 2, 3)[i % 4]
+    t = np.arange(n + h) / 7.0
+    rows = np.stack([10 + k + np.sin(t + k) + rng.normal(0, 0.1, t.size) for k in range(c)])
+    hist, tgt = (rows[0, :n], rows[0, n:]) if c == 1 else (rows[:, :n], rows[:, n:])
+    w = {"window_id": f"{'p' if public else 'l'}{i}", "source": f"s{i % 6}", "history": hist,
+         "target": tgt, "h": h, "band": ("short", "medium", "long")[i % 3],
+         "seasonal_period": 1}
+    if public:
+        w.update(family="f", pool_series_id=f"pub:{i}")
+    return w
+
+
+def test_a_ragged_multichannel_job_is_judged_like_lane_d(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    rng = np.random.default_rng(5)
+    ctx.live = [_band_win(i, 512, rng) for i in range(60)]
+    ctx.public = [_band_win(i, 4100, rng, public=True) for i in range(24)]
+    targets = {hashlib.sha256(np.asarray(w["history"], dtype=np.float64).tobytes()).hexdigest():
+               w["target"] for w in ctx.live + ctx.public}
+    seen = {}
+
+    def transport(pod):
+        tr = FakeTransport(pod, targets, "ok")
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            seen["spec"] = json.loads((Path(local) / "request.json").read_text())
+            with np.load(Path(local) / "histories.npz") as z:
+                seen["hists"] = [z[f"h{i}"] for i in range(seen["spec"]["n"])]
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx.transport = transport
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is True and row["n_public"] == 24 and row["n_live"] >= 20
+    spec, hs = seen["spec"], seen["hists"]
+    hz = spec["horizons"]
+    assert sorted(set(hz)) == [32, 64, 480] and "horizon" not in spec
+    assert all(len({hz[i] for i in b}) == 1 and len(b) <= CFG.batch_windows
+               for b in spec["order"])
+    assert sorted(i for b in spec["order"] for i in b) == list(range(spec["n"]))
+    assert any(h.ndim == 2 for h in hs)                      # (C, L) windows travel 2-D
+    sm = spec["smoke"]
+    assert len(sm) == CFG.smoke_windows
+    assert all(hs[i].ndim == 1 and hz[i] == spec["smoke_horizon"] for i in sm)
+
+
+def test_multichannel_public_windows_are_drawn():
+    """The old ``ndim == 1`` public filter is gone: lane D's public half is
+    multichannel."""
+    from cascade.laneb_arch.windows import draw
+
+    rng = np.random.default_rng(0)
+    pub = [_band_win(i, 300, rng, public=True) for i in range(24)]
+    got = draw(pub, 24, seed=1, per_source_cap=1.0)
+    assert len(got) == 24 and any(np.ndim(w["history"]) == 2 for w in got)
+
+
+def test_h_batches_and_smoke_windows():
+    from cascade.laneb_arch.service import h_batches, smoke_windows
+
+    hz = [64, 32, 64, 32, 32, 480, 64]
+    assert h_batches(hz, 2) == [[1, 3], [4], [0, 2], [6], [5]]
+    uni, two = np.zeros(10), np.zeros((2, 10))
+    ordered = [("public", {"history": uni}), ("public", {"history": two}),
+               ("live", {"history": uni}), ("public", {"history": uni}),
+               ("public", {"history": np.zeros(4)}), ("public", {"history": uni})]
+    sm, h = smoke_windows(ordered, [32, 32, 32, 64, 64, 64], context=8, k=4)
+    assert (sm, h) == ([3, 5], 64)                            # most windows at one h
+    assert smoke_windows(ordered[:3], [32, 32, 32], context=8, k=4) == ([0], 32)
+    assert smoke_windows([("live", {"history": uni})], [32], context=8, k=4) == ([], None)

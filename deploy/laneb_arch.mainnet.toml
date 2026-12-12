@@ -1,0 +1,22 @@
+# Lane B v2 (Track A) validator knobs: copy next to the validator's state db as
+# `laneb_arch.toml` (cascade.laneb_arch.runtime). Main-only; NOT a consensus term.
+# OFF until the owner arms it (docs/LANE_B_V2.md "Deploying and arming").
+[lane_b_arch]
+enabled = false
+# owner 2026-12-12: verdict LCB = (1 - w) live + w public; the public guard still applies
+public_weight = 0.75
+pod_sku = "L40S"
+# judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
+pod_image = "ghcr.io/tensorlink-ai/cascade-laneb-judge@sha256:161a00c6445a3f41f281632dfbcc758e9c000387e4ddb7408c01bc808b37e016"
+
+[lane_b_arch.base_model]
+repo = "amazon/chronos-3-large"
+revision = "7145d9f8c5e26d06b13dd03a26cb3276e22be9f6"
+license = "Apache-2.0"
+# base runtime image (deploy/laneb_base; same run)
+runtime = "ghcr.io/tensorlink-ai/cascade-laneb-base@sha256:c2237e529b49c7f4d4db2514b4b662fd4446b57017731fb41f23223c402e100c"
+params = { context = 4096, batch_size = 64 }
+
+[lane_b_arch.base_model.files]
+"config.json" = "5fab5218412fe4c3bc729e439eac351f3d587a855cd0f614411a0b990f59a818"
+"model.safetensors" = "a99ca9fd8fa07d3ad629a41cd4b462db98ba8142e3514820bb35621f3c1a580a"

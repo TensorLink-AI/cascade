@@ -1,0 +1,371 @@
+"""Lane B v2 Track A gates (PLAN §6 rollout step 2): G1 invariants and G2,
+the FROZEN satellite checker (890fe6d1, never updated) on v2 receipts.
+
+G2 builds the frozen satellites' own config — their release's
+``chain.toml`` plus the go-live overlay draft through their own
+``netconfig.validate_overlay`` — and runs their ``check_lane_b`` and
+``_lane_b_paid_wins`` (what ``check_weights`` uses to rebuild lane B's pay)
+on receipts the CURRENT code produces: a crown, a held king, failing /
+charged-loss / inconclusive rows, a vacated king. Each must PASS (a lane B
+row FAIL burns lane B's share on every satellite). Two negative controls
+prove the harness bites: a passing row left unpaid, and the deployed
+``acceptance_from_block = "v2"``.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tarfile
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from cascade.laneb_arch import SLOT
+from cascade.laneb_arch.config import ConsensusTerms, arch_slot_problems
+from cascade.laneb_arch.crown import fold
+from cascade.laneb_arch.jobs import Ledger, job_key
+from cascade.laneb_arch.overlay_snapshot import read_overrides
+from cascade.shared.lane_b import LaneBState, combined_weights, lane_b_payouts
+from cascade.shared.settlement_state import settlement_state, state_digest
+
+REPO = Path(__file__).resolve().parents[3]
+FROZEN = "890fe6d1"
+DRAFT = REPO / "deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml"
+EFFECTIVE = 9_680_400            # an era start after seq 13's 9676800 (12 h eras)
+B1, B2, B3 = EFFECTIVE + 900, EFFECTIVE + 4 * 900, EFFECTIVE + 9 * 900
+KD = "d" * 64
+N_UIDS = 256
+UIDS = {"hk_win": 11, "hk_lose": 12, "hk_fault": 13, "hk_inc": 14, "hk_late": 15}
+
+
+def _has(release: str) -> None:
+    got = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{release}^{{commit}}"],
+                         capture_output=True, text=True)
+    assert got.returncode == 0, f"release {release} is not in this clone (CI: fetch-depth 0)"
+
+
+def frozen_tree(tmp: Path) -> Path:
+    raw = subprocess.run(["git", "-C", str(REPO), "archive", "--format=tar", FROZEN, "cascade",
+                          "chain.toml"], check=True, capture_output=True).stdout
+    dest = tmp / f"frozen-{FROZEN}"
+    with tarfile.open(fileobj=io.BytesIO(raw)) as tf:
+        tf.extractall(dest, filter="data")
+    return dest
+
+
+FROZEN_CHECK = r"""
+import json, sys
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import cascade
+assert cascade.__file__.startswith(sys.argv[1]), cascade.__file__
+from cascade.shared.config import load_chain_config
+from cascade.shared import netconfig as N
+from cascade.audit.checks import check_lane_b, _lane_b_paid_wins
+from cascade.shared.lane_b import lane_b_slots
+from cascade.shared.lane_c import lane_c_shares
+from cascade.shared.era import era_length_blocks
+inp = json.load(open(sys.argv[2]))
+base = load_chain_config(sys.argv[1] + "/chain.toml")
+body = {"protocol": N.PROTOCOL, "network": N.network_identity(base), "seq": 14,
+        "prev": "0" * 64, "effective_block": inp["effective"], "overrides": inp["overrides"]}
+cfg = N.validate_overlay(base, body)
+out = {"slots": list(lane_b_slots(cfg.lane_b)), "gain_margin": cfg.lane_b.gain_margin,
+       "acceptance_from_block": cfg.lane_b.acceptance_from_block, "results": []}
+for r in inp["receipts"]:
+    b = int(r["block"])
+    out.setdefault("lane_b_share", lane_c_shares(cfg.lane_b, cfg.lane_c, b)[0])
+    out.setdefault("era_blocks", int(era_length_blocks(cfg.round, b)))
+    rec = SimpleNamespace(epoch_start_block=b, lane_b=r["rows"], lane_b_pay=r["pay"],
+                          state_post=r["post"], manifest=r.get("manifest") or {})
+    res = check_lane_b(rec, cfg)
+    wins, why = _lane_b_paid_wins(rec, cfg, inp["n_uids"])
+    out["results"].append({"name": r["name"], "status": res.status, "detail": res.detail,
+                           "paid_wins": [[w.uid, w.domain, w.multiplier] for w in wins],
+                           "pay_why": why})
+print(json.dumps(out))
+"""
+
+TERMS = ConsensusTerms(gain_margin=0.03, alpha=0.05, tau_domain=0.01, tau_public=0.01,
+                       min_target_windows=100, min_target_clusters=5, bootstrap_B=10_000)
+
+
+def _current_cfg(overrides: dict):
+    from cascade.shared import netconfig as N
+    from cascade.shared.config import load_chain_config
+
+    base = load_chain_config(REPO / "chain.toml")
+    body = {"protocol": N.PROTOCOL, "network": N.network_identity(base), "seq": 14,
+            "prev": "0" * 64, "effective_block": EFFECTIVE, "overrides": overrides}
+    return N.validate_overlay(base, body)
+
+
+def _row(hotkey, passed, lcb, **kw):
+    return {"domain": SLOT, "stage": "verdict", "hotkey": hotkey, "uid": UIDS[hotkey],
+            "passed": passed, "target_lcb": lcb, "guard_lcbs": {},
+            "public_lcbs": {} if lcb is None else {"public": 0.004}, "guard_reason": "",
+            "inconclusive": "", "track": "arch", "code_hash": "c" * 64,
+            "image_digest": "ghcr.io/x@sha256:" + "e" * 64, "pod_code_hash": "f" * 64,
+            "bar_faults": 0,
+            # additive provenance (owner 2026-12-09): replayable draw, the lane D
+            # king + cap in force, side channel, window-independence audit
+            "pool_sha256": "a" * 64, "draw_seed": 123456789, "window_ids_sha256": "b" * 64,
+            "lane_d_digest": KD, "lane_d_king_params": 120_000_000, "param_cap": 132_000_000,
+            "side_schema": "laneb-side/1", "side_channels": ["calendar/1", "graph/1"],
+            "side_pins_sha256": "c" * 64, "audit_n": 130, "audit_max_rel": 1e-7, **kw}
+
+
+def _judge(st, settlement, entry, king, row, kind="lane_d"):
+    led = Ledger(st)
+    k = job_key(settlement, entry, king)
+    led.ensure(k, hotkey=row["hotkey"], uid=row["uid"], reveal_ts=100, king_kind=kind)
+    led.start(k, max_attempts=3)
+    led.judged(k, row)
+    return k
+
+
+def _receipt(name, st, cfg, block, rows, round_id):
+    from cascade.shared.era import era_length_blocks
+    from cascade.shared.lane_b import lane_b_slots
+    from cascade.shared.lane_c import lane_c_shares
+
+    eb = int(era_length_blocks(cfg.round, block))
+    pay = {"block": block, "era_blocks": eb,
+           "wins": lane_b_payouts(st, block=block, era_blocks=eb, cfg=cfg.lane_b, n_uids=N_UIDS,
+                                  uid_of=UIDS, round_cfg=cfg.round)}
+    if cfg.lane_c.active(block):
+        pay["share"] = lane_c_shares(cfg.lane_b, cfg.lane_c, block)[0]
+        pay["slots"] = len(lane_b_slots(cfg.lane_b))
+    champ = type("C", (), {"king_hotkey": "kingD", "former_kings": ()})()
+    post = settlement_state(champ, lane_b=st)
+    rec = {"name": name, "block": block, "rows": rows, "pay": pay, "post": post}
+    json.dumps(rec, allow_nan=False)                     # a receipt never carries NaN
+    return rec
+
+
+def _scenario(cfg):
+    st = LaneBState()
+    recs = []
+    e_win, e_lose, e_fault, e_inc, e_late = ("1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64)
+    _judge(st, B1, e_win, KD, _row("hk_win", True, 0.051))
+    _judge(st, B1, e_lose, KD, _row("hk_lose", True, 0.034))        # passes, not best
+    _judge(st, B1, e_fault, KD, _row("hk_fault", False, None,
+                                     guard_reason="entry_fault:forecast_nonfinite"))
+    _judge(st, B1, e_inc, KD, _row("hk_inc", False, None, inconclusive="floors: 40 windows"))
+    rows = fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+    recs.append(_receipt("crown", st, cfg, B1, rows, "r1"))
+    recs.append(_receipt("held_no_rows", st, cfg, B2, [], "r2"))
+    _judge(st, B2 + 900, e_late, e_win, _row("hk_late", False, -0.02, bar_faults=2), "arch")
+    rows = fold(st, boundary=B2 + 900, round_id="r3", lane_d_king_digest=KD, terms=TERMS)
+    recs.append(_receipt("held_failing_row", st, cfg, B2 + 900, rows, "r3"))
+    led = Ledger(st)
+    k = job_key(B3, "6" * 64, e_win)
+    led.ensure(k, hotkey="hk_late", uid=15, reveal_ts=100, king_kind="arch")
+    led.start(k, max_attempts=3)
+    led.bar_faulted(k, "child_died")
+    rows = fold(st, boundary=B3, round_id="r4", lane_d_king_digest=KD, terms=TERMS)
+    recs.append(_receipt("vacated", st, cfg, B3, rows, "r4"))
+    return recs
+
+
+def _run_frozen(tmp_path, overrides, receipts):
+    _has(FROZEN)
+    tree = frozen_tree(tmp_path)
+    p = tmp_path / "input.json"
+    p.write_text(json.dumps({"effective": EFFECTIVE, "overrides": overrides,
+                             "receipts": receipts, "n_uids": N_UIDS}))
+    out = subprocess.run([sys.executable, "-I", "-c", FROZEN_CHECK, str(tree), str(p)],
+                         capture_output=True, text=True, cwd=str(tmp_path))
+    assert out.returncode == 0, f"the frozen checker crashed: {out.stderr[-3000:]}"
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+# ── G2 ──────────────────────────────────────────────────────────────────────
+
+
+def test_g2_frozen_check_lane_b_passes_every_v2_receipt(tmp_path):
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    res = _run_frozen(tmp_path, ov, _scenario(cfg))
+    assert res["slots"] == [SLOT] and res["gain_margin"] == 0.03
+    assert res["acceptance_from_block"] == 0
+    assert abs(res["lane_b_share"] - 0.30) < 1e-12
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["held_no_rows"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["vacated"]["paid_wins"] == []
+
+
+def test_g2_frozen_passes_both_kings_rows_and_a_recheck_vacate(tmp_path):
+    """Owner 2026-12-09: a crown judged against BOTH kings (lcb_vs_arch /
+    lcb_vs_lane_d, target_lcb = the smaller), a held king after a passed
+    defence (no row), and the vacate of a king that lost its re-check against
+    the current lane D king: every receipt PASSes the frozen checker."""
+    from cascade.laneb_arch.jobs import defence_key
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e_k, e_c = "1" * 64, "2" * 64
+    _judge(st, B1, e_k, KD, _row("hk_win", True, 0.05))
+    recs = [_receipt("crown_k", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    _judge(st, B2, e_c, e_k, _row("hk_lose", True, 0.041, lcb_vs_arch=0.062,
+                                  lcb_vs_lane_d=0.041), "arch")
+    recs.append(_receipt("crown_both", st, cfg, B2,
+                         fold(st, boundary=B2, round_id="r2", lane_d_king_digest=KD,
+                              terms=TERMS), "r2"))
+    led = Ledger(st)
+    for b, lost in ((B2 + 900, False), (B3, True)):
+        k = defence_key(b, e_c, KD)
+        led.ensure(k, hotkey="hk_lose", uid=UIDS["hk_lose"], reveal_ts=1, king_kind="lane_d")
+        led.start(k, max_attempts=3)
+        led.judged(k, {"defence": True, "lost": lost, "inconclusive": "",
+                       "lcb_lane_d_over_king": 0.01 if lost else -0.03})
+        rows = fold(st, boundary=b, round_id=f"r{b}", lane_d_king_digest=KD, terms=TERMS)
+        recs.append(_receipt("recheck_lost" if lost else "recheck_held", st, cfg, b, rows,
+                             f"r{b}"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)
+        assert r["pay_why"] is None, (name, r)
+    assert by["crown_both"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+    assert by["recheck_held"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+    assert by["recheck_lost"]["paid_wins"] == []
+
+
+def test_g2_negative_control_an_unpaid_passing_row_fails(tmp_path):
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, _row("hk_win", True, 0.05))
+    fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+    bogus = _row("hk_lose", True, 0.06)                  # passed, but nobody crowned it
+    rec = _receipt("unpaid_pass", st, cfg, B2, [bogus], "r2")
+    res = _run_frozen(tmp_path, ov, [rec])
+    assert res["results"][0]["status"] == "FAIL"
+
+
+def test_g2_negative_control_the_deployed_acceptance_block_burns(tmp_path):
+    """PLAN §2.1: without acceptance_from_block = 0 every v2 payout burns."""
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    recs = _scenario(cfg)[:1]
+    bad = json.loads(json.dumps(ov))
+    del bad["lane_b"]["acceptance_from_block"]           # falls back to chain.toml's "v2"
+    res = _run_frozen(tmp_path, bad, recs)
+    assert res["acceptance_from_block"] > 0
+    assert res["results"][0]["status"] == "FAIL"
+
+
+# ── G1 invariants ───────────────────────────────────────────────────────────
+
+
+def test_g1_the_draft_is_the_one_slot_layout():
+    cfg = _current_cfg(read_overrides(DRAFT))
+    assert arch_slot_problems(cfg.lane_b) == []
+
+
+def test_g1_the_arch_king_holds_the_full_lane_b_share():
+    cfg = _current_cfg(read_overrides(DRAFT))
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, _row("hk_win", True, 0.05))
+    fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+    lb = replace(cfg.lane_b, share=0.30)
+    vec = combined_weights([0], N_UIDS, king_decay=1.0, burn_uid=0, state=st, block=B2,
+                           era_blocks=3600, cfg=lb, uid_of=UIDS)
+    assert abs(vec[UIDS["hk_win"]] - 0.30) < 1e-12
+    assert abs(sum(vec) - 1.0) < 1e-12
+
+
+def test_g1_the_ledger_never_moves_the_settlement_state_digest():
+    st = LaneBState()
+    champ = type("C", (), {"king_hotkey": "k", "former_kings": ()})()
+    before = state_digest(settlement_state(champ, lane_b=st))
+    led = Ledger(st)
+    k = job_key(B1, "1" * 64, KD)
+    led.ensure(k, hotkey="hk_win", uid=11, reveal_ts=1, king_kind="lane_d")
+    led.start(k, max_attempts=3)
+    assert state_digest(settlement_state(champ, lane_b=st)) == before
+
+
+def test_g1_validator_skips_v1_expert_judging_on_the_arch_layout():
+    from types import SimpleNamespace
+
+    from cascade.validator.lane_b import LaneBMixin
+
+    class Stub(LaneBMixin):
+        def _epoch_start_block(self, m):
+            return B1
+
+    s = Stub()
+    s.cfg = SimpleNamespace(lane_b=SimpleNamespace(domains=(SLOT,)))
+    m = SimpleNamespace(round_id="77", expert_manifest_sha256="ab" * 32)
+    r = s._lane_b_judge_experts(m)
+    assert r.rows == [] and r.judgements == []
+
+
+def test_g1_validator_fold_is_off_without_the_knob_file(tmp_path):
+    from types import SimpleNamespace
+
+    from cascade.validator.lane_b import LaneBMixin
+
+    s = LaneBMixin()
+    s.cfg = SimpleNamespace(validator=SimpleNamespace(state_db_path=str(tmp_path / "v.db")))
+    assert s._laneb_arch_fold("r", B1) == []
+
+
+def test_g1_validator_folds_on_the_arch_layout(tmp_path):
+    import contextlib
+    from types import SimpleNamespace
+
+    from cascade.validator.lane_b import LaneBMixin
+
+    cfg = _current_cfg(read_overrides(DRAFT))
+    (tmp_path / "laneb_arch.toml").write_text(
+        '[lane_b_arch]\nenabled = true\npod_image = "ghcr.io/x@sha256:' + "e" * 64 + '"\n'
+        '[lane_b_arch.base_model]\nrepo = "amazon/chronos-3-small"\n'
+        'runtime = "ghcr.io/x/chronos3@sha256:' + "f" * 64 + '"\n'
+        '[lane_b_arch.base_model.files]\n"model.safetensors" = "' + "c" * 64 + '"\n')
+    (tmp_path / "lane_d_state.json").write_text(json.dumps({"king": {"digest": KD}}))
+
+    class Stub(LaneBMixin):
+        _lane_b_state = None
+
+        def _settlement_cfg(self, block):
+            return contextlib.nullcontext()
+
+    s = Stub()
+    s.cfg = SimpleNamespace(lane_b=cfg.lane_b,
+                            validator=SimpleNamespace(state_db_path=str(tmp_path / "v.db")))
+    st = s._lane_b()
+    _judge(st, B1, "1" * 64, KD, _row("hk_win", True, 0.05))
+    rows = s._laneb_arch_fold("r1", B1)
+    assert len(rows) == 1 and rows[0]["crowned"] and st.wins[SLOT].merge_block == B1
+    bad = SimpleNamespace(**{**vars(s.cfg)})
+    bad.lane_b = replace(cfg.lane_b, acceptance_from_block=9)
+    s2 = Stub()
+    s2.cfg = bad
+    s2._laneb_arch_rt = s._laneb_arch_rt
+    _judge(s2._lane_b(), B2, "2" * 64, KD, _row("hk_lose", True, 0.05))
+    assert s2._laneb_arch_fold("r2", B2) == []          # refused: nothing folded, nothing paid
+
+
+@pytest.mark.parametrize("path", sorted((REPO / "cascade/laneb_arch").glob("*.py")))
+def test_g1_box_modules_never_import_torch_at_module_level(path):
+    import ast
+
+    tree = ast.parse(path.read_text())
+    top = [n for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom))]
+    names = [a.name for n in top if isinstance(n, ast.Import) for a in n.names]
+    names += [n.module or "" for n in top if isinstance(n, ast.ImportFrom)]
+    assert not any(x.split(".")[0] in ("torch", "safetensors") for x in names), path.name

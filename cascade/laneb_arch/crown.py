@@ -1,0 +1,125 @@
+"""Fold judged Track A jobs into lane B's existing state: pure KOTH, one
+winner, no decay (the frozen rev6.22 pay: a held slot pays share / 1 until
+replaced).
+
+At a settlement boundary ``B`` every judged, unfolded job (settlement <= B)
+is folded together:
+
+* a job whose ``king_digest`` is no longer the sitting bar (a crown landed
+  after it was judged) becomes a ``stale``-stage row (frozen stages allow it;
+  a stale row never passes);
+* among the passing rows the best ``target_lcb`` wins (ties: earlier reveal,
+  then entry digest) and becomes ``state.wins["arch"]`` with ``merge_block =
+  B`` — so the frozen checker's "a win merged at THIS settlement is the best
+  passing row, and its pay record's gain_lcb is that row's LCB" holds, and
+  "a passing row while the slot is still paid to an older win" can never
+  happen (any passing row crowns at B);
+* every folded row is the receipt's lane B row for B.
+
+Re-check (owner 2026-12-09): the sitting arch king is the CURRENT lane B
+king; every settlement it is re-judged against the CURRENT lane D king (a
+defence job, :mod:`.jobs`), and a challenger paired against it must beat
+BOTH it and the current lane D king (``lcb_vs_arch`` / ``lcb_vs_lane_d``,
+``target_lcb`` = the smaller). A king that LOSES its defence — the current
+lane D king is better at the signed alpha (``lcb_lane_d_over_king > 0``) —
+or cannot run in it is VACATED at the next fold, exactly like the existing
+fault path (a ``stale`` row with ``vacated``; the slot burns until the next
+crown; new entries pair against the lane D king). An inconclusive or
+not-run defence holds the king. A challenger row judged against a lane D king
+that has since changed is folded ``stale`` (never crowns).
+
+Track kings live ONLY in ``LaneBState.wins`` (a ``DomainWin``, single
+target); the settlement state digest therefore carries the arch king exactly
+as it carries any lane B slot.
+"""
+
+from __future__ import annotations
+
+from ..shared.lane_b import DomainWin
+from . import SLOT
+from .config import ConsensusTerms
+from .jobs import Ledger
+from .stats import frozen_row_problem
+
+LANE_D_KING = "lane_d"
+ARCH_KING = "arch"
+
+
+def vacate_reason(state, *, strikes: int) -> str | None:
+    """Why the sitting arch king must be vacated (security audit 2026-12-08:
+    a bar that faults must never block its challengers), else None: it could
+    not run at all on a job (one is enough: it ran when it was crowned, on
+    the same pinned stack), or it faulted on windows in ``strikes`` judged
+    jobs."""
+    w = state.wins.get(SLOT)
+    if w is None or not w.rebased_pointer:
+        return None
+    led = Ledger(state)
+    hard, soft = led.bar_strikes(str(w.rebased_pointer))
+    if hard:
+        return "king_could_not_run"
+    if soft >= int(strikes):
+        return f"king_window_faults_in_{soft}_jobs"
+    if led.defence_lost(str(w.rebased_pointer)) is not None:
+        return "lost_recheck_vs_lane_d"
+    return None
+
+
+def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3) -> tuple[str, str]:
+    """``(king digest, kind)`` the next jobs are paired against: the arch
+    king's entry digest, else the lane D king (slot vacant, or a vacate is
+    pending)."""
+    w = state.wins.get(SLOT)
+    if w is not None and w.rebased_pointer and vacate_reason(state, strikes=strikes) is None:
+        return str(w.rebased_pointer), ARCH_KING
+    return str(lane_d_king_digest), LANE_D_KING
+
+
+def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
+         terms: ConsensusTerms, strikes: int = 3) -> list[dict]:
+    """Fold every judged job into ``state`` at ``boundary``; returns the rows
+    for this settlement's receipt (``[]`` when nothing was judged). The
+    caller persists ``state`` atomically right after (crash between fold and
+    persist = the fold is redone from the same ledger: identical result)."""
+    led = Ledger(state)
+    rows: list[dict] = []
+    why = vacate_reason(state, strikes=strikes)
+    if why is not None:
+        old = state.wins.pop(SLOT)
+        rows.append({"domain": SLOT, "stage": "stale", "passed": False, "hotkey": old.hotkey,
+                     "track": "arch", "vacated": why, "king_digest": old.rebased_pointer})
+    for key in led.defences_to_close(boundary):       # read by vacate_reason above
+        led.folded(key, boundary)
+    todo = led.to_fold(boundary)
+    if not todo:
+        return rows
+    bar, _kind = sitting_bar(state, lane_d_king_digest, strikes=strikes)
+    best = None
+    for key, job in todo:
+        row = dict(job["row"])
+        if job["king_digest"] != bar:
+            row.update(stage="stale", passed=False, stale_reason="king changed since judged")
+        elif row.get("lane_d_digest") and row["lane_d_digest"] != lane_d_king_digest:
+            row.update(stage="stale", passed=False,
+                       stale_reason="lane D king changed since judged")
+        why = frozen_row_problem(row, terms)
+        if why is not None:
+            raise ValueError(f"{key}: refusing to emit a row the frozen checker burns on: {why}")
+        row["job_key"] = key
+        rows.append(row)
+        if row.get("passed"):
+            rank = (-float(row["target_lcb"]), int(job["reveal_ts"]), job["entry_digest"])
+            if best is None or rank < best[0]:
+                best = (rank, key, job, row)
+    if best is not None:
+        _, key, job, row = best
+        state.record(DomainWin(
+            domain=SLOT, hotkey=str(job["hotkey"]), uid=int(job["uid"]), round_id=str(round_id),
+            merge_block=int(boundary), gen_ref=str(row.get("code_hash", "")),
+            target_lcb=float(row["target_lcb"]), rebased_pointer=str(job["entry_digest"]),
+            king_pointer=str(job["king_digest"]), targets=(SLOT,)))
+        for r in rows:
+            r["crowned"] = r["job_key"] == key
+    for key, _job in todo:
+        led.folded(key, boundary)
+    return rows

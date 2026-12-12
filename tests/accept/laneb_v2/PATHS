@@ -1,0 +1,39 @@
+# Lane B v2, Track A ("arch", owner 2026-12-07 / 2026-12-08): miner code plug-ins on the
+# cascade_pyramid MoE backbone, one ["arch"] slot, pure KOTH, judged on lane B's own fresh
+# live windows on an on-demand Lium judge pod (sandboxed), folded into lane B's existing state.
+cascade/laneb_arch/
+# The arch job ledger lives in lane B's existing state file (not in the settlement digest).
+cascade/shared/lane_b.py
+# The validator folds judged arch jobs on the direct path; v1 expert judging is skipped on
+# the one-slot layout.
+cascade/validator/lane_b.py
+# The go-live overlay draft (full snapshot of seq 13) and the live seq 13 snapshot it is diffed against.
+deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml
+deploy/overlays/live-seq13.mainnet.toml
+# CI: the G1 / G2 / overlay-verifier job.
+.github/workflows/ci.yml
+tests/accept/laneb_v2/
+tests/unit/test_laneb_arch_artifact.py
+tests/unit/test_laneb_arch_config_overlay.py
+tests/unit/test_laneb_arch_judging.py
+tests/unit/test_laneb_arch_sandbox_pure.py
+tests/unit/test_laneb_arch_service.py
+# Owner decisions 2026-12-09: private intake, moe_rule embedding fix, side-information channel
+# (laneb-arch/2, pinned encoders), window independence, re-check vs both kings, lane D timing.
+tests/unit/test_laneb_arch_intake.py
+tests/unit/test_laneb_arch_side.py
+tests/unit/test_laneb_arch_v2_rules.py
+# pod-only (torch; skipped unless CASCADE_LANEB_POD=1)
+tests/unit/test_laneb_arch_pod_v2.py
+# Production judge (2026-12-12): judge + base runtime images (published by CI, pinned by
+# digest), pinned public model files fetched on the pod's trusted parent, the combined
+# live + public verdict (public_weight 0.75).
+deploy/laneb_judge/Dockerfile
+deploy/laneb_base/Dockerfile
+.github/workflows/publish-laneb.yml
+tests/unit/test_laneb_arch_fetch.py
+tests/unit/test_laneb_arch_base_runner.py
+tests/unit/test_laneb_arch_live_panels.py
+deploy/laneb_arch.mainnet.toml
+docs/LANE_B_V2.md
+docs/README.md

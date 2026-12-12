@@ -1,0 +1,366 @@
+"""Main-only knobs of lane B Track A (``laneb_arch.toml``).
+
+NOT consensus and NOT an overlay table: the frozen satellites (890fe6d1)
+never read these. The consensus terms of the arch slot are the signed
+``[lane_b]`` keys the satellites already parse (``domains``, ``share``,
+``gain_margin``, ``alpha``, ``tau_domain``, ``tau_public``,
+``min_target_windows``, ``min_target_clusters``, ``bootstrap_B``,
+``horizon_targets``, ``acceptance_from_block``); :func:`consensus_terms`
+reads them from the loaded ``ChainConfig`` and :func:`arch_slot_problems`
+names every way the loaded ``[lane_b]`` would make the frozen checker burn.
+
+The file is optional; absent = the track is OFF. Unknown keys are refused
+(a typo'd knob must never silently no-op).
+"""
+
+from __future__ import annotations
+
+import math
+import tomllib
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+
+from . import SLOT
+
+DEFAULT_PATH = "laneb_arch.toml"
+# The judge pod's pinned torch build (the reproducibility contract).
+PINNED_TORCH = "2.4.1+cu124"
+# sm_80 / sm_89 only: Blackwell (sm_120) has no torch 2.4.1 kernels
+# (2026-11-28 01:27 "no kernel image is available").
+ALLOWED_SKUS = ("L40S", "L40", "A100", "A6000", "RTX4090")
+WEIGHT_DTYPES = ("F32", "BF16")
+
+
+# Owner 2026-12-10: the base model is Chronos-3 large (1.5B, Apache-2.0).
+# The [lane_b_arch.base_model] pin names this repo; its file sha256s and the
+# runtime image digest are filled in at pod time (base_pin_problems refuses
+# the pin until they are).
+BASE_MODEL_REPO = "amazon/chronos-3-large"
+
+
+@dataclass(frozen=True)
+class ArchConfig:
+    enabled: bool = False
+    slot: str = SLOT
+    # caps (owner 2026-12-07 / 12-08)
+    k_arch: float = 1.5                 # entry wall <= k_arch x lane D king forward wall
+    param_cap_factor: float = 1.10      # unique params <= factor x lane D base params
+    gpu_mem_cap_mb: int = 40_000        # torch.cuda.max_memory_allocated of the entry
+    host_mem_cap_mb: int = 24_000       # sandbox child RSS watchdog
+    code_max_files: int = 32
+    code_max_bytes: int = 262_144       # the model/ package, all files together
+    code_file_max_bytes: int = 65_536
+    config_max_bytes: int = 65_536
+    # judging
+    live_windows: int = 2000            # lane B's own fresh live draw per job
+    public_windows: int = 600           # public half: weighted into the verdict + its own guard
+    # owner 2026-12-12: the verdict LCB is the combined two-part statistic
+    # (1 - public_weight) x live + public_weight x public (lane D rev6.18 A3's
+    # rule); the public half's own LCB guard (>= -tau_public) still applies.
+    # 0 = live only (the pre-2026-12-12 rule).
+    public_weight: float = 0.75
+    forward_margin_hours: float = 1.0   # every target point after reveal + margin
+    eval_delay_hours: float = 24.0      # first judged >= this after the entry's reveal
+    window_ratio_floor: float = 0.5     # lane D's per-window clamp (clamped_log_ratios)
+    batch_windows: int = 64             # windows per forecast batch (every batch is timed)
+    smoke_windows: int = 8              # the verifier's graph windows, MIXED into the batches
+    batch_slack: float = 2.0            # any batch <= batch_slack x k_arch x the ref batch wall
+    min_batch_timeout: int = 120        # seconds; floor of the per-batch hard timeout
+    # trusted MoE verifier (verify.py)
+    consistency_tol: float = 5e-3       # graph vs entry forecasts, relative
+    ablate_all_min: float = 0.05        # every expert zeroed must move forecasts >= 5 %
+    ablate_layer_min: float = 0.002     # per layer: experts permuted / router zeroed
+    # blame + rate limits (audits 2026-12-08)
+    bar_fault_strikes: int = 3          # judged jobs with arch-king window faults -> vacate
+    max_open_jobs_per_hotkey: int = 1   # rental rate limit
+    max_open_jobs_per_coldkey: int = 1
+    # owner decisions NOT built (hooks only; True is refused until built)
+    precommit_forecasts: bool = False   # (a) forecast hashes committed before the targets exist
+    bond_required: bool = False         # (b) a submission bond
+    # window independence (REVIEW 2026-12-09 lesson 1): one window per series
+    # per job (windows.draw) + a hidden singleton re-run of this fraction of
+    # windows; a mismatch beyond singleton_tol (relative) is a charged loss
+    singleton_audit_fraction: float = 0.05
+    singleton_tol: float = 1e-3        # owner 2026-12-10; dry run 12-11: honest lane D entries drift up to 1.4e-4
+    # lane D timing (owner 2026-12-09 "scoring like lane D"): the forward
+    # margin / eval delay / per-source cap in force are max(these, the
+    # [lane_d] in force at the settlement), re-read every settlement
+    timing_from_lane_d: bool = True
+    # side information (laneb-arch/2, opt-in): channels an entry may declare.
+    # text/1 and vision/1 need every encoder file pinned by sha256
+    # (encoder_pins; pod-time TODO) before they may be allowed.
+    side_inputs_allowed: tuple = ("calendar/1", "graph/1")
+    encoder_pins: dict = field(default_factory=dict)
+    encoder_device: str = "cpu"         # deterministic; the encoders are small
+    # base-model score (owner 2026-12-09): the per-window gain is the CRPS
+    # gain in units of a pinned base model's CRPS (stats.base_skill_x).
+    # base_model = {repo, files: {name: sha256}, runtime}; POD-TIME TODO:
+    # Chronos-3 (owner pick) needs chronos-forecasting 3.0 = torch >= 2.7,
+    # not the pinned 2.4.1 -> runs in its own pinned runtime (owner decision).
+    # Size (owner 2026-12-10 "Go large"): BASE_MODEL_REPO, 1.5B params.
+    statistic: str = "base_skill"
+    base_model: dict = field(default_factory=dict)
+    base_floor: float = 0.1             # denominator >= base_floor x the bar's CRPS
+    base_clip: float = 2.0              # each per-window term clipped to +- base_clip
+    # pod
+    pod_sku: str = "L40S"
+    pod_image: str = ""                 # repo@sha256:<64 hex>; required when enabled
+    pod_torch: str = PINNED_TORCH
+    job_timeout_seconds: int = 5400
+    max_attempts: int = 3               # infra failures before a job is abandoned (never paid)
+
+    def __post_init__(self):
+        problems = config_problems(self)
+        if problems:
+            raise ValueError("laneb_arch.toml refused: " + "; ".join(problems))
+
+
+def config_problems(c: ArchConfig) -> list[str]:
+    out = []
+    if c.slot != SLOT:
+        out.append(f"slot must be {SLOT!r}")
+    if not 1.0 <= c.k_arch <= 4.0:
+        out.append("k_arch must be in [1, 4]")
+    if not 1.0 <= c.param_cap_factor <= 2.0:
+        out.append("param_cap_factor must be in [1, 2]")
+    for k in ("gpu_mem_cap_mb", "host_mem_cap_mb", "code_max_files", "code_max_bytes",
+              "code_file_max_bytes", "config_max_bytes", "live_windows", "public_windows",
+              "smoke_windows", "batch_windows", "min_batch_timeout", "job_timeout_seconds",
+              "max_attempts", "bar_fault_strikes", "max_open_jobs_per_hotkey",
+              "max_open_jobs_per_coldkey"):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            out.append(f"{k} must be a positive integer")
+    for k in ("forward_margin_hours", "eval_delay_hours"):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+            out.append(f"{k} must be a finite number >= 0")
+    if not c.forward_margin_hours <= c.eval_delay_hours:
+        out.append("forward_margin_hours must be <= eval_delay_hours")
+    if isinstance(c.public_weight, bool) or not isinstance(c.public_weight, (int, float)) \
+            or not 0.0 <= float(c.public_weight) < 1.0:
+        out.append("public_weight must be in [0, 1)")
+    if not 0.0 < c.window_ratio_floor < 1.0:
+        out.append("window_ratio_floor must be in (0, 1)")
+    if not 1.0 <= c.batch_slack <= 4.0:
+        out.append("batch_slack must be in [1, 4]")
+    if not 0.0 < c.consistency_tol <= 0.05:
+        out.append("consistency_tol must be in (0, 0.05]")
+    if not 0.0 < c.ablate_layer_min <= c.ablate_all_min <= 1.0:
+        out.append("need 0 < ablate_layer_min <= ablate_all_min <= 1")
+    if c.smoke_windows > c.batch_windows:
+        out.append("smoke_windows must be <= batch_windows (one export batch)")
+    if c.precommit_forecasts:
+        out.append("precommit_forecasts is an owner decision not built yet (hook only)")
+    if c.bond_required:
+        out.append("bond_required is an owner decision not built yet (hook only)")
+    if not 0.0 < c.singleton_audit_fraction <= 1.0:
+        out.append("singleton_audit_fraction must be in (0, 1]")
+    if not 0.0 < c.singleton_tol <= 1e-2:
+        out.append("singleton_tol must be in (0, 0.01]")
+    out += side_config_problems(c)
+    out += base_config_problems(c)
+    if c.pod_sku not in ALLOWED_SKUS:
+        out.append(f"pod_sku must be one of {ALLOWED_SKUS} (torch 2.4.1 kernels; never Blackwell)")
+    if c.pod_torch != PINNED_TORCH:
+        out.append(f"pod_torch must be the pinned {PINNED_TORCH}")
+    if c.enabled and not _digest_ref(c.pod_image):
+        out.append("pod_image must be pinned as <repo>@sha256:<64 hex> when enabled")
+    return out
+
+
+def effective_pins(c: ArchConfig) -> dict:
+    """The encoder pins in force: the proposed defaults (``side.
+    DEFAULT_ENCODERS``) overlaid per channel by ``encoder_pins``."""
+    from .side import DEFAULT_ENCODERS
+
+    out = {k: dict(v) for k, v in DEFAULT_ENCODERS.items()}
+    for ch, pin in (c.encoder_pins or {}).items():
+        if isinstance(pin, dict):
+            out[str(ch)] = {**out.get(str(ch), {}), **pin}
+    return out
+
+
+def side_config_problems(c: ArchConfig) -> list[str]:
+    from .side import CHANNELS, ENCODED, encoder_pin_problems
+
+    out = []
+    allowed = c.side_inputs_allowed
+    if not isinstance(allowed, (tuple, list)) or any(not isinstance(x, str) for x in allowed):
+        return ["side_inputs_allowed must be a list of channel ids"]
+    bad = sorted(set(allowed) - set(CHANNELS))
+    if bad:
+        out.append(f"side_inputs_allowed: unknown channels {bad} (known {list(CHANNELS)})")
+    if not isinstance(c.encoder_pins, dict):
+        return out + ["encoder_pins must be a table"]
+    unknown = sorted(set(c.encoder_pins) - set(CHANNELS))
+    if unknown:
+        out.append(f"encoder_pins: unknown channels {unknown}")
+    pins = effective_pins(c)
+    for ch in allowed:
+        if ch in ENCODED:
+            out += encoder_pin_problems(ch, pins.get(ch, {}))
+    if c.encoder_device not in ("cpu", "cuda"):
+        out.append("encoder_device must be cpu or cuda")
+    return out
+
+
+def base_pin_problems(pin) -> list[str]:
+    """Why ``pin`` cannot serve as the base model; ``[]`` when its repo,
+    every file's sha256 and its runtime image digest are pinned."""
+    from .side import _HEX64
+
+    if not isinstance(pin, dict) or not pin:
+        return ["base_model is not pinned (pod-time TODO: repo, file sha256s, runtime)"]
+    out = []
+    if not str(pin.get("repo") or ""):
+        out.append("base_model: no repo")
+    files = pin.get("files")
+    if not isinstance(files, dict) or not files:
+        out.append("base_model: no pinned files")
+    else:
+        for name, sha in files.items():
+            if not isinstance(sha, str) or not _HEX64.fullmatch(sha):
+                out.append(f"base_model: {name} is not pinned by sha256")
+    if not _digest_ref(str(pin.get("runtime") or "")):
+        out.append("base_model: runtime must be <repo>@sha256:<64 hex>")
+    rev = pin.get("revision")
+    if rev is not None and not (isinstance(rev, str) and len(rev) == 40
+                                and all(ch in "0123456789abcdef" for ch in rev)):
+        out.append("base_model: revision must be a 40-hex Hub commit")
+    unknown = sorted(set(pin) - {"repo", "files", "runtime", "license", "params", "revision"})
+    if unknown:
+        out.append(f"base_model: unknown keys {unknown}")
+    return out
+
+
+def base_config_problems(c: ArchConfig) -> list[str]:
+    from .stats import STATISTICS
+
+    out = []
+    if c.statistic not in STATISTICS:
+        return [f"statistic must be one of {STATISTICS}"]
+    for k in ("base_floor", "base_clip"):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            out.append(f"{k} must be a finite number")
+    if not out:
+        if not 0.0 < c.base_floor <= 1.0:
+            out.append("base_floor must be in (0, 1]")
+        if not 0.0 < c.base_clip <= 10.0:
+            out.append("base_clip must be in (0, 10]")
+    if not isinstance(c.base_model, dict):
+        return out + ["base_model must be a table"]
+    if c.enabled and c.statistic == "base_skill":
+        out += base_pin_problems(c.base_model)
+    return out
+
+
+def _digest_ref(ref: str) -> bool:
+    if not isinstance(ref, str) or "@sha256:" not in ref:
+        return False
+    hexpart = ref.rsplit("@sha256:", 1)[1]
+    return len(hexpart) == 64 and all(ch in "0123456789abcdef" for ch in hexpart)
+
+
+def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
+    """The knobs at ``path``; an absent file is the default (track OFF)."""
+    if path is None:
+        return ArchConfig()
+    p = Path(path)
+    if not p.is_file():
+        return ArchConfig()
+    raw = tomllib.loads(p.read_text(encoding="utf-8"))
+    table = raw.get("lane_b_arch", raw)
+    if not isinstance(table, dict):
+        raise ValueError("laneb_arch.toml: [lane_b_arch] must be a table")
+    known = {f.name for f in fields(ArchConfig)}
+    unknown = sorted(set(table) - known)
+    if unknown:
+        raise ValueError(f"laneb_arch.toml: unknown keys {unknown}")
+    if "side_inputs_allowed" in table:
+        table = {**table, "side_inputs_allowed": tuple(table["side_inputs_allowed"])}
+    return ArchConfig(**table)
+
+
+# ── consensus terms (signed [lane_b]; the frozen satellites read these) ──────
+
+
+@dataclass(frozen=True)
+class ConsensusTerms:
+    gain_margin: float
+    alpha: float
+    tau_domain: float
+    tau_public: float
+    min_target_windows: int
+    min_target_clusters: int
+    bootstrap_B: int
+
+
+def consensus_terms(lane_b_cfg) -> ConsensusTerms:
+    return ConsensusTerms(
+        gain_margin=float(lane_b_cfg.gain_margin), alpha=float(lane_b_cfg.alpha),
+        tau_domain=float(lane_b_cfg.tau_domain), tau_public=float(lane_b_cfg.tau_public),
+        min_target_windows=int(lane_b_cfg.min_target_windows),
+        min_target_clusters=int(lane_b_cfg.min_target_clusters),
+        bootstrap_B=int(lane_b_cfg.bootstrap_B))
+
+
+def arch_slot_problems(lane_b_cfg) -> list[str]:
+    """Why the loaded ``[lane_b]`` is NOT the v2 one-slot layout the frozen
+    890fe6d1 ``check_lane_b`` pays (PLAN §2 launch blockers), else ``[]``.
+    The validator refuses to fold an arch verdict while any is present."""
+    from ..shared.lane_b import lane_b_slots
+
+    out = []
+    slots = tuple(lane_b_slots(lane_b_cfg))
+    if slots != (SLOT,):
+        out.append(f"[lane_b] slots are {list(slots)}, not [{SLOT!r}] (domains = [\"arch\"], "
+                   "horizon_targets = false, suite_targets = false)")
+    if bool(getattr(lane_b_cfg, "horizon_targets", True)) and getattr(lane_b_cfg, "horizons", ()):
+        out.append("[lane_b] horizon_targets must be false (equal slot split, one slot)")
+    if int(getattr(lane_b_cfg, "acceptance_from_block", 0) or 0) != 0:
+        out.append("[lane_b] acceptance_from_block must be 0 (the frozen checker otherwise "
+                   "demands a warm-start merge proof for every payout: 100 % burn)")
+    if bool(getattr(lane_b_cfg, "suite_targets", False)):
+        out.append("[lane_b] suite_targets must be false")
+    if str(getattr(lane_b_cfg, "remainder", "burn")) != "burn":
+        out.append("[lane_b] remainder must stay \"burn\"")
+    return out
+
+
+# ── lane D timing (owner 2026-12-09: scoring like lane D) ────────────────────
+
+
+@dataclass(frozen=True)
+class Timing:
+    forward_margin_hours: float
+    eval_delay_hours: float
+    per_source_cap: float
+    source: str
+
+
+def timing_in_force(c: ArchConfig, lane_d_cfg=None) -> Timing:
+    """Lane B's window timing at a settlement: never looser than the
+    ``[lane_d]`` in force (seq 13: forward_margin_hours 1.0, eval_delay_hours
+    24.0, max_source_share 0.10), re-read by the caller every settlement.
+    Without a lane D view (or ``timing_from_lane_d = false``) the knobs."""
+    fm, ed, cap = float(c.forward_margin_hours), float(c.eval_delay_hours), 0.10
+    if not c.timing_from_lane_d or lane_d_cfg is None:
+        return Timing(fm, ed, cap, "laneb_arch.toml")
+    d_fm = float(getattr(lane_d_cfg, "forward_margin_hours", 0.0) or 0.0)
+    d_ed = float(getattr(lane_d_cfg, "eval_delay_hours", 0.0) or 0.0)
+    d_cap = getattr(lane_d_cfg, "max_source_share", None)
+    cap = float(d_cap) if d_cap is not None and 0 < float(d_cap) <= 1 else cap
+    return Timing(max(fm, d_fm), max(ed, d_ed), cap, "max(laneb_arch.toml, [lane_d] in force)")
+
+
+def lane_d_param_cap(c: ArchConfig, lane_d_weights) -> tuple[int, int]:
+    """``(lane D king params, cap)``: the CURRENT lane D king's element
+    count (its weights.safetensors header, torch-free) and
+    ``floor(param_cap_factor x`` it). The caller re-reads it every settlement
+    (owner 2026-12-09: the cap is pinned to the current lane D king)."""
+    from .artifact import base_param_count
+
+    base = int(base_param_count(Path(lane_d_weights)))
+    return base, int(math.floor(float(c.param_cap_factor) * base))

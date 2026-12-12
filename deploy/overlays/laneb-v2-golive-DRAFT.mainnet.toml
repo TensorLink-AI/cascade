@@ -1,0 +1,53 @@
+# Lane B v2 go-live overlay — DRAFT (2026-12-08, LOCAL ONLY; NOT PUBLISHED, Approve-tier).
+# FULL SNAPSHOT of the live overlay (seq 13, deploy/overlays/live-seq13.mainnet.toml): every key
+# restated; `python -P -m cascade.laneb_arch.overlay_snapshot --live <seq13> --draft <this>`
+# must print RESULT OK before anyone signs it (a partial overlay resets lane B / lane D from_blocks).
+# Changes vs seq 13 (owner DECISIONS 2026-12-07):
+#   [lane_b] share 0.35 -> 0.30; domains = ["arch"] (one slot, Track A); horizon_targets = false
+#            (equal split, one slot); gain_margin 0.01 -> 0.03 (LCB); alpha 0.05 (restated default);
+#            undeclared_gain_margin 0.02 -> 0.03 (loader rule: never below gain_margin; unused
+#            with one slot, but a 0.03 bar is refused without it);
+#            acceptance_from_block = 0 (restated: the frozen 890fe6d1 checker otherwise demands a
+#            warm-start merge proof for every payout -> 100 % lane B burn).
+#   [lane_c] share 0.15 -> 0.20.
+#   Split at go-live: lane D 0.50 / lane B 0.30 / lane C 0.20.
+# Pre-flight (PLAN §3): G3 replay (paired SE vs the 3 % margin) on a pod before signing.
+
+[lane_b]
+from_block = 9586800
+share = 0.30
+acceptance_from_block = 0
+open_rule = "tokens"
+open_tokens = 99000000000
+domains = ["arch"]
+horizon_targets = false
+gain_margin = 0.03
+undeclared_gain_margin = 0.03
+alpha = 0.05
+
+[lane_c]
+share = 0.20
+takes_from = "lane_a"
+full_pay_min_days = 30.0
+full_pay_max_days = 30.0
+
+[v2]
+reign_warm_start_blocks = 0
+
+[lane_d]
+from_block = 9590400
+share = 0.5
+takes_from = "lane_a"
+public_weight = 0.6
+embargo_hours = 0.0
+forward_margin_hours = 1.0
+eval_delay_hours = 24.0
+min_windows = 300
+max_source_share = 0.10
+d_margin = 0.03
+max_judged_per_coldkey_per_settlement = 1
+
+[marketcast]
+backtest_windows_per_cell = 1
+windows_per_cell = 1
+embargo_eval_days = 14
