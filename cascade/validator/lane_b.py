@@ -459,7 +459,11 @@ class LaneBMixin:
         if rt is False:
             from ..laneb_arch.runtime import build_runtime
 
-            rt = build_runtime(self.cfg, Path(str(self.cfg.validator.state_db_path)).parent)
+            vcfg = getattr(self.cfg, "validator", None)
+            db = getattr(vcfg, "state_db_path", None)
+            # no validator state location (a partial config, e.g. a test
+            # harness) = no laneb_arch.toml to read = the track is off
+            rt = build_runtime(self.cfg, Path(str(db)).parent) if db else None
             self._laneb_arch_rt = rt
         return rt
 
