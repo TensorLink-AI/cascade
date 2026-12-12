@@ -100,6 +100,8 @@ def test_recipes_without_eval_context_keep_their_digest():
     d = asdict(plain)
     d.pop("eval_context")
     d.pop("synthetic_channels")
+    d.pop("accum_steps")            # 2026-12-12: dropped at the default
+    d.pop("decay_to")
     import hashlib
     import json
 

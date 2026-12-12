@@ -151,6 +151,38 @@ Semantics:
 5. Before arming: the worker image carries the code, the GPU runner passes
    on the leg SKU, and one testnet hook leg is harvested and judged.
 
+## Addendum 2026-12-12: general extensions
+
+Owner: "we want a general change, not specific to this case". All trainer
+side; the verdict, report, satellites and dependencies are unchanged.
+
+- **`forward` hook** `forward(fwd, context, steps, past, known, info) ->
+  pred`: wraps the leg's training forward. The default calls `fwd`. It runs
+  in the sealed child; a result of the wrong shape or with no gradient is the
+  miner's fault.
+- **`info["eval_forward"]`**: the verdict's forecast, differentiable
+  (`cascade.eval.timestral_adapter.eval_forward_block`: both passes through
+  the training `forward_block`, mirrored covariate rows from the eval's own
+  `mirror_rows`, averaged, then the non-negative clamp). Tested equal to
+  `TimestralQuantileForecaster.forecast_batch` to 1e-6, with and without
+  covariates and binary rows. Before this, `loss` saw only one unclamped
+  `+context` pass, so a hook could not train on what is scored.
+- **`info["base_params"]`**: a read-only `{name: tensor}` copy of the
+  weights at leg start, held once on the leg's device (one model's worth of
+  memory). It enables anchor regularisers and export blends.
+- **Recipe keys, for every recipe (with or without `train.py`):**
+  - `optimizer.accum_steps` 1..16: each optimizer step accumulates that many
+    independently drawn batches (`loss / k`), then clips and steps once.
+    Before this, each step saw one suite and one horizon. Steps, schedule,
+    `on_step` and EMA count optimizer steps.
+  - `optimizer.decay_to` `"zero"` | `"base"`: AdamW's decoupled decay toward
+    the start weights instead of 0, at the same rate. LoRA adapters still
+    decay to 0. Refused with an `optimizer` hook.
+- Defaults keep every existing recipe byte-identical: the same weights
+  (golden tests against main's leg, with and without hooks) and the same
+  recipe digest and meta (`recipe_record` leaves default keys out).
+- A recipe using the new keys needs a worker image carrying this code.
+
 ## Rejected
 
 - **A loss/masking menu, or a tensor expression language:** bounded, and

@@ -28,7 +28,7 @@ after you submit.
   rank and leg hours. A sandboxed `generator.py` (the lane A interface) is
   optional and is mixed in at a `synthetic_fraction` from 0 to 1. An
   optional root `train.py` can define your own `param_groups`, `optimizer`,
-  `mask`, `loss`, `on_step` and `on_end`. The whole loop then runs in a
+  `mask`, `forward`, `loss`, `on_step` and `on_end`. The whole loop then runs in a
   sealed GPU child with no network or credentials. It is off until the
   operator enables train hooks. See [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
 - **One target:** `mkt:market`, the composite of all scored suites.
@@ -283,7 +283,7 @@ is skipped and logged.
   above `max_lora_rank` (64), context above `max_context_length` (32,768),
   leg hours above 12, or an unknown `marketcast.json` key.
 - **Off-spec `train.py`:** any `train.py` while train hooks are not enabled;
-  one that does not parse, defines none of the six hooks, is over 256 KiB or
+  one that does not parse, defines none of the hooks, is over 256 KiB or
   imports a blocked module. Refused before a pod is rented. During the leg, a
   hook exception or exported weights that are not the base's structure fail
   it as your fault.

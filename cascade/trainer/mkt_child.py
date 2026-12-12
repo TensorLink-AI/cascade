@@ -121,7 +121,12 @@ def train_and_export(setup: Setup, hooks, out: Path) -> dict:
     import torch
     from safetensors.torch import save_file
 
-    from ..eval.timestral_adapter import WEIGHTS_FILE, forward_block, merge_lora
+    from ..eval.timestral_adapter import (
+        WEIGHTS_FILE,
+        eval_forward_block,
+        forward_block,
+        merge_lora,
+    )
     from .marketcast_leg import finetune
 
     inner = setup.base
@@ -129,9 +134,13 @@ def train_and_export(setup: Setup, hooks, out: Path) -> dict:
     def _fwd(ctx, steps, past, known):
         return forward_block(inner, ctx, steps, past_covariates=past, known_covariates=known)
 
+    def _eval_fwd(ctx, steps, past, known):
+        return eval_forward_block(inner, ctx, steps, past_covariates=past,
+                                  known_covariates=known)
+
     res = finetune(inner.model, _fwd, setup.sampler, setup.recipe,
                    levels=tuple(setup.mc.quantile_knots), max_seconds=setup.max_seconds,
-                   hooks=hooks)
+                   hooks=hooks, eval_forward=_eval_fwd)
     hooks.stage = "export"
     model = inner.model
     merge_lora(model)
