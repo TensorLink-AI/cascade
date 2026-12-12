@@ -7,7 +7,9 @@ enabled = false
 public_weight = 0.75
 pod_sku = "L40S"
 # judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
-pod_image = "ghcr.io/tensorlink-ai/cascade-laneb-judge@sha256:161a00c6445a3f41f281632dfbcc758e9c000387e4ddb7408c01bc808b37e016"
+# tag + digest: Lium's launch API takes the tag (it 400-rejects a digest ref), the
+# digest is the pin (laneb-v0.1.0-rc1 resolves to it on ghcr)
+pod_image = "ghcr.io/tensorlink-ai/cascade-laneb-judge:laneb-v0.1.0-rc1@sha256:161a00c6445a3f41f281632dfbcc758e9c000387e4ddb7408c01bc808b37e016"
 
 [lane_b_arch.base_model]
 repo = "amazon/chronos-3-large"

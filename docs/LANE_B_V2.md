@@ -63,12 +63,32 @@ It ships with `enabled = false`.
 
 1. **Validator release.** Pick this code into the validator release line. It
    stays inert without `laneb_arch.toml`.
-2. **Judge dispatcher.** Not built yet. This is the per-settlement planner
-   that rents a Lium pod with `pod_image` through `cascade.provision` (a
-   `PodProvider` adapter), runs `service.run_job` and folds the result. Until
-   it exists, no job runs even when enabled.
-3. **Intake.** The private intake (`cascade.laneb_arch.intake`) runs as a
-   service next to the lane D intake.
+2. **Judge dispatcher** (`cascade.laneb_arch.dispatch`, built into the
+   validator). On the MAIN validator with the track enabled and
+   `--lane-d-inputs` set, the poll loop hands each settlement boundary to the
+   dispatcher's own thread (never while lane D's step runs):
+   - it reads the revealed entries from the intake's queue file and fetches
+     each from the private vault, streamed to disk and re-hashed; it fetches
+     the current lane D king (and a sitting arch king) the same way;
+   - the lane D eval host cuts the windows (`cascade.laneb_arch.host_windows`,
+     under the host's request lock): each job's lane B live draw from the
+     newest pinned `pool_d` snapshot, and lane D's public draw read from the
+     host's mirror. The box never loads a snapshot;
+   - `service.plan_jobs` plans the jobs and `service.run_job` runs each on an
+     on-demand Lium judge pod (`pod_sku` first, then L40 / A6000 / A100;
+     at least 44 GB VRAM; a price cap; the balance checked before every rent;
+     a Lium TTL as backstop). The pod is terminated after its job.
+   Our-side failures retry up to `max_attempts`, then the job is abandoned
+   (never paid, never charged). Jobs of a passed settlement are abandoned at
+   the next boundary. At startup, pods the ledger still records are
+   terminated. A job runs on a shadow copy of its ledger record that is
+   merged under the lane B state lock, and a merge never overwrites a folded
+   job. Verdicts fold at the next settlement commit.
+3. **Intake.** The private intake runs as its own service,
+   `deploy/cascade-laneb-arch-intake.service`
+   (`python -P -m cascade.laneb_arch.intake_main`, port 8792, loopback behind
+   Caddy). It marks reveals and closes entries the arch ledger finished,
+   reading the validator's lane B state read-only.
 4. **Config.** Copy `deploy/laneb_arch.mainnet.toml` next to the validator's
    state db as `laneb_arch.toml`, then set `enabled = true`.
 5. **Go-live overlay.** Sign `deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml`

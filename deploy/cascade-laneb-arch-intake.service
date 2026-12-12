@@ -1,0 +1,34 @@
+# cascade-laneb-arch-intake: the lane B v2 Track A PRIVATE intake
+# (POST /v1/lane-b-arch/submit|ready, GET /v1/lane-b-arch/queue), loopback only
+# behind Caddy, next to the lane D intake (docs/LANE_B_V2.md "Deploying and arming").
+#
+# Code-path guard (PR #431): PYTHONPATH declares the release, the module form
+# runs with python -P, and a shadowed release exits 78, which stays down.
+# Vault credentials come only from the mode-600 EnvironmentFile (the lane D
+# intake's: the same private vault bucket, prefix lane-b-arch/); the intake
+# signs nothing. It reads the validator's lane B state (read only) to close
+# the entries the arch ledger finished.
+
+[Unit]
+Description=cascade lane B v2 arch intake (cascade-laneb-arch-intake)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/
+Environment=PYTHONPATH=/root/cascade
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=/etc/cascade-laned-intake.env
+ExecStart=/root/cascade/.venv/bin/python -P -m cascade.laneb_arch.intake_main --host 127.0.0.1 --port 8792 --state-dir /root/cascade-state/laneb-arch-intake --chain-toml /root/cascade/chain.toml --arch-config /root/cascade/laneb_arch.toml --validator-lane-b-state /root/cascade/validator_state.db.lane_b.json
+Restart=on-failure
+RestartSec=10
+RestartPreventExitStatus=78
+MemoryMax=512M
+OOMScoreAdjust=-500
+NoNewPrivileges=true
+StandardOutput=append:/root/cascade/intake-laneb-arch.log
+StandardError=append:/root/cascade/intake-laneb-arch.log
+
+[Install]
+WantedBy=multi-user.target

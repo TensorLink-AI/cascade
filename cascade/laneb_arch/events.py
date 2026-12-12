@@ -25,7 +25,7 @@ import re
 log = logging.getLogger("cascade.laneb_arch")
 
 STAGES = ("plan", "artifact", "windows", "rent", "handshake", "push", "run", "pull",
-          "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot")
+          "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot", "dispatch")
 STATUSES = ("ok", "fail", "info")
 _SAFE = re.compile(r"[^A-Za-z0-9_.:+\-/]")
 PATTERN = re.compile(r"laneb_arch_event stage=(\S+) status=(\S+) key=(\S*)")

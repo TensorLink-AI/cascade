@@ -1,0 +1,209 @@
+"""Lane B v2 Track A: cut a settlement's judge windows ON the lane D eval host.
+
+The box never loads a ``pool_d`` snapshot or reads the public mirror
+(W-OFFBOX: a 7 GB box, the validator scores on its CPU). The lane D eval host
+already holds the pinned snapshots (``eval_pool_root``) and reads the public
+mirror for lane D's public half, so the dispatcher
+(:mod:`cascade.laneb_arch.dispatch`) asks it for lane B's windows:
+
+* **live, per job**: the candidates of the snapshot that pass lane B's OWN
+  forward bound (:func:`.windows.eligible_live`, the full lane D window rule
+  at ``max(T_E, T_K) + margin``), then lane B's own draw
+  (:func:`.service.live_draw`). The reply carries EVERY eligible candidate as
+  a stub (the draw keys only: ``window_id``, ``source``, ``series_id``,
+  ``pool_series_id``) and the drawn ones in full (histories + targets), so the
+  box re-draws exactly the same windows from the same list
+  (:func:`.service.run_job` re-derives the draw and checks its plan-time
+  pins) without ever holding the pool.
+* **public**: lane D's public draw (the box sends ``public_draws`` built from
+  its own indexes and the boundary block hash, as lane D's ``public`` request
+  does) read from this host's mirror, cut to lane B's ``public_windows`` by
+  lane D's keep rank (:func:`.windows.public_candidates`'s rule).
+
+Request (JSON on stdin)::
+
+    {"schema": REQUEST_SCHEMA, "snapshot": "pool_d-...", "pool_sha256": "...",
+     "lane_d": <lane_d_config_record>, "max_channels": int,
+     "block_hash": "0x...", "live_windows": int,
+     "jobs": [{"key", "settlement", "entry_digest", "king_digest", "t_entry",
+               "t_king" (int|null), "forward_margin_hours", "per_source_cap"}],
+     "public": null | {"draws": [...], "series": {...}, "n_keep": int}}
+
+Reply: one JSON line on stdout (``REPLY_SCHEMA``: the records without their
+arrays, each array named by its key in the npz) and the arrays in the npz at
+``--out`` (``allow_pickle=False`` on both ends).
+
+Run as ``python -P -m cascade.laneb_arch.host_windows --pool-root R --out F``
+(the box wraps it in the eval host's lock and timeout, like every lane D
+request).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import numpy as np
+
+REQUEST_SCHEMA = "laneb-arch-host-windows-request/1"
+REPLY_SCHEMA = "laneb-arch-host-windows-reply/1"
+STUB_KEYS = ("window_id", "source", "series_id", "pool_series_id")
+
+
+def _jsonable(v):
+    if isinstance(v, np.generic):
+        return v.item()
+    if isinstance(v, Mapping):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    return v
+
+
+def split_record(rec: Mapping, tag: str, arrays: dict) -> dict:
+    """``rec`` without its arrays (each moved into ``arrays`` under
+    ``<tag>.<field>`` and named in ``_arrays``)."""
+    out, names = {}, {}
+    for k, v in rec.items():
+        if isinstance(v, np.ndarray):
+            name = f"{tag}.{k}"
+            arrays[name] = np.asarray(v)
+            names[k] = name
+        else:
+            out[k] = _jsonable(v)
+    out["_arrays"] = names
+    return out
+
+
+def join_record(rec: Mapping, arrays: Mapping) -> dict:
+    """The inverse of :func:`split_record`."""
+    out = {k: v for k, v in rec.items() if k != "_arrays"}
+    for k, name in (rec.get("_arrays") or {}).items():
+        out[k] = np.asarray(arrays[name])
+    return out
+
+
+def stub(rec: Mapping) -> dict:
+    return {k: rec.get(k) for k in STUB_KEYS}
+
+
+def cut_jobs(pool: Mapping, picks: Mapping, meta: Mapping, jobs: Sequence[Mapping], *,
+             lane_d_cfg, live_windows: int, block_hash: str, arrays: dict) -> dict:
+    """``{key: {"stubs": [...], "drawn": [...]}}`` for every job."""
+    from types import SimpleNamespace
+
+    from .config import Timing
+    from .service import live_draw
+    from .windows import eligible_live
+
+    out = {}
+    for j, job in enumerate(jobs):
+        cands = eligible_live(pool, t_entry=int(job["t_entry"]),
+                              t_king=None if job.get("t_king") is None else int(job["t_king"]),
+                              forward_margin_hours=float(job["forward_margin_hours"]),
+                              lane_d_cfg=lane_d_cfg, meta=meta, picks=picks)
+        tm = Timing(float(job["forward_margin_hours"]), 0.0, float(job["per_source_cap"]),
+                    "host")
+        drawn = live_draw(cands, SimpleNamespace(live_windows=int(live_windows)),
+                          settlement=int(job["settlement"]), block_hash=str(block_hash),
+                          entry_digest=str(job["entry_digest"]),
+                          king_digest=str(job["king_digest"]), timing=tm)
+        out[str(job["key"])] = {
+            "stubs": [stub(c) for c in cands],
+            "drawn": [split_record(w, f"j{j}.{i}", arrays) for i, w in enumerate(drawn)]}
+    return out
+
+
+def annotate_public(windows: Sequence[Mapping], draws: Sequence[Mapping]) -> list[dict]:
+    """Each kept public window with its draw's ``h`` / ``band`` and the
+    ``<source>:<series_id>`` series key (:func:`.windows.public_candidates`)."""
+    meta = {w["window_id"]: w for d in draws for w in d["windows"]}
+    out = []
+    for w in windows:
+        m = meta[w["window_id"]]
+        out.append({**w, "h": int(m["h"]),
+                    **({"band": str(m["band"])} if m.get("band") else {}),
+                    "pool_series_id": f"{w['source']}:{w['series_id']}"})
+    return out
+
+
+def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=None) -> dict:
+    from ..validator.lane_d import lane_d_config_from_record
+    from .windows import load_live_pool, series_meta
+
+    req = json.loads(raw.decode("utf-8"))
+    if not isinstance(req, dict) or req.get("schema") != REQUEST_SCHEMA:
+        raise ValueError(f"not a {REQUEST_SCHEMA} request")
+    snap = str(req["snapshot"])
+    if "/" in snap or not snap.startswith("pool_d-"):
+        raise ValueError(f"bad snapshot name {snap!r}")
+    lane_d_cfg = lane_d_config_from_record(req["lane_d"])
+    pool_dir = Path(pool_root) / snap
+    pool, picks = load_live_pool(pool_dir, lane_d_cfg, block_hash=str(req["block_hash"]),
+                                 max_channels=int(req["max_channels"]))
+    if str(pool.get("sha256")) != str(req["pool_sha256"]):
+        raise ValueError(f"{snap}: sha256 {pool.get('sha256')} is not the pinned "
+                         f"{req['pool_sha256']}")
+    arrays: dict = {}
+    jobs = cut_jobs(pool, picks, series_meta(pool_dir), req.get("jobs") or [],
+                    lane_d_cfg=lane_d_cfg, live_windows=int(req["live_windows"]),
+                    block_hash=str(req["block_hash"]), arrays=arrays)
+    public = []
+    pub = req.get("public")
+    if pub:
+        from ..eval.lane_d_forecasts import _cut_public_windows
+
+        draws = list(pub["draws"])
+        ws, _drops = _cut_public_windows(
+            draws, public_root=public_root, block_hash=str(req["block_hash"]),
+            max_channels=int(req["max_channels"]), mirror=mirror,
+            keep={"series": pub["series"], "total": int(pub["n_keep"])})
+        public = [split_record(w, f"p.{i}", arrays)
+                  for i, w in enumerate(annotate_public(ws, draws))]
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".part.npz")
+    np.savez(tmp, **arrays)
+    tmp.replace(out)
+    return {"schema": REPLY_SCHEMA, "ok": True, "pool_sha256": str(pool.get("sha256")),
+            "jobs": jobs, "public": public, "arrays": len(arrays)}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="laneb-arch-host-windows")
+    p.add_argument("--pool-root", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--public-root", type=Path, default=None)
+    p.add_argument("--public-cache-dir", default=None)
+    p.add_argument("--public-cache-budget-bytes", type=int, default=None)
+    p.add_argument("--mirror-config", default=None)
+    args = p.parse_args(argv)
+    raw = sys.stdin.buffer.read()
+    try:
+        need_public = bool((json.loads(raw.decode("utf-8")) or {}).get("public"))
+        mirror = None
+        if need_public and args.public_root is None:
+            from ..eval.lane_d_forecasts import public_mirror
+
+            mirror = public_mirror(mirror_config=args.mirror_config,
+                                   cache_dir=args.public_cache_dir,
+                                   budget_bytes=args.public_cache_budget_bytes)
+        reply = serve(raw, pool_root=args.pool_root, out=args.out, mirror=mirror,
+                      public_root=args.public_root)
+    except Exception as e:  # noqa: BLE001 — one typed line; the box treats it as infra
+        reply = {"schema": REPLY_SCHEMA, "ok": False,
+                 "error": f"{type(e).__name__}: {e}"[:400]}
+    sys.stdout.write(json.dumps(reply, sort_keys=True) + "\n")
+    sys.stdout.flush()
+    return 0 if reply.get("ok") else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "STUB_KEYS", "annotate_public", "cut_jobs",
+           "join_record", "main", "serve", "split_record", "stub"]
