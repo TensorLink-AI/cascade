@@ -120,11 +120,15 @@ def test_knob_default_off_parsed_and_round_trips():
     assert "live_multichannel" not in lane_d._params(on)
 
 
-def test_shipped_tables_keep_it_off():
+
+def test_shipped_tables():
+    """Mainnet's chain.toml matches live scoring (on since 2026-12-12), so
+    ``cascade lane-d test`` previews a multichannel panel as one ``(C, L)``
+    window; testnet stays off."""
     from cascade.shared.config import load_chain_config
 
-    for toml in ("chain.toml", "chain.testnet.toml"):
-        assert load_chain_config(toml).lane_d.live_multichannel is False
+    assert load_chain_config("chain.toml").lane_d.live_multichannel is True
+    assert load_chain_config("chain.testnet.toml").lane_d.live_multichannel is False
 
 
 # ── the loader ──────────────────────────────────────────────────────────────

@@ -1673,6 +1673,7 @@ queue_poll_seconds = 60                       # ready-queue poll interval
 # never an edit here and never a DEC-CA-0045 vote. Kill switch: an overlay
 # until_block or share = 0. Every key but remainder is overlay-settable.
 [lane_d]
+live_multichannel = true         # live since 2026-12-12: a multichannel live-pool panel scores as one (C, L) window (cascade lane-d test previews the same)
 from_block      = 0              # 0 = off; arm by signed overlay at an era boundary
 until_block     = 0              # 0 = no end; an era boundary after from_block closes the lane
 share           = 0.0            # of the total, carved from takes_from (D1: 0.25 from lane_a by overlay)
