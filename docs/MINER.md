@@ -2075,8 +2075,9 @@ an OPTIONAL generator:
 #### Optional `train.py`: your own training code (DEC-CA-0069)
 
 A recipe tree may ship `train.py` at its root. The file itself is the opt-in,
-with no `marketcast.json` key. It is OFF until the operator enables train
-hooks on the trainer (`CASCADE_MKT_TRAIN_HOOK=1`). While it is off, a tree that
+with no `marketcast.json` key. The operator enables train hooks on the
+trainer (`CASCADE_MKT_TRAIN_HOOK=1`); the mainnet trainer has them on since
+2026-12-12. Where it is off, a tree that
 ships `train.py` is refused before a pod is rented; it is never trained with
 the file ignored. Every hook is optional, and a missing one keeps the built-in
 behaviour:

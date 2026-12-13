@@ -78,6 +78,10 @@ def training_reference(root=ROOT):
 LAUNCH_BLOCK = 9586800
 LAUNCH_OVERLAYS = ("deploy/overlays/launch-20261125.pre.mainnet.toml",
                    "deploy/overlays/launch-20261125.mainnet.toml")
+# The newest signed full-snapshot overlay in force on mainnet (seq 13, from
+# block 9,676,800). Overlays are full snapshots, so this one file gives the
+# current values; update it when a newer overlay is adopted.
+LIVE_OVERLAY = "deploy/overlays/live-seq13.mainnet.toml"
 
 
 def launch_configs(root=ROOT):
@@ -94,6 +98,21 @@ def launch_configs(root=ROOT):
                                network=ident)
         out.append((nc.build_config(base, prev), nc.cfg_feature_name(prev)))
     return base, out[0], out[1]
+
+
+def live_config(root=ROOT):
+    """``chain.toml`` with the launch overlays and then :data:`LIVE_OVERLAY`
+    applied, through the real overlay path: the values in force now."""
+    from cascade.shared import netconfig as nc
+    from cascade.shared.config import load_chain_config
+
+    base = load_chain_config(root / "chain.toml")
+    ident, prev = nc.network_identity(base), None
+    for rel in (*LAUNCH_OVERLAYS, LIVE_OVERLAY):
+        src = root / rel if (root / rel).is_file() else ROOT / rel
+        prev = nc.next_overlay(tomllib.loads(src.read_text()), LAUNCH_BLOCK, prev,
+                               network=ident)
+    return nc.build_config(base, prev)
 
 
 def reward_reference(root=ROOT):
@@ -174,9 +193,23 @@ def reward_reference(root=ROOT):
     for label, uid in (("A king", 1), ("Eligible immediate former king", 2),
                        ("One full-pay B holder", 3), (f"One full-pay C holder ({target})", 4), ("Burn", 0)):
         example.append(f"| {label} | {percent(vector[uid])} |")
-    c_duration = (f"MarketCast C: {cfg.lane_c.full_pay_min_days:g} days ({c_eras(c_margin)} eras) "
-                  f"at LCB {c_margin:g}, rising linearly to {cfg.lane_c.full_pay_max_days:g} days "
+    live_now = live_config(root)
+    lc_now = live_now.lane_c
+
+    def c_eras_now(g):
+        return target_full_pay_record(c_target, g, lc_now, live_now.marketcast,
+                                      era_blocks=c_eb)["full_eras"]
+    template_c = (f"{cfg.lane_c.full_pay_min_days:g} days ({c_eras(c_margin)} eras) at LCB "
+                  f"{c_margin:g}, rising linearly to {cfg.lane_c.full_pay_max_days:g} days "
                   f"({c_eras(c_top)} eras) at LCB ≥ {c_top:g}")
+    if lc_now.full_pay_min_days == lc_now.full_pay_max_days:
+        c_duration = (f"MarketCast C: a flat {lc_now.full_pay_max_days:g} days "
+                      f"({c_eras_now(c_top)} eras) for any confirmed win (`{LIVE_OVERLAY}`); "
+                      f"the `chain.toml` template scales {template_c}")
+    else:
+        c_duration = (f"MarketCast C: {lc_now.full_pay_min_days:g} days ({c_eras_now(c_margin)} "
+                      f"eras) at LCB {c_margin:g}, rising linearly to "
+                      f"{lc_now.full_pay_max_days:g} days ({c_eras_now(c_top)} eras) at LCB ≥ {c_top:g}")
     split = ["| From block 9,586,800 | A pool | B pool | C pool | D pool |", "|---|---:|---:|---:|---:|"]
     for label, live in ((f"Step 1 (overlay {cfg1_name}, lanes B and C)", live1),
                         ("Step 2 (second overlay, lane D armed)", live2)):
@@ -185,16 +218,16 @@ def reward_reference(root=ROOT):
                      f"| {percent(sh.c)} | {percent(sh.d)} |")
     d = live2.lane_d
     court = "/".join(f"{w * 100:g}" for w in d.court_weights)
-    # Lane D's launch values (step 2) are history; later signed overlays (not
-    # kept in deploy/overlays/) set public_weight 0.5 and, seq 9 from block
-    # 9,619,200, embargo_hours 48 — the template values (owner 2026-12-01).
-    pw, now = float(d.public_weight), cfg.lane_d
+    # Lane D's launch values (step 2) are history; the values in force come
+    # from LIVE_OVERLAY (seq 13). seq 9 (block 9,619,200) had set the 48 h
+    # embargo that is the chain.toml template value.
+    pw, now = float(d.public_weight), live_now.lane_d
     summary = [
-        "These are the live mainnet rules from the launch at block 9,586,800 (about 2026-11-25 22:27 UTC): the checked-in `chain.toml` plus the launch overlays `deploy/overlays/launch-20261125.pre.mainnet.toml` (step 1) and `launch-20261125.mainnet.toml` (step 2). A later signed overlay can change them; check `cascade status --json` and the signed reward records before submitting.",
+        "These are the live mainnet rules from the launch at block 9,586,800 (about 2026-11-25 22:27 UTC): the checked-in `chain.toml` plus the launch overlays `deploy/overlays/launch-20261125.pre.mainnet.toml` (step 1) and `launch-20261125.mainnet.toml` (step 2), and for the values in force now the newest signed overlay `deploy/overlays/live-seq13.mainnet.toml`. A later signed overlay can change them; check `cascade status --json` and the signed reward records before submitting.",
         "Percentages are shares of total emissions. A lane's pool is its budget; miners receive only the shares they earn, and the rest burns.", "",
         *split, "",
         f"- **Lane A is closed to new challengers from block 9,586,800.** The intake refuses a new lane A fund or funded submit (`409 lane_ended`) and the trainer seats no new challenger. King checks and promotions are off (`[v2] reign_warm_start_blocks = {live1.v2.reign_warm_start_blocks}`), so the lane A king is frozen as the reference model for lanes B and D. In step 1, A's pool pays that king its ladder share, which no longer changes; the rest of A burns.",
-        f"- **Lane D:** step 2 armed lane D at block 9,586,800. D takes its {percent(d.share)} from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court {court} (king, then the two previous kings). The crown bar is a {percent(d.d_margin_start)} LCB falling linearly to {percent(d.d_margin)} over {d.d_margin_warmup_settlements} settlements, and a crown must also pass the drawn public-benchmark gate. The public-half weight was {pw:g} (live-only) at launch; a later signed overlay set it to {float(now.public_weight):g}, so live and public are scored {100 - float(now.public_weight) * 100:g}/{float(now.public_weight) * 100:g}. The embargo is {d.embargo_hours:g} h at launch and {now.embargo_hours:g} h from block 9,619,200 (signed overlay seq 9). Every live window is unseen by the entry. Entries revealed in the same settlement period (the same 3 h window) are judged together, as one cohort on the windows they all share, with a family-wise (max-T) LCB, and wait together until that shared set meets the floors (from 2026-12-04, #1067).",
+        f"- **Lane D:** step 2 armed lane D at block 9,586,800. D takes its {percent(d.share)} from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court {court} (king, then the two previous kings). The crown bar is a {percent(d.d_margin_start)} LCB falling linearly to {percent(d.d_margin)} over {d.d_margin_warmup_settlements} settlements, and a crown must also pass the drawn public-benchmark gate. The public-half weight was {pw:g} (live-only) at launch; a later signed overlay set it to {float(now.public_weight):g}, so live and public are scored {100 - float(now.public_weight) * 100:g}/{float(now.public_weight) * 100:g}. The embargo was {d.embargo_hours:g} h at launch and {cfg.lane_d.embargo_hours:g} h from block 9,619,200 (signed overlay seq 9); signed overlay seq 13 (block 9,676,800) sets it to {now.embargo_hours:g} h, and judging starts {now.eval_delay_hours:g} h after the entry. Every live window is unseen by the entry.{' Since 2026-12-12 the aligned channels of a multichannel live-pool series are scored as one `(C, L)` window (`live_multichannel`).' if now.live_multichannel else ''} Entries revealed in the same settlement period (the same 3 h window) are judged together, as one cohort on the windows they all share, with a family-wise (max-T) LCB, and wait together until that shared set meets the floors (from 2026-12-04, #1067).",
         f"- **B winner:** the {n_slots} slots each pay {percent(b_slot)} of total emissions to their holder every settlement, with no decay or expiry, until a newer leg's accepted merge takes the slot. Qualification is unpaid: pay starts only when a qualified expert is accepted into a shared era init, and the code opens a new init only at a lane A promotion. With lane A promotions off, **no lane B slot is paid under the launch config**; qualified experts wait as pending until the owner changes this. Every leg is tested on every slot: up to {live1.lane_b.max_domains_per_leg} declared targets clear at a {percent(live1.lane_b.gain_margin)} gain LCB, any other slot at {percent(live1.lane_b.undeclared_gain_margin)}; one miner may hold every slot.",
         "- **B timing:** a finished leg typically settles about one settlement (3 h) after it finishes: its public bench is queued at the first settlement and the leg is judged once the bench rows exist.",
         f"- **C winner:** an initial test pass is unpaid. A later confirmation must win the target slot. C's pool is divided by competition weight, then target count. The current sole competition, MarketCast, has {len(lc.targets)} target{'' if len(lc.targets) == 1 else 's'}: each full-pay slot is {percent(c_share * slots[target])} of total emissions.",

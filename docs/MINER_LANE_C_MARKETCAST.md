@@ -29,8 +29,12 @@ after you submit.
   optional and is mixed in at a `synthetic_fraction` from 0 to 1. An
   optional root `train.py` can define your own `param_groups`, `optimizer`,
   `mask`, `forward`, `loss`, `on_step` and `on_end`. The whole loop then runs in a
-  sealed GPU child with no network or credentials. It is off until the
-  operator enables train hooks. See [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
+  sealed GPU child with no network or credentials. Train hooks are on for
+  mainnet legs since 2026-12-12. Hooks also get `info["eval_forward"]` (the
+  verdict's own forecast, differentiable) and `info["base_params"]` (the
+  start weights), and every recipe may set `optimizer.accum_steps` (1 to 16)
+  and `optimizer.decay_to` (`"zero"` or `"base"`). See
+  [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
 - **One target:** `mkt:market`, the composite of all scored suites.
 - **Your own compute key.** The trainer fine-tunes the base on your provider
   key.

@@ -1447,7 +1447,7 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
   <details class="sec">
     <summary class="section-label"><span>Lane D &middot; open weights</span><span class="muted">live since block 9590400</span></summary>
     <div class="panel">
-      <p>Lane D takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from lane A. Each settlement judges entries on up to 5,000 unseen live windows (new data, or data held back by the 48 h embargo) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 50/50. To take the throne a challenger must beat both the lane D king and the house (the lane A king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
+      <p>Lane D takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from lane A. Each settlement judges entries on up to 5,000 unseen live windows (new data that arrived after the entry; the embargo is 0 h and judging starts 24 h after the entry) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 40% live / 60% public. To take the throne a challenger must beat both the lane D king and the house (the lane A king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
       <p>Check <code>status/lane_d.json</code> and <code>cascade status --json</code> (<code>lanes.d</code>) for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
     </div>
   </details>
@@ -3320,7 +3320,7 @@ function ldKingLabel(k){
 }
 function renderLdThrone(){
   var el=document.getElementById("ld-throne"), when=document.getElementById("ld-throne-when"); if(!el) return;
-  document.getElementById("ld-title").innerHTML="Lane D throne"+infoTip("Lane D","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. Each settlement judges an entry on up to 5,000 unseen live windows plus exactly 5,000 public windows, weighted 50/50. It is crowned when it beats both the lane D king and the house (a BF16 cast of the lane A king) by the crown bar, gains on each half and passes the public-benchmark gate. Until a miner is crowned the house holds the throne.");
+  document.getElementById("ld-title").innerHTML="Lane D throne"+infoTip("Lane D","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. Each settlement judges an entry on up to 5,000 unseen live windows plus exactly 5,000 public windows, weighted 40% live / 60% public. It is crowned when it beats both the lane D king and the house (a BF16 cast of the lane A king) by the crown bar, gains on each half and passes the public-benchmark gate. Until a miner is crowned the house holds the throne.");
   var d=_ld;
   if(!d){ when.textContent=""; lbPending(el,"Lane D not live",ldNotLiveText()); return; }
   var rep=ldReport(d.boundary), p=(rep&&rep.params)||{}, k=d.king||{}, eb=ldEpochBlocks(), fl=d.floors||{};

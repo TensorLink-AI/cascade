@@ -218,8 +218,9 @@ record stay, and the re-signed lane D index marks the king `takedown`.
 **Forward-only windows.** A window is eligible for entry E against king K
 only if every target point has **both** a data timestamp **and** a first-seen
 time (when our mirror first ingested it) after the wall time of
-max(T_E, T_K) plus `[lane_d] forward_margin_hours` (0 h since rev6.14: data
-after your submission is fresh; the embargo rules add older data; the 24 h
+max(T_E, T_K) plus `[lane_d] forward_margin_hours` (1 h since signed overlay
+seq 13; 0 h from rev6.14 until then: data after your submission is fresh; the
+embargo rules add older data when `embargo_hours` is above 0; the 24 h
 wait is the separate judging delay, `eval_delay_hours`). The feed's
 measured mirror lag must also be within `max_mirror_lag_hours`. A series
 without both timestamps is never eligible. Judging waits: nothing of an entry
