@@ -1,0 +1,802 @@
+"""Lane B v2 Track A: the per-settlement judge dispatcher (box side).
+
+Once per lane B settlement boundary, on its own thread (never the
+poll / weight thread), :meth:`Dispatcher.run_boundary`:
+
+1. reads the REVEALED entries of the private arch intake (its queue file)
+   and fetches each from the private vault into the box cache, streamed to
+   disk and re-hashed (never a whole weights file in memory);
+2. fetches the CURRENT lane D king (``lane_d_state.json``) from the lane D
+   vault the same way (the judge pod's wall reference and, while the arch
+   slot is vacant, the bar), and the sitting arch king when one sits;
+3. asks the lane D eval host for the windows (:mod:`.host_windows`): every
+   candidate job's lane B live draw from the latest pinned ``pool_d``
+   snapshot and lane D's public draw read from the host's mirror. The box
+   never loads a snapshot (W-OFFBOX);
+4. plans the jobs (:func:`.service.plan_jobs`: eval delay, one open job per
+   hotkey / coldkey, floors, the arch king's defence) and runs each
+   (:func:`.service.run_job`): an on-demand Lium judge pod rented from the
+   pinned image only when an entry is due, ALWAYS terminated after its job.
+
+Verdicts land in the job ledger inside lane B's state file; the validator
+folds them at the next settlement commit (``LaneBMixin._laneb_arch_fold``).
+
+Blame: anything on our side (rental, ssh, the eval host, the vault) is
+infra: retried up to ``max_attempts`` (``run_job``), never charged. A job is
+run on a SHADOW copy of its ledger record and merged back under the
+validator's lane B lock at every transition (``persist``), so the poll
+thread's serialisation and fold never race a running job; a merge never
+overwrites a job the fold already marked ``folded`` (never pay twice).
+
+Pods: Lium only, the operator's account, the SKU ladder
+(:data:`SKU_LADDER`, ``pod_sku`` first) with a VRAM floor and a price cap,
+the balance checked before every rent, a Lium TTL as the backstop, and
+:func:`.service.terminate_leftovers` at startup (no orphan pods).
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import logging
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+from .events import emit
+from .pod import PodHandle, PodInfraError
+
+log = logging.getLogger("cascade.laneb_arch.dispatch")
+
+SKU_LADDER = ("L40S", "L40", "A6000", "A100")
+MIN_VRAM_GB = 44.0          # the entry's gpu_mem_cap_mb (40 GB) + the parent's headroom
+HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (shared)
+REMOTE_KILL_GRACE_S = 30
+STATE_FILE = "laneb_arch_dispatch.json"
+MAX_BOUNDARY_FAILURES = 3
+RETRY_SECONDS = 300
+
+
+class DispatchError(RuntimeError):
+    """Our side could not prepare a settlement (eval host, vault, chain)."""
+
+
+# ── configuration ───────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class DispatchConfig:
+    """Where the dispatcher reads and runs. The eval host / pool / public
+    fields are the lane D inputs file's (``--lane-d-inputs``), so lane B
+    judges from exactly the host and pins lane D uses."""
+
+    eval_hosts: Path
+    eval_host_name: str
+    eval_cache_dir: str
+    eval_pool_root: str
+    pool_pins: Path
+    public_indexes: dict
+    work_dir: Path
+    intake_state_dir: Path
+    eval_public_cache_dir: str = ""
+    eval_public_cache_budget_bytes: int = 0
+    host_timeout_s: float = 3600.0
+    sku_ladder: tuple = SKU_LADDER
+    min_vram_gb: float = MIN_VRAM_GB
+    max_price_per_hour: float = 2.0
+    min_balance_usd: float = 5.0
+    ready_timeout_s: float = 1500.0
+    ttl_hours: float = 3.0
+    ssh_pubkey_path: Path = Path("/root/.ssh/id_ed25519.pub")
+
+
+def load_dispatch_config(lane_d_inputs: str | Path, *, state_dir: str | Path,
+                         intake_state_dir: str | Path | None = None,
+                         overrides: Mapping | None = None) -> DispatchConfig:
+    raw = tomllib.loads(Path(lane_d_inputs).read_text(encoding="utf-8"))
+    need = ("eval_hosts", "eval_cache_dir", "eval_pool_root", "pool_pins")
+    missing = [k for k in need if not raw.get(k)]
+    if missing:
+        raise DispatchError(f"{lane_d_inputs}: lane B dispatch needs {missing}")
+    sd = Path(state_dir)
+    kw = dict(eval_hosts=Path(raw["eval_hosts"]),
+              eval_host_name=str(raw.get("eval_host_name") or ""),
+              eval_cache_dir=str(raw["eval_cache_dir"]),
+              eval_pool_root=str(raw["eval_pool_root"]),
+              pool_pins=Path(raw["pool_pins"]),
+              public_indexes={str(k): str(v) for k, v in (raw.get("public_indexes") or {}).items()},
+              eval_public_cache_dir=str(raw.get("eval_public_cache_dir") or ""),
+              eval_public_cache_budget_bytes=int(raw.get("eval_public_cache_budget_bytes") or 0),
+              host_timeout_s=float(raw.get("eval_timeout_seconds") or 3600.0),
+              work_dir=sd / "laneb_arch_work",
+              intake_state_dir=Path(intake_state_dir) if intake_state_dir
+              else Path("/root/cascade-state/laneb-arch-intake"))
+    kw.update(dict(overrides or {}))
+    return DispatchConfig(**kw)
+
+
+def latest_pin(pins_path: Path, boundary: int) -> dict:
+    """The newest pinned ``pool_d`` snapshot in force at ``boundary``."""
+    doc = json.loads(Path(pins_path).read_text(encoding="utf-8"))
+    pins = [p for p in doc.get("pins") or []
+            if int(p.get("from_block") or 0) <= int(boundary) and p.get("snapshot")]
+    if not pins:
+        raise DispatchError(f"{pins_path}: no pool_d pin in force at {boundary}")
+    return max(pins, key=lambda p: (int(p["from_block"]), str(p["snapshot"])))
+
+
+# ── Lium judge pods ─────────────────────────────────────────────────────────
+
+
+class LiumJudgeProvider:
+    """:class:`.pod.PodProvider` over the operator's Lium account
+    (:class:`cascade.provision.core.LiumProvider`). One single-GPU pod per
+    job; the ladder is tried cheapest-first among offers that fit."""
+
+    def __init__(self, cfg: DispatchConfig, *, provider=None,
+                 balance: Callable[[], float | None] | None = None) -> None:
+        self.cfg = cfg
+        if provider is None:
+            from ..provision.core import LiumProvider
+
+            provider = LiumProvider(max_price_per_hour=cfg.max_price_per_hour)
+        self.provider = provider
+        if balance is None:
+            def balance():
+                from ..trainer.operator_health import lium_balance
+
+                return lium_balance()
+        self._balance = balance
+
+    def _fits(self, e: Mapping) -> bool:
+        from ..provision.core import executor_price_per_hour
+
+        try:
+            vram = float(e.get("vram_gb") or 0)
+        except (TypeError, ValueError):
+            return False
+        price = executor_price_per_hour(e)
+        return vram >= self.cfg.min_vram_gb and price is not None \
+            and price <= self.cfg.max_price_per_hour
+
+    def rent(self, *, sku: str, image: str, label: str) -> PodHandle:
+        from ..provision.core import LaunchSpec
+
+        try:
+            bal = self._balance()
+        except Exception:  # noqa: BLE001 — unknown is not zero; Lium refuses itself
+            bal = None
+        if bal is not None and float(bal) < self.cfg.min_balance_usd:
+            raise PodInfraError(f"lium balance ${float(bal):.2f} < "
+                                f"${self.cfg.min_balance_usd:.2f} floor")
+        ladder = [sku] + [s for s in self.cfg.sku_ladder if s != sku]
+        offers = self.provider.list_offers(ladder, gpus=1)
+        fit = [(s, e) for s, e in offers if self._fits(e)]
+        if not fit:
+            raise PodInfraError(f"no {'/'.join(ladder)} offer with >= {self.cfg.min_vram_gb:g} "
+                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h")
+        pick = fit[0][0]
+        unfit = tuple(str(e.get("id")) for s, e in offers if s == pick and not self._fits(e))
+        pubkey = Path(self.cfg.ssh_pubkey_path).read_text().strip()
+        spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
+                          name_prefix=label, gpus_per_pod=1, exclude_ids=unfit,
+                          ttl_seconds=self.cfg.ttl_hours * 3600.0)
+        names = self.provider.launch(spec)
+        pod = names[0] if names else label
+        try:
+            if not self.provider.wait_ready(pod, timeout=self.cfg.ready_timeout_s):
+                raise PodInfraError("pod never became ready")
+            addr = self.provider.get_ip(pod)
+            if addr is None:
+                raise PodInfraError("pod has no address")
+        except Exception:
+            self.terminate(pod)
+            raise
+        log.info("lane B arch: rented %s (%s) at %s:%s", pod, pick, addr.ip, addr.ssh_port)
+        return PodHandle(pod_id=str(pod), host=str(addr.ip), port=int(addr.ssh_port))
+
+    def terminate(self, pod_id: str) -> None:
+        self.provider.terminate(pod_id)
+        log.info("lane B arch: terminated %s", pod_id)
+
+
+# ── the eval host (windows) ─────────────────────────────────────────────────
+
+
+class HostWindows:
+    """Runs :mod:`.host_windows` on the lane D eval host under its request
+    lock and timeout, then streams the npz back (``ssh cat``)."""
+
+    def __init__(self, cfg: DispatchConfig, *, run: Callable = subprocess.run) -> None:
+        self.cfg = cfg
+        self._run = run
+
+    def _host(self):
+        from ..trainer.remote import load_hosts
+
+        hosts = load_hosts(self.cfg.eval_hosts)
+        if self.cfg.eval_host_name:
+            hosts = [h for h in hosts if h.name == self.cfg.eval_host_name]
+        if not hosts:
+            raise DispatchError(f"{self.cfg.eval_hosts}: no lane D eval host "
+                                f"{self.cfg.eval_host_name!r}")
+        return hosts[0]
+
+    def _ssh(self, host, cmd: str, *, payload: bytes, timeout: float):
+        from ..trainer.remote import build_ssh_argv
+
+        proc = self._run(build_ssh_argv(host, cmd), input=payload, capture_output=True,
+                         timeout=timeout, check=False)
+        return proc
+
+    def windows(self, request: Mapping) -> tuple[dict, dict]:
+        host = self._host()
+        tag = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:16]
+        out = f"{self.cfg.eval_cache_dir.rstrip('/')}/laneb_arch/{tag}.npz"
+        bound = max(60, int(self.cfg.host_timeout_s) - REMOTE_KILL_GRACE_S)
+        lock = f"{self.cfg.eval_cache_dir.rstrip('/')}/{HOST_LOCK_NAME}"
+        args = ["--pool-root", self.cfg.eval_pool_root, "--out", out]
+        if self.cfg.eval_public_cache_dir:
+            args += ["--public-cache-dir", self.cfg.eval_public_cache_dir]
+        if self.cfg.eval_public_cache_budget_bytes:
+            args += ["--public-cache-budget-bytes", str(self.cfg.eval_public_cache_budget_bytes)]
+        argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "flock", lock,
+                host.remote_python, "-m", "cascade.laneb_arch.host_windows", *args]
+        cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p "
+               f"{shlex.quote(self.cfg.eval_cache_dir.rstrip('/') + '/laneb_arch')} && "
+               + " ".join(shlex.quote(a) for a in argv))
+        proc = self._ssh(host, cmd, payload=json.dumps(request, sort_keys=True).encode(),
+                         timeout=float(self.cfg.host_timeout_s))
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+                 if ln.strip()]
+        try:
+            reply = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            err = (proc.stderr or b"")[-400:].decode("utf-8", "replace")
+            raise DispatchError(f"eval host windows: rc={proc.returncode} {err}") from None
+        if not reply.get("ok"):
+            raise DispatchError(f"eval host windows: {reply.get('error')}")
+        got = self._ssh(host, f"cat {shlex.quote(out)} && rm -f {shlex.quote(out)}",
+                        payload=b"", timeout=1800.0)
+        if got.returncode != 0:
+            raise DispatchError(f"eval host windows: npz fetch rc={got.returncode}")
+        with np.load(io.BytesIO(got.stdout), allow_pickle=False) as z:
+            arrays = {k: z[k] for k in z.files}
+        if len(arrays) != int(reply.get("arrays", -1)):
+            raise DispatchError("eval host windows: npz does not match the reply")
+        return reply, arrays
+
+
+def job_windows(reply: Mapping, arrays: Mapping, key: str) -> list[dict]:
+    """A job's live candidate list for the box: every eligible stub, the
+    drawn ones with their arrays (``run_job`` re-draws the same set)."""
+    from .host_windows import join_record
+
+    j = (reply.get("jobs") or {}).get(key)
+    if j is None:
+        return []
+    full = {r["window_id"]: join_record(r, arrays) for r in j["drawn"]}
+    return [full.get(s["window_id"], dict(s)) for s in j["stubs"]]
+
+
+def public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
+    from .host_windows import join_record
+
+    return [join_record(r, arrays) for r in reply.get("public") or []]
+
+
+# ── vault fetches (streamed, re-hashed) ─────────────────────────────────────
+
+
+class _HashWriter:
+    def __init__(self, f) -> None:
+        self.f, self.h, self.n = f, hashlib.sha256(), 0
+
+    def write(self, b) -> int:
+        self.h.update(b)
+        self.n += len(b)
+        return self.f.write(b)
+
+
+def _get_file(storage, key: str, dest: Path, *, sha256: str, size: int) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with open(dest, "wb") as f:
+        w = _HashWriter(f)
+        if hasattr(storage, "get_to"):
+            storage.get_to(key, w)
+        else:
+            w.write(bytes(storage.get(key)))
+    if w.n != int(size) or w.h.hexdigest() != str(sha256):
+        raise DispatchError(f"{key}: bytes do not match the manifest")
+
+
+def fetch_lane_d_checkpoint(storage, *, vault_prefix: str, hotkey: str, digest: str,
+                            dest: Path) -> Path:
+    """The lane D king's ``config.json`` + ``weights.safetensors`` (what the
+    judge pod's trusted loader reads), checked against its manifest, which
+    is checked against the digest."""
+    from ..lane_d.intake import MANIFEST_OBJECT, manifest_digest
+    from ..lane_d.service import entry_prefix
+
+    dest = Path(dest)
+    if (dest / ".complete").is_file():
+        return dest
+    prefix = entry_prefix(vault_prefix, hotkey, digest)
+    m = json.loads(bytes(storage.get(prefix + MANIFEST_OBJECT)).decode("utf-8"))
+    if manifest_digest(m) != digest:
+        raise DispatchError(f"lane D {digest[:12]}: manifest does not hash to its digest")
+    part = dest.with_name(dest.name + ".part")
+    shutil.rmtree(part, ignore_errors=True)
+    for name in ("config.json", "weights.safetensors"):
+        rec = m["files"].get(name)
+        if rec is None:
+            raise DispatchError(f"lane D {digest[:12]}: no {name}")
+        _get_file(storage, prefix + name, part / name, sha256=rec["sha256"], size=rec["size"])
+    (part / ".complete").write_text(digest)
+    shutil.rmtree(dest, ignore_errors=True)
+    part.replace(dest)
+    return dest
+
+
+# ── shared lane B state (the validator's) ───────────────────────────────────
+
+
+class LaneBStateAccess:
+    """The validator's lane B state under its lock. ``state()`` is re-read
+    on every use (a settlement rollback may replace the object)."""
+
+    def __init__(self, validator) -> None:
+        self.v = validator
+        self.lock = validator.__dict__.setdefault("_laneb_arch_lock", threading.RLock())
+
+    def state(self):
+        return self.v._lane_b()
+
+    def persist(self) -> None:
+        with self.lock:
+            self.v._persist_lane_b()
+
+    def merge_job(self, key: str, job: Mapping) -> None:
+        """Copy a shadow job record into the real ledger: never over a job
+        the fold already marked ``folded`` (only its pod record is taken)."""
+        with self.lock:
+            jobs = self.state().arch_jobs
+            cur = jobs.get(key)
+            if cur is not None and cur.get("status") == "folded":
+                if job.get("pod"):
+                    cur["pod"] = copy.deepcopy(dict(job["pod"]))
+            else:
+                jobs[key] = copy.deepcopy(dict(job))
+            self.v._persist_lane_b()
+
+
+# ── the dispatcher ──────────────────────────────────────────────────────────
+
+
+@dataclass
+class Prepared:
+    """What one boundary's planning needs from outside."""
+
+    boundary: int
+    boundary_ts: int
+    block_hash: str
+    pin: dict
+    lane_d_cfg: object
+    entries: list
+    bar: object
+    terms: object
+    timing: object
+    lane_d_params: int
+    param_cap: int
+    king_hotkey: str = ""
+    king_uid: int = 0
+    extra: dict = field(default_factory=dict)
+
+
+class Dispatcher:
+    """One validator's Track A dispatcher. Built only when the track is
+    enabled (``laneb_arch.toml``) on the MAIN validator."""
+
+    def __init__(self, validator, rt, cfg: DispatchConfig, *, chain_factory: Callable,
+                 vault: object = None, arch_vault: object = None, provider=None,
+                 host: HostWindows | None = None, run_job: Callable | None = None,
+                 lane_d_vault_prefix: str = "") -> None:
+        self.v, self.rt, self.cfg = validator, rt, cfg
+        self.chain_factory = chain_factory
+        self.vault = vault                    # lane D entries (S3VaultStorage)
+        self.arch_vault = arch_vault if arch_vault is not None else vault
+        self.lane_d_vault_prefix = lane_d_vault_prefix
+        self.provider = provider or LiumJudgeProvider(cfg)
+        self.host = host or HostWindows(cfg)
+        if run_job is None:
+            from .service import run_job as _rj
+
+            run_job = _rj
+        self._run_job = run_job
+        self.access = LaneBStateAccess(validator)
+        self._thread: threading.Thread | None = None
+        self._failures: dict[int, int] = {}
+        self._done_path = Path(validator.cfg.validator.state_db_path).parent / STATE_FILE
+        self.cfg.work_dir.mkdir(parents=True, exist_ok=True)
+
+    # ── loop glue ──
+
+    @property
+    def running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def last_done(self) -> int:
+        try:
+            return int(json.loads(self._done_path.read_text())["boundary"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
+
+    def _mark_done(self, boundary: int) -> None:
+        tmp = self._done_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"boundary": int(boundary), "ts": int(time.time())}))
+        tmp.replace(self._done_path)
+
+    def submit(self, boundary: int) -> bool:
+        """Start ``boundary`` on the dispatcher thread unless it is done or
+        a run is in flight. Never raises."""
+        if self.running or int(boundary) <= self.last_done():
+            return False
+        self._thread = threading.Thread(target=self._safe_run, args=(int(boundary),),
+                                        name=f"laneb-arch-{boundary}", daemon=True)
+        self._thread.start()
+        return True
+
+    def _safe_run(self, boundary: int) -> None:
+        try:
+            self.run_boundary(boundary)
+            self._mark_done(boundary)
+        except Exception as e:  # noqa: BLE001 — retried at the next tick (infra), bounded
+            n = self._failures[boundary] = self._failures.get(boundary, 0) + 1
+            emit("dispatch", "fail", "", boundary=boundary, err=type(e).__name__, n=n)
+            if n >= MAX_BOUNDARY_FAILURES:
+                log.error("lane B arch: dispatch at %d failed %d times (%s: %s); giving up "
+                          "on this boundary (the entries wait for the next one)",
+                          boundary, n, type(e).__name__, e)
+                self._mark_done(boundary)
+            else:
+                log.error("lane B arch: dispatch at %d failed (%s: %s); retried in %ds",
+                          boundary, type(e).__name__, e, RETRY_SECONDS)
+                time.sleep(RETRY_SECONDS)
+
+    def abandon_stale(self, boundary: int) -> list[str]:
+        """Jobs of an EARLIER settlement still queued / failed (a restart cut
+        their run): abandoned, never paid, never charged. Their draw was
+        pinned to that settlement, so they cannot be resumed here; the entry
+        stays open and gets a fresh job (and is no longer rate-limited)."""
+        out = []
+        with self.access.lock:
+            for k, j in sorted(self.access.state().arch_jobs.items()):
+                if j["status"] in ("queued", "failed") and int(j["settlement"]) < int(boundary):
+                    j.update(status="abandoned", stage="",
+                             error=(j.get("error") or "") + " | stale: settlement passed")
+                    out.append(k)
+            if out:
+                self.v._persist_lane_b()
+        for k in out:
+            emit("dispatch", "info", k, reason="stale_abandoned")
+        return out
+
+    def reconcile(self) -> int:
+        """Startup: terminate every pod the ledger records alive whose job is
+        not running (a restart killed its run)."""
+        from .jobs import Ledger
+        from .service import terminate_leftovers
+
+        with self.access.lock:
+            st = self.access.state()
+            for _k, j in Ledger(st).open_pods():
+                if j["status"] == "running":
+                    j["status"] = "failed"        # the run died with the process: infra
+                    j["error"] = "internal: validator restarted mid-job"
+            n = terminate_leftovers(st, self.provider, self.access.v._persist_lane_b)
+        if n:
+            log.warning("lane B arch: terminated %d leftover judge pod(s) at startup", n)
+        return n
+
+    # ── one boundary ──
+
+    def _arch_entries(self, chain) -> list:
+        """The intake's revealed entries, fetched (streamed) into the cache."""
+        from .intake import QUEUE_FILENAME, REVEALED, fetch_entry
+        from .service import ArchEntry
+
+        qp = self.cfg.intake_state_dir / QUEUE_FILENAME
+        if not qp.is_file():
+            return []
+        doc = json.loads(qp.read_text(encoding="utf-8"))
+        uids = self._uids(chain)
+        out = []
+        for r in doc.get("entries") or []:
+            if r.get("state") != REVEALED:
+                continue
+            hk, d = str(r["hotkey"]), str(r["digest"])
+            uid = uids.get(hk)
+            if uid is None:
+                continue
+            try:
+                path = fetch_entry(self.arch_vault, hk, d, self.cfg.work_dir / "entries" / d)
+            except Exception as e:  # noqa: BLE001 — this settlement only
+                log.warning("lane B arch: entry %s fetch skipped (%s)", d[:12],
+                            type(e).__name__)
+                continue
+            out.append(ArchEntry(hotkey=hk, coldkey=str(r.get("coldkey_at_ready") or ""),
+                                 uid=int(uid), reveal_ts=int(r["reveal_ts"]), entry_dir=path,
+                                 entry_digest=d))
+        return out
+
+    @staticmethod
+    def _uids(chain) -> dict:
+        mg = chain._metagraph()
+        return {str(n.hotkey): int(n.uid) for n in mg.neurons}
+
+    def prepare(self, boundary: int, chain) -> Prepared | None:
+        from .config import consensus_terms, lane_d_param_cap, timing_in_force
+        from .crown import sitting_bar
+        from .service import Bar
+
+        # the config IN FORCE at the boundary, read without touching the
+        # validator's ``self.cfg`` (``_settlement_cfg`` swaps it: never from
+        # this thread)
+        view = self.v.cfg_at(int(boundary))
+        lane_d_cfg = view.lane_d
+        terms = consensus_terms(view.lane_b)
+        max_channels = int(getattr(getattr(view, "generator", None), "max_channels", 1) or 1)
+        st = json.loads((self.rt.state_dir / "lane_d_state.json").read_text(encoding="utf-8"))
+        king = st.get("king") or {}
+        kd, khk = str(king.get("digest") or ""), str(king.get("hotkey") or "")
+        if not kd or not khk:
+            raise DispatchError("lane D king unreadable")
+        entries = self._arch_entries(chain)
+        with self.access.lock:
+            lb = self.access.state()
+            bar_digest, kind = sitting_bar(lb, kd, strikes=self.rt.cfg.bar_fault_strikes)
+            win = lb.wins.get("arch")
+        if not entries and kind != "arch":
+            return None                       # nothing to judge: no pod, no host call
+        ref = fetch_lane_d_checkpoint(self.vault, vault_prefix=self.lane_d_vault_prefix,
+                                      hotkey=khk, digest=kd,
+                                      dest=self.cfg.work_dir / "lane_d" / kd)
+        lane_d_params, cap = lane_d_param_cap(self.rt.cfg, ref / "weights.safetensors")
+        bar = Bar(lane_d_digest=kd, lane_d_dir=ref,
+                  lane_d_context=int(king.get("context") or 4096),
+                  lane_d_reveal_ts=int(king["reveal_ts"]))
+        king_hk, king_uid = "", 0
+        if kind == "arch" and win is not None:
+            from .intake import fetch_entry
+
+            king_dir = fetch_entry(self.arch_vault, win.hotkey, bar_digest,
+                                   self.cfg.work_dir / "entries" / bar_digest)
+            ej = json.loads((king_dir / "entry.json").read_text(encoding="utf-8"))
+            bar.arch_dir = king_dir
+            bar.arch_context = int(ej.get("context") or 0)
+            bar.arch_reveal_ts = int(ej.get("reveal_ts") or 0) or self._arch_reveal(bar_digest)
+            king_hk, king_uid = str(win.hotkey), int(win.uid)
+        return Prepared(boundary=int(boundary), boundary_ts=int(chain.block_timestamp(boundary)),
+                        block_hash=str(chain.block_hash(boundary)),
+                        pin=latest_pin(self.cfg.pool_pins, boundary), lane_d_cfg=lane_d_cfg,
+                        entries=entries, bar=bar, terms=terms,
+                        timing=timing_in_force(self.rt.cfg, lane_d_cfg),
+                        lane_d_params=lane_d_params, param_cap=cap, king_hotkey=king_hk,
+                        king_uid=king_uid, extra={"max_channels": max_channels,
+                                                  "bar_digest": bar_digest, "kind": kind})
+
+    def _arch_reveal(self, digest: str) -> int:
+        """The arch king's reveal ts from the intake queue (its T_K)."""
+        from .intake import QUEUE_FILENAME
+
+        try:
+            doc = json.loads((self.cfg.intake_state_dir / QUEUE_FILENAME).read_text())
+            for r in doc.get("entries") or []:
+                if r.get("digest") == digest and r.get("reveal_ts"):
+                    return int(r["reveal_ts"])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def candidates(self, p: Prepared) -> list[dict]:
+        """The jobs ``plan_jobs`` may create this boundary (pre-filtered the
+        same way), as host-window job requests."""
+        from .jobs import Ledger, defence_key, job_key
+        from .windows import judging_open
+
+        tm = p.timing
+        kind, king = p.extra["kind"], p.extra["bar_digest"]
+        t_king = p.bar.arch_reveal_ts if kind == "arch" else p.bar.lane_d_reveal_ts
+        out = []
+        with self.access.lock:
+            led = Ledger(self.access.state())
+            if kind == "arch" and judging_open(p.boundary_ts, p.bar.arch_reveal_ts,
+                                               p.bar.lane_d_reveal_ts, tm.eval_delay_hours):
+                dk = defence_key(p.boundary, king, p.bar.lane_d_digest)
+                out.append({"key": dk, "settlement": p.boundary, "entry_digest": king,
+                            "king_digest": p.bar.lane_d_digest,
+                            "t_entry": int(p.bar.arch_reveal_ts),
+                            "t_king": int(p.bar.lane_d_reveal_ts),
+                            "forward_margin_hours": tm.forward_margin_hours,
+                            "per_source_cap": tm.per_source_cap, "defence": True})
+            for e in p.entries:
+                if e.entry_digest == king or led.entry_done(e.entry_digest, king):
+                    continue
+                if not judging_open(p.boundary_ts, e.reveal_ts, t_king, tm.eval_delay_hours):
+                    continue
+                out.append({"key": job_key(p.boundary, e.entry_digest, king),
+                            "settlement": p.boundary, "entry_digest": e.entry_digest,
+                            "king_digest": king, "t_entry": int(e.reveal_ts),
+                            "t_king": int(t_king),
+                            "forward_margin_hours": tm.forward_margin_hours,
+                            "per_source_cap": tm.per_source_cap})
+        return out
+
+    def host_request(self, p: Prepared, jobs: Sequence[Mapping]) -> dict:
+        from ..validator.lane_d import lane_d_config_record
+
+        pub = None
+        if self.cfg.public_indexes and self.rt.cfg.public_windows > 0 \
+                and any(not j.get("defence") for j in jobs):
+            from ..validator.lane_d import public_draws
+            from ..validator.lane_d_public import draw_series
+
+            draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
+            pub = {"draws": draws, "series": draw_series(draws),
+                   "n_keep": int(self.rt.cfg.public_windows)}
+        return {"schema": "laneb-arch-host-windows-request/1",
+                "snapshot": str(p.pin["snapshot"]), "pool_sha256": str(p.pin["sha256"]),
+                "lane_d": lane_d_config_record(p.lane_d_cfg),
+                "max_channels": int(p.extra["max_channels"]), "block_hash": p.block_hash,
+                "live_windows": int(self.rt.cfg.live_windows),
+                "jobs": [{k: v for k, v in j.items() if k != "defence"} for j in jobs],
+                "public": pub}
+
+    def run_boundary(self, boundary: int) -> list[str]:
+        """Plan and run this boundary's jobs; returns their final statuses."""
+        from .service import plan_jobs
+
+        self.abandon_stale(boundary)
+        chain = self.chain_factory()
+        p = self.prepare(boundary, chain)
+        if p is None:
+            emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
+            return []
+        jobs = self.candidates(p)
+        if not jobs:
+            emit("dispatch", "info", "", boundary=boundary, reason="none_open")
+            return []
+        reply, arrays = self.host.windows(self.host_request(p, jobs))
+        if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
+            raise DispatchError("eval host answered another pool snapshot")
+        public = public_windows(reply, arrays)
+        live = {j["key"]: job_windows(reply, arrays, j["key"]) for j in jobs}
+        by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
+        defence = next((j["key"] for j in jobs if j.get("defence")), None)
+        with self.access.lock:
+            keys = plan_jobs(
+                self.access.state(), p.entries, settlement=p.boundary,
+                boundary_ts=p.boundary_ts, block_hash=p.block_hash, bar=p.bar,
+                cfg=self.rt.cfg, terms=p.terms,
+                live_for=lambda e, _tk: live.get(by_digest.get(e.entry_digest, ""), []),
+                timing=p.timing, pool_sha256=str(p.pin["sha256"]), param_cap=p.param_cap,
+                lane_d_params=p.lane_d_params,
+                defence_live=live.get(defence) if defence else None,
+                king_hotkey=p.king_hotkey, king_uid=p.king_uid)
+            self.v._persist_lane_b()
+        entries = {e.entry_digest: e for e in p.entries}
+        statuses = []
+        for key in keys:
+            statuses.append(self._run_one(p, key, live.get(key, []), public, entries))
+        return statuses
+
+    def job_context(self, p: Prepared, state, live, public, entry_dir):
+        from .moe_rule import pyramid_sha256
+        from .pod import Transport, release_bundle
+        from .service import JobContext
+
+        root = Path(self.release_root())
+        hello = self.release_identity()
+        moe = json.loads((Path(p.bar.lane_d_dir) / "config.json").read_text())["moe"]
+        return JobContext(
+            state=state, persist=lambda: None, cfg=self.rt.cfg, terms=p.terms, bar=p.bar,
+            contexts=tuple(int(c) for c in p.lane_d_cfg.contexts),
+            horizon=int(p.lane_d_cfg.horizon), base_moe=moe, param_cap=p.param_cap,
+            # the file hash only: the box never imports the torch-backed module
+            pyramid_sha256=pyramid_sha256(SimpleNamespace(
+                __file__=str(root / "cascade" / "trainer" / "pyramid_model.py"))),
+            expected_git_head=hello["git_head"],
+            expected_package_hash=hello["package_hash"], provider=self.provider,
+            transport=lambda pod: Transport(pod),
+            code_bundle=lambda: release_bundle(root), live=live, public=public,
+            block_hash=p.block_hash, work=self.cfg.work_dir,
+            extra={"entry_dir": entry_dir}, pool_sha256=str(p.pin["sha256"]),
+            timing=p.timing, lane_d_params=p.lane_d_params)
+
+    def release_root(self) -> str:
+        import cascade
+
+        return str(Path(cascade.__file__).resolve().parent.parent)
+
+    def release_identity(self) -> dict:
+        from ..eval.lane_d_handshake import local_identity
+
+        i = local_identity(self.release_root())
+        return {"git_head": i.git_head, "package_hash": i.package_hash}
+
+    def _run_one(self, p: Prepared, key: str, live, public, entries) -> str:
+        """Run ``key`` on a SHADOW of its ledger record (merged back at every
+        transition) until it is judged or terminal (``max_attempts``)."""
+        from ..shared.lane_b import LaneBState
+        from .jobs import TERMINAL
+
+        with self.access.lock:
+            job = copy.deepcopy(self.access.state().arch_jobs.get(key) or {})
+        if not job:
+            return "skip"
+        entry = entries.get(job.get("entry_digest"))
+        shadow = LaneBState()
+        shadow.arch_jobs[key] = job
+        ctx = self.job_context(p, shadow, live, public,
+                               None if entry is None else entry.entry_dir)
+        ctx.persist = lambda: self.access.merge_job(key, shadow.arch_jobs[key])
+        status = "skip"
+        for _ in range(max(1, int(self.rt.cfg.max_attempts))):
+            status = self._run_job(ctx, key)
+            self.access.merge_job(key, shadow.arch_jobs[key])
+            if status in TERMINAL or status == "judged":
+                break
+        emit("dispatch", "ok", key, outcome=status)
+        return status
+
+
+def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_factory: Callable,
+                     network: str = "finney") -> Dispatcher | None:
+    """The validator's dispatcher, or None (track off, not the main
+    validator, or no lane D inputs to judge from). Never raises: a missing
+    piece is logged and the track runs nothing."""
+    rt = validator._laneb_arch_runtime()
+    if rt is None:
+        return None
+    is_main = getattr(validator, "_vbench_is_main", None)
+    if callable(is_main) and not is_main():
+        log.info("lane B arch: not the main validator; no judge dispatch")
+        return None
+    if lane_d_inputs is None:
+        log.error("lane B arch is enabled but --lane-d-inputs is not set: no judge dispatch")
+        return None
+    try:
+        from ..lane_d.hippius_vault import S3VaultStorage, VaultClient, VaultEndpoint
+        from ..shared.config.lane_d_ops import lane_d_ops_config
+
+        cfg = load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir)
+        ops = lane_d_ops_config(validator.cfg)
+        vault = S3VaultStorage(VaultClient(VaultEndpoint.from_storage(
+            validator.cfg.storage, bucket=ops.vault_bucket)))
+        d = Dispatcher(validator, rt, cfg, chain_factory=chain_factory, vault=vault,
+                       lane_d_vault_prefix=ops.vault_prefix)
+        d.reconcile()
+    except Exception as e:  # noqa: BLE001
+        log.error("lane B arch: dispatcher not built (%s: %s); no judge dispatch",
+                  type(e).__name__, e)
+        return None
+    log.info("lane B arch: judge dispatcher armed (pods on demand: %s)",
+             "/".join(cfg.sku_ladder))
+    return d
+
+
+__all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
+           "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "build_dispatcher",
+           "fetch_lane_d_checkpoint", "job_windows", "latest_pin", "load_dispatch_config",
+           "public_windows"]

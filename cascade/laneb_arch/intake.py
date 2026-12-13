@@ -528,6 +528,18 @@ class IntakeApp:
         return [body]
 
 
+class _HashSink:
+    """A file writer that hashes and counts what passes through it."""
+
+    def __init__(self, f) -> None:
+        self.f, self.h, self.n = f, hashlib.sha256(), 0
+
+    def write(self, b) -> int:
+        self.h.update(b)
+        self.n += len(b)
+        return self.f.write(b)
+
+
 def fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest) -> Path:
     """Download one entry from the private vault into ``dest`` (written
     atomically: a ``.part`` dir renamed on success). Every file is checked
@@ -548,12 +560,18 @@ def fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest) -> Path:
     for rel, rec in m["files"].items():
         if ".." in PurePosixPath(rel).parts:
             raise IntakeError("bad_manifest", rel)
-        data = bytes(storage.get(prefix + rel))
-        if len(data) != int(rec["bytes"]) or hashlib.sha256(data).hexdigest() != rec["sha256"]:
-            raise IntakeError("digest_mismatch", rel)
         out = part / rel
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_bytes(data)
+        # streamed to disk and hashed on the way (a weights file is ~2.5 GB:
+        # never held in the box's memory)
+        with open(out, "wb") as f:
+            sink = _HashSink(f)
+            if hasattr(storage, "get_to"):
+                storage.get_to(prefix + rel, sink)
+            else:
+                sink.write(bytes(storage.get(prefix + rel)))
+        if sink.n != int(rec["bytes"]) or sink.h.hexdigest() != rec["sha256"]:
+            raise IntakeError("digest_mismatch", rel)
     (part / ENTRY_FILE).write_bytes(canonical(m))
     part.replace(dest)
     return dest

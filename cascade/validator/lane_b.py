@@ -88,23 +88,35 @@ class LaneBMixin:
             self._lane_b_state = st
         return st
 
+    def _laneb_lock(self):
+        """The lane B state lock shared with the Track A dispatcher's thread
+        (cascade.laneb_arch.dispatch): every serialisation and fold of the
+        state holds it, so a running judge job's ledger merge never races
+        them."""
+        import threading
+
+        return self.__dict__.setdefault("_laneb_arch_lock", threading.RLock())
+
     def _persist_lane_b(self) -> None:
         from ..shared.lane_b import save_state_atomic
 
-        try:
-            save_state_atomic(self._lane_b(), self._lane_b_state_path())
-        except Exception as e:  # noqa: BLE001
-            log.warning("failed to persist lane B state: %s", e)
-            raise
+        with self._laneb_lock():
+            try:
+                save_state_atomic(self._lane_b(), self._lane_b_state_path())
+            except Exception as e:  # noqa: BLE001
+                log.warning("failed to persist lane B state: %s", e)
+                raise
 
     def _lane_b_snapshot(self) -> str | None:
-        return self._lane_b().to_json() if self.cfg.lane_b.from_block else None
+        with self._laneb_lock():
+            return self._lane_b().to_json() if self.cfg.lane_b.from_block else None
 
     def _lane_b_restore(self, text: str | None) -> None:
         if text is not None:
             from ..shared.lane_b import LaneBState
 
-            self._lane_b_state = LaneBState.from_json(text)
+            with self._laneb_lock():
+                self._lane_b_state = LaneBState.from_json(text)
 
     def _lane_b_vector(self, client: object, reward_uids: list[int], n_uids: int,
                        block: int) -> tuple[tuple[float, ...], dict]:
@@ -427,8 +439,9 @@ class LaneBMixin:
         st = self._lane_b()
         # Track A folds ONLY on the direct path (this settlement's receipt
         # carries the rows); catch-up / startup commits never fold
-        arch_rows = (self._laneb_arch_fold(rounds[-1].round_id, rounds[-1].block)
-                     if arch else [])
+        with self._laneb_lock():
+            arch_rows = (self._laneb_arch_fold(rounds[-1].round_id, rounds[-1].block)
+                         if arch else [])
         for r in rounds:
             if not r.apply:
                 continue

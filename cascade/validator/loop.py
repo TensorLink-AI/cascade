@@ -366,6 +366,10 @@ class ValidatorRunner(
     # None ⇒ no lane D work at all (the poll loop is unchanged).
     lane_d_step: Callable[[int], object] | None = None
     _lane_d_worker: LaneDWorker | None = field(default=None, repr=False)
+    # Lane B v2 Track A (cascade.laneb_arch.dispatch): the per-settlement
+    # judge dispatcher, on its own daemon thread. None ⇒ the track is off
+    # (no laneb_arch.toml / enabled = false, or not the main validator).
+    laneb_arch_dispatch: object | None = None
     # weights.py (2026-11-28): the boundary whose step one push already waited
     # for, and the boundary whose landed vector had no lane D court yet
     _lane_d_waited: int | None = field(default=None, repr=False)
@@ -1143,6 +1147,7 @@ class ValidatorRunner(
             except Exception as e:  # noqa: BLE001
                 log.warning("weight re-assert check failed: %s", e)
             self._lane_d_tick(client)
+            self._laneb_arch_tick(client)
             self._lane_d_catch_up(client)
             self._mkt_retry_poll(client)
             self._vbench_lease_tick()
@@ -1193,6 +1198,22 @@ class ValidatorRunner(
             worker.submit(boundary)
         except Exception as e:  # noqa: BLE001 — lane D must never reach the weight loop
             log.warning("lane D tick failed: %s", e)
+
+    def _laneb_arch_tick(self, client: object) -> None:
+        """Lane B v2 Track A: hand the current settlement boundary to the
+        judge dispatcher's thread (once per boundary; never while lane D's
+        step runs, so the two never share the eval host or the box's memory).
+        No dispatcher ⇒ nothing. Never raises."""
+        d = self.laneb_arch_dispatch
+        if d is None:
+            return
+        try:
+            w = self._lane_d_worker
+            if w is not None and w.running:
+                return
+            d.submit(self._reassert_boundary(int(client.current_block())))  # type: ignore[attr-defined]
+        except Exception as e:  # noqa: BLE001 — lane B must never reach the weight loop
+            log.warning("lane B arch tick failed: %s", e)
 
     def _reassert_weights_at_head(self, client: object) -> None:
         """The freshness re-assert, under the config in force at the head

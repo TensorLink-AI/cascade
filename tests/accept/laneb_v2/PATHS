@@ -37,3 +37,9 @@ tests/unit/test_laneb_arch_live_panels.py
 deploy/laneb_arch.mainnet.toml
 docs/LANE_B_V2.md
 docs/README.md
+# Judge dispatcher (2026-12-13): per-settlement planner + Lium judge pods on demand, windows cut
+# on the lane D eval host, the private intake service, the validator loop tick.
+cascade/validator/loop.py
+cascade/validator/main.py
+tests/unit/test_laneb_arch_dispatch.py
+deploy/cascade-laneb-arch-intake.service
