@@ -22,7 +22,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-from .config import ArchConfig
+from .config import ALLOWED_SKUS, ArchConfig
 
 HELLO_SCHEMA = "laneb-arch-hello/1"
 CRED_ENV_PREFIXES = ("HIPPIUS_", "HF_", "HUGGING", "WANDB_", "AWS_", "R2_", "BT_",
@@ -104,7 +104,7 @@ def pod_hello(root: str | None = None) -> dict:
 
 
 def check_hello(hello: object, *, expected_git_head: str, expected_package_hash: str,
-                cfg: ArchConfig) -> dict:
+                cfg: ArchConfig, expected_sku: str = "") -> dict:
     """Box side: the identity record on success, else :class:`HandshakeRefused`."""
     if not isinstance(hello, dict) or hello.get("schema") != HELLO_SCHEMA:
         raise HandshakeRefused(["schema"])
@@ -116,7 +116,11 @@ def check_hello(hello: object, *, expected_git_head: str, expected_package_hash:
     tb = str(hello.get("torch_build") or "")
     if not tb.startswith(cfg.pod_torch.split("+")[0]) or "cuda-12.4" not in tb:
         bad.append("torch_build")
-    if cfg.pod_sku.lower() not in str(hello.get("gpu_model") or "").lower().replace(" ", ""):
+    # the GPU type the dispatcher rented (its SKU ladder may fall back from
+    # ``pod_sku``), never outside the allowed types (torch 2.4.1 kernels)
+    sku = str(expected_sku or cfg.pod_sku)
+    if sku not in ALLOWED_SKUS or \
+            sku.lower() not in str(hello.get("gpu_model") or "").lower().replace(" ", ""):
         bad.append("gpu_model")
     if hello.get("credentials"):
         bad.append("credentials_present")

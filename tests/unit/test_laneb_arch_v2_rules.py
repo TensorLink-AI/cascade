@@ -312,6 +312,35 @@ def test_a_pod_whose_memory_is_below_the_sandbox_cap_is_refused(tmp_path):
                        cfg=cfg)["pod_mem_mb"] == ok["mem_limit_mb"]
 
 
+def test_the_handshake_expects_the_rented_gpu_type():
+    """2026-12-13 dry run: the dispatcher's ladder landed an A6000 for a
+    ``pod_sku = "L40S"`` config and the handshake refused it (gpu_model).
+    The rented type is what the pod must be; an unallowed type never passes."""
+    from cascade.laneb_arch.handshake import (
+        HELLO_SCHEMA,
+        POD_MEM_HEADROOM_MB,
+        HandshakeRefused,
+        check_hello,
+    )
+
+    cfg = ArchConfig(pod_sku="L40S")
+    hello = {"schema": HELLO_SCHEMA, "git_head": "g", "package_hash": "p",
+             "torch_build": "2.4.1+cu124/cuda-12.4", "gpu_model": "NVIDIA RTX A6000",
+             "credentials": [], "sandbox": "",
+             "mem_limit_mb": cfg.host_mem_cap_mb + POD_MEM_HEADROOM_MB}
+    with pytest.raises(HandshakeRefused) as e:
+        check_hello(hello, expected_git_head="g", expected_package_hash="p", cfg=cfg)
+    assert e.value.fields == ["gpu_model"]
+    assert check_hello(hello, expected_git_head="g", expected_package_hash="p", cfg=cfg,
+                       expected_sku="A6000")["pod_gpu"] == "NVIDIA RTX A6000"
+    with pytest.raises(HandshakeRefused):          # rented as L40, but the pod is an A6000
+        check_hello(hello, expected_git_head="g", expected_package_hash="p", cfg=cfg,
+                    expected_sku="L40")
+    with pytest.raises(HandshakeRefused):          # never a type outside ALLOWED_SKUS
+        check_hello({**hello, "gpu_model": "NVIDIA H100"}, expected_git_head="g",
+                    expected_package_hash="p", cfg=cfg, expected_sku="H100")
+
+
 # ── owner 2026-12-11: both halves built like lane D's (bands, channels) ──────
 
 

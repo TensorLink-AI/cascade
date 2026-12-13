@@ -474,13 +474,14 @@ def run_job(ctx: JobContext, key: str) -> str:
                 raise PodInfraError(f"rent: {type(e).__name__}") from e
             led.stage(key, "rent", **pod.record())
             ctx.persist()
-        emit("rent", "ok", key, sku=ctx.cfg.pod_sku)
+        emit("rent", "ok", key, sku=getattr(pod, "sku", "") or ctx.cfg.pod_sku)
         tr = ctx.transport(pod)
         bundle, head = ctx.code_bundle()
         tr.push_code(bundle, head)
         try:
             ident = check_hello(tr.hello(), expected_git_head=ctx.expected_git_head,
-                                expected_package_hash=ctx.expected_package_hash, cfg=ctx.cfg)
+                                expected_package_hash=ctx.expected_package_hash, cfg=ctx.cfg,
+                                expected_sku=getattr(pod, "sku", ""))
         except HandshakeRefused as e:
             emit("handshake", "fail", key, fields=",".join(e.fields))
             raise PodInfraError(str(e)) from e
