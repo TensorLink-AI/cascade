@@ -36,6 +36,12 @@ _SYSTEM_RO = ("/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin", "/etc/ld.so.c
 GPU_ENV_KEYS = ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "NVIDIA_DRIVER_CAPABILITIES",
                 "CUDA_HOME", "CUDA_DEVICE_ORDER", "LD_LIBRARY_PATH")
 ISOLATION_MARKER = "sandbox_isolation_unavailable"
+# The stage (root tmpfs mountpoint + the job copy) is created HERE, never under
+# the job's work dir: Lium pods mount /workspace as gocryptfs (FUSE) and the
+# kernel refuses a tmpfs mount onto a FUSE dir in the sandbox's mount
+# namespace ("mount tmpfs -> /workspace/...: No such file or directory",
+# 2026-12-13 dry run; same class as pod_job.BASE_STAGE on 2026-12-10).
+SANDBOX_STAGE = os.environ.get("CASCADE_LANEB_SANDBOX_STAGE", "/tmp")
 
 
 class SandboxInfraError(RuntimeError):
@@ -166,14 +172,18 @@ def model_dir_problem(model_dir: Path, which: str) -> str | None:
     return None
 
 
-def stage_job(work: Path, *, code_root: Path, model_dir: Path, spec: dict) -> Path:
+def stage_job(work: Path, *, code_root: Path, model_dir: Path, spec: dict,
+              stage_dir: str | None = None) -> Path:
     """``<stage>/job`` (root-owned, world-readable, nothing writable): the
     runner, the spec, a COPY of the release ``cascade/`` and of the model
-    dir. Returns the stage dir."""
+    dir. The stage lives under ``stage_dir`` (default :data:`SANDBOX_STAGE`,
+    a local filesystem), not under ``work``. Returns the stage dir."""
     why = model_dir_problem(Path(model_dir), str(spec["which"]))
     if why:
         raise EntryFault("unexpected_file", why)
-    stage = Path(tempfile.mkdtemp(prefix="_laneb_arch_", dir=str(work)))
+    base = Path(stage_dir or SANDBOX_STAGE)
+    base.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix="_laneb_arch_", dir=str(base)))
     os.chmod(stage, 0o700)
     job = stage / "job"
     (job / "code").mkdir(parents=True)

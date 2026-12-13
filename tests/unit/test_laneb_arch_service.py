@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 
@@ -107,6 +108,8 @@ class FakeTransport:
         arrays = {}
         if self.mode == "infra":
             reply["infra"] = "ref: sandbox_isolation_unavailable"
+        elif self.mode == "infra_long":
+            reply["infra"] = "ref: sandbox_isolation_unavailable: boot: " + "x" * 200 + " TAIL"
         elif self.mode == "bar_fault":
             reply["king"] = {"ok": False, "code": "child_died"}
         else:
@@ -217,6 +220,15 @@ def test_pod_faults_are_retried_then_abandoned_every_pod_terminated(tmp_path):
         assert run_job(ctx, key) == "abandoned"
         assert prov.terminated == ["pod0", "pod1"]
         assert Ledger(ctx.state).to_fold(10 ** 9) == []
+
+
+def test_a_pod_failure_logs_its_full_reason(tmp_path, caplog):
+    # 2026-12-13 dry run: the event line cut the boot error at 120 chars, so
+    # WHICH mount failed was unreadable; the warning carries the whole reason
+    ctx, key, prov = _ctx(tmp_path, mode="infra_long")
+    with caplog.at_level(logging.WARNING, logger="cascade.laneb_arch"):
+        assert run_job(ctx, key) == "failed"
+    assert any("TAIL" in r.getMessage() for r in caplog.records)
 
 
 def test_a_rental_failure_rents_nothing_to_terminate(tmp_path):
