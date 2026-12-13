@@ -440,7 +440,8 @@ def test_child_spec_binds(tmp_path):
     assert binds["/snap"] == (str(tmp_path / "s"), True)
     assert binds["/out"] == (str(tmp_path / "o"), False)
     assert all(ro for d, (_s, ro) in binds.items() if d != "/out")
-    assert H.cascade_root() in binds and "/sys" not in binds
+    assert H.cascade_package_dir() in binds and "/sys" not in binds
+    assert H.cascade_root() not in binds
     assert not any(d.startswith("/dev/nvidia") for d in spec["devices"])
     assert spec["uid"] == H.NOBODY and spec["limits"]["mem_mb"] == 0
     gspec = H.child_spec(root=tmp_path / "r", job=tmp_path / "j", snap=tmp_path / "s",
@@ -773,3 +774,20 @@ def test_sandbox_root_never_lands_on_fuse():
     assert H.fs_type("/proc") == "proc"
     d = H.root_parent()
     assert d in ("/run", "/tmp", "/var/tmp") and not H.fs_type(d).startswith("fuse")
+
+
+def test_child_spec_hides_a_work_dir_nested_in_the_code_root(tmp_path):
+    """Pod layout (2026-12-13, the first live hook leg): the image workdir
+    holds both the ``cascade`` package and the parent's ``_train_work``. No
+    bind may expose the work dir (or anything else under the code root but
+    the package and the interpreter) inside the sandbox."""
+    root = Path(H.cascade_root())
+    work = root / "_train_work" / "_hook_leg_wk_x"
+    spec = H.child_spec(root=tmp_path / "r", job=tmp_path / "j", snap=tmp_path / "s",
+                        out=tmp_path / "o", limits=H.ChildLimits(), env={"PATH": "/bin"},
+                        exec_argv=["/bin/true"], gpu=True, status_fd=9,
+                        canaries=H.default_canaries(work))
+    for _src, dst, _ro in spec["binds"]:
+        d = dst.rstrip("/") or "/"
+        assert not (str(work) == d or str(work).startswith(d + "/")), dst
+    assert str(work.resolve()) in spec["canaries"]
