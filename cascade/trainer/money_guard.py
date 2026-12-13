@@ -380,7 +380,8 @@ def leg_hours_on(runner, sku: str | None) -> float:
     return (wall + float(getattr(rnd, "funded_ready_timeout_seconds", 0.0) or 0.0)) / 3600.0
 
 
-def projected_operator_leg_cost(runner, *, live_price: bool = False, hotkey: str = ""
+def projected_operator_leg_cost(runner, *, live_price: bool = False, hotkey: str = "",
+                                skus: tuple[str, ...] | None = None
                                 ) -> tuple[str, float, float, float]:
     """``(sku, $/h, hours, $)`` an operator-account leg is projected to cost:
     the MOST expensive of the leg's allowed GPU types (2026-11-27 owner fix),
@@ -393,12 +394,18 @@ def projected_operator_leg_cost(runner, *, live_price: bool = False, hotkey: str
     ``hotkey``: an operator-billed leg whose approval pins GPU types
     (#961, ``approve-operator-leg --sku``) is projected on the pinned types
     among its allowed ones. The spend actually BOOKED is the landed price ×
-    the landed type's wall (:func:`note_operator_launch`; review R4)."""
+    the landed type's wall (:func:`note_operator_launch`; review R4).
+
+    ``skus``: project on exactly these types instead of the rent list (a
+    lane-scoped leg narrowed to the miner's chosen type,
+    :func:`would_rent_refusal`)."""
     from ..provision.operator_pool import operator_max_price_per_hour
 
     rnd = runner.cfg.round
-    skus = tuple(runner._funded_skus_for_rent() or ()) or ((rnd.funded_pod_sku,)
-                                                          if rnd.funded_pod_sku else ())
+    if skus is None:
+        skus = tuple(runner._funded_skus_for_rent() or ()) or ((rnd.funded_pod_sku,)
+                                                              if rnd.funded_pod_sku else ())
+    skus = tuple(skus)
     pinned = operator_pinned_skus(runner, hotkey) if hotkey else ()
     if pinned:
         allowed = {s.lower() for s in skus}
@@ -1107,13 +1114,61 @@ def runway_tick(runner, balance: float | None) -> dict:
     return rw
 
 
-def would_rent_refusal(runner, gen, *, operator: bool) -> tuple[str, str]:
+def _choice_skus(skus: tuple[str, ...], gpu_choice) -> tuple[str, ...]:
+    """``skus`` narrowed to the miner's chosen type when it is pinned (a type
+    named and no fallback allowed) and on the list; else ``skus``."""
+    gpu = str(getattr(gpu_choice, "gpu", "") or "").strip()
+    if not gpu or bool(getattr(gpu_choice, "allow_fallback", False)):
+        return tuple(skus)
+    hit = tuple(s for s in skus if s.lower() == gpu.lower())
+    return hit or tuple(skus)
+
+
+def lane_choice_skus(runner, gpu_choice=None) -> tuple[str, ...] | None:
+    """A lane-scoped leg's GPU types (lane B's measured list, a MarketCast
+    leg's list) narrowed to the miner's pinned type (:func:`_choice_skus`),
+    else None (a lane A leg: the rent list, unchanged)."""
+    from .runner_capacity import _scoped_rent_skus
+
+    scoped = _scoped_rent_skus(runner)
+    if scoped is None:
+        return None
+    return _choice_skus(tuple(scoped[0]), gpu_choice) or None
+
+
+def lane_operator_projection(runner, gen, gpu_choice=None
+                             ) -> tuple[str, float, float, float] | None:
+    """``(sku, $/h, hours, $)`` an operator-billed leg of a lane scope (lane
+    B's measured list, a MarketCast leg's list) is projected at, else None
+    (a lane A leg: the caller keeps its ceiling × leg-life projection).
+
+    2026-12-13: a 1xRTX4090 MarketCast make-good (a 10 h recipe) was gated
+    at the operator ceiling ($34/h, sized for lane A's 8-GPU legs) × its
+    wall = $357 > the $350 daily cap, so every redispatch was refused before
+    renting. The leg is now projected like its operator approval is
+    (:func:`projected_operator_leg_cost`): each of its own types at its
+    cheapest live offer (capped by the ceiling; the ceiling when no offer is
+    known) × that type's own wall, the dearest type winning."""
+    skus = lane_choice_skus(runner, gpu_choice)
+    if not skus:
+        return None
+    return projected_operator_leg_cost(runner, live_price=True,
+                                       hotkey=str(getattr(gen, "hotkey", "") or ""),
+                                       skus=skus)
+
+
+def would_rent_refusal(runner, gen, *, operator: bool, gpu_choice=None) -> tuple[str, str]:
     """``(why, error_class)`` — "" when a rent for ``gen``'s leg could go
     ahead now. A side-effect-free verdict over the money / box gates the
     rent itself applies (no rent, no approval consumed, no probe, no alert),
     run BEFORE the leg's corpus is generated so no CPU VM is paid for a leg
     that cannot rent (money safety II). ``operator``: the leg is billed to
-    the operator's account (breaker, runway, daily cap, balance apply)."""
+    the operator's account (breaker, runway, daily cap, balance apply).
+
+    The projection a lane-scoped leg (lane B, MarketCast) is checked at is
+    ITS OWN: :func:`lane_operator_projection` (its GPU types, narrowed to
+    ``gpu_choice`` when the miner pinned one, at each type's live offer
+    × its own wall). A lane A leg keeps the ceiling × leg-life projection."""
     from ..funding.queue import OPERATOR_DISK_CLASS
     from .box_health import rent_halt_refusal
     from .cost_guards import doomed_leg_reason, measured_wall_refusal
@@ -1143,8 +1198,12 @@ def would_rent_refusal(runner, gen, *, operator: bool) -> tuple[str, str]:
         if rec:
             return (f"operator rents paused (circuit breaker: {rec.get('reason', '')}); nothing "
                     "rented, nothing burned", OPERATOR_BLOCKED_CLASS)
-        hours = expected_pod_hours(runner, OPERATOR_LEG_KIND)
-        rate = ceiling_rate(runner)
+        lane = lane_operator_projection(runner, gen, gpu_choice)
+        if lane is None:
+            hours = expected_pod_hours(runner, OPERATOR_LEG_KIND)
+            rate = ceiling_rate(runner)
+        else:
+            _sku, rate, hours, _cost = lane
         why = unpriced_refusal(runner, rate, rnd)
         if why:
             return why, OPERATOR_BLOCKED_CLASS
@@ -1406,7 +1465,9 @@ def operator_leg_gate(runner, gen, *, kind: str, rent: bool, lost_usd: float = 0
               "operator's account", cls="withdrawn")
     attempt_id = str(getattr(entry, "attempt_id", "") or "")
     funded_at = getattr(entry, "funded_at", None)
-    sku, rate, hours, cost = projected_operator_leg_cost(runner, live_price=bool(rent), hotkey=hk)
+    sku, rate, hours, cost = projected_operator_leg_cost(
+        runner, live_price=bool(rent), hotkey=hk,
+        skus=lane_choice_skus(runner, getattr(entry, "gpu_choice", None)))
     lost = float(lost_usd or 0.0)
     if not rent:
         cost = 0.0          # an operator lane is already paid for; no new spend

@@ -935,7 +935,9 @@ def _pre_corpus_money_gates(runner, gen, gpu_choice=None, *, round_id: str = "")
                         and runner._operator_rent_allowed(gen.hotkey))
         except Exception:  # noqa: BLE001 — unknown: the rent path decides
             operator = False
-    why, cls = would_rent_refusal(runner, gen, operator=operator)
+    why, cls = would_rent_refusal(
+        runner, gen, operator=operator,
+        gpu_choice=gpu_choice if gpu_choice is not None else getattr(e, "gpu_choice", None))
     if why:
         log.warning("funded leg %s: %s — no corpus generated", gen.hotkey[:12], why)
         runner._record_funded_failure(gen.hotkey, why, miner_fault=False, error_class=cls,
