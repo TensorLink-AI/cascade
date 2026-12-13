@@ -46,6 +46,10 @@ class PodHandle:
     port: int
     user: str = "root"
     key_paths: tuple[str, ...] = ("/root/.ssh/id_ed25519", "/root/.ssh/lium_cascade_ed25519")
+    # the GPU type actually rented ("" = unknown: the handshake then expects
+    # ``pod_sku``). The ladder may land a fallback type; the handshake checks
+    # the pod against THIS, so a fallback pod is not refused as a mismatch.
+    sku: str = ""
 
     def record(self) -> dict:
         d = asdict(self)
@@ -56,7 +60,8 @@ class PodHandle:
     def from_record(cls, d: dict) -> PodHandle:
         return cls(pod_id=str(d["pod_id"]), host=str(d["host"]), port=int(d["port"]),
                    user=str(d.get("user") or "root"),
-                   key_paths=tuple(d.get("key_paths") or cls.key_paths))
+                   key_paths=tuple(d.get("key_paths") or cls.key_paths),
+                   sku=str(d.get("sku") or ""))
 
 
 class PodProvider(Protocol):

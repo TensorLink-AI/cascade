@@ -148,6 +148,24 @@ def test_provider_picks_a_fitting_offer_on_the_ladder(tmp_path):
     assert lium.asked[0] == "L40S" and "RTX4090" not in lium.asked
     assert lium.launched[0].sku == "A6000" and lium.launched[0].ttl_seconds > 0
     assert (pod.host, pod.port) == ("1.2.3.4", 2222)
+    assert pod.sku == "A6000"                      # the handshake expects the rented type
+    assert D.PodHandle.from_record(pod.record()).sku == "A6000"
+
+
+def test_provider_skips_a_host_below_the_handshake_ram_floor(tmp_path):
+    """2026-12-13 dry run: a 31 GB A6000 host was rented and then refused by
+    the handshake (host_memory). Such offers are never rented."""
+    lium = FakeLium([("A6000", {"id": "small", "vram_gb": 45, "ram_gb": 31, "price_per_hour": 0.4}),
+                     ("A6000", {"id": "big", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.6})])
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    prov.rent(sku="L40S", image="i", label="x")
+    assert "small" in lium.launched[0].exclude_ids
+    only_small = FakeLium([("A6000", {"id": "small", "vram_gb": 45, "ram_gb": 31,
+                                      "price_per_hour": 0.4})])
+    with pytest.raises(PodInfraError, match="offer"):
+        D.LiumJudgeProvider(_dcfg(tmp_path), provider=only_small, balance=lambda: 50.0).rent(
+            sku="L40S", image="i", label="x")
+    assert not only_small.launched
 
 
 def test_provider_refuses_low_balance_and_no_fit(tmp_path):

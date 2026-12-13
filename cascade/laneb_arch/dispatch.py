@@ -94,6 +94,10 @@ class DispatchConfig:
     host_timeout_s: float = 3600.0
     sku_ladder: tuple = SKU_LADDER
     min_vram_gb: float = MIN_VRAM_GB
+    # host RAM floor: the pod handshake refuses a pod whose memory limit is
+    # below ``host_mem_cap_mb`` + ``POD_MEM_HEADROOM_MB`` (2026-12-13 dry run:
+    # a 31 GB A6000 host was rented, then refused — never rent one)
+    min_host_ram_mb: int = 24_000 + 8192
     max_price_per_hour: float = 2.0
     min_balance_usd: float = 5.0
     ready_timeout_s: float = 1500.0
@@ -164,7 +168,11 @@ class LiumJudgeProvider:
 
         try:
             vram = float(e.get("vram_gb") or 0)
+            ram = e.get("ram_gb")
+            ram_mb = None if ram is None else float(ram) * 1024.0
         except (TypeError, ValueError):
+            return False
+        if ram_mb is not None and ram_mb < float(self.cfg.min_host_ram_mb):
             return False
         price = executor_price_per_hour(e)
         return vram >= self.cfg.min_vram_gb and price is not None \
@@ -204,7 +212,7 @@ class LiumJudgeProvider:
             self.terminate(pod)
             raise
         log.info("lane B arch: rented %s (%s) at %s:%s", pod, pick, addr.ip, addr.ssh_port)
-        return PodHandle(pod_id=str(pod), host=str(addr.ip), port=int(addr.ssh_port))
+        return PodHandle(pod_id=str(pod), host=str(addr.ip), port=int(addr.ssh_port), sku=pick)
 
     def terminate(self, pod_id: str) -> None:
         self.provider.terminate(pod_id)
@@ -779,8 +787,10 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
     try:
         from ..lane_d.hippius_vault import S3VaultStorage, VaultClient, VaultEndpoint
         from ..shared.config.lane_d_ops import lane_d_ops_config
+        from .handshake import POD_MEM_HEADROOM_MB
 
-        cfg = load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir)
+        cfg =load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir, overrides={
+            "min_host_ram_mb": int(rt.cfg.host_mem_cap_mb) + POD_MEM_HEADROOM_MB})
         ops = lane_d_ops_config(validator.cfg)
         vault = S3VaultStorage(VaultClient(VaultEndpoint.from_storage(
             validator.cfg.storage, bucket=ops.vault_bucket)))
