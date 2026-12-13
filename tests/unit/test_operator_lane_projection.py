@@ -78,3 +78,43 @@ def test_an_unpinned_or_unlisted_choice_keeps_the_scope_list(tmp_path):
     assert money_guard.lane_choice_skus(r, None) == MKT
     assert money_guard.lane_choice_skus(r, GpuChoice(gpu="1xL40S")) == MKT
     assert money_guard.lane_choice_skus(r, PINNED_4090) == ("1xRTX4090",)
+
+
+# ── the launch-time re-check (2026-12-13 04:19: #1087 missed this path) ──────
+
+LEG = "cascade-n91-777-funded-abc-op"
+
+
+class _Prov:
+    name = "lium"
+
+    def __init__(self):
+        self.launched = 0
+
+    def launch(self, spec):
+        self.launched += 1
+        return [LEG + "-0"]
+
+    def price_of(self, pod_id):
+        return 0.35
+
+
+def test_a_lane_c_launch_is_rechecked_at_its_own_type_not_the_lane_a_ceiling(tmp_path):
+    r = _runner(tmp_path)
+    prov = money_guard.guard_operator_provider(r, _Prov())
+    spec = SimpleNamespace(name_prefix=LEG, sku_choices=("1xRTX4090",), sku="")
+    assert prov.launch(spec) == [LEG + "-0"]                 # was: $357 > $350 refused
+    assert prov._provider.launched == 1
+
+
+def test_a_lane_a_launch_keeps_the_ceiling_projection(tmp_path):
+    import pytest
+
+    from cascade.provision.core import OperatorRentsHeld
+
+    r = _runner(tmp_path, scope=None)
+    prov = money_guard.guard_operator_provider(r, _Prov())
+    spec = SimpleNamespace(name_prefix=LEG, sku_choices=("1xRTX4090",), sku="")
+    with pytest.raises(OperatorRentsHeld, match=r"\$357\.00"):
+        prov.launch(spec)
+    assert prov._provider.launched == 0
