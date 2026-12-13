@@ -15,9 +15,10 @@ The `chain.toml` template ships lane D **unarmed** (`[lane_d] from_block =
 `chain.toml` edit. On mainnet the launch overlay
 (`deploy/overlays/launch-20261125.mainnet.toml`) armed it at block 9586800
 (about Wed 2026-11-25 22:28 UTC) with a 50% share, live-only at first. **Now
-both halves are scored 50/50**: a later signed overlay set
-`public_weight = 0.5`, and signed overlay seq 9 set the embargo to 48 h from
-block 9619200 (see [How entries are judged](#how-entries-are-judged)). Check
+both halves are scored, 40% live and 60% public**: `public_weight` is 0.6
+(signed overlay seq 11, from block 9651600). Signed overlay seq 13 (block
+9676800) set `embargo_hours` to 0, `eval_delay_hours` to 24 and
+`min_windows` to 300 (see [How entries are judged](#how-entries-are-judged)). Check
 `cascade status --json` (`lanes.d`) and the public queue before you spend
 anything.
 
@@ -218,17 +219,18 @@ record stay, and the re-signed lane D index marks the king `takedown`.
 only if every target point has **both** a data timestamp **and** a first-seen
 time (when our mirror first ingested it) after the wall time of
 max(T_E, T_K) plus `[lane_d] forward_margin_hours` (0 h since rev6.14: data
-after your submission is fresh; the embargo rules add older data; the 6 h
+after your submission is fresh; the embargo rules add older data; the 24 h
 wait is the separate judging delay, `eval_delay_hours`). The feed's
 measured mirror lag must also be within `max_mirror_lag_hours`. A series
 without both timestamps is never eligible. Judging waits: nothing of an entry
 is drawn, frozen or judged before max(T_E, T_K) plus `eval_delay_hours`
-(6 h), measured against the boundary block's on-chain timestamp.
+(24 h since seq 13; 6 h before), measured against the boundary block's
+on-chain timestamp.
 
 The forward-only rule sets the expected latency, and latency depends on data
 frequency. Evidence accumulates over every daily `pool_d` snapshot since T
 and freezes at the first settlement that meets the floors, `min_windows`
-(1000) and `min_clusters` (20 sources). The unseen judged windows are a draw from
+(300 since seq 13; 1000 before) and `min_clusters` (20 sources). The unseen judged windows are a draw from
 the frozen set (one target per series where candidates overlap, then the
 source cap and the fresh share).
 
@@ -243,11 +245,12 @@ burn): one seen window stops the lane D share on every validator that has
 not updated. Seen windows need a release every validator runs first.
 Five-minute and hourly feeds fill the
 floors in days; daily and slower series rarely reach a forward-only set even
-at their 32-point short band. The embargo top-up (`embargo_hours`, 48 h; it
-was 24 h from the launch overlay until seq 9 at block 9619200) fills the live
-half sooner: embargo windows count as unseen, and at least `min_fresh_window_share`
-(0.2) of the live windows are not embargo-held. Judging starts no earlier than
-`eval_delay_hours` (6 h) after max(T_E, T_K), and the crown is decided at the
+at their 32-point short band. The embargo top-up (`embargo_hours`) is 0
+since seq 13 (block 9676800), so every live window is fresh; it was 24 h from
+the launch overlay and 48 h from seq 9 (block 9619200). With an embargo above
+0, embargo windows count as unseen and at least `min_fresh_window_share` (0.2)
+of the live windows are not embargo-held. Judging starts no earlier than
+`eval_delay_hours` (24 h) after max(T_E, T_K), and the crown is decided at the
 first verdict (FAQ).
 
 **Per-window horizons** (`[lane_d] horizon_bands`, owner 2026-11-27). The
@@ -289,8 +292,10 @@ decides nothing since 2026-11-30). The verdict's `cells` lists the judged
 windows (`n`) and the
 point gain per cell of both halves. `horizon_bands = []` is the fixed `horizon` (64) rule.
 
-At the first settlement an entry can be judged (6 h after it), the unseen
-span is about the embargo plus 3 to 6 h. With `embargo_hours` 24 (the
+Now (embargo 0, judging delay 24 h) the unseen span at the first settlement
+an entry can be judged is the data that arrived after the entry: about 24 to
+27 h, which fills the fast feeds first. Under the earlier settings (judging
+6 h after the entry) the unseen span was about the embargo plus 3 to 6 h. With `embargo_hours` 24 (the
 launch overlay, until block 9619200) the live cells were secondly feeds (all three bands), 150 s
 (short, medium), minutely (all three), 4-, 5- and 6-minutely (short), 10-
 and 15-minutely (short); 30-minutely and slower had none. At 48 h (live
@@ -299,7 +304,7 @@ since block 9619200) 150 s and 4-minutely add long, 5- and 6-minutely add medium
 hourly short band). Later settlements add the rest as data arrives.
 
 **Live half and public half.** The score has a live half (the forward
-windows above) and a public half (on, weight 0.5): 5000 windows per settlement from
+windows above) and a public half (on, weight 0.6): 5000 windows per settlement from
 `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, drawn by
 the settlement block hash from the whole dataset (multivariate sets are scored
 as `(C, L)` panels). The draw takes 5000 windows from each source; a window
@@ -317,11 +322,17 @@ other. The windows left out are listed as drops with reason
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
 
-- **Now:** `public_weight = 0.5` (a 50/50 live/public score), set by a
-  signed overlay. `params.public_weight` in every signed report and
-  `cascade status --json` show the value in force.
+- **Now:** `public_weight = 0.6` (40% live, 60% public), set by signed
+  overlay seq 11 from block 9651600. `params.public_weight` in every signed
+  report and `cascade status --json` show the value in force.
 - **History:** the mainnet launch overlay set `public_weight = 0.0`, so the
-  first verdicts were the live half alone.
+  first verdicts were the live half alone; seq 7 set 0.5.
+- **Live multichannel panels** (`[lane_d] live_multichannel`, on since
+  2026-12-12): the aligned channels of one multichannel live-pool series
+  (same feed, frequency and target time) load as one `(C, L)` window, forecast jointly; the window's score is
+  the mean over its channels. Channels that do not align stay per-channel
+  windows. The snapshot and its sha256 are unchanged, and the knob is not a
+  signed report parameter. `cascade lane-d test` previews the same grouping.
 
 **Verdict.** A two-part paired cluster bootstrap of the combined score L
 (live clusters = source, public clusters = source and family) with lane A's
@@ -455,7 +466,7 @@ with one typed reason, and the queue shows it:
   never run above its declaration.
 - `before_eval_delay`: the settlement's boundary (its on-chain timestamp) is
   before the entry's judging start, max(T_E, T_K) plus `eval_delay_hours`
-  (6 h). The entry stays `pending`; nothing of it is drawn, frozen or judged.
+  (24 h). The entry stays `pending`; nothing of it is drawn, frozen or judged.
 - `boundary_ts_missing`: the validator had no on-chain timestamp for the
   boundary, so nothing was frozen or judged this settlement (fail closed).
 - `checkpoint_fault`: the checkpoint failed ingest, scoring or its gate sweep.

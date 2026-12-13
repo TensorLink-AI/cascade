@@ -3306,7 +3306,8 @@ Schema 1:
   win pays in full for `full_pay_min_days` (5) at the competition's
   `gain_margin`, rising linearly to `full_pay_max_days` (20) at
   `full_pay_max_gain` (0.05) or more, rounded up to eras on the grid at the
-  win; then its slot ends. `[lane_c] full_pay_tiers` / `half_life_rounds` /
+  win; then its slot ends. Mainnet: signed overlay seq 12 (block 9669600)
+  sets both to 30, a flat 30 days. `[lane_c] full_pay_tiers` / `half_life_rounds` /
   `floor` / `win_ttl_eras` and `[marketcast] full_pay_tiers` are retired
   (`RETIRED_KEYS`: ignored at load, refused in overlays).
 - **Gain-tiered full-pay period (owner 2026-10-20), lane B.** `[lane_b]
@@ -3805,9 +3806,10 @@ promotion engine to the overlay at the same block.
 **Launch history (done).** This is the runbook as run for the 2026-11-25
 launch. Lane D armed at 9586800 (seq 3). The `public_weight = 0.0` and
 `embargo_hours = 24` values below were launch settings. They are not in
-force now: a later signed overlay set `public_weight = 0.5`, and seq 9 set
-`embargo_hours = 48` from block 9619200. Check `cascade status --json` and
-the signed reports for the values in force.
+force now: seq 7 set `public_weight = 0.5` and seq 11 0.6 (block 9651600);
+seq 9 set `embargo_hours = 48` from block 9619200, and seq 13 (block 9676800)
+set it to 0 with `eval_delay_hours = 24` and `min_windows = 300`. Check
+`cascade status --json` and the signed reports for the values in force.
 
 Owner decision (2026-11-24, 22:30): lane D goes live at the launch block
 9586800, together with lanes B and C. Publish two overlays, both at least
