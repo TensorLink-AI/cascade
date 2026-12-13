@@ -2,20 +2,20 @@
 # FULL SNAPSHOT of the live overlay (seq 13, deploy/overlays/live-seq13.mainnet.toml): every key
 # restated; `python -P -m cascade.laneb_arch.overlay_snapshot --live <seq13> --draft <this>`
 # must print RESULT OK before anyone signs it (a partial overlay resets lane B / lane D from_blocks).
-# Changes vs seq 13 (owner DECISIONS 2026-12-07):
-#   [lane_b] share 0.35 -> 0.30; domains = ["arch"] (one slot, Track A); horizon_targets = false
+# Changes vs seq 13 (owner DECISIONS 2026-12-07; 2026-12-13 owner: "lane b should stay at 35" —
+# both share changes dropped, B 0.35 / C 0.15 as in seq 13):
+#   [lane_b] domains = ["arch"] (one slot, Track A); horizon_targets = false
 #            (equal split, one slot); gain_margin 0.01 -> 0.03 (LCB); alpha 0.05 (restated default);
 #            undeclared_gain_margin 0.02 -> 0.03 (loader rule: never below gain_margin; unused
 #            with one slot, but a 0.03 bar is refused without it);
 #            acceptance_from_block = 0 (restated: the frozen 890fe6d1 checker otherwise demands a
 #            warm-start merge proof for every payout -> 100 % lane B burn).
-#   [lane_c] share 0.15 -> 0.20.
-#   Split at go-live: lane D 0.50 / lane B 0.30 / lane C 0.20.
+#   Split at go-live (unchanged): lane D 0.50 / lane B 0.35 / lane C 0.15.
 # Pre-flight (PLAN §3): G3 replay (paired SE vs the 3 % margin) on a pod before signing.
 
 [lane_b]
 from_block = 9586800
-share = 0.30
+share = 0.35
 acceptance_from_block = 0
 open_rule = "tokens"
 open_tokens = 99000000000
@@ -26,7 +26,7 @@ undeclared_gain_margin = 0.03
 alpha = 0.05
 
 [lane_c]
-share = 0.20
+share = 0.15
 takes_from = "lane_a"
 full_pay_min_days = 30.0
 full_pay_max_days = 30.0
