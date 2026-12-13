@@ -244,6 +244,10 @@ class _BreakerGuardedProvider:
                 best = best_offer_rate(runner, skus) if skus else None
                 if best:
                     rate = min(best, rate) if rate else best
+            elif kind == OPERATOR_LEG_KIND:
+                lane = _lane_scoped_launch_projection(runner, spec)
+                if lane is not None:
+                    _sku, rate, hours, _cost = lane
             why = unpriced_refusal(runner, rate)
             if why:
                 raise LaunchRefused(why)
@@ -299,6 +303,31 @@ class BookedCpuProvider:
     def terminate(self, vm_id: str):
         settle_operator_pod(self._runner, str(vm_id))
         return self._provider.terminate(vm_id)
+
+
+def _lane_scoped_launch_projection(runner, spec) -> tuple[str, float, float, float] | None:
+    """``(sku, $/h, hours, $)`` an operator-leg launch made under a lane scope
+    (lane B, MarketCast) is checked at — the spec's own GPU types at their
+    live offers × their own walls (:func:`projected_operator_leg_cost`), the
+    same projection :func:`would_rent_refusal` and the approval use — else
+    None (lane A: ceiling × leg life, unchanged).
+
+    2026-12-13 04:19: #1087 fixed the pre-rent verdict only; this launch-time
+    re-check still projected a 1xRTX4090 MarketCast make-good at the lane A
+    ceiling ($34/h × 10.5 h = $357 > $350 cap) and refused the rent."""
+    try:
+        from .runner_capacity import _scoped_rent_skus
+
+        if _scoped_rent_skus(runner) is None:
+            return None
+        skus = tuple(getattr(spec, "sku_choices", ()) or ()) or (
+            (getattr(spec, "sku", ""),) if getattr(spec, "sku", "") else ())
+        if not skus:
+            return None
+        return projected_operator_leg_cost(runner, live_price=True, skus=skus)
+    except Exception as e:  # noqa: BLE001 — unknown: the ceiling projection applies
+        log.warning("lane-scoped launch projection unavailable (%s) — ceiling applies", e)
+        return None
 
 
 def guard_operator_provider(runner, provider, *, enforce: bool = True):
