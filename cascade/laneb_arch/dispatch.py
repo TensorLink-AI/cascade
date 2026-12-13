@@ -787,10 +787,9 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
     try:
         from ..lane_d.hippius_vault import S3VaultStorage, VaultClient, VaultEndpoint
         from ..shared.config.lane_d_ops import lane_d_ops_config
-
         from .handshake import POD_MEM_HEADROOM_MB
 
-        cfg = load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir, overrides={
+        cfg =load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir, overrides={
             "min_host_ram_mb": int(rt.cfg.host_mem_cap_mb) + POD_MEM_HEADROOM_MB})
         ops = lane_d_ops_config(validator.cfg)
         vault = S3VaultStorage(VaultClient(VaultEndpoint.from_storage(
