@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -510,7 +511,7 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
         else:
             base, base_dir = base_loader()
         from ..pool.marketcast import load_snapshot
-        from ..pool.marketcast_feeds import http_get_json, http_post_json
+        from ..pool.marketcast_feeds import LEG_RETRY_ATTEMPTS, http_get_json, http_post_json
         from .continuation import PROTOCOL, restore_marketcast_data, worker_context
         if getattr(args, "continuation_root", None) and mc.continuation_protocol != PROTOCOL:
             raise ValueError("continuation requires an explicitly activated MarketCast contract")
@@ -541,8 +542,13 @@ def run_mkt_worker(args, cfg, log, *, post=None, get=None, synthetic_fn=None,
                 store = fetch_relay(plan, work / "_mkt_bars") if plan is not None else None
             except OSError as e:
                 raise MktDataUnavailable(f"bar recording relay failed: {e}") from e
-            build_training_snapshot(work / "_mkt_train", mc, recipe, post=post or http_post_json,
-                                    get=get or http_get_json, not_after=train_time, store=store)
+            # a leg waits out a feed rate limit (LEG_RETRY_ATTEMPTS) — one 429
+            # must not end a paid leg (2026-12-13 05:37)
+            build_training_snapshot(
+                work / "_mkt_train", mc, recipe,
+                post=post or functools.partial(http_post_json, attempts=LEG_RETRY_ATTEMPTS),
+                get=get or functools.partial(http_get_json, attempts=LEG_RETRY_ATTEMPTS),
+                not_after=train_time, store=store)
         snap = load_snapshot(work / "_mkt_train", verify_signature=False)
         out_dir = work / f"mkt-{args.hotkey[:12]}-{int(args.block)}"
         init_ptr = str(wrap.get("init_pointer", "") or "")
