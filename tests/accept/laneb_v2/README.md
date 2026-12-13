@@ -1,7 +1,7 @@
 # Lane B v2, Track A ("arch")
 
 Owner decisions 2026-12-07 / 2026-12-08: one lane B slot `["arch"]`, pure KOTH,
-`gain_margin = 0.03` on the LCB, `alpha = 0.05`, split D 0.50 / B 0.30 / C 0.20.
+`gain_margin = 0.03` on the LCB, `alpha = 0.05`, split D 0.50 / B 0.35 / C 0.15 (seq 13's, unchanged — owner 2026-12-13).
 Miners submit a small Python package (their model code), `weights.safetensors` and
 `config.json`; the model must be built from the repo's own `cascade_pyramid` MoE
 blocks. Track T (TTA) is deferred.

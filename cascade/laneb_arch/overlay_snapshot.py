@@ -32,9 +32,10 @@ import sys
 import tomllib
 from pathlib import Path
 
-# The go-live changes the owner decided (DECISIONS.md 2026-12-07).
+# The go-live changes the owner decided (DECISIONS.md 2026-12-07; owner
+# 2026-12-13 "lane b should stay at 35": the share changes are dropped, the
+# split stays seq 13's 0.50 / 0.35 / 0.15).
 GOLIVE_CHANGES: dict[tuple[str, str], object] = {
-    ("lane_b", "share"): 0.30,
     ("lane_b", "domains"): ["arch"],
     ("lane_b", "horizon_targets"): False,
     ("lane_b", "gain_margin"): 0.03,
@@ -42,9 +43,8 @@ GOLIVE_CHANGES: dict[tuple[str, str], object] = {
     # restated at the bar (unused with one slot)
     ("lane_b", "undeclared_gain_margin"): 0.03,
     ("lane_b", "alpha"): 0.05,
-    ("lane_c", "share"): 0.20,
 }
-GOLIVE_SPLIT = {"lane_d": 0.50, "lane_b": 0.30, "lane_c": 0.20}
+GOLIVE_SPLIT = {"lane_d": 0.50, "lane_b": 0.35, "lane_c": 0.15}
 
 
 def read_overrides(path: str | Path) -> dict:

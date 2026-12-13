@@ -110,8 +110,8 @@ def test_the_draft_is_a_full_snapshot_of_seq13():
 
 def test_the_draft_carries_the_decided_split_and_blockers():
     d = read_overrides(DRAFT)
-    assert d["lane_d"]["share"] == 0.5 and d["lane_b"]["share"] == 0.30
-    assert d["lane_c"]["share"] == 0.20
+    assert d["lane_d"]["share"] == 0.5 and d["lane_b"]["share"] == 0.35
+    assert d["lane_c"]["share"] == 0.15
     assert d["lane_b"]["domains"] == ["arch"] and d["lane_b"]["horizon_targets"] is False
     assert d["lane_b"]["acceptance_from_block"] == 0 and d["lane_b"]["gain_margin"] == 0.03
     assert laneb_v2_problems(d) == []
@@ -155,7 +155,7 @@ def test_the_launch_blockers_are_checked():
     d = read_overrides(DRAFT)
     d["lane_b"]["acceptance_from_block"] = "v2"
     d["lane_b"]["horizon_targets"] = True
-    d["lane_c"]["share"] = 0.15
+    d["lane_c"]["share"] = 0.20
     probs = laneb_v2_problems(d)
     assert len([p for p in probs if "acceptance" in p or "horizon" in p or "lane_c" in p]) == 3
 
@@ -187,7 +187,7 @@ def test_the_current_loader_and_bounds_take_the_draft():
     assert lane_b_slots(cfg.lane_b) == (SLOT,)
     assert cfg.lane_b.gain_margin == 0.03 and cfg.lane_b.acceptance_from_block == 0
     assert arch_slot_problems(cfg.lane_b) == []
-    assert replace(cfg.lane_b).share == 0.30
+    assert replace(cfg.lane_b).share == 0.35
 
 
 # ── cascade-ops events ──────────────────────────────────────────────────────
