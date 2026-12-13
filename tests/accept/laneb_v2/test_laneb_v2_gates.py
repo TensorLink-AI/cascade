@@ -193,7 +193,7 @@ def test_g2_frozen_check_lane_b_passes_every_v2_receipt(tmp_path):
     res = _run_frozen(tmp_path, ov, _scenario(cfg))
     assert res["slots"] == [SLOT] and res["gain_margin"] == 0.03
     assert res["acceptance_from_block"] == 0
-    assert abs(res["lane_b_share"] - 0.30) < 1e-12
+    assert abs(res["lane_b_share"] - 0.35) < 1e-12
     by = {r["name"]: r for r in res["results"]}
     for name, r in by.items():
         assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
@@ -280,10 +280,10 @@ def test_g1_the_arch_king_holds_the_full_lane_b_share():
     st = LaneBState()
     _judge(st, B1, "1" * 64, KD, _row("hk_win", True, 0.05))
     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
-    lb = replace(cfg.lane_b, share=0.30)
+    lb = replace(cfg.lane_b, share=0.35)
     vec = combined_weights([0], N_UIDS, king_decay=1.0, burn_uid=0, state=st, block=B2,
                            era_blocks=3600, cfg=lb, uid_of=UIDS)
-    assert abs(vec[UIDS["hk_win"]] - 0.30) < 1e-12
+    assert abs(vec[UIDS["hk_win"]] - 0.35) < 1e-12
     assert abs(sum(vec) - 1.0) < 1e-12
 
 
