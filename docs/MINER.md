@@ -1031,8 +1031,10 @@ unstarted or ended competitions do not donate their allocation to active ones.
 **B/C reward progression.** B has no tiers and no decay (plan rev6.22,
 owner 2026-11-24): a B slot holder is paid 100% of its slot every settlement
 until it is replaced. MarketCast C records a full-pay duration from the
-confirmed gain (DEC-CA-0073): 5 days at the 0.01 gain margin, rising linearly
-to 20 days at a gain LCB of 0.05 or more, rounded up to whole eras. Current C
+confirmed gain (DEC-CA-0073). Live, signed overlay seq 12 (block 9669600)
+sets `full_pay_min_days` = `full_pay_max_days` = 30, so every confirmed win
+pays a flat 30 days, rounded up to whole eras. (The shipped defaults are 5
+days at the 0.01 gain margin rising to 20 days at a gain LCB of 0.05.) Current C
 full-pay periods are:
 
 <!-- cascade:rewards:slot-tiers:start -->
@@ -1936,9 +1938,9 @@ market. The shipped suites are `ohlcv` (the next bars' high / low / close
 price and volume), `returns`, `vol` (Garman–Klass), `high` / `low` (the
 bar's up / down excursion from its open), `range` and `liquidity` (log
 volume); `funding` and `alpha` exist but are off. `mkt:market` is one lane-C
-slot. A confirmed win pays it in full for 5 days (at `[marketcast]
-gain_margin`) up to 20 days (at `[lane_c] full_pay_max_gain` or more), then
-the slot ends (DEC-CA-0073).
+slot. A confirmed win pays it in full for 30 days (flat, signed overlay
+seq 12; the shipped defaults scale 5 to 20 days with the gain), then the slot
+ends (DEC-CA-0073).
 
 Licence: the pinned weights use a
 [Modified MIT licence](https://huggingface.co/mistralai/Timestral-28M/blob/180698bbf5a50dda3516aa6419798437fb03a430/LICENSE).
@@ -2073,8 +2075,9 @@ an OPTIONAL generator:
 #### Optional `train.py`: your own training code (DEC-CA-0069)
 
 A recipe tree may ship `train.py` at its root. The file itself is the opt-in,
-with no `marketcast.json` key. It is OFF until the operator enables train
-hooks on the trainer (`CASCADE_MKT_TRAIN_HOOK=1`). While it is off, a tree that
+with no `marketcast.json` key. The operator enables train hooks on the
+trainer (`CASCADE_MKT_TRAIN_HOOK=1`); the mainnet trainer has them on since
+2026-12-12. Where it is off, a tree that
 ships `train.py` is refused before a pod is rented; it is never trained with
 the file ignored. Every hook is optional, and a missing one keeps the built-in
 behaviour:
@@ -2193,10 +2196,11 @@ Every lane-C entry (DEC-CA-0056 review 2026-10-19):
 
 - The **main validator** forecasts the untouched base and your fine-tune on
   its GPU (DEC-CA-0074, owner 2026-11-24: a verdict within 13 hours). The
-  windows are DRAWN from the embargo — the `embargo_eval_days` (28) before
+  windows are DRAWN from the embargo — the `embargo_eval_days` (14 live, by
+  signed overlay seq 8; 28 shipped) before
   the time the trainer dispatched your leg (`train_time`, signed by the
   trainer), days no leg ever reads (`data.end` ≤ your commit's UTC date −
-  30 days) — `backtest_windows_per_cell` (48) per asset, series and
+  30 days) — `backtest_windows_per_cell` (1 live, seq 8; 48 shipped) per asset, series and
   timeframe, ranked by the hash of the settlement block that registers your
   entry (it does not exist while you train). Under `backtest_pick =
   "newest"` (owner 2026-11-29; off unless the network config in force says
@@ -2331,9 +2335,9 @@ on your provider account. Use a dedicated hotkey: a lane D commit replaces
 that hotkey's lane A pointer. Lane D's template ships unarmed
 (`[lane_d] from_block = 0`). On mainnet the signed launch overlay armed it at
 block 9586800 (with lane B, and lane C's template block), live-only at
-first. A later signed overlay set `public_weight = 0.5`, so lane D now
-scores a live half and a public half 50/50. Every live window is unseen by
-the entry, and the embargo is 48 h. Check `cascade status --json` before you
+first. Signed overlays now set `public_weight = 0.6`, so lane D scores a
+live half (40%) and a public half (60%). Every live window is unseen by the
+entry; the embargo is 0 h and judging waits 24 h (seq 13). Check `cascade status --json` before you
 submit. The [lane D brief](MINER_LANE_D.md) covers scoring, pay and tips.
 
 - `cascade lane-d export ./trained --out ./entry` writes the entry directory

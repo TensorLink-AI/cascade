@@ -19,15 +19,16 @@ does not. You train a `cascade_pyramid` checkpoint anywhere, on your own
 hardware and data, and submit only the weights. The winner is published
 under MIT so everyone can build on it.
 
-Half the score is a live pool of recent real-world series. Every one of
+40% of the score is a live pool of recent real-world series. Every one of
 those windows is data nobody had when you submitted, so memorising public
 data cannot win.
 
 **Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
 22:28 UTC), set by the signed launch overlay. It launched on live windows
-only. **The public half is now on**: a signed overlay set `public_weight` to
-0.5, so the score is 50/50 live/public (`params.public_weight` in every
-signed report shows the value in force).
+only. **The public half is now on**: `public_weight` is 0.6 (signed
+overlay seq 11, from block 9651600; it was 0.5 from seq 7), so the score is
+40% live and 60% public. `params.public_weight` in every signed report shows
+the value in force.
 
 **Try it first.** An [example round](#example-round) with real evaluation
 windows and the king's score on each one is public. Score your checkpoint
@@ -59,8 +60,8 @@ Score your checkpoint offline first, with the validators' own lane D code
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
 against the bar and whether it would clear. The tool defaults to live-only
-(`--public-weight 0`). The live deployment scores at 0.5, so pass
-`--public-weight 0.5 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
+(`--public-weight 0`). The live deployment scores at 0.6, so pass
+`--public-weight 0.6 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
 tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
@@ -113,7 +114,7 @@ scores. Preview on those (`windows.npz`) or on your own data with
 
 Real lane D evaluation windows, each with the score of the current king (the
 house, the best lane A checkpoint), and a script that judges your checkpoint
-against it by the settlement rule (both halves, 50/50, the crown bar).
+against it by the settlement rule (both halves, the crown bar).
 
 One command downloads it (about 860 MB, every file checked against a sha256
 pinned in the CLI) and scores your checkpoint:
@@ -197,25 +198,27 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   live pool in the short / medium / long horizon mix, fewer while the pool
   holds fewer (about 1,400 per settlement on 2026-11-30, growing as data
   arrives). Every one is **unseen**: nobody, the operator included, had its
-  targets when you submitted. A window is *fresh* when all its target data
-  arrived after your entry, or *embargo* when it was held back up to
-  `embargo_hours` (48 h) and released after your entry. The embargo was
-  24 h at launch; signed overlay seq 9 set it to 48 h from block 9619200
-  (about 2026-11-30 10:27 UTC).
-  At least 20% of the live windows are fresh (`min_fresh_window_share`).
-- **Public windows (on, weight 0.5).** Each settlement also judges 5000
+  targets when you submitted. `embargo_hours` is 0 (signed overlay seq 13,
+  from block 9676800), so every live window is *fresh*: all its target data
+  arrived after your entry. The embargo was 24 h at launch and 48 h from
+  seq 9 (block 9619200) until seq 13.
+  A multichannel live panel (aligned channels of one series: same feed,
+  frequency and target time) is one `(C, L)` window: the model forecasts its channels jointly and the
+  window scores the mean over channels (`[lane_d] live_multichannel`, on
+  since 2026-12-12). Channels that do not align stay separate windows.
+- **Public windows (on, weight 0.6).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source
   that falls short is filled from the other). Missing target points are
   masked; a history of 32 clean points or more is used at its own length.
   The score is
   `L = (1 − public_weight) · L_live + public_weight · L_public` with
-  `public_weight` = 0.5, and you must gain on each half separately.
+  `public_weight` = 0.6, and you must gain on each half separately.
 - **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
-  about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
+  about 10,000 per settlement. A verdict needs `min_windows` (300) from `min_clusters` (20)
   sources, no source above `max_source_share` (25%).
-- **Timing.** Judging starts at least 6 h after your entry is ready
-  (`eval_delay_hours`). Settlements are about 3 h apart. Slow series (daily,
+- **Timing.** Judging starts at least 24 h after your entry is ready
+  (`eval_delay_hours`, 24 h since seq 13; it was 6 h). Settlements are about 3 h apart. Slow series (daily,
   weekly) add windows only as new data arrives.
 - **Context.** You are scored at your declared context if it is armed,
   otherwise at the highest armed context below it. If none is armed below
@@ -453,7 +456,8 @@ the [example round](#example-round). Examples:
 **Can I submit a different architecture?** No. Lane D is the
 `cascade_pyramid` code with your weights.
 
-**Is the public half scored?** Yes, at weight 0.5 (it was off at launch).
+**Is the public half scored?** Yes, at weight 0.6 (off at launch, 0.5
+from seq 7, 0.6 from seq 11).
 You need a positive gain on the live half and on the public half, and the
 combined lower bound at or above the bar.
 

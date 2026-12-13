@@ -29,8 +29,12 @@ after you submit.
   optional and is mixed in at a `synthetic_fraction` from 0 to 1. An
   optional root `train.py` can define your own `param_groups`, `optimizer`,
   `mask`, `forward`, `loss`, `on_step` and `on_end`. The whole loop then runs in a
-  sealed GPU child with no network or credentials. It is off until the
-  operator enables train hooks. See [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
+  sealed GPU child with no network or credentials. Train hooks are on for
+  mainnet legs since 2026-12-12. Hooks also get `info["eval_forward"]` (the
+  verdict's own forecast, differentiable) and `info["base_params"]` (the
+  start weights), and every recipe may set `optimizer.accum_steps` (1 to 16)
+  and `optimizer.decay_to` (`"zero"` or `"base"`). See
+  [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
 - **One target:** `mkt:market`, the composite of all scored suites.
 - **Your own compute key.** The trainer fine-tunes the base on your provider
   key.
@@ -75,9 +79,10 @@ cascade lane-c status https://submissions.cascadesub.net --hotkey <ss58>
   5% / 95% tails must be calibrated.
 - **Embargo-data eval (no forward wait).** Your training data must end at
   least `embargo_days` (30) before you submit. Every suite and horizon is
-  judged on windows drawn from the embargo: the `embargo_eval_days` (28) before
-  your leg's dispatch, which your recipe could not train on. Up to
-  `backtest_windows_per_cell` (48) windows are drawn per asset, series and
+  judged on windows drawn from the embargo: the `embargo_eval_days` (14 live;
+  28 shipped) before your leg's dispatch, which your recipe could not train
+  on. Up to `backtest_windows_per_cell` (1 live; 48 shipped) windows are drawn
+  per asset, series and
   horizon, ranked by a hash of the settlement's block hash, so nobody can pick
   them in advance. When the network sets `backtest_pick = "newest"` (owner
   2026-11-29; default `"draw"`), each cell instead takes its latest complete
@@ -96,8 +101,10 @@ cascade lane-c status https://submissions.cascadesub.net --hotkey <ss58>
 
 Lane C splits its pool by competition weight and then over each
 competition's targets. MarketCast has one target, so its holder can receive
-the **whole lane C pool**. The slot pays **100% for 5 to 20 days**, set by
-the confirmed gain's LCB, and then it ends:
+the **whole lane C pool**. **Live, the slot pays 100% for a flat 30 days**
+(signed overlay seq 12, block 9669600: `full_pay_min_days` =
+`full_pay_max_days` = 30), and then it ends. The rule and the shipped
+defaults (5 to 20 days, set by the confirmed gain's LCB):
 
 ```
 frac = clamp((LCB - gain_margin) / (full_pay_max_gain - gain_margin), 0, 1)
@@ -105,8 +112,9 @@ days = full_pay_min_days + (full_pay_max_days - full_pay_min_days) * frac
 eras = ceil(days / era length)        # at least 1
 ```
 
-With `gain_margin` 0.01, `full_pay_min_days` 5, `full_pay_max_days` 20 and
-`full_pay_max_gain` 0.05, and 12 h eras:
+With the shipped `gain_margin` 0.01, `full_pay_min_days` 5,
+`full_pay_max_days` 20 and `full_pay_max_gain` 0.05, and 12 h eras (live:
+30 days, 60 eras, at any confirmed LCB):
 
 | Confirmed gain LCB | Days at full pay | Eras |
 |---:|---:|---:|
@@ -122,8 +130,9 @@ pay burns. A new holder that beats you replaces you earlier.
 **Worked example at the owner-proposed split A0 / B35 / C15 / D50.** This is
 the owner's proposal (plan rev6.24, set by the launch overlay), not a
 guaranteed live value. Check `cascade rules c` for `share`. A holder
-confirmed at LCB 0.03 receives **15% of emissions for 25 eras (12.5 days)**,
-then nothing. At LCB 0.05 or more it is 15% for 40 eras (20 days).
+confirmed at any LCB receives **15% of emissions for 60 eras (30 days)**
+live, then nothing. Under the shipped defaults it would be 25 eras (12.5
+days) at LCB 0.03 and 40 eras (20 days) at 0.05 or more.
 
 ## Historical data
 
@@ -136,7 +145,7 @@ prior rounds:
 
 Only days strictly before `today - embargo_days` (30) are public; the last
 30 days stay private, because the eval draws its windows from the
-`embargo_eval_days` (28) before each leg's dispatch and your recipe's
+`embargo_eval_days` (14 live) before each leg's dispatch and your recipe's
 training data must end `embargo_days` before submission. The layout is
 `data/<class>/<SYMBOL>/<tf>/<YYYY-MM>.parquet` with `tf` one of `1m`, `5m`,
 `15m`, `1h` or `funding`: columns `timestamp` (UTC, bar open) and float64
@@ -323,9 +332,9 @@ Find a round through `receipts/index.json` (round ids are seeds, not
 counters).
 
 **When are a round's judged windows public?** About 33 days after the round.
-Every leg's backtests are drawn from the `embargo_eval_days` (28) before ITS
-dispatch, so a bar judged in one round (backtest or forward) can be drawn
-again for every leg dispatched in the following ~28 days. A round is
+Every leg's backtests are drawn from the `embargo_eval_days` (14 live) before
+ITS dispatch, so a bar judged in one round (backtest or forward) can be drawn
+again for every leg dispatched in the following ~14 days. A round is
 published once its snapshot ends `embargo_days` (30) days plus 72 h before the
 earliest dispatch of any entry still to be judged; by then its bars are in
 the public post-embargo bars too.

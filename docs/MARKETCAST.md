@@ -84,7 +84,7 @@ Directions, not a recipe — the field is open:
 | Who pays | You pay the training pod (your provider key). The main validator pays for forecasting and scoring |
 | Leg length | Your `leg_hours` (≤ 12), default `[lane_c] leg_hours` = 1 h |
 | Training data | Public market bars the trainer fetches itself, ending ≥ 30 days before you submit |
-| Judged on | Windows drawn from the 28 days before your leg's dispatch (`embargo_eval_days`; inside the 30-day embargo no leg reads), 48 per asset, series and timeframe, ranked by the registering settlement's block hash; plus the closed `1mx60` / `5mx36` forward windows (DEC-CA-0074) |
+| Judged on | Windows drawn from the 14 days (live; 28 shipped) before your leg's dispatch (`embargo_eval_days`; inside the 30-day embargo no leg reads), 1 (live; 48 shipped) per asset, series and timeframe, ranked by the registering settlement's block hash; plus the closed `1mx60` / `5mx36` forward windows (DEC-CA-0074) |
 | Time to a verdict | The first settlement after your leg finishes (an inconclusive entry waits ≤ 13 h, `verdict_wait_blocks` = 3900) |
 | To win | Composite gain LCB ≥ 0.01 over the base, no suite / guard / baseline confidently worse, calibration gate, then a **confirmation** on fresh windows and a paired win over the current holder |
 | Reward | Lane C's share (25 % of emissions, taken from lane A), paid to the slot holder by a gain-tiered schedule |
@@ -312,7 +312,8 @@ cascade lane-c status https://<intake> --hotkey YOUR_SS58 --json   # the public 
 8. **Payout** (DEC-CA-0073). 100 % of the slot for `5 + 15 × clamp((LCB −
    0.01) / 0.04, 0, 1)` days (`[lane_c] full_pay_min_days` /
    `full_pay_max_days` / `full_pay_max_gain`, ramped from `[marketcast]
-   gain_margin`), rounded up to whole eras: 10 to 40 twelve-hour eras. Then
+   gain_margin`), rounded up to whole eras: 10 to 40 twelve-hour eras.
+   Live, signed overlay seq 12 sets min = max = 30 days: a flat 60 eras. Then
    the slot ends and burns unless a newer win has replaced it. There is no
    decay tail and no TTL. The win records its `full_eras`; `tier` is the
    clamped gain the duration came from. Empty slots burn.
