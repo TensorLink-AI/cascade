@@ -139,9 +139,12 @@ def build_root(spec: dict) -> None:
     root = spec["root"]
     _mount(None, "/", None, MS_REC | MS_PRIVATE)
     _mount("tmpfs", root, "tmpfs", MS_NOSUID | MS_NODEV, "size=8m,mode=0755")
+    required = set(spec.get("required") or ())
     for src, dst, ro in spec["binds"]:
         if os.path.lexists(src):
             _bind(root, src, dst, ro=bool(ro))
+        elif src in required:
+            raise RuntimeError(f"bind source {src} for {dst} does not exist")
     for dev in spec["devices"]:
         _bind(root, dev, dev, ro=False, dev=True)
     tmp = _target(root, "/tmp", is_dir=True)

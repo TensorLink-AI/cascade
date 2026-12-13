@@ -427,7 +427,16 @@ def gpu_devices() -> list[str]:
 def child_spec(*, root: Path, job: Path, snap: Path, out: Path, limits: ChildLimits,
                env: dict, exec_argv: list[str], gpu: bool, status_fd: int,
                canaries: list[str]) -> dict:
-    """The boot spec (:mod:`cascade.trainer.train_hook_boot`) — pure."""
+    """The boot spec (:mod:`cascade.trainer.train_hook_boot`) — pure.
+
+    ``job`` / ``snap`` / ``out`` are bound by ABSOLUTE path: the boot runs
+    with its cwd in the private stage dir, so a relative source (the worker's
+    default ``--work-root ./_train_work``; ``tempfile.mkdtemp`` keeps it
+    relative on 3.11) resolved nowhere, the bind was skipped and the boot
+    refused "/job/job.json is not visible" (2026-12-13 06:57, first live hook
+    leg past the data fetch). They are also ``required``: a missing one is a
+    boot failure, never a silently skipped bind."""
+    job, snap, out = (Path(os.path.abspath(str(p))) for p in (job, snap, out))
     pkg = cascade_package_dir()
     ro = [(p, p) for p in _SYSTEM_RO] + _python_binds() + [(pkg, pkg)]
     if gpu:
@@ -442,7 +451,8 @@ def child_spec(*, root: Path, job: Path, snap: Path, out: Path, limits: ChildLim
                        "fsize_mb": int(limits.fsize_mb), "nproc": int(limits.nproc),
                        "nofile": int(limits.nofile)},
             "tmp_mb": int(limits.tmp_mb), "canaries": list(canaries),
-            "must_see": [sys.executable, "/job/job.json"]}
+            "must_see": [sys.executable, "/job/job.json"],
+            "required": [str(job), str(snap), str(out)]}
 
 
 def fs_type(path) -> str:
@@ -735,7 +745,7 @@ def run_hook_leg(*, recipe, recipe_json: dict, mc, base_dir, train_snap, snap_di
     from ..shared.marketcast_recipe import recipe_record
     from .marketcast_leg import recipe_digest
 
-    tree, work = Path(tree), Path(work)
+    tree, work = Path(tree).resolve(), Path(work).resolve()
     if not ships_train_hook(tree) or hook_sha256(tree) != str(hook_sha):
         raise TrainHookInfraError(f"{TRAIN_HOOK_FILE} is not the one the trainer scanned")
     assert_snapshot_clipped(train_snap, float(cutoff))

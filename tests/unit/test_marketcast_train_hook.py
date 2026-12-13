@@ -770,6 +770,44 @@ def test_live_fault_split(tmp_path):
 
 
 
+@live
+def test_live_child_boots_from_a_relative_work_root(tmp_path, monkeypatch):
+    """2026-12-13 06:57: the worker's default ``--work-root ./_train_work``
+    made job / snap / out relative; the boot (cwd = the private stage dir)
+    skipped their binds and refused "/job/job.json is not visible"."""
+    monkeypatch.chdir(tmp_path)
+    rel = Path("_train_work")
+    rel.mkdir()
+    summary, out = _launch(rel, "ok")
+    assert json.loads((out / "summary.json").read_text())["bad"] == []
+
+
+def test_child_spec_binds_job_snap_out_by_absolute_path(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    spec = H.child_spec(root=tmp_path / "r", job=Path("w/job"), snap=Path("w/snap"),
+                        out=Path("w/out"), limits=H.ChildLimits(), env={"PATH": "/bin"},
+                        exec_argv=["/bin/true"], gpu=False, status_fd=9, canaries=[])
+    got = {d: s for s, d, _ro in spec["binds"] if d in ("/job", "/snap", "/out")}
+    assert got == {"/job": str(tmp_path / "w/job"), "/snap": str(tmp_path / "w/snap"),
+                   "/out": str(tmp_path / "w/out")}
+    assert sorted(spec["required"]) == sorted(got.values())
+
+
+def test_boot_refuses_a_missing_required_bind(tmp_path):
+    from cascade.trainer import train_hook_boot as B
+
+    spec = {"root": str(tmp_path / "r"), "binds": [[str(tmp_path / "nope"), "/job", True]],
+            "required": [str(tmp_path / "nope")], "devices": [], "tmp_mb": 1}
+    calls = []
+    B_mount = B._mount
+    try:
+        B._mount = lambda *a, **k: calls.append(a)
+        with pytest.raises(RuntimeError, match="does not exist"):
+            B.build_root(spec)
+    finally:
+        B._mount = B_mount
+
+
 def test_sandbox_root_never_lands_on_fuse():
     assert H.fs_type("/proc") == "proc"
     d = H.root_parent()
