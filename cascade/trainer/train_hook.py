@@ -377,8 +377,18 @@ def _python_binds() -> list[tuple[str, str]]:
 
 
 def cascade_root() -> str:
-    """The directory holding the ``cascade`` package (bound read-only)."""
+    """The directory holding the ``cascade`` package (the child's sys.path entry)."""
     return str(Path(__file__).resolve().parents[2])
+
+
+def cascade_package_dir() -> str:
+    """The ``cascade`` package directory itself: the only code the child gets
+    bound (read-only, at the same path). Never :func:`cascade_root`: on a pod
+    that is the image workdir (``/root/cascade``), which also holds the
+    parent's work dir (``_train_work``) — binding it shows the parent's files
+    inside the sandbox and the boot's canary check refuses (2026-12-13, the
+    first live hook leg)."""
+    return str(Path(__file__).resolve().parents[1])
 
 
 def _dedupe_binds(binds) -> list[tuple[str, str]]:
@@ -418,7 +428,8 @@ def child_spec(*, root: Path, job: Path, snap: Path, out: Path, limits: ChildLim
                env: dict, exec_argv: list[str], gpu: bool, status_fd: int,
                canaries: list[str]) -> dict:
     """The boot spec (:mod:`cascade.trainer.train_hook_boot`) — pure."""
-    ro = [(p, p) for p in _SYSTEM_RO] + _python_binds() + [(cascade_root(), cascade_root())]
+    pkg = cascade_package_dir()
+    ro = [(p, p) for p in _SYSTEM_RO] + _python_binds() + [(pkg, pkg)]
     if gpu:
         ro += [(p, p) for p in _GPU_RO]
     binds = [[s, d, True] for s, d in _dedupe_binds(ro)]
