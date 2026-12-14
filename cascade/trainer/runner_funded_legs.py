@@ -357,6 +357,7 @@ class _FundedLegMixin:
             contract_runs_lane_b_image,
             image_retry_exhausted,
             leg_key,
+            mkt_own_image_leg,
         )
 
         key = leg_key(gen.hotkey, role, getattr(seeds, "base_seed", ""))
@@ -376,7 +377,9 @@ class _FundedLegMixin:
                                         error_class="no_capacity", burn=False)
             raise ImageRetryCapped(msg)
 
-        if contract_runs_after(self.cfg, contract):
+        # a MarketCast leg rents [marketcast] pod_image (leg_round), gated by
+        # its own qualification there — never by the [v2] *_after release
+        if contract_runs_after(self.cfg, contract) and not mkt_own_image_leg(self):
             why = after_image_refusal(self.cfg)
             if why:
                 self._record_funded_failure(
