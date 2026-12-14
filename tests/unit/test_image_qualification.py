@@ -344,6 +344,53 @@ def test_funded_leg_refused_before_corpus_or_rent_unburned(armed):
     assert kw["miner_fault"] is False and kw["burn"] is False and "not qualified" in msg
 
 
+def test_a_marketcast_leg_is_never_refused_by_the_after_qualification(armed, tmp_path,
+                                                                       monkeypatch):
+    """2026-12-14: the [v2] override expiry refused a lane C leg (REFUSED — the
+    post-switch after image is not qualified) although a MarketCast leg rents
+    [marketcast] pod_image, gated by its own qualification only."""
+    from cascade.trainer import runner_funded_legs as RFL
+    from cascade.trainer.leg_pins import ImageAfterUnqualified, mkt_leg_scope, mkt_own_image_leg
+    from cascade.trainer.remote import RemoteHost
+
+    assert Q.qualification_status(armed).usable is False         # the after image IS unqualified
+    mkt = replace(armed, marketcast=replace(
+        armed.marketcast,
+        pod_image="ghcr.io/tensorlink-ai/cascade-worker:worker-v2.1.0-mkt@sha256:" + "a" * 64,
+        worker_code_fingerprint="b" * 64))
+
+    class Past(Exception):
+        pass
+
+    def past(*a, **k):
+        raise Past()
+
+    monkeypatch.setattr(RFL, "_reupload_pending", past)
+    seen = []
+    runner = SimpleNamespace(
+        cfg=mkt, _funded_leg_failures={},
+        _record_funded_failure=lambda hk, msg, **kw: seen.append(msg))
+    gen = SimpleNamespace(hotkey="hk", uid=1, ref="ns/g@sha256:" + "1" * 64)
+    args = (runner, None, gen, SimpleNamespace(base_seed=1), SW, mkt.training.at_block(SW), "")
+    assert not mkt_own_image_leg(runner)
+    with pytest.raises(ImageAfterUnqualified):                   # lane A leg: still refused
+        RFL._FundedLegMixin._run_funded_leg_scoped(*args, warm_start_ref="")
+    seen.clear()
+    with mkt_leg_scope(runner):
+        assert mkt_own_image_leg(runner)
+        with pytest.raises(Past):                                # got past the after gate
+            RFL._FundedLegMixin._run_funded_leg_scoped(*args, warm_start_ref="")
+        from cascade.trainer.leg_pins import dispatch_host_hook
+
+        hook = dispatch_host_hook(runner, fingerprint_fn=lambda h, fresh=False: FP16,
+                                  image_fn=lambda h, fresh=False: "")
+        hook.require_qualified(SW)                               # dispatch pre-check: no raise
+    assert seen == []
+    host = RemoteHost(name="lane", host="10.0.0.1", workdir="/w")
+    with pytest.raises(ImageAfterUnqualified):
+        _hook(mkt, tmp_path)(host, SW)                          # outside the scope: refused
+
+
 # ── the knob ─────────────────────────────────────────────────────────────────
 
 
