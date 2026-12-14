@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -58,6 +59,8 @@ from .stats import (
     window_shapes,
 )
 from .windows import audit_indices, draw, draw_seed, judging_open, opaque_ids, window_ids_sha256
+
+_log = logging.getLogger("cascade.laneb_arch")
 
 
 @dataclass(frozen=True)
@@ -504,11 +507,16 @@ def run_job(ctx: JobContext, key: str) -> str:
         code = getattr(e, "code", None) or "infra"
         st = led.fail(key, f"{code}: {e}"[:200], max_attempts=ctx.cfg.max_attempts)
         emit("run", "fail", key, code=code, outcome=st)
+        # the event line is sanitised to 120 chars: the full reason goes here
+        # (2026-12-13 dry run: a judge-pod sandbox boot failure was unreadable)
+        _log.warning("lane B arch job %s failed (%s, %s): %s", key, code, st, e)
         return st
     except Exception as e:  # noqa: BLE001 — our bug, never the miner's: retried, then abandoned
         st = led.fail(key, f"internal: {type(e).__name__}: {e}"[:200],
                       max_attempts=ctx.cfg.max_attempts)
         emit("run", "fail", key, code="internal", outcome=st)
+        _log.warning("lane B arch job %s failed (internal, %s): %s: %s", key, st,
+                     type(e).__name__, e)
         return st
     finally:
         if pod is not None:
@@ -528,7 +536,7 @@ def _reply(out: Path, key: str) -> dict:
     if reply.get("schema") != REPLY_SCHEMA or reply.get("job_key") != key:
         raise PodInfraError("reply schema / key mismatch")
     if reply.get("infra"):
-        raise PodInfraError(f"pod infra: {str(reply['infra'])[:120]}")
+        raise PodInfraError(f"pod infra: {str(reply['infra'])[:2000]}")
     return reply
 
 

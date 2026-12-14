@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from cascade.laneb_arch import sandbox as sb
 from cascade.laneb_arch import sandbox_boot as boot
 from cascade.laneb_arch.replay import analyse
 from cascade.laneb_arch.sandbox import MODEL_SUFFIXES, model_dir_problem
@@ -76,6 +77,26 @@ def test_model_dirs_refuse_unexpected_file_types(tmp_path):
     (tmp_path / "model" / "lib.so").write_bytes(b"\x7fELF")
     assert "not allowed" in model_dir_problem(tmp_path, "entry")
     assert ".npz" in MODEL_SUFFIXES["verify"] and ".npz" not in MODEL_SUFFIXES["entry"]
+
+
+def test_the_stage_is_never_under_the_job_work_dir(tmp_path, monkeypatch):
+    # 2026-12-13 dry run: Lium /workspace is gocryptfs (FUSE) and the kernel
+    # refuses the root tmpfs mount onto a FUSE dir; the stage (mountpoint +
+    # job copy) must sit on SANDBOX_STAGE, a local filesystem, not under work
+    code, model, work, local = (tmp_path / n for n in ("code", "model", "work", "local"))
+    (code / "cascade").mkdir(parents=True)
+    (code / "cascade" / "__init__.py").write_text("")
+    model.mkdir()
+    (model / "config.json").write_text("{}")
+    work.mkdir()
+    monkeypatch.setattr(sb, "SANDBOX_STAGE", str(local))
+    stage = sb.stage_job(work, code_root=code, model_dir=model, spec={"which": "king"})
+    assert stage.parent == local and not stage.is_relative_to(work)
+    assert (stage / "job" / "model" / "config.json").is_file()
+    other = sb.stage_job(work, code_root=code, model_dir=model, spec={"which": "king"},
+                         stage_dir=str(tmp_path / "x"))
+    assert other.parent == tmp_path / "x"
+    assert sb.SANDBOX_STAGE != "" and list(work.iterdir()) == []
 
 
 def test_frames_round_trip_without_pickle():
