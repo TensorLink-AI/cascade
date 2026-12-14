@@ -533,7 +533,8 @@ def upload_dir_to_hub(local_dir: Path | str, repo: str, hub: HubConfig | None = 
     return HubUpload(ref=HubRef(str(repo), digest), size_bytes=_dir_size_bytes(d))
 
 
-def upload_dir_to_hf(local_dir: Path | str, repo: str, *, token: str | None = None) -> HubUpload:
+def upload_dir_to_hf(local_dir: Path | str, repo: str, *, token: str | None = None,
+                     private: bool = False, endpoint: str | None = None) -> HubUpload:
     """Mirror a generator folder to a HuggingFace **model** repo and return its
     immutable ``repo@hf:<commit_sha>`` ref — a miner's escape hatch for submitting
     when the Hippius Hub OCI registry is down.
@@ -551,6 +552,12 @@ def upload_dir_to_hf(local_dir: Path | str, repo: str, *, token: str | None = No
     content-addressed, so re-uploading identical content yields a *new* ref. It
     still locates + pins the submission, which is all the chain commit needs.
     Auth: ``HF_TOKEN`` / ``HUGGINGFACE_API_KEY``.
+
+    ``private=True`` (trainer checkpoints, owner 2026-12-14) creates the repo
+    private and makes an existing public one private; a miner's generator
+    escape hatch keeps the default (public: the trainer must read it).
+    ``endpoint`` points the same client at another huggingface_hub server
+    (the Hippius Hub, :func:`upload_dir_to_hippius_hf`).
     """
     d = Path(local_dir)
     if not d.is_dir():
@@ -567,9 +574,12 @@ def upload_dir_to_hf(local_dir: Path | str, repo: str, *, token: str | None = No
             f"mirroring {d} to HF repo {repo} requires an HF token: set HF_TOKEN "
             "(or HUGGINGFACE_API_KEY)."
         )
-    api = HfApi(token=tok)
+    api = HfApi(token=tok, endpoint=endpoint) if endpoint else HfApi(token=tok)
     with contextlib.suppress(Exception):  # may already exist / no create perm
-        api.create_repo(str(repo), repo_type="model", private=False, exist_ok=True)
+        api.create_repo(str(repo), repo_type="model", private=private, exist_ok=True)
+    if private:
+        with contextlib.suppress(Exception):  # an existing repo created public
+            api.update_repo_settings(str(repo), private=True, repo_type="model")
     info = api.upload_folder(
         repo_id=str(repo), folder_path=str(d), repo_type="model",
         allow_patterns=ALLOW_PATTERNS, ignore_patterns=UNPUBLISHED_PATTERNS,
@@ -585,6 +595,41 @@ def upload_dir_to_hf(local_dir: Path | str, repo: str, *, token: str | None = No
     if not re.fullmatch(r"[0-9a-f]{40}", oid):
         raise StorageError(f"HF upload returned no usable commit sha: {info!r}")
     return HubUpload(ref=HubRef(str(repo), f"hf:{oid}"), size_bytes=_dir_size_bytes(d))
+
+
+# The Hippius Hub stopped taking models over the OCI registry API (2026-12-11:
+# "the registry API takes container images, not models ... Push models with
+# huggingface_hub: set HF_ENDPOINT=https://hub.hippius.com and use a hip_ key").
+# Checkpoints go there through huggingface_hub, PRIVATE, under the same repo
+# names; the ref keeps the ``repo@hf:<commit>`` grammar every checker parses.
+HIPPIUS_HF_TOKEN_ENV = "HIPPIUS_HF_TOKEN"
+HIPPIUS_HF_ENDPOINT_ENV = "HIPPIUS_HF_ENDPOINT"
+HIPPIUS_HF_ENDPOINT_DEFAULT = "https://hub.hippius.com"
+
+
+def hippius_hf_endpoint() -> str:
+    """``HIPPIUS_HF_ENDPOINT`` or the Hippius Hub. Never ``HF_ENDPOINT`` (real HF)."""
+    return str(os.environ.get(HIPPIUS_HF_ENDPOINT_ENV) or HIPPIUS_HF_ENDPOINT_DEFAULT).rstrip("/")
+
+
+def hippius_hf_token() -> str:
+    """The Hippius Hub key (``hip_...``) or "" when this process holds none."""
+    return str(os.environ.get(HIPPIUS_HF_TOKEN_ENV) or "").strip()
+
+
+def upload_dir_to_hippius_hf(local_dir: Path | str, repo: str) -> HubUpload:
+    """Push a folder to a PRIVATE Hippius Hub model repo via huggingface_hub and
+    return its ``repo@hf:<commit_sha>`` ref (read back by :func:`fetch_from_hub`,
+    which tries the Hippius Hub first for ``hf:`` refs)."""
+    tok = hippius_hf_token()
+    if not tok:
+        raise HubAuthError(f"pushing {local_dir} to the Hippius Hub needs {HIPPIUS_HF_TOKEN_ENV}")
+    return _retry_hub_op(
+        lambda: upload_dir_to_hf(local_dir, repo, token=tok, private=True,
+                                 endpoint=hippius_hf_endpoint()),
+        f"Hippius Hub upload of {local_dir} to {repo}",
+        attempts=UPLOAD_MAX_ATTEMPTS, base_delay=UPLOAD_BACKOFF_BASE_S,
+    )
 
 
 def upload_dir_to_hub_or_hf(
@@ -612,18 +657,37 @@ def upload_dir_to_hub_or_hf(
     ``hf_repo`` the Hub error propagates unchanged (the prior, Hub-only behaviour),
     so callers that must not silently mirror off-Hub are unaffected.
     """
+    import logging
+
+    log = logging.getLogger("cascade.storage")
+    if hippius_hf_token():
+        try:
+            return upload_dir_to_hippius_hf(local_dir, repo)
+        except StorageError as e:
+            log.warning("Hippius Hub (huggingface_hub) upload of %s to %s failed (%s); "
+                        "trying the OCI registry", local_dir, repo, e)
     try:
         return upload_dir_to_hub(local_dir, repo, hub)
     except StorageError as hub_exc:
         if not hf_repo:
             raise
-        import logging
-
-        logging.getLogger("cascade.storage").warning(
-            "Hub upload of %s to %s failed (%s); mirroring to HuggingFace %s",
+        log.warning(
+            "Hub upload of %s to %s failed (%s); mirroring to HuggingFace %s (private)",
             local_dir, repo, hub_exc, hf_repo,
         )
-        return upload_dir_to_hf(local_dir, hf_repo, token=hf_token)
+        return upload_dir_to_hf(local_dir, hf_repo, token=hf_token, private=True)
+
+
+def _hf_not_there(exc: BaseException) -> bool:
+    """A huggingface_hub fetch failed because the repo / revision is not on that
+    server (or not visible to this key) — try the next server, never retry."""
+    cause = exc.__cause__ or exc
+    name = type(cause).__name__
+    if name in ("RepositoryNotFoundError", "RevisionNotFoundError", "GatedRepoError",
+                "EntryNotFoundError"):
+        return True
+    code = getattr(getattr(cause, "response", None), "status_code", None)
+    return code in (401, 403, 404)
 
 
 # Written into a snapshot dir as the LAST step before the atomic rename into
@@ -1026,14 +1090,33 @@ def fetch_from_hub(ref: HubRef | str, dest_dir: Path | str, hub: HubConfig | Non
             from huggingface_hub import snapshot_download as hf_snapshot_download
 
             hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_API_KEY")
-            _retry_hub_op(
-                lambda: hf_snapshot_download(
-                    repo_id=ref.repo, revision=ref.digest[3:], local_dir=str(tmp),
-                    allow_patterns=allow, ignore_patterns=ignore,
-                    token=hf_token,
-                ),
-                f"fetch of {ref.immutable_ref}",
-            )
+            got = False
+            if hippius_hf_token():
+                # a checkpoint pushed to the Hippius Hub (private, same grammar);
+                # not there (404 / unknown revision) -> the real-HF mirror below
+                try:
+                    _retry_hub_op(
+                        lambda: hf_snapshot_download(
+                            repo_id=ref.repo, revision=ref.digest[3:], local_dir=str(tmp),
+                            allow_patterns=allow, ignore_patterns=ignore,
+                            token=hippius_hf_token(), endpoint=hippius_hf_endpoint(),
+                        ),
+                        f"Hippius Hub fetch of {ref.immutable_ref}",
+                    )
+                    got = True
+                except StorageError as e:
+                    if not _hf_not_there(e):
+                        raise
+                    shutil.rmtree(tmp, ignore_errors=True)
+            if not got:
+                _retry_hub_op(
+                    lambda: hf_snapshot_download(
+                        repo_id=ref.repo, revision=ref.digest[3:], local_dir=str(tmp),
+                        allow_patterns=allow, ignore_patterns=ignore,
+                        token=hf_token,
+                    ),
+                    f"fetch of {ref.immutable_ref}",
+                )
         else:
             try:
                 from hippius_hub import snapshot_download
