@@ -91,6 +91,8 @@ EXIT = {
     "gpu_refused": 6, "cohort_open": 7, "not_qualified": 8, "state_conflict": 9,
     "step_failed": 10, "teardown_unverified": 11, "host_mismatch": 12,
 }
+# the remote build script's exit code for a pool_d_publish stale_data refusal
+STALE_SKIP_RC = 75
 
 
 class ElasticError(RuntimeError):
@@ -1133,8 +1135,15 @@ def builder_run_script(b: BuilderConfig, *, as_of_ts: int, now_ts: int, started_
             "--chain-toml chain.toml", extra, "\"${prior[@]}\"") if x),
         "finished=\"$(date +%s)\"",
         "step publish",
-        f"{py} cascade.pool.pool_d_publish publish --pool-d {q(out)} --chain-toml chain.toml "
-        f"--started-ts {int(started_ts)} --finished-ts \"$finished\"",
+        # a stale_data refusal (no new first-seen data since the last snapshot)
+        # exits STALE_SKIP_RC: a skip, not a failure (2026-12-14: the mirror
+        # advances every ~3 h, the builder runs hourly)
+        "pub_err=\"$(mktemp)\"",
+        f"if ! {py} cascade.pool.pool_d_publish publish --pool-d {q(out)} --chain-toml chain.toml "
+        f"--started-ts {int(started_ts)} --finished-ts \"$finished\" 2>\"$pub_err\"; then "
+        "cat \"$pub_err\" >&2; "
+        f"if grep -q '^error: stale_data:' \"$pub_err\"; then exit {STALE_SKIP_RC}; fi; exit 2; fi",
+        "cat \"$pub_err\" >&2",
         "step state_push",
         f".venv/bin/cascade-laned elastic state-push --chain-toml chain.toml "
         f"--forge-dir {q(b.forge_dir)} --pool-d {q(out)}",
@@ -1217,6 +1226,11 @@ def run_steps(steps: Sequence[tuple[str, list[str]]], *, dry_run: bool,
             out.append({"step": name, "dry_run": True})
             continue
         rc = runner(list(argv))
+        if name == "pool_d_build_publish" and rc == STALE_SKIP_RC:
+            out.append({"step": name, "rc": rc, "skipped": "stale_data"})
+            print(f"SKIP {name}: no new data since the last pool_d snapshot "
+                  "(stale_data refusal); nothing published", file=sys.stderr)
+            break
         out.append({"step": name, "rc": rc})
         if rc != 0:
             raise ElasticError("step_failed", f"{name} exited {rc}")

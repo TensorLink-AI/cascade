@@ -295,3 +295,41 @@ def test_shipped_build_args_match_lane_a_publish_flags():
     assert "--mv-pack" in args
     i = args.index("--max-panel-series-per-feed")
     assert args[i + 1] == published.group(1)
+
+
+def _publish_fragment(m, stub):
+    b = m.load_config(CONFIG).builder
+    lines = m.builder_run_script(b, as_of_ts=T0 - 300, now_ts=T0, started_ts=T0).split("\n")
+    i = next(k for k, x in enumerate(lines) if x.startswith("pub_err="))
+    return "\n".join(["set -euo pipefail", "finished=1", *lines[i:i + 3]]).replace(
+        ".venv/bin/python -P -m", str(stub))
+
+
+@pytest.mark.parametrize("stderr,rc", [
+    ("error: stale_data: pool_d-1: newest first-seen point 5 did not advance", 75),
+    ("error: digest_mismatch: x", 2),
+    ("", 0),
+])
+def test_publish_stale_refusal_exits_the_skip_code(tmp_path, stderr, rc):
+    # 2026-12-14: the forge mirror advances every ~3 h, the builder runs
+    # hourly; a stale_data refusal is a skip, any other refusal still fails
+    import subprocess
+    m = mod()
+    stub = tmp_path / "py"
+    stub.write_text(f"#!/bin/bash\necho {stderr!r} >&2\nexit {2 if stderr else 0}\n")
+    stub.chmod(0o755)
+    r = subprocess.run(["bash", "-c", _publish_fragment(m, stub)], capture_output=True, text=True)
+    assert r.returncode == rc == (m.STALE_SKIP_RC if "stale" in stderr else rc)
+    assert stderr in r.stderr
+
+
+def test_a_stale_skip_is_not_a_failed_run():
+    m = mod()
+    steps = [("mirror_sync", ["a"]), ("pool_d_build_publish", ["b"])]
+    out = m.run_steps(steps, dry_run=False, runner=lambda argv: 75 if argv == ["b"] else 0)
+    assert out[-1] == {"step": "pool_d_build_publish", "rc": 75, "skipped": "stale_data"}
+    with pytest.raises(m.ElasticError) as ei:                   # only the publish step
+        m.run_steps([("mirror_sync", ["a"])], dry_run=False, runner=lambda argv: 75)
+    assert ei.value.code == "step_failed"
+    with pytest.raises(m.ElasticError):                         # other publish refusals fail
+        m.run_steps(steps, dry_run=False, runner=lambda argv: 2 if argv == ["b"] else 0)
