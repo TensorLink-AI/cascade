@@ -106,6 +106,25 @@ def best_per_target(judgements: list[LaneCJudgement]) -> dict[str, LaneCJudgemen
     return best
 
 
+def wins_now(judgements: list[LaneCJudgement]) -> list[LaneCJudgement]:
+    """Owner 2026-12-16 ("it shouldn't be a rescore"): a MarketCast win is
+    IMMEDIATE — each ``mkt:`` target's best judge-phase passer is offered to
+    its slot at the settlement that judged it, no confirm re-score. Passing
+    confirms (entries already pending under the old rule, and classic lane-C
+    targets, which keep pending → confirm) are offered as before. Ordered by
+    target, then the best key."""
+    best = best_per_target(judgements)
+    out = [j for j in judgements if j.passed and (
+        j.phase == "confirm"
+        or (is_mkt_target(j.entry.target) and best.get(j.entry.target) is j))]
+    return sorted(out, key=lambda j: (j.entry.target, _best_key(j)))
+
+
+def is_win_row(j: LaneCJudgement) -> bool:
+    """A judgement offered to its slot this settlement (:func:`wins_now`)."""
+    return bool(j.passed) and j.outcome in (OUTCOME_CONFIRMED, OUTCOME_BELOW_HOLDER)
+
+
 def _holder_dict(w: TargetWin | None) -> dict | None:
     if w is None:
         return None
@@ -146,8 +165,7 @@ def resolve_outcomes(state: LaneCState, judgements: list[LaneCJudgement], *, rou
     ``deferred``; any other carried entry ``dropped``."""
     best = best_per_target(judgements)
     shadow = LaneCState(slots=dict(state.slots))
-    for j in sorted((j for j in judgements if j.phase == "confirm" and j.passed),
-                    key=lambda j: (j.entry.target, _best_key(j))):
+    for j in wins_now(judgements):
         j.holder = _holder_dict(shadow.slots.get(j.entry.target))
         w = _confirmed_win(j, round_id=round_id, settle_block=settle_block, era_index=era_index)
         j.outcome = OUTCOME_CONFIRMED if shadow.record(w) else OUTCOME_BELOW_HOLDER
@@ -164,7 +182,9 @@ def resolve_outcomes(state: LaneCState, judgements: list[LaneCJudgement], *, rou
                 j.outcome = OUTCOME_PENDING if waits else OUTCOME_DROPPED
                 continue
         elif best.get(j.entry.target) is j:
-            j.outcome = OUTCOME_PENDING
+            if not is_mkt_target(j.entry.target):
+                j.outcome = OUTCOME_PENDING
+            # mkt: labelled confirmed / below holder above (wins_now)
         elif waits:
             j.outcome = OUTCOME_DEFERRED
         elif j.carried:
@@ -184,8 +204,7 @@ def apply_lane_c(state: LaneCState, judgements: list[LaneCJudgement], *, round_i
     resolve_outcomes(state, judgements, round_id=round_id, settle_block=settle_block,
                      era_index=era_index)
     wins = []
-    for j in sorted((j for j in judgements if j.phase == "confirm" and j.passed),
-                    key=lambda j: (j.entry.target, _best_key(j))):
+    for j in wins_now(judgements):
         w = _confirmed_win(j, round_id=round_id, settle_block=settle_block, era_index=era_index)
         if state.record(w):
             wins.append(w)
@@ -247,7 +266,7 @@ def judgements_record(judgements: list[LaneCJudgement]) -> list[dict]:
                "base_pointer": j.base_pointer}
         if j.carried or j.phase == "confirm":
             row["origin_round"] = j.origin_round
-        if j.phase == "confirm" and j.passed:
+        if is_win_row(j):
             row["holder"] = j.holder
             # the tier a confirmed win records (re-derived by the audit)
             row["full_pay"] = dict(j.full_pay or {})
@@ -586,5 +605,6 @@ class LaneCMixin:
 __all__ = [
     "LaneCJudgement", "LaneCMixin", "LaneCTransient", "OUTCOME_BELOW_HOLDER",
     "OUTCOME_CONFIRMED", "OUTCOME_DEFERRED", "OUTCOME_DROPPED", "OUTCOME_PENDING",
-    "apply_lane_c", "best_per_target", "judgements_record", "resolve_outcomes",
+    "apply_lane_c", "best_per_target", "is_win_row", "judgements_record", "resolve_outcomes",
+    "wins_now",
 ]

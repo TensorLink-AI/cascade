@@ -3899,9 +3899,16 @@ def check_lane_c(receipt: RoundReceipt, cfg: ChainConfig) -> CheckResult:
                                                       rel_tol=1e-12):
             return _fail(name, f"{who}: level {r.get('alpha')} != {want_alpha} (alpha / k, "
                                f"k = {k})")
-        if phase == "confirm":
-            if outcome not in (("confirmed", "below holder LCB") if r.get("passed")
-                               else (("pending",) if waits else ("dropped",))):
+        # owner 2026-12-16: a MarketCast target's best judge-phase passer
+        # takes its slot IMMEDIATELY (confirmed / below holder LCB), no confirm
+        immediate = bool(terms["mkt"] and phase == "judge"
+                         and outcome in ("confirmed", "below holder LCB"))
+        if immediate and not r.get("passed"):
+            return _fail(name, f"{who}: outcome {outcome!r} without a pass")
+        if phase == "confirm" or immediate:
+            if phase == "confirm" and outcome not in (
+                    ("confirmed", "below holder LCB") if r.get("passed")
+                    else (("pending",) if waits else ("dropped",))):
                 return _fail(name, f"{who}: outcome {outcome!r} inconsistent with passed="
                                    f"{bool(r.get('passed'))}")
             if r.get("passed"):
@@ -3951,7 +3958,7 @@ def check_lane_c(receipt: RoundReceipt, cfg: ChainConfig) -> CheckResult:
         if missing:
             return _fail(name, f"{who} passed without the public guard "
                                f"{missing} configured for {t}")
-        if phase == "confirm":
+        if phase == "confirm" or immediate:
             # the gain-scaled full-pay duration a confirmed win records
             # (DEC-CA-0073), re-derived from this row's gain LCB on the era
             # grid in force at this settlement
@@ -3974,7 +3981,9 @@ def check_lane_c(receipt: RoundReceipt, cfg: ChainConfig) -> CheckResult:
         if str(r.get("phase", "judge")) != "judge":
             continue
         t, is_best = str(r.get("target")), best.get(_lane_c_group(r)) is r
-        if is_best != (str(r.get("outcome", "") or "") == "pending"):
+        won = (("confirmed", "below holder LCB")
+               if _lane_c_row_terms(t, lc, _family_mc(cfg, t))["mkt"] else ("pending",))
+        if is_best != (str(r.get("outcome", "") or "") in won):
             return _fail(name, f"target {t}: the pending entry is not the best passer "
                                f"(highest gain LCB) — row {r.get('hotkey')}")
     paid_now = {str(w.get("target")): w for w in ((pay or {}).get("wins") or ())

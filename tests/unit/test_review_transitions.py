@@ -262,8 +262,11 @@ def test_lane_c_confirms_only_the_final_holder_and_labels_the_runner_up():
     assert [r.outcome for r in rows] == ["below holder LCB", "confirmed"]
     assert state.slots["mkt:returns"].hotkey == "alice"
     rows = [judgement("alice", 0.08, "judge"), judgement("carol", 0.06, "judge")]
-    apply_lane_c(LaneCState(), rows, round_id="r2", settle_block=90)
-    assert [r.outcome for r in rows] == ["pending", "not_selected"]
+    st2 = LaneCState()
+    apply_lane_c(st2, rows, round_id="r2", settle_block=90)
+    # owner 2026-12-16: an mkt target's best judge-phase passer wins IMMEDIATELY
+    assert [r.outcome for r in rows] == ["confirmed", "not_selected"]
+    assert st2.slots["mkt:returns"].hotkey == "alice" and st2.pending == []
 
 
 def test_marketcast_audit_refuses_two_confirmed_rows_on_one_target(cfg, tmp_path):
@@ -274,10 +277,12 @@ def test_marketcast_audit_refuses_two_confirmed_rows_on_one_target(cfg, tmp_path
     from .test_marketcast_validator import BLOCK, EB, _rc, _three_rounds
 
     flow = _three_rounds(cfg, tmp_path)
-    rows = list(flow.rows[2])
+    rows = list(flow.rows[1])          # the win is immediate: decided at 1002
     winner = next(row for row in rows if row.get("outcome") == "confirmed")
     forged = copy.deepcopy(winner)
-    forged["hotkey"] = "different-miner"
+    # a second confirmed row on the target (a carried confirm, level alpha)
+    forged.update(hotkey="different-miner", phase="confirm", origin_round="1000",
+                  alpha=flow.r.cfg.lane_c.alpha)
     rows.append(forged)
-    check = check_lane_c(_rc("1003", BLOCK + 2 * EB, rows), flow.r.cfg)
+    check = check_lane_c(_rc("1002", BLOCK + EB, rows), flow.r.cfg)
     assert check.status == "FAIL" and "two confirmed rows" in check.detail

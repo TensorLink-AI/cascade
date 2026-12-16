@@ -1533,10 +1533,10 @@ class MarketCastMixin:
             else:
                 for item in todo:
                     self._mkt_publish_round(item, holders=holders)
-        from .lane_c import OUTCOME_BELOW_HOLDER, OUTCOME_CONFIRMED, _holder_dict
+        from .lane_c import OUTCOME_BELOW_HOLDER, OUTCOME_CONFIRMED, _holder_dict, is_win_row
 
         for j in judgements:
-            if j.phase == "confirm" and j.passed:
+            if is_win_row(j):
                 holder = work.slots.get(j.entry.target)
                 holds = holder is not None and (holder.hotkey, holder.trained_pointer) == (
                     j.entry.miner_hotkey, j.entry.trained_pointer)
@@ -1697,10 +1697,10 @@ class MarketCastMixin:
         from .lane_c import (
             OUTCOME_DEFERRED,
             OUTCOME_PENDING,
-            _best_key,
             _confirmed_win,
             _pending_of,
             resolve_outcomes,
+            wins_now,
         )
 
         mc = self._mkt_cfg()
@@ -1789,8 +1789,7 @@ class MarketCastMixin:
         resolve_outcomes(work, js, round_id=settle_rid, settle_block=settle_block,
                          era_index=era_index)
         offered: list[TargetWin] = []
-        for j in sorted((j for j in js if j.phase == "confirm" and j.passed),
-                        key=lambda j: (j.entry.target, _best_key(j))):
+        for j in wins_now(js):        # owner 2026-12-16: mkt wins are immediate
             w = _confirmed_win(j, round_id=settle_rid, settle_block=settle_block,
                                era_index=era_index)
             work.record(w)

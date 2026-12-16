@@ -120,7 +120,7 @@ def test_snapshots_persist_and_keep_the_newest(tmp_path):
 
 # ── the validator: snapshot → main's signed record → chain ───────────────────
 
-SETTLE = T.BLOCK + 2 * T.EB          # round 1003's boundary in _three_rounds
+SETTLE = T.BLOCK + T.EB              # round 1002's boundary: the (immediate) win
 
 
 def _holder(r, reg_calls):
@@ -140,7 +140,7 @@ def test_boundary_snapshot_decides_without_a_chain_read(cfg, tmp_path):
         _holder(r, calls)
         r._lane_c_reg_snapshots().put(SETTLE - 1, {"alice": 7})   # "former" deregistered
 
-    f = T._three_rounds(cfg, tmp_path, before_confirm=hook)
+    f = T._three_rounds(cfg, tmp_path, before_confirm=hook, stop_after_win=True)
     assert calls == []                                            # no chain read at all
     assert f.r._lane_c().slots[TARGET].hotkey == "alice"         # former evicted
     rec = f.r._lane_c_receipt_kw([])["lane_c_registrations"]
@@ -151,8 +151,8 @@ def test_boundary_snapshot_decides_without_a_chain_read(cfg, tmp_path):
 def _main_receipt(cfg, store, rec, *, signer):
     from .receipt_fixture import make_rejected_receipt
 
-    rc = replace(make_rejected_receipt(cfg), round_id="1003", lane_c_registrations=rec)
-    store.objs[receipt_round_key("1003", T.MAIN_KP.ss58_address)] = dump_receipt(
+    rc = replace(make_rejected_receipt(cfg), round_id="1002", lane_c_registrations=rec)
+    store.objs[receipt_round_key("1002", T.MAIN_KP.ss58_address)] = dump_receipt(
         sign_receipt(rc, signer))
 
 
@@ -165,7 +165,7 @@ def test_late_node_uses_the_main_validators_signed_record(cfg, tmp_path):
         _holder(r, calls)
         _main_receipt(cfg, r._lane_c_store, rec, signer=T.MAIN_KP)
 
-    f = T._three_rounds(cfg, tmp_path, before_confirm=hook)
+    f = T._three_rounds(cfg, tmp_path, before_confirm=hook, stop_after_win=True)
     assert calls == []                                            # the record, not history
     assert f.r._lane_c().slots[TARGET].hotkey == "alice"
     assert f.r._lane_c_receipt_kw([])["lane_c_registrations"] == rec
@@ -180,7 +180,7 @@ def test_a_record_not_signed_by_the_main_is_ignored_for_the_chain(cfg, tmp_path)
         _holder(r, calls)
         _main_receipt(cfg, r._lane_c_store, rec, signer=T.TRAINER_KP)  # wrong key
 
-    f = T._three_rounds(cfg, tmp_path, before_confirm=hook)
+    f = T._three_rounds(cfg, tmp_path, before_confirm=hook, stop_after_win=True)
     assert calls == [("former", SETTLE - 1)]                     # fell back to the chain
     assert f.r._lane_c().slots[TARGET].hotkey == "former"        # registered: kept
     assert f.r._lane_c_receipt_kw([])["lane_c_registrations"]["rows"] == [

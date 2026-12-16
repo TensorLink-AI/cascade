@@ -255,19 +255,24 @@ def _rc(rid, block, rows):
 # ── the full flow: register → rows → recorded → judged → confirm → slot ─────
 
 
-def _three_rounds(cfg, tmp_path, *, king2=False, before_confirm=None):
+def _three_rounds(cfg, tmp_path, *, king2=False, before_confirm=None, stop_after_win=False):
     s1, s2 = _snapshot(tmp_path, 5000, "s1"), _snapshot(tmp_path, 9000, "s2")
     store = _Store()
     es = [_entry("alice"), _entry("carol")]
     r = _runner(cfg, tmp_path / "v", store, lambda b: s1 if b < BLOCK + EB else s2,
                 history=_history(es))
     rows1 = _rows(r, _settle(store, "1001", es))
+    if before_confirm is not None:     # the win is decided at 1002 (immediate)
+        before_confirm(r)
     rows2 = _rows(r, _settle(store, "1002", [], prev="1001", block=BLOCK + EB, bind=True,
                              reports={"1001": _recorded(store, "1001")}))
-    if before_confirm is not None:
-        before_confirm(r)
+    if stop_after_win:
+        return SimpleNamespace(s1=s1, s2=s2, store=store, r=r, rows=(rows1, rows2, []))
     rows3 = _rows(r, _settle(store, "1003", [], prev="1002", block=BLOCK + 2 * EB,
-                             reports={"1002": _recorded(store, "1002")},
+                             # owner 2026-12-16: the win is immediate — no confirm
+                             # round is published for 1002 when nothing is pending
+                             reports=({"1002": _recorded(store, "1002")}
+                                      if "marketcast/round-1002.json" in store.objs else {}),
                              king=KING2_PTR if king2 else KING_PTR))
     return SimpleNamespace(s1=s1, s2=s2, store=store, r=r, rows=(rows1, rows2, rows3))
 
@@ -288,7 +293,7 @@ def test_ineligible_holder_cannot_block_a_lower_lcb_confirmed_win(cfg, tmp_path,
 
     f = _three_rounds(cfg, tmp_path, before_confirm=holder)
     assert f.r._lane_c().slots["mkt:returns"].hotkey == "alice"
-    confirmed = [r for r in f.rows[2] if r.get("outcome") == "confirmed"]
+    confirmed = [r for r in f.rows[1] if r.get("outcome") == "confirmed"]
     assert [r["hotkey"] for r in confirmed] == ["alice"]
 
 
@@ -304,35 +309,32 @@ def test_register_record_judge_confirm_and_slot(cfg, tmp_path):
     for e in rep1.entries:                        # every window a row, sidecar bound
         assert e.quantiles_key in f.store.objs
         assert hashlib.sha256(f.store.objs[e.quantiles_key]).hexdigest() == e.quantiles_sha256
-    # base forecasts are cached per window: carol reused alice's (and round
-    # 1002 forecast only its own, fresh windows)
-    rep2 = load_mkt_report(f.store.objs["marketcast/round-1002.json"])
-    assert f.r._calls["base"].n == len(rep1.entries[0].windows) + len(rep2.entries[0].windows)
+    # base forecasts are cached per window: carol reused alice's
+    assert f.r._calls["base"].n == len(rep1.entries[0].windows)
     by = {(x["hotkey"], x["phase"]): x for x in rows2 if "error" not in x}
     a, c = by[("alice", "judge")], by[("carol", "judge")]
-    assert a["passed"] and a["outcome"] == "pending" and a["k"] == 2
+    # owner 2026-12-16 ("it shouldn't be a rescore"): the best judge-phase
+    # passer takes the slot at THIS settlement — no pending, no confirm round
+    assert a["passed"] and a["outcome"] == "confirmed" and a["k"] == 2
     assert a["alpha"] == pytest.approx(MC.alpha / 2)
     assert a["mkt"]["round"] == "1001" and a["mkt"]["entry_round"] == "1001"
     assert a["mkt"]["train_time"] == _tt(BLOCK - 100)
     assert a["base_pointer"] == MC.base_pointer               # the pinned base, never the king
+    assert a["full_pay"] and a["holder"] is None
     assert not c["passed"] and c["outcome"] == "dropped"
-    a3 = {(x["hotkey"], x["phase"]): x for x in rows3 if "error" not in x}[("alice", "confirm")]
-    assert a3["outcome"] == "confirmed" and a3["mkt"]["fresh_after"] == float(f.s1.end)
+    assert "marketcast/round-1002.json" not in f.store.objs    # nothing left to confirm
+    assert not [x for x in rows3 if x.get("phase") == "confirm"]
     # DEC-CA-0074: the judge drew from the embargo before the dispatch, by the
-    # registering round's hash; the confirm from the OTHER half (never a window
-    # its judge scored) plus forwards after the judge snapshot
-    d1, d2 = rep1.entries[0].draw, rep2.entries[0].draw
+    # registering round's hash
+    d1 = rep1.entries[0].draw
     assert (d1["phase"], d1["half"], d1["block"], d1["block_hash"]) == (
         "judge", 0, BLOCK, _bhash(BLOCK))
-    assert (d2["phase"], d2["half"], d2["block_hash"]) == ("confirm", 1, _bhash(BLOCK + EB))
-    jw, cw = rep1.entries[0].windows, rep2.entries[0].windows
-    assert jw and cw and not {w.wid for w in jw} & {w.wid for w in cw}
+    jw = rep1.entries[0].windows
     assert any(w.end <= d1["hi"] for w in jw) and any(w.start > d1["hi"] for w in jw)
-    assert all(w.end <= d2["hi"] or w.start > f.s1.end for w in cw)
     assert set(a["mkt"]["kinds"]) == {"backtest", "forward"}
     assert a["mkt"]["draw"]["block_hash"] == _bhash(BLOCK)
     slot = f.r._lane_c().slots["mkt:returns"]
-    assert (slot.hotkey, slot.win_block, slot.base_pointer) == ("alice", BLOCK + 2 * EB,
+    assert (slot.hotkey, slot.win_block, slot.base_pointer) == ("alice", BLOCK + EB,
                                                                MC.base_pointer)
     assert f.r._lane_c().mkt_backlog == []
     # the audit: tier-0 lane-C checks + the full MarketCast replay (every loss
@@ -647,11 +649,10 @@ def test_mkt_is_judged_with_no_king(cfg, tmp_path):
     rows = _rows(r, _settle(store, "1002", [], prev="1001", block=BLOCK + EB, with_king=False,
                             reports={"1001": _recorded(store, "1001")}))
     by = {(x.get("hotkey"), x.get("phase")): x for x in rows if "error" not in x}
-    assert by[("alice", "judge")]["passed"] and by[("alice", "judge")]["outcome"] == "pending"
-    rows = _rows(r, _settle(store, "1003", [], prev="1002", block=BLOCK + 2 * EB,
-                            with_king=False, reports={"1002": _recorded(store, "1002")}))
+    # owner 2026-12-16: the win is immediate, king or no king
+    assert by[("alice", "judge")]["passed"] and by[("alice", "judge")]["outcome"] == "confirmed"
     assert {"error": "no_king"} not in rows                         # never needs one
-    assert any(x.get("hotkey") == "alice" and x.get("phase") == "confirm" for x in rows)
+    assert r._lane_c().slots["mkt:returns"].hotkey == "alice"
     from cascade.audit.checks import check_lane_c_chain
 
     assert check_lane_c_chain([_rc("1002", BLOCK + EB, rows)], r.cfg).status == "PASS"
@@ -678,8 +679,7 @@ def test_duplicate_weights_lose_to_the_earliest_commit(cfg, tmp_path):
     _rows(r2, _settle(store2, "1001", [copy]))
     _rows(r2, _settle(store2, "1002", [], prev="1001", block=BLOCK + EB,
                       reports={"1001": _recorded(store2, "1001")}))
-    _rows(r2, _settle(store2, "1003", [], prev="1002", block=BLOCK + 2 * EB,
-                      reports={"1002": _recorded(store2, "1002")}))
+    _rows(r2, _settle(store2, "1003", [], prev="1002", block=BLOCK + 2 * EB))
     assert r2._lane_c().slots["mkt:returns"].hotkey == "erin"
     got = _judge(r2, _settle(store2, "1004", [orig], prev="1003", block=BLOCK + 3 * EB))
     ev = got[("erin", "judge", "register")]
