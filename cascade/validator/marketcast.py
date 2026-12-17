@@ -1989,13 +1989,17 @@ class MarketCastMixin:
 
             st = self._lane_c()
             b = int(head_block)
-            eb = int(effective_epoch_blocks(self.cfg.round, b))
+            # The adopted overlay's view, as a settlement judges under it: the
+            # base file's [marketcast] (48 windows/cell) gave a draw the fold
+            # refused when overlay #17 set 4 (2026-12-17 12:31 resume).
+            cfg = self.cfg_at(b) if hasattr(self, "cfg_at") else self.cfg
+            eb = int(effective_epoch_blocks(cfg.round, b))
             until = b // eb * eb + eb
             retry = self.__dict__.setdefault("_mkt_pub_retry", {})
-            lane_c = getattr(self.cfg, "lane_c", None)
+            lane_c = getattr(cfg, "lane_c", None)
             queued = 0
             for kind in [MKT_KIND, *sorted(dict(getattr(st, "comp", {}) or {}))]:
-                mc = mc_for(self.cfg, kind)
+                mc = mc_for(cfg, kind)
                 if kind in retry or mc is None or not mc.active(b):
                     continue
                 comp = lane_c.competition(kind) if lane_c is not None else None
