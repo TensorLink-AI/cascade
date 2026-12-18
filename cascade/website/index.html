@@ -1293,324 +1293,566 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
   .verdict > .stat, .gate-cell { padding:12px; }
 }
 
+
+/* ============================================================
+   Redesign 2026-12-18 (design/mining-design.dc.html): brand tokens,
+   dark only, square corners, no shadows, rules rather than boxes.
+   The technical panels below keep their markup and are restyled
+   through these tokens.
+   ============================================================ */
+:root, :root[data-theme="dark"], :root[data-theme="light"] {
+  --ground:#141B17; --raised:#1A231E; --hl:#4B6152;
+  --rule:rgba(232,225,211,0.4); --rule-faint:rgba(232,225,211,0.14); --ink-80:rgba(232,225,211,0.8);
+  --coral:#EE6254; --m-train:#EE6254; --m-design:#46627E; --m-market:#628CA8; --m-synth:#7E9A8C;
+  --paper:#141B17; --surface:#1A231E; --ink:#E8E1D3; --muted:#B3A68C; --faint:#B3A68C;
+  --line:1px solid rgba(232,225,211,0.4); --line-faint:1px solid rgba(232,225,211,0.14);
+  --chal:#7E9A8C; --chal-line:#7E9A8C; --good:#7E9A8C; --accent:#7E9A8C; --accent-deep:#7E9A8C;
+  --king:#E8E1D3; --brand-coral:#EE6254; --hatch:rgba(126,154,140,0.08);
+  --bar:rgba(232,225,211,0.24); --bar-us:#EE6254; --track:rgba(126,154,140,0.16);
+  --font-display:'Fraunces',Georgia,'Times New Roman',serif;
+  --font-title:'Manrope',system-ui,-apple-system,sans-serif;
+  --font-sans:'Manrope',system-ui,-apple-system,sans-serif;
+  --font-mono:'IBM Plex Mono',ui-monospace,'SF Mono',Menlo,monospace;
+  --gutter:clamp(24px, 6vw, 92px);
+  color-scheme:dark;
+}
+*, *::before, *::after { border-radius:0 !important; box-shadow:none !important; }
+[hidden] { display:none !important; }
+html, body { background:var(--ground); }
+body { display:block; font-family:var(--font-sans); font-weight:500; font-size:15px; color:var(--ink); }
+a { color:var(--coral); }
+a:hover { color:var(--ink); }
+:focus-visible { outline:2px solid var(--coral); outline-offset:3px; }
+.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.wrap { max-width:1280px; margin:0 auto; padding-left:var(--gutter); padding-right:var(--gutter); }
+.kicker2 { font-family:var(--font-mono); font-size:13.5px; letter-spacing:.2em; text-transform:uppercase; color:var(--coral); }
+.lbl { font-family:var(--font-mono); font-size:12px; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); font-weight:500; }
+.cta { display:inline-flex; align-items:center; min-height:48px; padding:0 18px; border:1px solid var(--ink); color:var(--ink); background:transparent;
+  font-family:var(--font-mono); font-size:13px; letter-spacing:.12em; text-transform:uppercase; text-decoration:none; }
+.cta:hover { background:var(--coral); color:var(--ground); border-color:var(--coral); }
+.topband { background:var(--hl); color:var(--ink); }
+.topband-in { padding-top:14px; padding-bottom:14px; display:flex; flex-wrap:wrap; gap:8px 20px; align-items:center; justify-content:space-between; font-size:16px; }
+.topband a { color:var(--ink); font-weight:700; }
+.topband a:hover { color:var(--ground); }
+.nav { padding-top:22px; padding-bottom:22px; display:flex; flex-wrap:wrap; gap:14px 32px; align-items:center; justify-content:space-between; }
+.brand { display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+.brand img { height:40px; width:auto; display:block; }
+.brand .wordmark { font-family:var(--font-display); font-weight:500; font-size:32px; letter-spacing:-.01em; line-height:1; color:var(--ink); }
+.brand .lbl { letter-spacing:.16em; margin-left:10px; }
+.net-badge { font-family:var(--font-mono); font-size:12px; letter-spacing:.12em; padding:4px 8px; border:1px solid currentColor; }
+.net-badge.net-mainnet { display:none; }
+.net-badge.net-testnet { color:var(--coral); background:transparent; }
+.data-banner { font-family:var(--font-mono); font-size:12px; letter-spacing:.08em; color:var(--muted); padding:0 0 12px; border:0 !important; background:transparent !important; }
+.data-banner.offline { color:var(--muted); font-weight:500; }
+.rsec { padding-top:100px; display:flex; flex-direction:column; gap:22px; }
+.rsec.first { padding-top:64px; }
+.rsec.last { padding-bottom:64px; }
+.rsec h1 { margin:0; font-weight:800; font-size:clamp(36px,4.4vw,60px); letter-spacing:-.045em; line-height:1.2; }
+.rsec h1 span { background:var(--hl); padding:.02em .12em .08em; -webkit-box-decoration-break:clone; box-decoration-break:clone; }
+.rsec h2 { margin:0; font-weight:800; font-size:44px; letter-spacing:-.045em; line-height:1.05; }
+@media (max-width:640px) { .rsec h2 { font-size:34px; } }
+.rsec h3 { margin:0; font-weight:800; font-size:24px; letter-spacing:-.03em; }
+.lede2 { margin:0; font-size:20px; line-height:1.55; color:var(--ink-80); text-wrap:pretty; }
+.body2 { margin:0; font-size:18px; line-height:1.6; color:var(--ink-80); text-wrap:pretty; }
+/* 01 · rewards bar */
+.rw-bar { display:flex; height:56px; margin-top:8px; }
+.rw-seg { flex-basis:0; flex-shrink:1; display:flex; align-items:center; padding:0 14px; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+  font-family:var(--font-mono); font-size:13px; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); border:1px solid var(--rule); border-left-width:6px; }
+.rw-seg.paid { color:#22301F; border:0; padding:0 16px; font-weight:500; }
+.rw-seg.empty { flex:1 1 0; border-left-width:1px; }
+/* 02 · the competitions table, 03 · stat grid and tables */
+.t2 { width:100%; border-collapse:separate; border-spacing:0; font-family:var(--font-sans); font-size:16px; }
+.t2 tr { border-bottom:0; }
+.t2 th, .t2 td { white-space:normal; position:static; font-weight:500; }
+.t2 tbody tr:hover td { background:transparent; }
+.t2 thead th { position:static; }
+.t2 th, .t2 td { text-align:left; vertical-align:top; padding:14px 16px 14px 0; border-bottom:1px solid var(--rule-faint); border-inline-start:0; background:transparent; }
+.t2 thead th { font-family:var(--font-mono); font-size:12px; font-weight:500; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); border-bottom:1px solid var(--rule); }
+.t2 tbody tr:last-child td, .t2 tbody tr:last-child th { border-bottom:0; }
+.t2 tbody th[scope="row"] { font-family:var(--font-mono); font-size:12px; font-weight:500; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }
+.t2.p thead th { padding:16px; border-bottom:0; }
+.t2.p tbody td { padding:14px 16px; }
+.t2 .cname { display:block; margin-top:6px; font-family:var(--font-sans); font-weight:800; font-size:24px; letter-spacing:-.03em; text-transform:none; }
+.t2 .addr { font-family:var(--font-mono); font-size:15px; }
+.t2 .soft { color:var(--ink-80); }
+.t2 .r { text-align:right; font-family:var(--font-mono); }
+.bx { border:1px solid var(--rule); overflow-x:auto; }
+.bx .t2 th, .bx .t2 td { padding:14px 16px; border-right:1px solid var(--rule-faint); }
+.bx .t2 tr > *:last-child { border-right:0; }
+.bx .t2 thead th { background:var(--raised); }
+.bx .t2 tbody th[scope="row"] { font-family:var(--font-sans); font-size:16px; letter-spacing:normal; text-transform:none; color:var(--ink); font-weight:500; }
+.bx .t2 tbody tr:first-child th[scope="row"] { font-weight:800; }
+.scrollx { overflow-x:auto; margin-top:8px; }
+.tablist { display:flex; flex-wrap:wrap; gap:0; }
+.tablist [role="tab"] { min-height:48px; padding:0 18px; border:1px solid var(--ink); border-radius:0; background:transparent; color:var(--ink);
+  font-family:var(--font-mono); font-size:13px; letter-spacing:.12em; text-transform:uppercase; cursor:pointer; font-weight:500; }
+.tablist [role="tab"] + [role="tab"] { border-left:0; }
+.tablist [role="tab"][aria-selected="true"], .tablist [role="tab"].active { background:var(--ink); color:var(--ground); border-color:var(--ink); }
+.tablist [role="tab"]:hover { background:var(--coral); color:var(--ground); }
+.tabpanel { display:flex; flex-direction:column; gap:32px; margin-top:12px; }
+#page-main, #page-train, #page-laneb, #page-lanec, #page-laned { display:flex; flex-direction:column; gap:32px; }
+.st2 { display:flex; flex-wrap:wrap; border-top:1px solid var(--rule); border-left:1px solid var(--rule); margin-top:8px; }
+.st2 > div { flex:1 1 260px; padding:20px 22px 24px; background:var(--raised); display:flex; flex-direction:column; gap:8px;
+  border-right:1px solid var(--rule); border-bottom:1px solid var(--rule); min-width:0; }
+.st2 .v { font-weight:800; font-size:48px; letter-spacing:-.045em; line-height:1; }
+.st2 .v.addr { font-family:var(--font-mono); font-weight:500; font-size:24px; letter-spacing:0; overflow-wrap:anywhere; }
+.st2 .q { font-size:15px; color:var(--ink-80); }
+.st2 .lbl { display:flex; gap:8px; align-items:center; }
+.tip-btn { width:28px; height:28px; border:1px solid var(--muted); background:transparent; color:var(--ink); font-family:var(--font-mono); font-size:13px; padding:0; cursor:pointer; }
+.tip { display:none; margin-top:6px; max-width:320px; background:var(--ground); border:1px solid var(--rule); color:var(--ink); padding:12px 14px; font-size:14px; line-height:1.45; text-transform:none; letter-spacing:normal; }
+.tipwrap:hover .tip, .tipwrap:focus-within .tip, .tipwrap.open .tip { display:block; }
+.pair { display:flex; flex-wrap:wrap; gap:48px; margin-top:24px; }
+.pair > div { flex:1 1 520px; min-width:0; display:flex; flex-direction:column; gap:14px; }
+.tech { display:flex; flex-direction:column; gap:32px; border-top:1px solid var(--rule); padding-top:24px; margin-top:24px; }
+.tech > h3 { margin:0; }
+details.tech-more { border-top:1px solid var(--rule); padding-top:18px; }
+details.tech-more > summary { cursor:pointer; font-family:var(--font-mono); font-size:12px; letter-spacing:.14em; text-transform:uppercase; color:var(--muted); }
+details.tech-more[open] > summary { margin-bottom:22px; }
+.meta2 { display:flex; flex-direction:column; gap:6px; font-family:var(--font-mono); font-size:12px; color:var(--muted); }
+.meta2 b { color:var(--ink); font-weight:500; }
+.meta2 a { color:var(--coral); overflow-wrap:anywhere; }
+.terms { display:flex; flex-wrap:wrap; gap:0 48px; margin-top:8px; }
+.terms > div { flex:1 1 420px; min-width:0; border-top:1px solid var(--rule-faint); padding:16px 0 18px; display:flex; flex-direction:column; gap:6px; }
+.terms b { font-weight:800; font-size:18px; letter-spacing:-.01em; }
+.terms span { font-size:16px; line-height:1.5; color:var(--ink-80); }
+.foot2 { display:flex; justify-content:space-between; gap:16px; flex-wrap:wrap; margin-top:40px; padding-top:18px; border-top:1px solid var(--rule);
+  font-family:var(--font-mono); font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--muted); }
+.foot2 .links { display:flex; gap:22px; flex-wrap:wrap; }
+.foot2 .status b { color:var(--muted); font-weight:500; }
+/* the technical panels: brand surfaces, no dashed rules */
+.panel, .verdict, .dom-card, .train-tiles .tile, .v2-strip { background:var(--raised); border:1px solid var(--rule); }
+.section-label { border-bottom:1px solid var(--rule-faint); }
+.btn { border:1px solid var(--rule); color:var(--ink); }
+.btn.active, .btn.on { background:var(--ink); color:var(--ground); border-color:var(--ink); }
+.btn:hover { background:var(--coral); color:var(--ground); border-color:var(--coral); }
 </style>
 </head>
 <body>
 
-<div class="page">
+<div class="topband"><div class="wrap topband-in"><span>This page is the detail for miners. For what Cascade is and how it&rsquo;s doing, start with the scoreboard.</span><a href="/scoreboard">Go to the scoreboard &rarr;</a></div></div>
 
-  <div id="top-bar">
-    <div class="tb-group">
-      <span id="net-badge" class="net-badge net-mainnet">MAINNET</span>
-      <span>SUBNET <b id="tb-netuid">--</b></span>
-      <span>ROUNDS <b id="tb-rounds">--</b></span>
-      <span>UPDATED <b id="tb-updated">--</b></span>
-    </div>
-    <div class="tb-group">
-      <a class="btn" href="stakeholders.html">Scoreboard &rarr;</a>
-      <a class="btn" href="llms.txt">Agents</a>
-      <button id="theme-toggle">DARK</button>
-    </div>
+<header class="wrap nav">
+  <div class="brand">
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzNDcgMjg4IiB3aWR0aD0iMzQ3IiBoZWlnaHQ9IjI4OCI+CjxwYXRoIGZpbGw9IiNFODU3NEYiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEyOC43LDdMMTQzLjcsN0wxNDUuMyw4TDE0OSw4TDE1OS43LDEyLjNMMTY5LjMsMTlMMTcwLjcsMTlMMTg0LjMsMjhMMTg3LjcsMjlMMTg4LDMwTDE5Mi43LDMyTDE5MywzM0wyOTUuMyw5NEwyOTYuNyw5NEwzMjMuNywxMTFMMzMxLDEyMC43TDMzNCwxMzFMMzM0LDE3MC4zTDMzMCwxNjEuM0wzMjIsMTUzTDMyMiwxMzEuN0wzMjAsMTI1LjdMMzE1LjcsMTIwTDMwOC43LDExNUwyOTguNywxMTBMMjU5LjcsODZMMjU4LjMsODZMMTk1LjcsNDhMMTk0LjMsNDhMMTgwLjcsMzlMMTcyLjMsMzVMMTYyLDI4TDE1MSwyMkwxNDUsMjBMMTI4LjMsMjBMMTIyLjMsMjJMNTkuNyw1OUw1OC4zLDU5TDU0LjcsNjJMMzQuMyw3M0wyMyw4MS4zTDIwLDg3LjNMMjAsOTMuM0wyNSwxMDBMMzMuMywxMDVMMzQuNywxMDdMMzYuNywxMDdMNDYsMTExLjdMNjUuMywxMjMuN0w2Ny43LDEyNEw3OC43LDEzMUw4NCwxMzNMOTIuMywxMzlMMTEwLDE0OC4zTDExMS4zLDE1MEwxMjEsMTU0TDEyNC4zLDE1N0wxMjcuNywxNThMMTI4LDE1OUwxNTksMTc3TDE2MywxODEuM0wxNjYsMTg3LjNMMTY3LDE5MkwxNjcsMjI2LjdMMTY2LDIyOS4zTDE2NSwyMjlMMTY0LDIyNkwxNTUsMjE4LjdMMTU1LDE5NEwxNTMsMTg5LjNMMTQ4LDE4NEwxMjEuMywxNjlMMTE3LjcsMTY2TDkzLjMsMTUzTDg5LjcsMTUwTDc5LjMsMTQ1TDc1LjcsMTQyTDU2LjMsMTMyTDQ1LjcsMTI1TDQyLjMsMTI0TDM4LjcsMTIxTDI1LjMsMTE0TDIwLjMsMTEwTDE5LDExMEwxOSwxMzQuN0wyMSwxMzkuN0wyNS4zLDE0NC43TDIzLjcsMTQ1LjdMMTkuMywxNDUuN0wxOC43LDE0Ni43TDEyLjcsMTQ1TDkuMywxNDFMOC43LDEzNi43TDcsMTM2LjNMNyw4Ny4zTDksODAuM0wxMyw3My4zTDI0LjcsNjRMNzksMzNMODQuMywyOUw5MywyNUw5My4zLDI0TDExOC4zLDEwTDEyOC43LDdaIj48L3BhdGg+CjxwYXRoIGZpbGw9IiMzRDYwODgiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEzMSw1MUwxNDMsNTFMMTU3LjcsNTZMMjgzLjMsMTMxTDI4Ni43LDEzMkwzMjAuMywxNTNMMzIyLjMsMTUzTDMzMCwxNjEuM0wzMzQsMTcwLjNMMzM0LDIzOUwzMzMsMjAzLjNMMzMyLDIwMUwzMjksMTk4LjNMMzIxLjMsMTkzLjdMMzIyLjcsMTgzLjdMMzIyLDE3My4zTDMxOSwxNjYuM0wzMTYsMTYzTDI1OC43LDEyOUwyNTcuMywxMjlMMjUyLDEyNUwyNDUuMywxMjJMMjM1LDExNUwyMjMuMywxMDlMMjEzLDEwMkwyMDEuMyw5NkwxNTMuNyw2N0wxNDYuNyw2NEwxMzkuNyw2M0wxMjksNjRMMTE2LjMsNzBMMTA3LjcsNzZMMTA0LjMsNzdMNjcuNyw5OUw0NywxMTBMNDUuNywxMTJMMzMuMywxMDUuN0wzOS4zLDEwMUw0Niw5OEw1Ni43LDkxTDYwLDkwTDYwLjMsODlMODAuNyw3OEw4NC4zLDc1TDg3LjcsNzRMMTE1LjMsNTdMMTIzLjMsNTNMMTMxLDUxWk0xMzQsOTVMMTQ0LjMsOTUuN0wxMjYuNyw5N0wxMzQsOTVaTTE1NSw5OEwxNjIuNywxMDFMMTczLjMsMTA4TDE3MCwxMDdMMTY5LjcsMTA2TDE1NSw5OFpNMTE5LjMsOTlMMTIwLjMsOTkuN0w5Mi43LDExNUwxMTkuMyw5OVpNMTczLjcsMTA4TDIwOS4zLDEyOC43TDIwOC4zLDEyOUwyMDgsMTI4TDE5OSwxMjMuN0wxOTgsMTIyTDE3Ni4zLDExMC43TDE3My43LDEwOFpNMTYwLjMsMTEzTDE2Ni4zLDExN0wxNjEuMywxMTQuN0wxNjAuMywxMTNaTTkxLjMsMTE1TDkyLjMsMTE1LjdMODUuMywxMTlMODUsMTIwTDgzLjMsMTIwTDc4LjcsMTIzLjdMNzcsMTIzLjdMOTEuMywxMTVaTTEwMC4zLDEyM0wxMDAuNywxMjRMOTQuNywxMjdMMTAwLjMsMTIzWk0xNzcsMTIzTDE3OC43LDEyM0wxODUuMywxMjhMMTc3LjMsMTI0TDE3NywxMjNaTTIwOS43LDEyOUwyMTQuNywxMzFMMjUxLjMsMTUzTDI0MS4zLDE0OEwyMzYsMTQ0TDIzNC4zLDE0NEwyMzAuNywxNDFMMjI1LjMsMTM5TDIyMC4zLDEzNUwyMTUuMywxMzNMMjA5LjcsMTI5Wk0xOTQuNywxMzNMMjA2LjMsMTQwTDE5Ni4zLDEzNUwxOTQuMywxMzMuN0wxOTQuNywxMzNaTTIxMiwxNDNMMjQxLjcsMTYwTDIzOC4zLDE1OUwyMzQuNywxNTZMMjE3LjMsMTQ3TDIxMiwxNDNaTTE4LjMsMTU0LjNMMTkuMywxNTQuN0wxOSwxNzkuN0wxOCwxNzZMMTguMywxNTQuM1pNMjU2LjcsMTU2TDI2OC43LDE2Mi43TDI2My4zLDE2MC43TDI1Ni43LDE1NlpNMjQ3LDE2M0wyNTEuNywxNjVMMjYwLjMsMTcxTDI1Mi4zLDE2N0wyNDcsMTYzWk0yNjkuMywxNjNMMzA4LjcsMTg1TDMyMSwxOTNMMzEwLjMsMTg3LjdMMzA5LDE4NkwyOTcsMTc5TDI5NS4zLDE3OUwyOTEuNywxNzZMMjkwLDE3NkwyODQuNywxNzJMMjgzLDE3MkwyNjkuMywxNjNaTTI2Ny43LDE3NS4zTDI3MSwxNzYuM0wyNzQuMywxNzlMMjY3LjcsMTc1LjNaTTI3NC43LDE3OUwyODAuMywxODEuM0wyODMsMTg0TDI3NC43LDE3OVpNMzA0LDE5NUwzMTYuNywyMDJMMzE5LjcsMjA2TDMxNS43LDIwMkwzMDcuMywxOThMMzA0LDE5NVpNMzIwLDIwNi43TDMyMywyMTEuN0wzMjIuNywyMjdMMzIyLDIxMUwzMjAsMjA2LjdaTTMwNy43LDIyNEwzMTQuMywyMjcuN0wzMDcuNywyMjRaTTE2Ni4zLDIyNi43TDE2Ni43LDI0Ni4zTDE2NS43LDIzMC43TDE2Ni4zLDIyNi43Wk0zMjguMywyNzBMMzI5LDI3MC4zTDMyOCwyNzEuN0wzMjMuMywyNzVMMzI4LjMsMjcwWk0yOTYsMjgxLjNMMzA4LjcsMjgxLjdMMjk2LDI4MS4zWiI+PC9wYXRoPgo8cGF0aCBmaWxsPSIjNkE4RkI1IiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0xMzgsOTUuN0wxNTEsOTYuN0wxNTkuMywxMDBMMTg1LjcsMTE2TDE5OCwxMjJMMTk5LDEyMy43TDIwMSwxMjRMMjA4LjMsMTI5TDIwOS43LDEyOC43TDIxMS4zLDEzMC43TDIyMC4zLDEzNUwyMjUuMywxMzlMMjMwLjcsMTQxTDIzNC4zLDE0NEwyMzYsMTQ0TDI0MS4zLDE0OEwyNDQuNywxNDlMMjY3LDE2Mi43TDI2OSwxNjIuN0wyODMsMTcyTDI4NC43LDE3MkwyOTAsMTc2TDI5MS43LDE3NkwyOTUuMywxNzlMMjk3LDE3OUwzMDQsMTgzTDMxMC4zLDE4Ny43TDMyMS4zLDE5M0wzMjMsMTk1TDMyOSwxOTguM0wzMzIsMjAxTDMzMywyMDMuM0wzMzQsMjM5TDMzMy4zLDI0Mi43TDMzMiwyNDIuN0wzMzAsMjM4TDMyMi43LDIzMS43TDMyMywyMTEuN0wzMTkuNywyMDVMMzE2LjcsMjAyTDMwOC4zLDE5OEwzMDUsMTk1TDMwMi43LDE5NUwyOTgsMTkxLjNMMjk0LjMsMTkwLjNMMjkwLjcsMTg3TDI4OC4zLDE4N0wyODYuNywxODVMMjgzLjMsMTg0LjNMMjgyLDE4Mi4zTDI3OCwxODBMMjc0LjMsMTc5TDI2OSwxNzUuM0wyNjcuMywxNzUuM0wyNjUuNywxNzMuM0wyNjQsMTczLjNMMjY0LDE3Mi4zTDI2Mi4zLDE3Mi4zTDI2Mi4zLDE3MS4zTDI2MC4zLDE3MUwyNTEuNywxNjVMMjQzLjMsMTYxLjdMMjQzLDE2MC4zTDI0MS4zLDE2MC4zTDI0MS43LDE1OS4zTDI0MCwxNTguM0wyMzUuNywxNTZMMjM0LjMsMTU2LjNMMjM0LjcsMTU1LjNMMjIyLDE0OUwyMTQuNywxNDRMMjExLjcsMTQzLjNMMjA4LDE0MC4zTDIwNi4zLDE0MC4zTDIwNi4zLDEzOS4zTDE5NS43LDEzM0wxOTQsMTMzLjNMMTkzLjcsMTMyTDE4NywxMjkuM0wxODYuNywxMjhMMTg1LjcsMTI4LjNMMTc4LjcsMTIzTDE3Ni43LDEyMy4zTDE3NC43LDEyMUwxNzMuMywxMjEuM0wxNjkuNywxMThMMTY2LjMsMTE3LjNMMTY2LDExNkwxNjMuMywxMTUuM0wxNjAuNywxMTNMMTU5LjcsMTEzLjNMMTU5LjMsMTEyLjNMMTU3LjcsMTEyLjNMMTU3LjcsMTExLjNMMTU1LjcsMTExLjNMMTU1LjMsMTEwLjNMMTUzLjMsMTEwTDE1My43LDEwOS4zTDE1MS43LDEwOS4zTDE1MS4zLDEwOC4zTDE0OC4zLDEwNy4zTDE0MC43LDEwNi4zTDEzMCwxMDdMMTI5LjMsMTA4LjNMMTI3LDEwOC4zTDEyNC43LDExMC4zTDEyMS4zLDExMUwxMjAuNywxMTIuM0wxMTksMTEyLjNMMTE2LDExNUwxMTQuMywxMTVMMTEzLjcsMTE2LjNMMTEyLjMsMTE2TDEwMy4zLDEyMi4zTDEwMC4zLDEyM0w5NC43LDEyN0w5Mi43LDEyNy4zTDkyLjcsMTI4LjNMODcsMTMwTDg0LjcsMTMyLjdMNzkuMywxMzFMNzIuMywxMjYuN0w5MiwxMTZMOTIuMywxMTVMOTQsMTE1TDk0LjMsMTE0TDEwMi43LDExMEwxMjEsOTguN0wxMjIuNyw5OUwxMjYuMyw5N0wxMzgsOTUuN1oiPjwvcGF0aD4KPHBhdGggZmlsbD0iIzdCQTM5MSIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNNy43LDEzNi4zTDksMTM3LjNMOS4zLDE0MUwxMi43LDE0NUwxOC43LDE0Ni43TDE5LjMsMTQ1LjdMMjYsMTQ0LjdMMjksMTQ2LjdMMjksMTQ3LjdMMzEsMTQ3LjdMMzAuNywxNDguN0wzNiwxNTAuN0w0Ni43LDE1Ny43TDQ4LjMsMTU3LjdMNDguMywxNTguN0w1MCwxNTguN0w1MCwxNTkuN0w1MS43LDE1OS43TDU1LDE2Mi43TDU3LDE2Mi43TDY0LjMsMTY3LjdMNjYsMTY3LjdMNzMsMTcyLjdMNzUsMTczTDc0LjcsMTczLjdMNzYuMywxNzMuN0w3Ni4zLDE3NC43TDgxLjMsMTc2LjdMODIsMTc4TDg1LDE3OC43TDkyLjMsMTgzLjdMOTQsMTgzLjdMOTcuMywxODYuN0wxMDEsMTg3LjdMMTAyLjMsMTg5LjdMMTA2LDE5MC43TDEwNiwxOTEuN0wxMDcuNywxOTEuN0wxMTEuMywxOTQuN0wxMTMsMTk0LjdMMTE1LDE5Ni43TDExOC4zLDE5Ny43TDExOC4zLDE5OC43TDEyNCwyMDFMMTI1LjMsMjAyLjdMMTI3LDIwMi43TDEzNC4zLDIwNy43TDEzNiwyMDcuN0wxMzYsMjA4LjdMMTQwLjMsMjEwTDE0MS4zLDIxMS43TDE0NC43LDIxMi43TDE0Ni4zLDIxNC43TDE0OC4zLDIxNC43TDE1MC4zLDIxNi43TDE1NSwyMThMMTU2LDIyMEwxNjQsMjI2TDE2NiwyMzAuN0wxNjYuNywyNDYuN0wxNjUuMywyNTUuM0wxNjQuMywyNTZMMTYzLDI2MS4zTDE1OS4zLDI2NS4zTDE1NC43LDI2OEwxNDcuMywyNjguN0wxNDEuNywyNjdMMTQyLDI2Ni4zTDE0MC4zLDI2Ni4zTDE0MCwyNjUuM0wxMzcuNywyNjVMMTMwLjcsMjYwLjNMMTI2LjcsMjU5TDEyNSwyNThMMTI1LjMsMjU3LjNMMTIxLDI1NkwxMjEuMywyNTUuM0wxMjAsMjU1LjNMMTE5LjcsMjU0LjNMMTE0LjcsMjUyLjNMMTE0LjcsMjUxLjNMMTEyLDI1MUwxMTAuNywyNDkuM0wxMDksMjQ5LjNMMTA4LjcsMjQ4LjNMOTYuNywyNDIuM0w5Ni4zLDI0MS4zTDk0LjcsMjQxLjNMOTQuNywyNDAuM0w5MywyNDAuM0w5MSwyMzguM0w4OC43LDIzOEw4NS43LDIzNS4zTDgwLDIzM0w3OC43LDIzMS4zTDczLjMsMjI5LjNMNzEuNywyMjcuM0w2NS43LDIyNUw1NywyMTkuM0w1NC43LDIxOUw0OCwyMTQuM0w0NiwyMTRMNDYuMywyMTMuM0w0NC43LDIxMy4zTDQ0LjcsMjEyLjNMNDQsMjEzTDQyLjcsMjExLjNMNDEuMywyMTEuN0wzOC43LDIwOS4zTDIzLjcsMjAyTDE1LDE5Ni4zTDEzLDE5NC4zTDEyLjcsMTkyLjNMMTEuNywxOTIuM0wxMS43LDE5MUwxMCwxOTBMNy43LDE4M0w3LjcsMTM2LjNaTTE0MSwxMzhMMTU2LjcsMTM5TDE1OC4zLDE0MC43TDE2NC4zLDE0Mi43TDE2NC4zLDE0My43TDE2OS43LDE0NS43TDE2OS43LDE0Ni43TDE3MS43LDE0Ni43TDE3MS43LDE0Ny43TDE3OC43LDE1MC43TDE3OC43LDE1MS43TDE4My4zLDE1My43TDE4My4zLDE1NC43TDE4NywxNTUuN0wxODcuMywxNTYuN0wxODguNywxNTYuM0wxOTIuNywxNTkuN0wxOTQuMywxNTkuN0wxOTQuMywxNjAuN0wxOTkuMywxNjIuN0wxOTkuMywxNjMuN0wyMDMsMTY0LjdMMjAzLDE2NS43TDIwNi43LDE2Ni43TDIwOC43LDE2OC43TDIxMC4zLDE2OC43TDIxMiwxNzAuN0wyMTQsMTcwLjdMMjE0LDE3MS43TDIxOC43LDE3My43TDIxOC43LDE3NC43TDIyMSwxNzQuN0wyMzMuMywxODIuN0wyMzcsMTgzLjdMMjM4LjcsMTg1LjdMMjQyLDE4Ni43TDI0NywxOTAuN0wyNDksMTkwLjdMMjQ5LDE5MS43TDI1MC43LDE5MS43TDI1MSwxOTIuN0wyNTQuMywxOTMuN0wyNTQuMywxOTQuN0wyNTYsMTk0LjdMMjU2LDE5NS43TDI2My4zLDE5OC43TDI2My4zLDE5OS43TDI2NC43LDE5OS4zTDI2NS4zLDIwMC43TDI2Ni4zLDIwMC4zTDI3MiwyMDQuN0wyNzQsMjA0LjdMMjc0LDIwNS43TDI3Ny4zLDIwNi43TDI3Ny4zLDIwNy43TDI4Mi43LDIwOS43TDI4My4zLDIxMUwyODUuMywyMTFMMjkwLDIxMy43TDI5MCwyMTQuN0wyOTcsMjE3LjdMMjk3LDIxOC43TDI5OC43LDIxOC43TDMwOS4zLDIyNS43TDMxNi4zLDIyOC43TDMxNi4zLDIyOS43TDMxOCwyMjkuN0wzMjEuMywyMzJMMzIyLjcsMjMxTDMyMy4zLDIzMi43TDMzMCwyMzhMMzMyLDI0Mi43TDMzNCwyNDNMMzM0LDI1OS4zTDMzMy4zLDI1OUwzMzMsMjYzLjNMMzMwLjMsMjY4LjNMMzI5LjMsMjY4LjNMMzI5LjMsMjY5LjdMMzIyLDI3Ni4zTDMxMy4zLDI4MC4zTDMwOS4zLDI4MS4zTDI5NS4zLDI4MS4zTDI5My43LDI4MC4zTDI5MCwyODAuM0wyODkuMywyNzkuM0wyODQsMjc4TDI4My43LDI3N0wyODIuMywyNzcuN0wyNzcuNywyNzQuM0wyNzYuMywyNzQuN0wyNzUuNywyNzMuM0wyNzQsMjczLjNMMjc0LDI3Mi4zTDI2NiwyNjlMMjY0LjcsMjY3LjNMMjU3LDI2NEwyNTcuMywyNjMuM0wyNTYsMjYzLjNMMjU1LjcsMjYyLjNMMjU0LDI2Mi4zTDI0Ni4zLDI1Ny4zTDI0NC43LDI1Ny4zTDI0MywyNTUuM0wyNDEuMywyNTUuM0wyNDEsMjU0LjNMMjI2LDI0N0wyMjYuMywyNDYuM0wyMjUsMjQ2LjNMMjI0LjcsMjQ1LjNMMjIwLjcsMjQ0TDIxOS43LDI0Mi4zTDIxOCwyNDJMMjE3LDIzOS43TDIxNy43LDIzNS43TDIyMC4zLDIzMy43TDIzMS4zLDIzMi43TDIzMi43LDIzMS43TDIzNiwyMzJMMjM3LjcsMjMwLjdMMjQxLjMsMjMwLjdMMjQxLjMsMjI5LjdMMjUwLjMsMjI3LjdMMjUwLjMsMjI2LjdMMjUzLjcsMjI2LjdMMjUzLjcsMjI1LjdMMjYwLjcsMjIzLjdMMjYxLDIyMi43TDI2NC43LDIyMS43TDI3MywyMTYuM0wyNzAsMjE1LjNMMjY5LjcsMjE0TDI2OCwyMTRMMjY4LjMsMjEzLjNMMjY2LjcsMjEzLjNMMjY2LjcsMjEyLjNMMjY1LDIxMi4zTDI2NC43LDIxMUwyNjMuMywyMTEuN0wyNjIuNywyMTAuM0wyNTUuNywyMDcuM0wyNTUuNywyMDYuM0wyNTQsMjA2LjNMMjUzLjcsMjA1LjNMMjUwLjcsMjA0LjNMMjUwLjcsMjAzLjNMMjQ4LjcsMjAzLjNMMjQ1LDIwMC4zTDIzOS43LDE5OC4zTDIzOCwxOTYuM0wyMzIuMywxOTQuM0wyMzAuNywxOTIuM0wyMjcuMywxOTEuN0wyMjcsMTkwLjNMMjE1LjcsMTg1TDIxNC43LDE4My4zTDIwNy43LDE4MC4zTDIwNy43LDE3OS4zTDIwMiwxNzcuM0wyMDEuNywxNzYuM0wxOTguNywxNzUuM0wxOTguNywxNzQuM0wxOTUuMywxNzMuN0wxOTMuNywxNzEuM0wxOTAuNywxNzFMMTg5LjcsMTY5LjNMMTg4LDE2OS4zTDE4OCwxNjguM0wxODYuMywxNjguM0wxODYsMTY3LjNMMTgyLjcsMTY2LjNMMTgyLjcsMTY1LjNMMTc2LjMsMTYzTDE2OS43LDE1OC4zTDE1NiwxNTEuM0wxNDcuMywxNTBMMTQ3LjcsMTQ5LjNMMTQwLjcsMTQ5LjNMMTQxLDE1MEwxMzAsMTUyLjNMMTIzLjcsMTU2TDExNiwxNTEuM0wxMTEuMywxNTBMMTEzLjMsMTQ3LjNMMTE2LjcsMTQ2LjdMMTE3LjMsMTQ1LjNMMTI0LjcsMTQyLjdMMTI1LjcsMTQxLjNMMTI3LDE0MS43TDEyOCwxNDAuM0wxMzMuNywxMzkuN0wxMzUuMywxMzguM0wxNDEuMywxMzguN0wxNDEsMTM4Wk0xOC43LDE1NC4zTDE4LjMsMTc5LjdMMjAuMywxODUuM0wyNi4zLDE5MUwyOCwxOTAuN0wzMS4zLDE5My43TDM2LjMsMTk1LjdMMzgsMTk3LjdMNDMuNywxOTkuN0w0NS4zLDIwMS43TDUwLjMsMjAzLjdMNTAuMywyMDQuN0w1Mi4zLDIwNC43TDUyLjMsMjA1LjdMNTUuMywyMDYuM0w1NiwyMDcuN0w2MywyMTAuN0w2Ni43LDIxMy43TDY4LjMsMjEzLjdMNjguMywyMTQuN0w3Ni4zLDIxOEw3Ny43LDIxOS43TDgzLDIyMkw4Mi43LDIyMi43TDg4LDIyNC43TDkwLjMsMjI3TDkyLjMsMjI3TDk3LDIzMC43TDk4LjcsMjMwLjdMOTksMjMxLjdMMTA0LDIzMy43TDEwNC4zLDIzNC43TDEwNi4zLDIzNUwxMDYsMjM1LjdMMTA3LjcsMjM1LjdMMTExLjMsMjM4LjdMMTE0LjMsMjM5LjNMMTE1LDI0MC43TDExOC4zLDI0MS43TDEyMC4zLDI0My43TDEyNCwyNDQuN0wxMjkuMywyNDguN0wxMzYuMywyNTEuN0wxMzYuMywyNTIuN0wxMzcuNywyNTIuM0wxMzguMywyNTMuN0wxNDAsMjUzLjdMMTQwLjMsMjU0LjdMMTQ2LjMsMjU3LjdMMTUxLDI1Ni43TDE1My43LDI1M0wxNTQuMywyNDFMMTUzLjcsMjM0TDE0OS43LDIyOC4zTDEzOC43LDIyMS4zTDEzNywyMjEuM0wxMzMsMjE4LjNMMTI4LDIxNi4zTDEyNy43LDIxNS4zTDEyNC43LDIxNC4zTDEyNC43LDIxMy4zTDEyMS4zLDIxMi4zTDEyMS4zLDIxMS4zTDExNi43LDIxMEwxMTMuNywyMDcuM0wxMTAuNywyMDYuM0wxMTAuNywyMDUuM0wxMDksMjA1LjNMMTA4LjcsMjA0LjNMMTA4LDIwNUwxMDEuNywyMDAuM0w5OCwxOTkuM0w5OC4zLDE5OC4zTDk2LjcsMTk4LjNMOTQuNywxOTYuM0w5MS43LDE5NS43TDkxLDE5NC4zTDg1LDE5Mkw4My43LDE5MC4zTDc1LDE4Nkw3NS4zLDE4NS4zTDczLDE4NUw3MS43LDE4My4zTDcwLjcsMTgzLjdMNjUuMywxODAuN0w2NC43LDE3OS4zTDU5LDE3N0w1OS4zLDE3Ni4zTDU0LDE3NC4zTDUwLjcsMTcxLjNMNDUuNywxNjkuM0w0NS43LDE2OC4zTDQzLDE2OEwzOS43LDE2NUwzOC43LDE2NS4zTDM2LjMsMTYzLjNMMzIuNywxNjIuM0wzMi43LDE2MS4zTDMxLDE2MS4zTDMwLjcsMTYwLjNMMTguNywxNTQuM1pNMjgzLjcsMjI0TDI3OSwyMjdMMjc4LjMsMjI2LjNMMjc1LjMsMjI5TDI2NywyMzIuM0wyNjcuMywyMzNMMjY1LDIzNEwyNjQuMywyMzMuM0wyNjMuNywyMzQuN0wyNTMuMywyMzcuM0wyNTMsMjM4LjNMMjQ2LDIzOS4zTDI0NS4zLDI0MC4zTDI0MS4zLDI0MEwyMzguMywyNDEuN0wyNDAsMjQxLjdMMjQyLDI0NEwyNDQuNywyNDQuM0wyNDcsMjQ2LjdMMjQ4LjMsMjQ2LjdMMjQ4LjMsMjQ3LjdMMjQ5LjcsMjQ3LjNMMjUwLjMsMjQ4LjdMMjUyLDI0OC43TDI1MiwyNDkuN0wyNTUuMywyNTAuN0wyNTUuMywyNTEuN0wyNTksMjUyLjdMMjU5LDI1My43TDI2Ni4zLDI1Ni43TDI2Ni4zLDI1Ny43TDI3MiwyNTkuN0wyNzIuMywyNjAuN0wyNzUuMywyNjEuN0wyNzUuMywyNjIuN0wyNzcuMywyNjIuN0wyNzcuMywyNjMuN0wyNzkuMywyNjMuN0wyNzkuMywyNjQuN0wyODEuMywyNjQuN0wyODEuMywyNjUuN0wyODcuNywyNjcuN0wyODgsMjY4LjdMMjkwLjMsMjY4LjdMMjkxLDI2OS43TDMwNS4zLDI3MC43TDMwNS43LDI2OS43TDMxMS43LDI2OUwzMTIuNywyNjcuN0wzMTcuNywyNjUuN0wzMTguNywyNjMuN0wzMTkuNywyNjMuN0wzMjIuNywyNTcuM0wzMjEuNywyNDcuM0wzMjAuNywyNDdMMzE5LjcsMjQ0TDMxNS43LDI0MC4zTDMxNC4zLDI0MC43TDMxMy43LDIzOS4zTDMxMi43LDIzOS43TDMwNi43LDIzNS4zTDMwNS43LDIzNS43TDMwMi43LDIzMy4zTDI5NC43LDIzMEwyOTAsMjI2LjNMMjgzLjcsMjI0WiI+PC9wYXRoPgo8L3N2Zz4=" alt="Cascade">
+    <span class="wordmark" id="chain-name">cascade</span>
+    <span class="lbl">mining dashboard &middot; bittensor sn91</span>
+    <span id="net-badge" class="net-badge net-mainnet">MAINNET</span>
   </div>
+  <a class="cta" href="/scoreboard">start with the scoreboard &rarr;</a>
+</header>
 
-  <div id="data-banner" class="data-banner loading" hidden></div>
+<div class="wrap"><div id="data-banner" class="data-banner loading" hidden></div></div>
 
-  <div class="header">
-    <div class="mark">
-      <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzNDcgMjg4IiB3aWR0aD0iMzQ3IiBoZWlnaHQ9IjI4OCI+CjxwYXRoIGZpbGw9IiNFODU3NEYiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEyOC43LDdMMTQzLjcsN0wxNDUuMyw4TDE0OSw4TDE1OS43LDEyLjNMMTY5LjMsMTlMMTcwLjcsMTlMMTg0LjMsMjhMMTg3LjcsMjlMMTg4LDMwTDE5Mi43LDMyTDE5MywzM0wyOTUuMyw5NEwyOTYuNyw5NEwzMjMuNywxMTFMMzMxLDEyMC43TDMzNCwxMzFMMzM0LDE3MC4zTDMzMCwxNjEuM0wzMjIsMTUzTDMyMiwxMzEuN0wzMjAsMTI1LjdMMzE1LjcsMTIwTDMwOC43LDExNUwyOTguNywxMTBMMjU5LjcsODZMMjU4LjMsODZMMTk1LjcsNDhMMTk0LjMsNDhMMTgwLjcsMzlMMTcyLjMsMzVMMTYyLDI4TDE1MSwyMkwxNDUsMjBMMTI4LjMsMjBMMTIyLjMsMjJMNTkuNyw1OUw1OC4zLDU5TDU0LjcsNjJMMzQuMyw3M0wyMyw4MS4zTDIwLDg3LjNMMjAsOTMuM0wyNSwxMDBMMzMuMywxMDVMMzQuNywxMDdMMzYuNywxMDdMNDYsMTExLjdMNjUuMywxMjMuN0w2Ny43LDEyNEw3OC43LDEzMUw4NCwxMzNMOTIuMywxMzlMMTEwLDE0OC4zTDExMS4zLDE1MEwxMjEsMTU0TDEyNC4zLDE1N0wxMjcuNywxNThMMTI4LDE1OUwxNTksMTc3TDE2MywxODEuM0wxNjYsMTg3LjNMMTY3LDE5MkwxNjcsMjI2LjdMMTY2LDIyOS4zTDE2NSwyMjlMMTY0LDIyNkwxNTUsMjE4LjdMMTU1LDE5NEwxNTMsMTg5LjNMMTQ4LDE4NEwxMjEuMywxNjlMMTE3LjcsMTY2TDkzLjMsMTUzTDg5LjcsMTUwTDc5LjMsMTQ1TDc1LjcsMTQyTDU2LjMsMTMyTDQ1LjcsMTI1TDQyLjMsMTI0TDM4LjcsMTIxTDI1LjMsMTE0TDIwLjMsMTEwTDE5LDExMEwxOSwxMzQuN0wyMSwxMzkuN0wyNS4zLDE0NC43TDIzLjcsMTQ1LjdMMTkuMywxNDUuN0wxOC43LDE0Ni43TDEyLjcsMTQ1TDkuMywxNDFMOC43LDEzNi43TDcsMTM2LjNMNyw4Ny4zTDksODAuM0wxMyw3My4zTDI0LjcsNjRMNzksMzNMODQuMywyOUw5MywyNUw5My4zLDI0TDExOC4zLDEwTDEyOC43LDdaIj48L3BhdGg+CjxwYXRoIGZpbGw9IiMzRDYwODgiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEzMSw1MUwxNDMsNTFMMTU3LjcsNTZMMjgzLjMsMTMxTDI4Ni43LDEzMkwzMjAuMywxNTNMMzIyLjMsMTUzTDMzMCwxNjEuM0wzMzQsMTcwLjNMMzM0LDIzOUwzMzMsMjAzLjNMMzMyLDIwMUwzMjksMTk4LjNMMzIxLjMsMTkzLjdMMzIyLjcsMTgzLjdMMzIyLDE3My4zTDMxOSwxNjYuM0wzMTYsMTYzTDI1OC43LDEyOUwyNTcuMywxMjlMMjUyLDEyNUwyNDUuMywxMjJMMjM1LDExNUwyMjMuMywxMDlMMjEzLDEwMkwyMDEuMyw5NkwxNTMuNyw2N0wxNDYuNyw2NEwxMzkuNyw2M0wxMjksNjRMMTE2LjMsNzBMMTA3LjcsNzZMMTA0LjMsNzdMNjcuNyw5OUw0NywxMTBMNDUuNywxMTJMMzMuMywxMDUuN0wzOS4zLDEwMUw0Niw5OEw1Ni43LDkxTDYwLDkwTDYwLjMsODlMODAuNyw3OEw4NC4zLDc1TDg3LjcsNzRMMTE1LjMsNTdMMTIzLjMsNTNMMTMxLDUxWk0xMzQsOTVMMTQ0LjMsOTUuN0wxMjYuNyw5N0wxMzQsOTVaTTE1NSw5OEwxNjIuNywxMDFMMTczLjMsMTA4TDE3MCwxMDdMMTY5LjcsMTA2TDE1NSw5OFpNMTE5LjMsOTlMMTIwLjMsOTkuN0w5Mi43LDExNUwxMTkuMyw5OVpNMTczLjcsMTA4TDIwOS4zLDEyOC43TDIwOC4zLDEyOUwyMDgsMTI4TDE5OSwxMjMuN0wxOTgsMTIyTDE3Ni4zLDExMC43TDE3My43LDEwOFpNMTYwLjMsMTEzTDE2Ni4zLDExN0wxNjEuMywxMTQuN0wxNjAuMywxMTNaTTkxLjMsMTE1TDkyLjMsMTE1LjdMODUuMywxMTlMODUsMTIwTDgzLjMsMTIwTDc4LjcsMTIzLjdMNzcsMTIzLjdMOTEuMywxMTVaTTEwMC4zLDEyM0wxMDAuNywxMjRMOTQuNywxMjdMMTAwLjMsMTIzWk0xNzcsMTIzTDE3OC43LDEyM0wxODUuMywxMjhMMTc3LjMsMTI0TDE3NywxMjNaTTIwOS43LDEyOUwyMTQuNywxMzFMMjUxLjMsMTUzTDI0MS4zLDE0OEwyMzYsMTQ0TDIzNC4zLDE0NEwyMzAuNywxNDFMMjI1LjMsMTM5TDIyMC4zLDEzNUwyMTUuMywxMzNMMjA5LjcsMTI5Wk0xOTQuNywxMzNMMjA2LjMsMTQwTDE5Ni4zLDEzNUwxOTQuMywxMzMuN0wxOTQuNywxMzNaTTIxMiwxNDNMMjQxLjcsMTYwTDIzOC4zLDE1OUwyMzQuNywxNTZMMjE3LjMsMTQ3TDIxMiwxNDNaTTE4LjMsMTU0LjNMMTkuMywxNTQuN0wxOSwxNzkuN0wxOCwxNzZMMTguMywxNTQuM1pNMjU2LjcsMTU2TDI2OC43LDE2Mi43TDI2My4zLDE2MC43TDI1Ni43LDE1NlpNMjQ3LDE2M0wyNTEuNywxNjVMMjYwLjMsMTcxTDI1Mi4zLDE2N0wyNDcsMTYzWk0yNjkuMywxNjNMMzA4LjcsMTg1TDMyMSwxOTNMMzEwLjMsMTg3LjdMMzA5LDE4NkwyOTcsMTc5TDI5NS4zLDE3OUwyOTEuNywxNzZMMjkwLDE3NkwyODQuNywxNzJMMjgzLDE3MkwyNjkuMywxNjNaTTI2Ny43LDE3NS4zTDI3MSwxNzYuM0wyNzQuMywxNzlMMjY3LjcsMTc1LjNaTTI3NC43LDE3OUwyODAuMywxODEuM0wyODMsMTg0TDI3NC43LDE3OVpNMzA0LDE5NUwzMTYuNywyMDJMMzE5LjcsMjA2TDMxNS43LDIwMkwzMDcuMywxOThMMzA0LDE5NVpNMzIwLDIwNi43TDMyMywyMTEuN0wzMjIuNywyMjdMMzIyLDIxMUwzMjAsMjA2LjdaTTMwNy43LDIyNEwzMTQuMywyMjcuN0wzMDcuNywyMjRaTTE2Ni4zLDIyNi43TDE2Ni43LDI0Ni4zTDE2NS43LDIzMC43TDE2Ni4zLDIyNi43Wk0zMjguMywyNzBMMzI5LDI3MC4zTDMyOCwyNzEuN0wzMjMuMywyNzVMMzI4LjMsMjcwWk0yOTYsMjgxLjNMMzA4LjcsMjgxLjdMMjk2LDI4MS4zWiI+PC9wYXRoPgo8cGF0aCBmaWxsPSIjNkE4RkI1IiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0xMzgsOTUuN0wxNTEsOTYuN0wxNTkuMywxMDBMMTg1LjcsMTE2TDE5OCwxMjJMMTk5LDEyMy43TDIwMSwxMjRMMjA4LjMsMTI5TDIwOS43LDEyOC43TDIxMS4zLDEzMC43TDIyMC4zLDEzNUwyMjUuMywxMzlMMjMwLjcsMTQxTDIzNC4zLDE0NEwyMzYsMTQ0TDI0MS4zLDE0OEwyNDQuNywxNDlMMjY3LDE2Mi43TDI2OSwxNjIuN0wyODMsMTcyTDI4NC43LDE3MkwyOTAsMTc2TDI5MS43LDE3NkwyOTUuMywxNzlMMjk3LDE3OUwzMDQsMTgzTDMxMC4zLDE4Ny43TDMyMS4zLDE5M0wzMjMsMTk1TDMyOSwxOTguM0wzMzIsMjAxTDMzMywyMDMuM0wzMzQsMjM5TDMzMy4zLDI0Mi43TDMzMiwyNDIuN0wzMzAsMjM4TDMyMi43LDIzMS43TDMyMywyMTEuN0wzMTkuNywyMDVMMzE2LjcsMjAyTDMwOC4zLDE5OEwzMDUsMTk1TDMwMi43LDE5NUwyOTgsMTkxLjNMMjk0LjMsMTkwLjNMMjkwLjcsMTg3TDI4OC4zLDE4N0wyODYuNywxODVMMjgzLjMsMTg0LjNMMjgyLDE4Mi4zTDI3OCwxODBMMjc0LjMsMTc5TDI2OSwxNzUuM0wyNjcuMywxNzUuM0wyNjUuNywxNzMuM0wyNjQsMTczLjNMMjY0LDE3Mi4zTDI2Mi4zLDE3Mi4zTDI2Mi4zLDE3MS4zTDI2MC4zLDE3MUwyNTEuNywxNjVMMjQzLjMsMTYxLjdMMjQzLDE2MC4zTDI0MS4zLDE2MC4zTDI0MS43LDE1OS4zTDI0MCwxNTguM0wyMzUuNywxNTZMMjM0LjMsMTU2LjNMMjM0LjcsMTU1LjNMMjIyLDE0OUwyMTQuNywxNDRMMjExLjcsMTQzLjNMMjA4LDE0MC4zTDIwNi4zLDE0MC4zTDIwNi4zLDEzOS4zTDE5NS43LDEzM0wxOTQsMTMzLjNMMTkzLjcsMTMyTDE4NywxMjkuM0wxODYuNywxMjhMMTg1LjcsMTI4LjNMMTc4LjcsMTIzTDE3Ni43LDEyMy4zTDE3NC43LDEyMUwxNzMuMywxMjEuM0wxNjkuNywxMThMMTY2LjMsMTE3LjNMMTY2LDExNkwxNjMuMywxMTUuM0wxNjAuNywxMTNMMTU5LjcsMTEzLjNMMTU5LjMsMTEyLjNMMTU3LjcsMTEyLjNMMTU3LjcsMTExLjNMMTU1LjcsMTExLjNMMTU1LjMsMTEwLjNMMTUzLjMsMTEwTDE1My43LDEwOS4zTDE1MS43LDEwOS4zTDE1MS4zLDEwOC4zTDE0OC4zLDEwNy4zTDE0MC43LDEwNi4zTDEzMCwxMDdMMTI5LjMsMTA4LjNMMTI3LDEwOC4zTDEyNC43LDExMC4zTDEyMS4zLDExMUwxMjAuNywxMTIuM0wxMTksMTEyLjNMMTE2LDExNUwxMTQuMywxMTVMMTEzLjcsMTE2LjNMMTEyLjMsMTE2TDEwMy4zLDEyMi4zTDEwMC4zLDEyM0w5NC43LDEyN0w5Mi43LDEyNy4zTDkyLjcsMTI4LjNMODcsMTMwTDg0LjcsMTMyLjdMNzkuMywxMzFMNzIuMywxMjYuN0w5MiwxMTZMOTIuMywxMTVMOTQsMTE1TDk0LjMsMTE0TDEwMi43LDExMEwxMjEsOTguN0wxMjIuNyw5OUwxMjYuMyw5N0wxMzgsOTUuN1oiPjwvcGF0aD4KPHBhdGggZmlsbD0iIzdCQTM5MSIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNNy43LDEzNi4zTDksMTM3LjNMOS4zLDE0MUwxMi43LDE0NUwxOC43LDE0Ni43TDE5LjMsMTQ1LjdMMjYsMTQ0LjdMMjksMTQ2LjdMMjksMTQ3LjdMMzEsMTQ3LjdMMzAuNywxNDguN0wzNiwxNTAuN0w0Ni43LDE1Ny43TDQ4LjMsMTU3LjdMNDguMywxNTguN0w1MCwxNTguN0w1MCwxNTkuN0w1MS43LDE1OS43TDU1LDE2Mi43TDU3LDE2Mi43TDY0LjMsMTY3LjdMNjYsMTY3LjdMNzMsMTcyLjdMNzUsMTczTDc0LjcsMTczLjdMNzYuMywxNzMuN0w3Ni4zLDE3NC43TDgxLjMsMTc2LjdMODIsMTc4TDg1LDE3OC43TDkyLjMsMTgzLjdMOTQsMTgzLjdMOTcuMywxODYuN0wxMDEsMTg3LjdMMTAyLjMsMTg5LjdMMTA2LDE5MC43TDEwNiwxOTEuN0wxMDcuNywxOTEuN0wxMTEuMywxOTQuN0wxMTMsMTk0LjdMMTE1LDE5Ni43TDExOC4zLDE5Ny43TDExOC4zLDE5OC43TDEyNCwyMDFMMTI1LjMsMjAyLjdMMTI3LDIwMi43TDEzNC4zLDIwNy43TDEzNiwyMDcuN0wxMzYsMjA4LjdMMTQwLjMsMjEwTDE0MS4zLDIxMS43TDE0NC43LDIxMi43TDE0Ni4zLDIxNC43TDE0OC4zLDIxNC43TDE1MC4zLDIxNi43TDE1NSwyMThMMTU2LDIyMEwxNjQsMjI2TDE2NiwyMzAuN0wxNjYuNywyNDYuN0wxNjUuMywyNTUuM0wxNjQuMywyNTZMMTYzLDI2MS4zTDE1OS4zLDI2NS4zTDE1NC43LDI2OEwxNDcuMywyNjguN0wxNDEuNywyNjdMMTQyLDI2Ni4zTDE0MC4zLDI2Ni4zTDE0MCwyNjUuM0wxMzcuNywyNjVMMTMwLjcsMjYwLjNMMTI2LjcsMjU5TDEyNSwyNThMMTI1LjMsMjU3LjNMMTIxLDI1NkwxMjEuMywyNTUuM0wxMjAsMjU1LjNMMTE5LjcsMjU0LjNMMTE0LjcsMjUyLjNMMTE0LjcsMjUxLjNMMTEyLDI1MUwxMTAuNywyNDkuM0wxMDksMjQ5LjNMMTA4LjcsMjQ4LjNMOTYuNywyNDIuM0w5Ni4zLDI0MS4zTDk0LjcsMjQxLjNMOTQuNywyNDAuM0w5MywyNDAuM0w5MSwyMzguM0w4OC43LDIzOEw4NS43LDIzNS4zTDgwLDIzM0w3OC43LDIzMS4zTDczLjMsMjI5LjNMNzEuNywyMjcuM0w2NS43LDIyNUw1NywyMTkuM0w1NC43LDIxOUw0OCwyMTQuM0w0NiwyMTRMNDYuMywyMTMuM0w0NC43LDIxMy4zTDQ0LjcsMjEyLjNMNDQsMjEzTDQyLjcsMjExLjNMNDEuMywyMTEuN0wzOC43LDIwOS4zTDIzLjcsMjAyTDE1LDE5Ni4zTDEzLDE5NC4zTDEyLjcsMTkyLjNMMTEuNywxOTIuM0wxMS43LDE5MUwxMCwxOTBMNy43LDE4M0w3LjcsMTM2LjNaTTE0MSwxMzhMMTU2LjcsMTM5TDE1OC4zLDE0MC43TDE2NC4zLDE0Mi43TDE2NC4zLDE0My43TDE2OS43LDE0NS43TDE2OS43LDE0Ni43TDE3MS43LDE0Ni43TDE3MS43LDE0Ny43TDE3OC43LDE1MC43TDE3OC43LDE1MS43TDE4My4zLDE1My43TDE4My4zLDE1NC43TDE4NywxNTUuN0wxODcuMywxNTYuN0wxODguNywxNTYuM0wxOTIuNywxNTkuN0wxOTQuMywxNTkuN0wxOTQuMywxNjAuN0wxOTkuMywxNjIuN0wxOTkuMywxNjMuN0wyMDMsMTY0LjdMMjAzLDE2NS43TDIwNi43LDE2Ni43TDIwOC43LDE2OC43TDIxMC4zLDE2OC43TDIxMiwxNzAuN0wyMTQsMTcwLjdMMjE0LDE3MS43TDIxOC43LDE3My43TDIxOC43LDE3NC43TDIyMSwxNzQuN0wyMzMuMywxODIuN0wyMzcsMTgzLjdMMjM4LjcsMTg1LjdMMjQyLDE4Ni43TDI0NywxOTAuN0wyNDksMTkwLjdMMjQ5LDE5MS43TDI1MC43LDE5MS43TDI1MSwxOTIuN0wyNTQuMywxOTMuN0wyNTQuMywxOTQuN0wyNTYsMTk0LjdMMjU2LDE5NS43TDI2My4zLDE5OC43TDI2My4zLDE5OS43TDI2NC43LDE5OS4zTDI2NS4zLDIwMC43TDI2Ni4zLDIwMC4zTDI3MiwyMDQuN0wyNzQsMjA0LjdMMjc0LDIwNS43TDI3Ny4zLDIwNi43TDI3Ny4zLDIwNy43TDI4Mi43LDIwOS43TDI4My4zLDIxMUwyODUuMywyMTFMMjkwLDIxMy43TDI5MCwyMTQuN0wyOTcsMjE3LjdMMjk3LDIxOC43TDI5OC43LDIxOC43TDMwOS4zLDIyNS43TDMxNi4zLDIyOC43TDMxNi4zLDIyOS43TDMxOCwyMjkuN0wzMjEuMywyMzJMMzIyLjcsMjMxTDMyMy4zLDIzMi43TDMzMCwyMzhMMzMyLDI0Mi43TDMzNCwyNDNMMzM0LDI1OS4zTDMzMy4zLDI1OUwzMzMsMjYzLjNMMzMwLjMsMjY4LjNMMzI5LjMsMjY4LjNMMzI5LjMsMjY5LjdMMzIyLDI3Ni4zTDMxMy4zLDI4MC4zTDMwOS4zLDI4MS4zTDI5NS4zLDI4MS4zTDI5My43LDI4MC4zTDI5MCwyODAuM0wyODkuMywyNzkuM0wyODQsMjc4TDI4My43LDI3N0wyODIuMywyNzcuN0wyNzcuNywyNzQuM0wyNzYuMywyNzQuN0wyNzUuNywyNzMuM0wyNzQsMjczLjNMMjc0LDI3Mi4zTDI2NiwyNjlMMjY0LjcsMjY3LjNMMjU3LDI2NEwyNTcuMywyNjMuM0wyNTYsMjYzLjNMMjU1LjcsMjYyLjNMMjU0LDI2Mi4zTDI0Ni4zLDI1Ny4zTDI0NC43LDI1Ny4zTDI0MywyNTUuM0wyNDEuMywyNTUuM0wyNDEsMjU0LjNMMjI2LDI0N0wyMjYuMywyNDYuM0wyMjUsMjQ2LjNMMjI0LjcsMjQ1LjNMMjIwLjcsMjQ0TDIxOS43LDI0Mi4zTDIxOCwyNDJMMjE3LDIzOS43TDIxNy43LDIzNS43TDIyMC4zLDIzMy43TDIzMS4zLDIzMi43TDIzMi43LDIzMS43TDIzNiwyMzJMMjM3LjcsMjMwLjdMMjQxLjMsMjMwLjdMMjQxLjMsMjI5LjdMMjUwLjMsMjI3LjdMMjUwLjMsMjI2LjdMMjUzLjcsMjI2LjdMMjUzLjcsMjI1LjdMMjYwLjcsMjIzLjdMMjYxLDIyMi43TDI2NC43LDIyMS43TDI3MywyMTYuM0wyNzAsMjE1LjNMMjY5LjcsMjE0TDI2OCwyMTRMMjY4LjMsMjEzLjNMMjY2LjcsMjEzLjNMMjY2LjcsMjEyLjNMMjY1LDIxMi4zTDI2NC43LDIxMUwyNjMuMywyMTEuN0wyNjIuNywyMTAuM0wyNTUuNywyMDcuM0wyNTUuNywyMDYuM0wyNTQsMjA2LjNMMjUzLjcsMjA1LjNMMjUwLjcsMjA0LjNMMjUwLjcsMjAzLjNMMjQ4LjcsMjAzLjNMMjQ1LDIwMC4zTDIzOS43LDE5OC4zTDIzOCwxOTYuM0wyMzIuMywxOTQuM0wyMzAuNywxOTIuM0wyMjcuMywxOTEuN0wyMjcsMTkwLjNMMjE1LjcsMTg1TDIxNC43LDE4My4zTDIwNy43LDE4MC4zTDIwNy43LDE3OS4zTDIwMiwxNzcuM0wyMDEuNywxNzYuM0wxOTguNywxNzUuM0wxOTguNywxNzQuM0wxOTUuMywxNzMuN0wxOTMuNywxNzEuM0wxOTAuNywxNzFMMTg5LjcsMTY5LjNMMTg4LDE2OS4zTDE4OCwxNjguM0wxODYuMywxNjguM0wxODYsMTY3LjNMMTgyLjcsMTY2LjNMMTgyLjcsMTY1LjNMMTc2LjMsMTYzTDE2OS43LDE1OC4zTDE1NiwxNTEuM0wxNDcuMywxNTBMMTQ3LjcsMTQ5LjNMMTQwLjcsMTQ5LjNMMTQxLDE1MEwxMzAsMTUyLjNMMTIzLjcsMTU2TDExNiwxNTEuM0wxMTEuMywxNTBMMTEzLjMsMTQ3LjNMMTE2LjcsMTQ2LjdMMTE3LjMsMTQ1LjNMMTI0LjcsMTQyLjdMMTI1LjcsMTQxLjNMMTI3LDE0MS43TDEyOCwxNDAuM0wxMzMuNywxMzkuN0wxMzUuMywxMzguM0wxNDEuMywxMzguN0wxNDEsMTM4Wk0xOC43LDE1NC4zTDE4LjMsMTc5LjdMMjAuMywxODUuM0wyNi4zLDE5MUwyOCwxOTAuN0wzMS4zLDE5My43TDM2LjMsMTk1LjdMMzgsMTk3LjdMNDMuNywxOTkuN0w0NS4zLDIwMS43TDUwLjMsMjAzLjdMNTAuMywyMDQuN0w1Mi4zLDIwNC43TDUyLjMsMjA1LjdMNTUuMywyMDYuM0w1NiwyMDcuN0w2MywyMTAuN0w2Ni43LDIxMy43TDY4LjMsMjEzLjdMNjguMywyMTQuN0w3Ni4zLDIxOEw3Ny43LDIxOS43TDgzLDIyMkw4Mi43LDIyMi43TDg4LDIyNC43TDkwLjMsMjI3TDkyLjMsMjI3TDk3LDIzMC43TDk4LjcsMjMwLjdMOTksMjMxLjdMMTA0LDIzMy43TDEwNC4zLDIzNC43TDEwNi4zLDIzNUwxMDYsMjM1LjdMMTA3LjcsMjM1LjdMMTExLjMsMjM4LjdMMTE0LjMsMjM5LjNMMTE1LDI0MC43TDExOC4zLDI0MS43TDEyMC4zLDI0My43TDEyNCwyNDQuN0wxMjkuMywyNDguN0wxMzYuMywyNTEuN0wxMzYuMywyNTIuN0wxMzcuNywyNTIuM0wxMzguMywyNTMuN0wxNDAsMjUzLjdMMTQwLjMsMjU0LjdMMTQ2LjMsMjU3LjdMMTUxLDI1Ni43TDE1My43LDI1M0wxNTQuMywyNDFMMTUzLjcsMjM0TDE0OS43LDIyOC4zTDEzOC43LDIyMS4zTDEzNywyMjEuM0wxMzMsMjE4LjNMMTI4LDIxNi4zTDEyNy43LDIxNS4zTDEyNC43LDIxNC4zTDEyNC43LDIxMy4zTDEyMS4zLDIxMi4zTDEyMS4zLDIxMS4zTDExNi43LDIxMEwxMTMuNywyMDcuM0wxMTAuNywyMDYuM0wxMTAuNywyMDUuM0wxMDksMjA1LjNMMTA4LjcsMjA0LjNMMTA4LDIwNUwxMDEuNywyMDAuM0w5OCwxOTkuM0w5OC4zLDE5OC4zTDk2LjcsMTk4LjNMOTQuNywxOTYuM0w5MS43LDE5NS43TDkxLDE5NC4zTDg1LDE5Mkw4My43LDE5MC4zTDc1LDE4Nkw3NS4zLDE4NS4zTDczLDE4NUw3MS43LDE4My4zTDcwLjcsMTgzLjdMNjUuMywxODAuN0w2NC43LDE3OS4zTDU5LDE3N0w1OS4zLDE3Ni4zTDU0LDE3NC4zTDUwLjcsMTcxLjNMNDUuNywxNjkuM0w0NS43LDE2OC4zTDQzLDE2OEwzOS43LDE2NUwzOC43LDE2NS4zTDM2LjMsMTYzLjNMMzIuNywxNjIuM0wzMi43LDE2MS4zTDMxLDE2MS4zTDMwLjcsMTYwLjNMMTguNywxNTQuM1pNMjgzLjcsMjI0TDI3OSwyMjdMMjc4LjMsMjI2LjNMMjc1LjMsMjI5TDI2NywyMzIuM0wyNjcuMywyMzNMMjY1LDIzNEwyNjQuMywyMzMuM0wyNjMuNywyMzQuN0wyNTMuMywyMzcuM0wyNTMsMjM4LjNMMjQ2LDIzOS4zTDI0NS4zLDI0MC4zTDI0MS4zLDI0MEwyMzguMywyNDEuN0wyNDAsMjQxLjdMMjQyLDI0NEwyNDQuNywyNDQuM0wyNDcsMjQ2LjdMMjQ4LjMsMjQ2LjdMMjQ4LjMsMjQ3LjdMMjQ5LjcsMjQ3LjNMMjUwLjMsMjQ4LjdMMjUyLDI0OC43TDI1MiwyNDkuN0wyNTUuMywyNTAuN0wyNTUuMywyNTEuN0wyNTksMjUyLjdMMjU5LDI1My43TDI2Ni4zLDI1Ni43TDI2Ni4zLDI1Ny43TDI3MiwyNTkuN0wyNzIuMywyNjAuN0wyNzUuMywyNjEuN0wyNzUuMywyNjIuN0wyNzcuMywyNjIuN0wyNzcuMywyNjMuN0wyNzkuMywyNjMuN0wyNzkuMywyNjQuN0wyODEuMywyNjQuN0wyODEuMywyNjUuN0wyODcuNywyNjcuN0wyODgsMjY4LjdMMjkwLjMsMjY4LjdMMjkxLDI2OS43TDMwNS4zLDI3MC43TDMwNS43LDI2OS43TDMxMS43LDI2OUwzMTIuNywyNjcuN0wzMTcuNywyNjUuN0wzMTguNywyNjMuN0wzMTkuNywyNjMuN0wzMjIuNywyNTcuM0wzMjEuNywyNDcuM0wzMjAuNywyNDdMMzE5LjcsMjQ0TDMxNS43LDI0MC4zTDMxNC4zLDI0MC43TDMxMy43LDIzOS4zTDMxMi43LDIzOS43TDMwNi43LDIzNS4zTDMwNS43LDIzNS43TDMwMi43LDIzMy4zTDI5NC43LDIzMEwyOTAsMjI2LjNMMjgzLjcsMjI0WiI+PC9wYXRoPgo8L3N2Zz4=" width="50" height="41" alt="" style="align-self:center">
-      <span class="wordmark" id="chain-name">cascade</span>
-    </div>
-    <div class="tagline">Synthetic data competition · SN91</div>
-    <div class="meta">
-      <span><span class="crown">♛</span> KING GENERATOR: <a id="king-link" href="https://github.com/TensorLink-AI/cascade/tree/main/champions/king" target="_blank" rel="noopener" title="The king's generator code, archived on GitHub (champions/king — one commit per reign)">TensorLink-AI/cascade · champions/king</a> <span id="king-hotkey" class="muted"></span></span>
-      <span>Warm start: <a id="warm-start-link" target="_blank" rel="noopener" hidden></a><span id="warm-start-state">awaiting status</span></span>
-      <span><b id="base-arch">toto2</b> · <b id="sizes">--</b></span>
-    </div>
+<main>
+<div class="wrap rsec first">
+  <span class="kicker2">four competitions</span>
+  <h1><span>Open forecasting competition.</span></h1>
+  <p class="lede2">Miners compete in four separate competitions to build better forecasting models. Each has its own goal, rules and share of the rewards.</p>
+</div>
+
+<section class="wrap rsec" aria-labelledby="h-rewards">
+  <span class="kicker2">01 &middot; where rewards go</span>
+  <h2 id="h-rewards">How rewards are split.</h2>
+  <p class="body2">Each competition has its own share of the miners&rsquo; rewards. A share is paid out only while its competition has a king: rewards nobody has earned are burned rather than paid out for weak work. <span id="rw-now">&mdash;</span></p>
+  <div class="rw-bar" id="rw-bar" role="img" aria-label="Reward shares are loading."><div class="rw-seg empty">&mdash;</div></div>
+  <span class="lbl" id="rw-legend">filled = paid out &middot; outlined = no winner yet, so burned rather than paid for weak work</span>
+</section>
+
+<section class="wrap rsec" aria-labelledby="h-comps">
+  <span class="kicker2">02 &middot; the competitions</span>
+  <h2 id="h-comps">One model, four ways to improve it.</h2>
+  <p class="body2">Each competition asks miners to change one thing and tests the result on real data. <span id="comp-now">&mdash;</span></p>
+  <div class="scrollx">
+    <table class="t2 p" style="min-width:960px">
+      <thead><tr id="comp-head">
+        <th scope="col" style="width:16%"><span class="sr-only">Competition</span></th>
+        <th scope="col" style="width:21%;background:var(--m-train);color:#22301F"><span id="ch-laned">&mdash;</span><span class="cname">Model training</span></th>
+        <th scope="col" style="width:21%;background:var(--m-design);color:#E5DBC9"><span id="ch-laneb">&mdash;</span><span class="cname">Model design</span></th>
+        <th scope="col" style="width:21%;background:var(--m-market);color:#22301F"><span id="ch-lanec">&mdash;</span><span class="cname">Market fine-tuning</span></th>
+        <th scope="col" style="width:21%;background:var(--m-synth);color:#22301F"><span id="ch-main">&mdash;</span><span class="cname">Synthetic data</span></th>
+      </tr></thead>
+      <tbody>
+        <tr><th scope="row">goal</th><td>Train the best forecasting model you can, using any data and any method. The model design is fixed.</td><td>Design a better model. Miners submit their own model code and trained weights.</td><td>Fine-tune a small open model from Mistral AI to forecast financial markets.</td><td>Create the best artificial training data. Its winner set the first score to beat in model training.</td></tr>
+        <tr><th scope="row">king</th><td id="ck-laned">&mdash;</td><td id="ck-laneb">&mdash;</td><td id="ck-lanec">&mdash;</td><td id="ck-main">&mdash;</td></tr>
+        <tr><th scope="row">to win</th><td id="cw-laned">&mdash;</td><td id="cw-laneb">&mdash;</td><td id="cw-lanec">&mdash;</td><td id="cw-main">&mdash;</td></tr>
+      </tbody>
+    </table>
   </div>
+</section>
 
-  <!-- v2 (DEC-CA-0050): go-live state, the model, and the emission split — above every tab -->
-  <div class="v2-strip" id="v2-strip">
-    <span class="v2-state" id="v2-state">v2 · --</span>
-    <span class="v2-body" id="v2-body">Loading the v2 status&hellip;</span>
-    <span class="v2-split" id="v2-split"></span>
+<section class="wrap rsec" aria-labelledby="tabs-kicker">
+  <span class="kicker2" id="tabs-kicker">03 &middot; model training</span>
+  <div class="tablist page-tabs" role="tablist" aria-label="Competitions">
+    <button type="button" class="btn active" role="tab" id="tab-laned" aria-controls="page-laned" aria-selected="true" data-ptab="laned">model training</button>
+    <button type="button" class="btn" role="tab" id="tab-laneb" aria-controls="page-laneb" aria-selected="false" tabindex="-1" data-ptab="laneb">model design</button>
+    <button type="button" class="btn" role="tab" id="tab-lanec" aria-controls="page-lanec" aria-selected="false" tabindex="-1" data-ptab="lanec">market fine-tuning</button>
+    <button type="button" class="btn" role="tab" id="tab-main" aria-controls="page-main" aria-selected="false" tabindex="-1" data-ptab="main">synthetic data</button>
+    <button type="button" class="btn" role="tab" id="tab-train" aria-controls="page-train" aria-selected="false" tabindex="-1" data-ptab="train">benchmarks</button>
   </div>
-
-  <div class="page-tabs">
-    <button class="btn active" data-ptab="main">Lane A &middot; king</button>
-    <button class="btn" data-ptab="laneb">Lane B &middot; experts</button>
-    <button class="btn" data-ptab="lanec">Lane C &middot; MarketCast</button>
-    <button class="btn" data-ptab="laned">Lane D &middot; open weights</button>
-    <button class="btn" data-ptab="train">Benchmarks</button>
-  </div>
-
-  <div id="page-main">
-
-  <!-- DEC-CA-0055: the lane-A king ladder, former-king court, key slash, last king check -->
-  <div id="la-ladder-wrap" hidden>
-    <div class="section-label"><span>King rewards</span><span id="la-ladder-when" class="muted"></span></div>
-    <div class="panel" id="la-ladder"></div>
-  </div>
-
-  <!-- LANE_D_PLAN §16 rule 4 (W-S3): the era's sentinel numbers, non-gating -->
-  <div id="sentinel-wrap" hidden>
-    <div class="section-label"><span>Era sentinel (non-gating)</span><span id="sentinel-when" class="muted"></span></div>
-    <div class="panel" id="sentinel-board"></div>
-  </div>
-
-  <div>
-    <div class="section-label"><span id="verdict-title">Latest round</span><span class="muted"><span id="next-round"></span><span id="verdict-when"></span></span></div>
-    <div class="verdict" id="verdict"></div>
-    <div id="era-settlements" hidden></div>
-    <div id="cohort-panel" hidden></div>
-  </div>
-
-  <div>
-    <div class="section-label"><span id="live-title">This round &mdash; live</span><span id="live-when" class="muted"></span></div>
-    <div class="panel">
-      <div class="stage-strip" id="stage-strip"></div>
-      <div class="stage-detail" id="stage-detail">--</div>
-      <div class="scroll-box scroll-field">
-        <table><thead><tr><th class="num">UID</th><th>Hotkey</th><th>Generator</th><th class="num">Commit block</th><th>Enters</th></tr></thead><tbody id="subs"></tbody></table>
-      </div>
-      <div class="subs-note" id="subs-note" hidden></div>
-    </div>
-  </div>
-
-  <!-- section order is the read order: NOW (verdict, live era, its field) → TREND (error chart) → REFERENCE (reigns/field, warm-start, history) -->
-  <div>
-    <div class="section-label"><span id="heat-title">Era field</span><span id="heat-when" class="muted"></span></div>
-    <div id="heat-panel"></div>
-  </div>
-
-  <div>
-    <div class="section-label">
-      <span id="chart-label">Model error over rounds — geomean(CRPS · MASE), lower is better</span>
-      <span class="controls">
-        <label>Smooth<input type="range" id="smooth" min="0" max="1" step="0.05" value="0"></label>
-        <button class="btn" id="chart-mode">Geomean</button>
-      </span>
-    </div>
-    <div class="chart-wrap"><svg id="chart" preserveAspectRatio="none"></svg></div>
-    <div class="chart-meta">
-      <span class="legend">
-        <span><i class="swatch" style="background:var(--king)"></i>King</span>
-        <span><i class="swatch" style="background:var(--chal-line)"></i>Challenger</span>
-      </span>
-      <span id="chart-note">--</span>
-    </div>
-  </div>
-
-  <div class="grid-2">
-    <div>
-      <div class="section-label"><span>Reigns</span></div>
-      <div class="panel"><div class="scroll-box scroll-reigns">
-        <table><thead><tr><th title="Reigns within the receipts index window, newest first">Reign</th><th>Hotkey</th><th class="num">UID</th><th>Generator</th><th>Crowned</th></tr></thead><tbody id="reigns"></tbody></table>
-      </div></div>
-    </div>
-    <div>
-      <div class="section-label"><span>Field</span><span id="field-when" class="muted"></span></div>
-      <div class="panel"><div class="scroll-box scroll-field">
-        <table><thead><tr><th class="num">UID</th><th>Hotkey</th><th>Generator</th><th class="num">Commit block</th></tr></thead><tbody id="field"></tbody></table>
-      </div></div>
-    </div>
-  </div>
-
-  <details class="sec">
-    <summary class="section-label"><span>Warm-start init</span><span id="warm-when" class="muted"></span></summary>
-    <div class="panel">
-      <div id="warm-panel"></div>
-      <div id="warm-history"></div>
-    </div>
-  </details>
-
-  <!-- owner 2026-11-28: the live lane B/C/D queues with a plain-English
-       reason per entry, and the recent verdicts with their margins
-       (status/lane_b.json, status/lane_c.json, status/lane_d.json; unsigned,
-       display only — verdicts and pay stay on the signed receipts) -->
-  <div>
-    <div class="section-label"><span>Queue (lanes B, C, D)</span><span id="mq-queue-when" class="muted"></span></div>
-    <div class="panel" id="mq-queue"><div class="empty">Loading&hellip;</div></div>
-  </div>
-
-  <div>
-    <div class="section-label"><span>Recent verdicts</span><span class="muted">LCB vs bar per target</span></div>
-    <div class="panel" id="mq-verdicts"><div class="empty">Loading&hellip;</div></div>
-  </div>
-
-  <div>
-    <div class="section-label"><span>Rounds</span></div>
-    <div class="panel"><div class="scroll-box scroll-hist">
-      <table><thead><tr><th>Round</th><th>Verdict</th><th>King</th><th>Challenger</th><th class="num">King error</th><th class="num">Chal error</th><th class="num">Win rate</th><th class="num">LCB</th><th class="num">Margin</th><th>When</th></tr></thead><tbody id="rounds"></tbody></table>
-    </div></div>
-  </div>
-
-  <details class="sec">
-    <summary class="section-label"><span>Lane D &middot; open weights</span><span class="muted">live since block 9590400</span></summary>
-    <div class="panel">
-      <p>Lane D takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from lane A. Each settlement judges entries on up to 5,000 unseen live windows (new data that arrived after the entry; the embargo is 0 h and judging starts 24 h after the entry) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 40% live / 60% public. To take the throne a challenger must beat both the lane D king and the house (the lane A king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
-      <p>Check <code>status/lane_d.json</code> and <code>cascade status --json</code> (<code>lanes.d</code>) for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
-    </div>
-  </details>
-
-  </div><!-- /page-main -->
-
-  <div id="page-laneb" hidden>
-
-    <div>
-      <div class="section-label"><span>Lane B gate</span><span id="lb-gate-when" class="muted"></span></div>
-      <div class="panel" id="lb-gate"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div>
-      <div class="section-label">
-        <span id="lb-sat-title">Routing stability</span>
-        <span class="controls">
-          <button class="btn active" data-satm="overlap" title="Token-level top-k overlap: mean |top-k(prev) ∩ top-k(cur)| / k">Top-k overlap</button>
-          <button class="btn" data-satm="jaccard" title="Jaccard of the two kings' ESFT expert selections">ESFT Jaccard</button>
-        </span>
-      </div>
-      <div class="chart-sm"><svg id="lb-sat-svg" preserveAspectRatio="none"></svg></div>
-      <div class="chart-meta"><span class="legend" id="lb-sat-legend"></span><span id="lb-sat-note">--</span></div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Expert slots</span><span id="lb-dom-when" class="muted"></span></div>
-      <div id="lb-domains"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Queue and legs</span><span id="lb-queue-when" class="muted"></span></div>
-      <div class="panel" id="lb-queue"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div class="grid-2">
-      <div>
-        <div class="section-label"><span id="lb-pay-title">Payout schedule</span><span id="lb-pay-when" class="muted"></span></div>
-        <div class="panel">
-          <div class="chart-sm"><svg id="lb-pay-svg" preserveAspectRatio="none"></svg></div>
-          <div class="lb-note" id="lb-pay-note" style="margin-top:8px"></div>
-        </div>
-      </div>
-      <div>
-        <div class="section-label"><span id="lb-enter-title">Enter lane B</span></div>
-        <div class="panel lb-enter" id="lb-enter"></div>
-      </div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Expert utilisation</span><span id="lb-moe-when" class="muted"></span></div>
-      <div class="panel" id="lb-moe"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-  </div><!-- /page-laneb -->
-
-  <div id="page-lanec" hidden>
-
-    <div>
-      <div class="section-label"><span id="lc-title">MarketCast</span><span id="lc-status-when" class="muted"></span></div>
-      <div class="panel" id="lc-status"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Target slots</span><span id="lc-targets-when" class="muted"></span></div>
-      <div id="lc-targets"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Queue</span><span id="lc-queue-when" class="muted"></span></div>
-      <div class="panel" id="lc-queue"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <div>
-      <div class="section-label"><span>Settlements</span><span id="lc-settle-when" class="muted"></span></div>
-      <div class="panel" id="lc-settle"><div class="empty">Loading&hellip;</div></div>
-    </div>
-
-    <!-- W-EVALPUB (owner 2026-11-28): each MarketCast round's judged windows, public once retired -->
-    <div>
-      <div class="section-label"><span>Past evaluations</span></div>
-      <div class="panel"><p class="muted">Each MarketCast round's judged windows, published once no later draw can reuse their bars (about 33 days: backtests come from the 28 days before each dispatch): <a href="https://s3.hippius.com/cascade-manifests/marketcast/evals/index.json">marketcast/evals/index.json</a>. Bars: <a href="https://s3.hippius.com/cascade-manifests/marketcast/public-bars/index.json">marketcast/public-bars/index.json</a>.</p></div>
-    </div>
-
-  </div><!-- /page-lanec -->
 
   <!-- LANE_D_PLAN W17: status/lane_d.json (validator) + the signed lane-d/reports -->
-  <div id="page-laned" hidden>
-
-    <div>
-      <div class="section-label"><span id="ld-title">Lane D throne</span><span id="ld-throne-when" class="muted"></span></div>
-      <div class="panel" id="ld-throne"><div class="empty">Loading&hellip;</div></div>
+  <div id="page-laned" class="tabpanel" role="tabpanel" aria-labelledby="tab-laned">
+    <h2>How to take the title.</h2>
+    <p class="body2">To take the title, an entry must beat the king by <span id="md-margin-text">&mdash;</span> after allowing for luck in the test, then pass a check on a public benchmark. A narrow win can still be noise, which is why the margin exists.</p>
+    <div class="st2">
+      <div><span class="lbl">king &middot; miner&rsquo;s address</span><span class="v addr" id="md-king">&mdash;</span><span class="q" id="md-since">&mdash;</span><a id="md-model" href="#" target="_blank" rel="noopener" hidden>Get the model</a></div>
+      <div class="tipwrap" id="md-tipwrap"><span class="lbl">margin to win <button type="button" class="tip-btn" id="md-tip-btn" aria-label="About margin to win" aria-expanded="false" aria-describedby="md-tip">i</button></span>
+        <span class="v" id="md-margin">&mdash;</span><span class="q">Then a public benchmark check</span>
+        <div class="tip" role="tooltip" id="md-tip">How much better an entry must be to take the title. It must clear this margin after allowing for luck in the test.</div></div>
+      <div><span class="lbl">share of rewards</span><span class="v" id="md-share">&mdash;</span><span class="q" id="md-share-q">&mdash;</span></div>
+      <div><span class="lbl">entries waiting</span><span class="v" id="md-waiting">&mdash;</span><a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/MINER_LANE_D.md">How to enter</a></div>
     </div>
-
-    <div>
-      <div class="section-label"><span>Entries</span><span id="ld-queue-when" class="muted"></span></div>
-      <div class="panel" id="ld-queue"><div class="empty">Loading&hellip;</div></div>
+    <div class="pair">
+      <div>
+        <h3>Who gets paid.</h3>
+        <div class="bx"><table class="t2" style="min-width:480px">
+          <thead><tr><th scope="col" style="width:34%">seat</th><th scope="col" style="width:22%">miner id</th><th scope="col" class="r" style="width:22%">of this competition</th><th scope="col" class="r" style="width:22%">of all rewards</th></tr></thead>
+          <tbody id="md-paid"><tr><td colspan="4">&mdash;</td></tr></tbody>
+        </table></div>
+      </div>
+      <div>
+        <h3>Recent judging rounds.</h3>
+        <div class="bx"><table class="t2" style="min-width:480px">
+          <thead><tr><th scope="col" style="width:34%">time &middot; utc</th><th scope="col" class="r" style="width:26%">entries judged</th><th scope="col" style="width:40%">result</th></tr></thead>
+          <tbody id="md-rounds"><tr><td colspan="3">&mdash;</td></tr></tbody>
+        </table></div>
+      </div>
     </div>
+    <div class="tech">
+      <h3>Technical detail.</h3>
+        <div>
+          <div class="section-label"><span id="ld-title">Model training title</span><span id="ld-throne-when" class="muted"></span></div>
+          <div class="panel" id="ld-throne"><div class="empty">Loading&hellip;</div></div>
+        </div>
 
-    <div>
-      <div class="section-label"><span>Settlements</span><span id="ld-settle-when" class="muted"></span></div>
-      <div class="panel" id="ld-settle"><div class="empty">Loading&hellip;</div></div>
+        <div>
+          <div class="section-label"><span>Entries</span><span id="ld-queue-when" class="muted"></span></div>
+          <div class="panel" id="ld-queue"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Settlements</span><span id="ld-settle-when" class="muted"></span></div>
+          <div class="panel" id="ld-settle"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <!-- W-EVALPUB (owner 2026-11-28): each settlement's judged windows, public once retired -->
+        <div>
+          <div class="section-label"><span>Past evaluations</span></div>
+          <div class="panel"><p class="muted">Each settlement's judged windows (histories, targets, both clocks), published once they can never be judged again (about 54 h after the settlement): <a href="https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json">model training evaluation index</a>. Spent snapshots: <a href="https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json">spent snapshot index</a>.</p></div>
+        </div>
+
+  
+      <details class="sec">
+        <summary class="section-label"><span>How model training is judged</span><span class="muted">live since block 9590400</span></summary>
+        <div class="panel">
+          <p>Model training takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from synthetic data. Each settlement judges entries on up to 5,000 unseen live windows (new data that arrived after the entry; the embargo is 0 h and judging starts 24 h after the entry) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 40% live / 60% public. To take the title a challenger must beat both the model training king and the house (the synthetic data king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
+          <p>Check <code>status/lane_d.json</code> and the model training entry of <code>cascade status --json</code> for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
+        </div>
+      </details>
+      <details class="tech-more">
+        <summary>Technical detail &middot; every queue and recent verdict</summary>
+        <!-- owner 2026-11-28: the live lane B/C/D queues with a plain-English
+             reason per entry, and the recent verdicts with their margins
+             (status/lane_b.json, status/lane_c.json, status/lane_d.json; unsigned,
+             display only — verdicts and pay stay on the signed receipts) -->
+        <div>
+          <div class="section-label"><span>Queues (model design, market fine-tuning, model training)</span><span id="mq-queue-when" class="muted"></span></div>
+          <div class="panel" id="mq-queue"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Recent verdicts</span><span class="muted">LCB vs bar per target</span></div>
+          <div class="panel" id="mq-verdicts"><div class="empty">Loading&hellip;</div></div>
+        </div>
+      </details>
     </div>
-
-    <!-- W-EVALPUB (owner 2026-11-28): each settlement's judged windows, public once retired -->
-    <div>
-      <div class="section-label"><span>Past evaluations</span></div>
-      <div class="panel"><p class="muted">Each settlement's judged windows (histories, targets, both clocks), published once they can never be judged again (about 54 h after the settlement): <a href="https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json">lane-d/evals/index.json</a>. Spent snapshots: <a href="https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json">lane-d/spent/index.json</a>.</p></div>
-    </div>
-
   </div><!-- /page-laned -->
 
-
-
-  <div id="page-train" hidden>
-
-    <div>
-      <div class="section-label"><span>Best model &middot; lane A or lane D</span><span id="best-when" class="muted"></span></div>
-      <div class="panel" id="best-model"><div class="empty">Loading&hellip;</div></div>
-      <div class="muted best-note" id="best-note"></div>
+  <div id="page-laneb" class="tabpanel" role="tabpanel" aria-labelledby="tab-laneb" hidden>
+    <h2>How to take the title.</h2>
+    <p class="body2">An entry must improve its target by the margin after allowing for luck in the test, and must not make the model training king worse elsewhere.</p>
+    <div class="st2">
+      <div><span class="lbl">king &middot; miner&rsquo;s address</span><span class="v addr" id="mb-king">&mdash;</span><span class="q" id="mb-king-q">&mdash;</span></div>
+      <div><span class="lbl">margin to win</span><span class="v" id="mb-margin">&mdash;</span><span class="q">Then a check against the model training king</span></div>
+      <div><span class="lbl">share of rewards</span><span class="v" id="mb-share">&mdash;</span><span class="q" id="mb-share-q">&mdash;</span></div>
+      <div><span class="lbl">entries waiting</span><span class="v" id="mb-waiting">&mdash;</span><a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/MINER_LANE_B.md">How to enter</a></div>
     </div>
+    <div class="tech">
+      <h3>Technical detail.</h3>
+        <div>
+          <div class="section-label"><span>Model design gate</span><span id="lb-gate-when" class="muted"></span></div>
+          <div class="panel" id="lb-gate"><div class="empty">Loading&hellip;</div></div>
+        </div>
 
-    <div>
-      <div class="section-label"><span>Public benchmarks</span><span id="train-when" class="muted"></span></div>
-      <div class="muted" id="train-ref-status">Loading model references…</div>
-      <div class="train-tiles" id="train-stats"><div class="empty">Loading bench reports&hellip;</div></div>
+        <div>
+          <div class="section-label">
+            <span id="lb-sat-title">Routing stability</span>
+            <span class="controls">
+              <button class="btn active" data-satm="overlap" title="Token-level top-k overlap: mean |top-k(prev) ∩ top-k(cur)| / k">Top-k overlap</button>
+              <button class="btn" data-satm="jaccard" title="Jaccard of the two kings' ESFT expert selections">ESFT Jaccard</button>
+            </span>
+          </div>
+          <div class="chart-sm"><svg id="lb-sat-svg" preserveAspectRatio="none"></svg></div>
+          <div class="chart-meta"><span class="legend" id="lb-sat-legend"></span><span id="lb-sat-note">--</span></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Expert slots</span><span id="lb-dom-when" class="muted"></span></div>
+          <div id="lb-domains"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Queue and legs</span><span id="lb-queue-when" class="muted"></span></div>
+          <div class="panel" id="lb-queue"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div class="grid-2">
+          <div>
+            <div class="section-label"><span id="lb-pay-title">Payout schedule</span><span id="lb-pay-when" class="muted"></span></div>
+            <div class="panel">
+              <div class="chart-sm"><svg id="lb-pay-svg" preserveAspectRatio="none"></svg></div>
+              <div class="lb-note" id="lb-pay-note" style="margin-top:8px"></div>
+            </div>
+          </div>
+          <div>
+            <div class="section-label"><span id="lb-enter-title">Enter model design</span></div>
+            <div class="panel lb-enter" id="lb-enter"></div>
+          </div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Expert utilisation</span><span id="lb-moe-when" class="muted"></span></div>
+          <div class="panel" id="lb-moe"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+  
     </div>
+  </div><!-- /page-laneb -->
 
-    <div>
-      <div class="train-filters">
-        <label class="pareto-control">Benchmark<select id="pareto-benchmark"><option value="gifteval">GIFT-Eval</option><option value="boom">BOOM</option><option value="time">TIME</option><option value="fev">FEV</option></select></label>
-        <label class="pareto-control">Compare<select id="pareto-axes"><option value="size-mase">Size × MASE</option><option value="size-crps">Size × CRPS</option><option value="mase-crps">MASE × CRPS</option></select></label>
-        <label class="pareto-history"><input type="checkbox" id="pareto-history" checked>King trajectory</label>
-        <span id="pareto-help"></span>
+  <div id="page-lanec" class="tabpanel" role="tabpanel" aria-labelledby="tab-lanec" hidden>
+    <h2>How to take the title.</h2>
+    <p class="body2">An entry must beat the base model by the margin after allowing for luck in the test, then confirm it in a second round.</p>
+    <div class="st2">
+      <div><span class="lbl">king &middot; miner&rsquo;s address</span><span class="v addr" id="mc-king">&mdash;</span><span class="q" id="mc-king-q">&mdash;</span></div>
+      <div><span class="lbl">margin to win</span><span class="v" id="mc-margin">&mdash;</span><span class="q" id="mc-closest">&mdash;</span></div>
+      <div><span class="lbl">share of rewards</span><span class="v" id="mc-share">&mdash;</span><span class="q" id="mc-share-q">&mdash;</span></div>
+      <div><span class="lbl">entries waiting</span><span class="v" id="mc-waiting">&mdash;</span><a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/MINER_LANE_C_MARKETCAST.md">How to enter</a></div>
+    </div>
+    <div class="tech">
+      <h3>Technical detail.</h3>
+        <div>
+          <div class="section-label"><span id="lc-title">MarketCast</span><span id="lc-status-when" class="muted"></span></div>
+          <div class="panel" id="lc-status"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Target slots</span><span id="lc-targets-when" class="muted"></span></div>
+          <div id="lc-targets"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Queue</span><span id="lc-queue-when" class="muted"></span></div>
+          <div class="panel" id="lc-queue"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <div>
+          <div class="section-label"><span>Settlements</span><span id="lc-settle-when" class="muted"></span></div>
+          <div class="panel" id="lc-settle"><div class="empty">Loading&hellip;</div></div>
+        </div>
+
+        <!-- W-EVALPUB (owner 2026-11-28): each MarketCast round's judged windows, public once retired -->
+        <div>
+          <div class="section-label"><span>Past evaluations</span></div>
+          <div class="panel"><p class="muted">Each MarketCast round's judged windows, published once no later draw can reuse their bars (about 33 days: backtests come from the 28 days before each dispatch): <a href="https://s3.hippius.com/cascade-manifests/marketcast/evals/index.json">marketcast/evals/index.json</a>. Bars: <a href="https://s3.hippius.com/cascade-manifests/marketcast/public-bars/index.json">marketcast/public-bars/index.json</a>.</p></div>
+        </div>
+
+  
+    </div>
+  </div><!-- /page-lanec -->
+
+  <div id="page-main" class="tabpanel" role="tabpanel" aria-labelledby="tab-main" hidden>
+    <h2>How the first competition finished.</h2>
+    <p class="body2">Synthetic data fixed the model and let miners change only the data it learned from. Its final winner, Cascade I, set the first score to beat in model training.</p>
+    <div class="st2">
+      <div><span class="lbl">final king &middot; miner&rsquo;s address</span><span class="v addr" id="ma-king">&mdash;</span><span class="q">Cascade I</span></div>
+      <div><span class="lbl">status</span><span class="v" id="ma-state">&mdash;</span><span class="q" id="ma-state-q">&mdash;</span></div>
+      <div><span class="lbl">share of rewards</span><span class="v" id="ma-share">&mdash;</span><span class="q">What the other competitions leave</span></div>
+      <div><span class="lbl">rounds judged</span><span class="v" id="ma-rounds">&mdash;</span><span class="q" id="ma-rounds-q">&mdash;</span></div>
+    </div>
+    <div class="tech">
+      <h3>Technical detail.</h3>
+      <div class="meta2">
+          <span><span class="crown">♛</span> KING GENERATOR: <a id="king-link" href="https://github.com/TensorLink-AI/cascade/tree/main/champions/king" target="_blank" rel="noopener" title="The king's generator code, archived on GitHub (champions/king — one commit per reign)">TensorLink-AI/cascade · champions/king</a> <span id="king-hotkey" class="muted"></span></span>
+          <span>Warm start: <a id="warm-start-link" target="_blank" rel="noopener" hidden></a><span id="warm-start-state">awaiting status</span></span>
+          <span><b id="base-arch">toto2</b> · <b id="sizes">--</b></span>
+    
       </div>
-      <div id="train-charts" class="train-big"><div class="train-chart"><div class="chart-wrap"><svg id="train-svg" role="img" aria-label="Model Pareto frontier and king trajectory" viewBox="0 0 1000 455"></svg></div><div class="train-tip" role="status" hidden></div></div></div>
-      <div class="chart-meta">
-        <span class="legend train-legend" id="train-legend">
-          <span><i class="swatch pareto-reference"></i>Reference model</span>
-          <span><i class="swatch dashed"></i>Pareto frontier</span>
-          <span><i class="swatch pareto-king"></i>Current king</span>
-          <span><i class="swatch hollow"></i>Prior kings</span>
-          <span><i class="swatch pareto-laned"></i>Lane D king</span>
-          <span><i class="swatch laned-hollow"></i>Lane D prior kings</span>
-        </span>
-        <span id="pareto-status" class="muted" aria-live="polite"></span>
+      <div class="v2-strip" id="v2-strip">
+        <span class="v2-state" id="v2-state">v2 · --</span>
+        <span class="v2-body" id="v2-body">Loading the v2 status&hellip;</span>
+        <span class="v2-split" id="v2-split"></span>
       </div>
-      <div id="pareto-detail" class="pareto-detail" hidden></div>
-      <details class="pareto-list"><summary>Models and scores</summary><div class="scroll-box"><table><thead><tr><th>Model</th><th class="num">Parameters</th><th class="num">MASE</th><th class="num">CRPS</th><th>Status</th></tr></thead><tbody id="pareto-rows"></tbody></table></div></details>
-    </div>
+      <!-- DEC-CA-0055: the lane-A king ladder, former-king court, key slash, last king check -->
+      <div id="la-ladder-wrap" hidden>
+        <div class="section-label"><span>King rewards</span><span id="la-ladder-when" class="muted"></span></div>
+        <div class="panel" id="la-ladder"></div>
+      </div>
 
-    <div>
-      <div class="section-label"><span>Checkpoints</span><span id="train-table-when" class="muted"></span></div>
-      <div class="train-filters"><span class="grp"><button class="btn active" data-tscope="king">Kings</button><button class="btn" data-tscope="all">All checkpoints</button></span></div>
-      <div class="panel"><div class="scroll-box scroll-hist">
-        <table><thead><tr><th>Round</th><th>Role</th><th>Miner</th><th>Size</th><th class="num" title="GIFT-Eval CRPS">GIFT CRPS</th><th class="num" title="GIFT-Eval MASE">GIFT MASE</th><th class="num">BOOM CRPS</th><th class="num">BOOM MASE</th><th class="num">TIME CRPS</th><th class="num">TIME MASE</th><th class="num">FEV CRPS</th><th class="num">FEV MASE</th><th class="num" title="Six-number geomean — the promotion score">Geomean</th><th class="num" title="Geomean relative to the king's checkpoint of the same round; negative = better than the king">vs king</th></tr></thead>
-        <tbody id="train-rows"></tbody></table>
-      </div></div>
-    </div>
+      <!-- LANE_D_PLAN §16 rule 4 (W-S3): the era's sentinel numbers, non-gating -->
+      <div id="sentinel-wrap" hidden>
+        <div class="section-label"><span>Era sentinel (non-gating)</span><span id="sentinel-when" class="muted"></span></div>
+        <div class="panel" id="sentinel-board"></div>
+      </div>
 
+      <div>
+        <div class="section-label"><span id="verdict-title">Latest round</span><span class="muted"><span id="next-round"></span><span id="verdict-when"></span></span></div>
+        <div class="verdict" id="verdict"></div>
+        <div id="era-settlements" hidden></div>
+        <div id="cohort-panel" hidden></div>
+      </div>
+
+      <div>
+        <div class="section-label"><span id="live-title">This round &mdash; live</span><span id="live-when" class="muted"></span></div>
+        <div class="panel">
+          <div class="stage-strip" id="stage-strip"></div>
+          <div class="stage-detail" id="stage-detail">--</div>
+          <div class="scroll-box scroll-field">
+            <table><thead><tr><th class="num">UID</th><th>Hotkey</th><th>Generator</th><th class="num">Commit block</th><th>Enters</th></tr></thead><tbody id="subs"></tbody></table>
+          </div>
+          <div class="subs-note" id="subs-note" hidden></div>
+        </div>
+      </div>
+
+      <!-- section order is the read order: NOW (verdict, live era, its field) → TREND (error chart) → REFERENCE (reigns/field, warm-start, history) -->
+      <div>
+        <div class="section-label"><span id="heat-title">Era field</span><span id="heat-when" class="muted"></span></div>
+        <div id="heat-panel"></div>
+      </div>
+
+      <div>
+        <div class="section-label">
+          <span id="chart-label">Model error over rounds — geomean(CRPS · MASE), lower is better</span>
+          <span class="controls">
+            <label>Smooth<input type="range" id="smooth" min="0" max="1" step="0.05" value="0"></label>
+            <button class="btn" id="chart-mode">Geomean</button>
+          </span>
+        </div>
+        <div class="chart-wrap"><svg id="chart" preserveAspectRatio="none"></svg></div>
+        <div class="chart-meta">
+          <span class="legend">
+            <span><i class="swatch" style="background:var(--king)"></i>King</span>
+            <span><i class="swatch" style="background:var(--chal-line)"></i>Challenger</span>
+          </span>
+          <span id="chart-note">--</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div>
+          <div class="section-label"><span>Reigns</span></div>
+          <div class="panel"><div class="scroll-box scroll-reigns">
+            <table><thead><tr><th title="Reigns within the receipts index window, newest first">Reign</th><th>Hotkey</th><th class="num">UID</th><th>Generator</th><th>Crowned</th></tr></thead><tbody id="reigns"></tbody></table>
+          </div></div>
+        </div>
+        <div>
+          <div class="section-label"><span>Field</span><span id="field-when" class="muted"></span></div>
+          <div class="panel"><div class="scroll-box scroll-field">
+            <table><thead><tr><th class="num">UID</th><th>Hotkey</th><th>Generator</th><th class="num">Commit block</th></tr></thead><tbody id="field"></tbody></table>
+          </div></div>
+        </div>
+      </div>
+
+      <details class="sec">
+        <summary class="section-label"><span>Warm-start init</span><span id="warm-when" class="muted"></span></summary>
+        <div class="panel">
+          <div id="warm-panel"></div>
+          <div id="warm-history"></div>
+        </div>
+      </details>
+
+
+      <div>
+        <div class="section-label"><span>Rounds</span></div>
+        <div class="panel"><div class="scroll-box scroll-hist">
+          <table><thead><tr><th>Round</th><th>Verdict</th><th>King</th><th>Challenger</th><th class="num">King error</th><th class="num">Chal error</th><th class="num">Win rate</th><th class="num">LCB</th><th class="num">Margin</th><th>When</th></tr></thead><tbody id="rounds"></tbody></table>
+        </div></div>
+      </div>
+
+
+  
+    </div>
+  </div><!-- /page-main -->
+
+  <div id="page-train" class="tabpanel" role="tabpanel" aria-labelledby="tab-train" hidden>
+    <h2>How the models compare.</h2>
+      <div>
+        <div class="section-label"><span>Best model &middot; synthetic data or model training</span><span id="best-when" class="muted"></span></div>
+        <div class="panel" id="best-model"><div class="empty">Loading&hellip;</div></div>
+        <div class="muted best-note" id="best-note"></div>
+      </div>
+
+      <div>
+        <div class="section-label"><span>Public benchmarks</span><span id="train-when" class="muted"></span></div>
+        <div class="muted" id="train-ref-status">Loading model references…</div>
+        <div class="train-tiles" id="train-stats"><div class="empty">Loading bench reports&hellip;</div></div>
+      </div>
+
+      <div>
+        <div class="train-filters">
+          <label class="pareto-control">Benchmark<select id="pareto-benchmark"><option value="gifteval">GIFT-Eval</option><option value="boom">BOOM</option><option value="time">TIME</option><option value="fev">FEV</option></select></label>
+          <label class="pareto-control">Compare<select id="pareto-axes"><option value="size-mase">Size × MASE</option><option value="size-crps">Size × CRPS</option><option value="mase-crps">MASE × CRPS</option></select></label>
+          <label class="pareto-history"><input type="checkbox" id="pareto-history" checked>King trajectory</label>
+          <span id="pareto-help"></span>
+        </div>
+        <div id="train-charts" class="train-big"><div class="train-chart"><div class="chart-wrap"><svg id="train-svg" role="img" aria-label="Model Pareto frontier and king trajectory" viewBox="0 0 1000 455"></svg></div><div class="train-tip" role="status" hidden></div></div></div>
+        <div class="chart-meta">
+          <span class="legend train-legend" id="train-legend">
+            <span><i class="swatch pareto-reference"></i>Reference model</span>
+            <span><i class="swatch dashed"></i>Pareto frontier</span>
+            <span><i class="swatch pareto-king"></i>Current king</span>
+            <span><i class="swatch hollow"></i>Prior kings</span>
+            <span><i class="swatch pareto-laned"></i>Model training king</span>
+            <span><i class="swatch laned-hollow"></i>Earlier model training kings</span>
+          </span>
+          <span id="pareto-status" class="muted" aria-live="polite"></span>
+        </div>
+        <div id="pareto-detail" class="pareto-detail" hidden></div>
+        <details class="pareto-list"><summary>Models and scores</summary><div class="scroll-box"><table><thead><tr><th>Model</th><th class="num">Parameters</th><th class="num">MASE</th><th class="num">CRPS</th><th>Status</th></tr></thead><tbody id="pareto-rows"></tbody></table></div></details>
+      </div>
+
+      <div>
+        <div class="section-label"><span>Checkpoints</span><span id="train-table-when" class="muted"></span></div>
+        <div class="train-filters"><span class="grp"><button class="btn active" data-tscope="king">Kings</button><button class="btn" data-tscope="all">All checkpoints</button></span></div>
+        <div class="panel"><div class="scroll-box scroll-hist">
+          <table><thead><tr><th>Round</th><th>Role</th><th>Miner</th><th>Size</th><th class="num" title="GIFT-Eval CRPS">GIFT CRPS</th><th class="num" title="GIFT-Eval MASE">GIFT MASE</th><th class="num">BOOM CRPS</th><th class="num">BOOM MASE</th><th class="num">TIME CRPS</th><th class="num">TIME MASE</th><th class="num">FEV CRPS</th><th class="num">FEV MASE</th><th class="num" title="Six-number geomean — the promotion score">Geomean</th><th class="num" title="Geomean relative to the king's checkpoint of the same round; negative = better than the king">vs king</th></tr></thead>
+          <tbody id="train-rows"></tbody></table>
+        </div></div>
+      </div>
+
+  
   </div><!-- /page-train -->
+</section>
 
-</div>
+<section class="wrap rsec last" aria-labelledby="h-terms">
+  <span class="kicker2">04 &middot; terms</span>
+  <h2 id="h-terms">The words on this page.</h2>
+  <div class="terms">
+    <div><b>King</b><span>The current best entry in a competition. It keeps the title until another entry beats it by the required margin.</span></div>
+    <div><b>Judging round</b><span>Happens about every 3 hours. New entries are tested against the current king.</span></div>
+    <div><b>Margin to win</b><span>How much better an entry must be to take the title. It must clear this margin after allowing for luck in the test.</span></div>
+    <div><b>Burned</b><span>Rewards nobody has earned are burned rather than paid out for weak work. No miner receives them.</span></div>
+    <div><b>Rewards</b><span>What the Bittensor network pays out for useful work in this subnet. Cascade splits the miners&rsquo; share between its competitions.</span></div>
+    <div><b>Miner</b><span>An independent developer who enters a competition. Each one has an id number and an address.</span></div>
+    <div><b>MASE</b><span>How far a model&rsquo;s central forecast misses, on average. Lower is better.</span></div>
+    <div><b>CRPS</b><span>How good a model&rsquo;s full range of likely outcomes is, not just its central forecast. Lower is better.</span></div>
+  </div>
+  <footer class="foot2">
+    <span>live figures refresh every 2 minutes &middot; signed reports are the record of who won and who was paid</span>
+    <span class="links"><a href="/scoreboard">scoreboard</a><a href="https://github.com/TensorLink-AI/cascade">github</a><a href="llms.txt">agent guide</a></span>
+    <span class="status">subnet <b id="tb-netuid">--</b> &middot; rounds <b id="tb-rounds">--</b> &middot; updated <b id="tb-updated">--</b></span>
+  </footer>
+</section>
+</main>
 
 <script>
 // ── config ──────────────────────────────────────────────────────────────
@@ -1662,6 +1904,15 @@ var HUB_BASE = "https://hub.hippius.com/models/";
 var KING_GITHUB = "https://github.com/TensorLink-AI/cascade/tree/main/champions/king";
 var HUB_REF = "main";
 var POLL_MS = 120000;
+// ── computed values (redesign 2026-12-18; tests/unit/test_website_redesign.py) ──
+// The share of all rewards paid out right now: the sum of the shares of the
+// competitions that have a king (a competition without one burns its share).
+// shares: [{share, hasKing}].
+function paidShare(shares){
+  var t=0, any=false;
+  (shares||[]).forEach(function(s){ if(s&&s.share!=null&&isFinite(s.share)){ any=true; if(s.hasKing) t+=Number(s.share); } });
+  return any?Math.round(t*1e6)/1e6:null;
+}
 var _index = null, _latest = null, _status = null, _lastScored = null, _lastScoredLoading = "",
     _subsSeen = null, _chartMode = "geomean", _smooth = 0, _dataState = "loading",
     _wsHist = null, _roster = null;
@@ -1672,9 +1923,8 @@ var _index = null, _latest = null, _status = null, _lastScored = null, _lastScor
 
 // ── helpers ────────────────────────────────────────────────────────────────
 (function initTheme(){
-  var saved = localStorage.getItem("cascDashTheme");
-  var dark = saved !== "light";
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  // redesign 2026-12-18: one dark brand theme (no toggle)
+  document.documentElement.dataset.theme = "dark";
 })();
 function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 function splitRef(ref){ if(!ref) return {repo:"",digest:""}; var i=ref.indexOf("@"); return i<0?{repo:ref,digest:""}:{repo:ref.slice(0,i),digest:ref.slice(i+1)}; }
@@ -1954,7 +2204,7 @@ function renderEraSettlements(r,cn){
   }).join("");
   el.hidden=false; el.className="panel";
   el.innerHTML='<div class="cohort-head">Era '+(rn?"r"+rn:"")+' <span class="muted">— '+rows.length+' of '+cn.settlements+
-    ' settlements published · a challenger is judged at the first settlement after its leg lands · the king holds the throne across the era</span></div>'+
+    ' settlements published · a challenger is judged at the first settlement after its leg lands · the king holds the title across the era</span></div>'+
     '<div class="scroll-box"><table><thead><tr><th class="num">#</th><th>Round</th><th class="num">Boundary</th><th>Verdict</th>'+
     '<th class="num" title="Challengers judged at this settlement">Judged</th><th class="num" title="Best challenger LCB at this settlement">Best LCB</th>'+
     '<th class="num">Margin</th><th>When</th></tr></thead><tbody>'+body+'</tbody></table></div>';
@@ -2133,7 +2383,7 @@ function renderCohort(){
       var cleared=(lcb!=null&&s.margin!=null)?(lcb>s.margin):null;
       var gaps=horizonKeys(s.phs[hk]).map(function(h){ var gp=gapPct(s.phs[hk][h]); return gp==null?"":'<span class="h-gap'+(gp<0?' good':'')+'">h'+esc(h)+' '+signedPct(gp,1)+'</span>'; }).join("");
       var doms=domainKeys(s.pds[hk]).map(function(d){ var c=s.pds[hk][d]||{}, gp=gapPct(c); return gp==null?"":'<span class="h-gap'+(gp<0?' good':'')+'" title="'+esc(d)+': king '+fmt(c.king,5)+' · challenger '+fmt(c.chal,5)+' · win rate '+pct(c.win_rate)+' · n='+(c.n!=null?c.n:"--")+'">'+esc(d)+' '+signedPct(gp,1)+'</span>'; }).join("");
-      var tag=s.winner===hk?' <span class="crown">← took the throne</span>':(hk===s.chal?' <span class="sub-tag">decided pair</span>':'');
+      var tag=s.winner===hk?' <span class="crown">← took the title</span>':(hk===s.chal?' <span class="sub-tag">decided pair</span>':'');
       return '<tr'+(s.winner===hk?' class="throne"':'')+'>'+
         '<td class="num">'+(i+1)+'</td><td class="num">'+(uid!=null?uid:"--")+'</td>'+
         '<td title="'+esc(hk)+'">'+esc(shortHk(hk))+tag+'</td>'+
@@ -2246,7 +2496,7 @@ function renderField(){
 function heatStatusMeta(s){
   if(s==="training") return {cls:"adv",label:"● Training"};
   if(s==="renting") return {cls:"wait",label:"Renting a pod"};
-  if(s==="waiting") return {cls:"wait",label:"Waiting for a lane"};
+  if(s==="waiting") return {cls:"wait",label:"Waiting for a training slot"};
   if(s==="seated") return {cls:"adv",label:"● Seated"};
   if(s==="failed") return {cls:"nofit",label:"Failed"};
   return {cls:"",label:s||"--"};
@@ -2596,7 +2846,7 @@ function renderWarmHistory(){
     '<div class="scroll-box"><table><thead><tr><th>Round</th><th>Warm-start init</th><th>When</th></tr></thead>'+
     '<tbody>'+rows+'</tbody></table></div>';
 }
-function renderAll(){ renderStatus(); renderHeader(); renderV2Strip(); renderVerdict(); renderCohort(); renderChart(); renderReigns(); renderField(); renderHeat(); renderWarm(); renderRounds(); renderCountdown(); renderStage(); renderSubs(); renderLaneALadder(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); if(_page==="laned") renderLaneD(); }
+function renderAll(){ renderStatus(); renderHeader(); renderV2Strip(); renderVerdict(); renderCohort(); renderChart(); renderReigns(); renderField(); renderHeat(); renderWarm(); renderRounds(); renderCountdown(); renderStage(); renderSubs(); renderLaneALadder(); renderOverview(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); if(_page==="laned") renderLaneD(); }
 // ── v2 (DEC-CA-0050): Cascade MoE Base + the domain-expert lane ──────────────
 // status/v2.json is the trainer's unsigned, presentational view (go-live
 // state, lane-B driver state, the king's routing health; built by
@@ -2699,30 +2949,30 @@ function splitBar(s){
   function seg(c,v){ return v>0.0005?'<i class="'+c+'" style="width:'+(v*100).toFixed(2)+'%"></i>':''; }
   var hasC=s.lane_c!=null;
   return '<div class="split-bar" title="Emission split of the latest signed weight vector">'+seg("a",s.lane_a)+seg("b",s.lane_b)+(hasC?seg("c",s.lane_c):'')+seg("x",s.burn)+'</div>'+
-    '<div class="split-key"><span>lane A '+pct(s.lane_a)+'</span><span>lane B '+pct(s.lane_b)+'</span>'+(hasC?'<span>lane C '+pct(s.lane_c)+'</span>':'')+'<span>burn '+pct(s.burn)+'</span></div>';
+    '<div class="split-key"><span>synthetic data '+pct(s.lane_a)+'</span><span>model design '+pct(s.lane_b)+'</span>'+(hasC?'<span>market fine-tuning '+pct(s.lane_c)+'</span>':'')+'<span>burn '+pct(s.burn)+'</span></div>';
 }
 function renderV2Strip(){
   var st=document.getElementById("v2-state"), body=document.getElementById("v2-body"), sp=document.getElementById("v2-split");
   if(!st) return;
   var g=v2Golive(), mc=(_v2&&_v2.model)||{}, model=mc.total_params?
     '<b>'+esc(cascadeMoEName(mc))+'</b> &middot; '+fmtParams(mc.active_params)+' active &middot; '+
-    esc(mc.num_experts)+' experts, top-'+esc(mc.top_k):'<b>Cascade MoE Base</b> &middot; parameter count pending';
+    esc(mc.num_experts)+' expert blocks, top-'+esc(mc.top_k):'<b>Cascade MoE Base</b> &middot; parameter count pending';
   if(!g){
     st.className="v2-state"; st.textContent="v2 · status pending";
-    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" lane A &mdash; the trainer&rsquo;s v2 status (status/v2.json) is not published yet. Lane B launches separately.";
+    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" synthetic data &mdash; the trainer&rsquo;s v2 status (status/v2.json) is not published yet. Model design launches separately.";
   } else if(g.state==="live"){
     st.className="v2-state live"; st.textContent="v2 live";
     var lb=(_v2&&_v2.lane_b)||{};
-    body.innerHTML=model+' &middot; lane A since block <b>'+esc(g.from_block)+'</b>'+
-      (lb.active?' &middot; lane B live':(lb.from_block?' &middot; lane B scheduled at block <b>'+esc(lb.from_block)+'</b>':' &middot; lane B not launched &mdash; lane A has the full allocation'));
+    body.innerHTML=model+' &middot; synthetic data since block <b>'+esc(g.from_block)+'</b>'+
+      (lb.active?' &middot; model design live':(lb.from_block?' &middot; model design scheduled at block <b>'+esc(lb.from_block)+'</b>':' &middot; model design not launched &mdash; synthetic data has the full allocation'));
   } else if(g.state==="scheduled"){
     var eta=v2EtaSecs(Number(g.from_block));
     st.className="v2-state scheduled"; st.textContent="v2 · block "+g.from_block;
-    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" lane A goes live at block <b>"+esc(g.from_block)+"</b>"+
-      (eta!=null?' (~'+esc(fmtDur(eta))+' · '+esc(blockClockOr(Number(g.from_block)))+')':'')+". Lane B launches separately.";
+    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" synthetic data goes live at block <b>"+esc(g.from_block)+"</b>"+
+      (eta!=null?' (~'+esc(fmtDur(eta))+' · '+esc(blockClockOr(Number(g.from_block)))+')':'')+". Model design launches separately.";
   } else {
     st.className="v2-state"; st.textContent="v2 · not announced";
-    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" lane A &mdash; go-live block not yet announced. Lane B launches separately.";
+    body.innerHTML="Today: the <b>toto2</b> competition. "+model+" synthetic data &mdash; go-live block not yet announced. Model design launches separately.";
   }
   sp.innerHTML=splitBar(latestSplit());
   renderWarmStartLink();
@@ -2761,7 +3011,7 @@ function renderLaneALadder(){
     var sh=lad.king_share;
     cells+='<div class="gate-cell"><div class="k">King ladder share</div><div class="v">'+(sh!=null?pct(sh):"--")+'</div>'+
       '<div class="progress'+(sh>=0.95?' full':'')+'"><i style="width:'+((Number(sh)||0)*100).toFixed(1)+'%"></i></div>'+
-      '<div class="s">of lane A &middot; last step: '+esc(lad.event||"none")+(lad.funded_by?' &middot; funded by '+esc(lad.funded_by):'')+'</div></div>';
+      '<div class="s">of synthetic data &middot; last step: '+esc(lad.event||"none")+(lad.funded_by?' &middot; funded by '+esc(lad.funded_by):'')+'</div></div>';
     var courtLive=lad.court_hotkey&&lad.court_until_block;
     cells+='<div class="gate-cell"><div class="k">Former-king court</div><div class="v">'+(courtLive?'<span title="'+esc(lad.court_hotkey)+'">'+esc(shortHk(lad.court_hotkey))+'</span>':'<span class="muted">none</span>')+'</div>'+
       '<div class="s">'+(courtLive?(lad.former_share!=null?pct(lad.former_share)+' ':'')+'until block '+esc(lad.court_until_block):'no former king is paid')+'</div></div>';
@@ -2777,7 +3027,7 @@ function renderLaneALadder(){
   el.innerHTML='<div class="gate-row">'+cells+'</div>';
   when.textContent=kc&&kc.block?"check at block "+kc.block:"";
 }
-// status/v2.json sentinel: the era's held-out suite and each new lane D king's
+// status/v2.json sentinel: the era's held-out suite and each new model training king's
 // published sentinel numbers (with the previous king's and the house's), as
 // published. Rows without a record show their state, never a number.
 function renderSentinel(){
@@ -2788,7 +3038,7 @@ function renderSentinel(){
   var era=b.era||{}, rows=b.kings||[];
   var head='<p class="muted">'+esc(b.label||"non-gating")+'</p>'+
     '<p>Suite this era: <b>'+esc(b.suite||"--")+'</b> &middot; drawn from '+esc((b.sentinel_suites||[]).join(", "))+'</p>';
-  if(!rows.length){ el.innerHTML=head+'<p class="muted">No new lane D king this era yet.</p>'; when.textContent=era.block!=null?"era block "+era.block:""; return; }
+  if(!rows.length){ el.innerHTML=head+'<p class="muted">No new model training king this era yet.</p>'; when.textContent=era.block!=null?"era block "+era.block:""; return; }
   function nums(m){ return (m&&m.status==="ok")?fmt(m.crps,4)+' / '+fmt(m.mase,4):'<span class="muted">'+esc(m?m.status:"--")+'</span>'; }
   var body=rows.map(function(r){
     var st=String(r.state||""), cls=st==="ok"?"adv":(st==="fault"||st==="error"||st==="invalid"?"nofit":"wait"), m=r.models;
@@ -2811,10 +3061,10 @@ function lbPending(el, head, text){
 function lbNotLiveText(){
   var g=v2Golive(), lb=lbDoc();
   if(!g) return "The trainer has not published status/v2.json yet.";
-  if(lb.from_block) return "Lane B is scheduled for the era starting at block "+esc(lb.from_block)+". Lane A keeps the full allocation until B's first settlement.";
-  if(g.state==="live") return "Lane B has not launched. Lane A has the full emission allocation; its king ladder and burn rules still apply.";
-  if(g.state==="scheduled") return "Lane A starts v2 at block "+esc(g.from_block)+". Lane B launches separately and has not been announced.";
-  return "The v2 go-live block has not been announced. Until then every settlement is a toto2 lane-A round.";
+  if(lb.from_block) return "Model design is scheduled for the era starting at block "+esc(lb.from_block)+". Synthetic data keeps the full allocation until B's first settlement.";
+  if(g.state==="live") return "Model design has not launched. Synthetic data has the full emission allocation; its king ladder and burn rules still apply.";
+  if(g.state==="scheduled") return "Synthetic data starts v2 at block "+esc(g.from_block)+". Model design launches separately and has not been announced.";
+  return "The v2 go-live block has not been announced. Until then every settlement is a toto2 synthetic data round.";
 }
 function layerCells(vals, bar){
   if(!vals||!vals.length) return '<span class="muted">--</span>';
@@ -2827,7 +3077,7 @@ function renderLbGate(){
   var el=document.getElementById("lb-gate"), when=document.getElementById("lb-gate-when"); if(!el) return;
   var lb=lbDoc(), g=lb.gate||{};
   when.textContent=_v2&&_v2.as_of?"status "+timeAgo(_v2.as_of):"";
-  if(!_v2){ lbPending(el,"Lane B status not published",lbNotLiveText()); return; }
+  if(!_v2){ lbPending(el,"Model design status not published",lbNotLiveText()); return; }
   var tok=Number(g.lineage_tokens)||0, need=Number(g.open_tokens)||0, frac=need>0?Math.min(1,tok/need):0;
   var lat=g.latest&&g.latest.domains||{}, doms=lb.domains||[];
   var rrows=doms.map(function(d){ var m=lat[d]||{};
@@ -2946,9 +3196,9 @@ function renderLbDomains(){
   var el=document.getElementById("lb-domains"), when=document.getElementById("lb-dom-when"); if(!el) return;
   // DEC-CA-0059: one slot per target — the domains, then the horizon slots
   var lb=lbDoc(), doms=(lb.targets||lb.domains||[]).slice(), p=lbPayout(), unit=p.unit||"eras";
-  if(!lb.active){ lbPending(el,"Lane B not launched",lbNotLiveText()); when.textContent=""; return; }
+  if(!lb.active){ lbPending(el,"Model design not launched",lbNotLiveText()); when.textContent=""; return; }
   lbWins().forEach(function(w){ if(doms.indexOf(w.domain)<0) doms.push(w.domain); });
-  if(!doms.length){ lbPending(el,"No lane-B domains",lbNotLiveText()); when.textContent=""; return; }
+  if(!doms.length){ lbPending(el,"No model design domains",lbNotLiveText()); when.textContent=""; return; }
   var nH=doms.filter(isHorizonTarget).length;
   when.textContent=(doms.length-nH)+" domains"+(nH?" + "+nH+" horizon slots":"")+" · "+(p.share!=null?pct(p.share)+" of emission split across them":"");
   var wins={}; lbWins().forEach(function(w){ wins[w.domain]=w; });
@@ -2993,7 +3243,7 @@ function renderLbPay(){
       '<text x="'+PL+'" y="'+(y1+24)+'" fill="var(--muted)" font-size="13">100% of the slot every settlement, no decay, no expiry, until a newer leg&rsquo;s merge passes on top of the holder</text>';
     when.textContent=""; note.innerHTML="";
     document.getElementById("lb-pay-title").innerHTML="Payout"+infoTip("Payout",
-      "A held slot pays 100% of its slot every settlement until a newer leg's merge passes acceptance on top of the holder. Empty slots "+(p.remainder==="lane_a"?"return to lane A.":"burn."));
+      "A held slot pays 100% of its slot every settlement until a newer leg's merge passes acceptance on top of the holder. Empty slots "+(p.remainder==="lane_a"?"return to synthetic data.":"burn."));
     return;
   }
   if(!payTiers(p).length){ svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="var(--muted)" font-size="14">awaiting status/v2.json</text>'; note.textContent=""; when.textContent=""; return; }
@@ -3014,7 +3264,7 @@ function renderLbPay(){
   when.textContent="x = "+unit+" since the merge";
   note.innerHTML="";
   document.getElementById("lb-pay-title").innerHTML="Payout schedule"+infoTip("Payout schedule",
-    'Gain sets full-pay duration: '+payTiersText(p).replace(/&ge;/g,'≥')+'. Rewards then halve every '+p.half_life+' '+unit+' to a '+pct(p.floor)+' floor'+(ttl>0?' and expire after '+ttl+' '+unit:'')+'. Unpaid rewards '+(p.remainder==="lane_a"?'return to lane A.':'burn.'));
+    'Gain sets full-pay duration: '+payTiersText(p).replace(/&ge;/g,'≥')+'. Rewards then halve every '+p.half_life+' '+unit+' to a '+pct(p.floor)+' floor'+(ttl>0?' and expire after '+ttl+' '+unit:'')+'. Unpaid rewards '+(p.remainder==="lane_a"?'return to synthetic data.':'burn.'));
 }
 
 // ── lane B: how to enter ────────────────────────────────────────────────────
@@ -3024,7 +3274,7 @@ var EXPERT_CLI = "cascade deploy ./my-generator --wallet-name <coldkey> --wallet
 function renderLbEnter(){
   var el=document.getElementById("lb-enter"); if(!el) return;
   var doms=lbDoc().domains||[], d=doms.length?doms[0]:"<domain>";
-  document.getElementById("lb-enter-title").innerHTML="Enter lane B"+infoTip("Enter lane B","Train selected experts for a target. Earn rewards after the change passes the merge checks.");
+  document.getElementById("lb-enter-title").innerHTML="Enter model design"+infoTip("Enter model design","Train selected expert blocks for a target. Earn rewards after the change passes the merge checks.");
   el.innerHTML='<details><summary>Submission details</summary>'+
     '<pre>'+esc(EXPERT_COMMIT_PREFIX)+'<b>'+esc(d)+'</b>:hippius:&lt;namespace/repo&gt;@sha256:&lt;digest&gt;</pre>'+
     '<div class="lb-note">Domains: '+(doms.length?doms.map(function(x){ return '<code>'+esc(x)+'</code>'; }).join(" "):'<span class="muted">announced with v2</span>')+'. '+
@@ -3037,11 +3287,11 @@ function renderLbEnter(){
 function renderLbMoe(){
   var el=document.getElementById("lb-moe"), when=document.getElementById("lb-moe-when"); if(!el) return;
   var k=(_v2&&_v2.king)||{}, h=k.routing_health||{}, ls=h.layers||[];
-  if(!ls.length){ lbPending(el,"No routing health yet",_v2?(v2IsLive()?"Measured on the king&rsquo;s routing of the domains&rsquo; affinity slices once lane B probes it.":lbNotLiveText()):lbNotLiveText()); when.textContent=""; return; }
+  if(!ls.length){ lbPending(el,"No routing health yet",_v2?(v2IsLive()?"Measured on the king&rsquo;s routing of the domains&rsquo; affinity slices once model design probes it.":lbNotLiveText()):lbNotLiveText()); when.textContent=""; return; }
   when.textContent=(k.era!=null?"era "+k.era+" king · ":"")+(k.health_source||"");
   var cells=ls.map(function(L){
     var heat=(L.heat||[]).map(function(v,i){ var a=Math.min(1,v/2), per=Math.round((h.experts||256)/(h.bins||32));
-      return '<i class="'+(v===0?"dead":"")+'" style="'+(v===0?"":"opacity:"+Math.max(0.06,a).toFixed(3))+'" title="experts '+(i*per)+'–'+((i+1)*per-1)+': '+v.toFixed(2)+'× fair load"></i>'; }).join("");
+      return '<i class="'+(v===0?"dead":"")+'" style="'+(v===0?"":"opacity:"+Math.max(0.06,a).toFixed(3))+'" title="expert blocks '+(i*per)+'–'+((i+1)*per-1)+': '+v.toFixed(2)+'× fair load"></i>'; }).join("");
     return '<div class="hm-row"><span class="hm-l">block '+esc(L.layer)+'</span><span class="hm-cells">'+heat+'</span></div>';
   }).join("");
   var rows=ls.map(function(L){
@@ -3050,9 +3300,9 @@ function renderLbMoe(){
       '<td class="num'+(L.dead>0?' warn':'')+'">'+esc(L.dead)+'</td><td class="num">'+fmt(L.entropy,3)+'</td><td class="num">'+esc(L.tokens)+'</td></tr>';
   }).join("");
   el.innerHTML='<div class="heatmap">'+cells+'</div>'+
-    '<div class="hm-key"><span>'+esc(h.experts||"--")+' experts per layer in '+esc(h.bins||"--")+' cells</span><span class="ramp"></span><span>0 → 2× fair load</span><span>dotted = no token routed</span></div>'+
+    '<div class="hm-key"><span>'+esc(h.experts||"--")+' expert blocks per layer in '+esc(h.bins||"--")+' cells</span><span class="ramp"></span><span>0 → 2× fair load</span><span>dotted = no token routed</span></div>'+
     '<div class="scroll-box" style="margin-top:14px"><table><thead><tr><th>Layer</th><th class="num" title="Busiest expert ÷ mean load (1.0 = balanced)">Max / mean</th><th class="num" title="Std / mean of the per-expert load">CV</th>'+
-    '<th class="num" title="Experts that received no token">Dead</th><th class="num" title="Shannon entropy of the load share ÷ log E (1.0 = uniform)">Entropy</th><th class="num">Tokens</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
+    '<th class="num" title="Expert blocks that received no token">Dead</th><th class="num" title="Shannon entropy of the load share ÷ log E (1.0 = uniform)">Entropy</th><th class="num">Tokens</th></tr></thead><tbody>'+rows+'</tbody></table></div>';
 }
 // ── lane C (DEC-CA-0056): forward-only fine-tune competitions (MarketCast only) ────────────────────────
 // status/v2.json lane_c (config + slot holders read from the latest receipt +
@@ -3064,8 +3314,8 @@ function lcDoc(){ return (_v2&&_v2.lane_c)||null; }
 function lcNotLiveText(){
   var c=lcDoc();
   if(!_v2) return "The trainer has not published status/v2.json yet.";
-  if(!c) return "Lane C is not live: no <code>[lane_c] from_block</code> is typed.";
-  if(c.state==="scheduled") return "Lane C starts at block "+esc(c.from_block)+".";
+  if(!c) return "Market fine-tuning is not live: no <code>[lane_c] from_block</code> is typed.";
+  if(c.state==="scheduled") return "Market fine-tuning starts at block "+esc(c.from_block)+".";
   return "";
 }
 function lcWins(){ var p=_latest&&_latest.lane_c_pay; return (p&&p.wins)||[]; }
@@ -3086,13 +3336,13 @@ function renderLcStatus(){
   document.getElementById("lc-title").innerHTML="MarketCast"+infoTip("MarketCast","Fine-tune the pinned Timestral base with a marketcast.json recipe. Win on future market data; confirm next settlement to earn rewards.");
   var c=lcDoc();
   when.textContent=_v2&&_v2.as_of?"status "+timeAgo(_v2.as_of):"";
-  if(!c){ lbPending(el,"Lane C not live",lcNotLiveText()); return; }
+  if(!c){ lbPending(el,"Market fine-tuning not live",lcNotLiveText()); return; }
   var p=c.payout||{}, v=c.verdict||{}, legs=c.legs||{};
   var state=c.state==="live"?'<span class="heat-pill adv">● live</span>':(c.state==="scheduled"?'<span class="heat-pill wait">block '+esc(c.from_block)+'</span>':'<span class="heat-pill wait">off</span>');
   el.innerHTML=(c.state!=="live"?'<div class="lb-note" style="margin-bottom:12px">'+lcNotLiveText()+'</div>':'')+
     '<div class="gate-row">'+
       '<div class="gate-cell"><div class="k">State</div><div class="v">'+state+'</div><div class="s">from block '+esc(c.from_block||"--")+'</div></div>'+
-      '<div class="gate-cell"><div class="k">Share</div><div class="v">'+(c.share!=null?pct(c.share):"--")+'</div><div class="s">of emission, taken from '+esc(String(c.takes_from||"lane_b").replace("_"," "))+' &middot; '+esc(p.slots||0)+' target slots</div></div>'+
+      '<div class="gate-cell"><div class="k">Share</div><div class="v">'+(c.share!=null?pct(c.share):"--")+'</div><div class="s">of emission, taken from '+esc(compName(c.takes_from||"lane_b"))+' &middot; '+esc(p.slots||0)+' target slots</div></div>'+
       '<div class="gate-cell"><div class="k">Win bar</div><div class="v">'+(v.gain_margin!=null?fmt(v.gain_margin,3):"--")+'</div><div class="s">gain LCB vs pinned base &middot; &alpha; '+(v.alpha!=null?fmt(v.alpha,3):"--")+'</div></div>'+
       '<div class="gate-cell"><div class="k">Training</div><div class="v">'+(legs.leg_hours!=null?fmt(legs.leg_hours,1)+'h':"--")+'</div><div class="s">'+esc(legs.legs_per_target||"--")+' jobs per target &middot; pinned Timestral base</div></div>'+
     '</div>'+lcCompetitionsTable(c);
@@ -3103,7 +3353,7 @@ function renderLcStatus(){
 function lcCompetitionsTable(c){
   var cs=(c&&c.competitions)||[]; if(!cs.length) return "";
   var pill=function(st){ var cls=st==="active"?"adv":(st==="winding_down"?"wait":"nofit"); return '<span class="heat-pill '+cls+'">'+esc(String(st).replace("_"," "))+'</span>'; };
-  return '<div class="scroll-box" style="margin-top:12px"><table><thead><tr><th>Competition</th><th class="num">Weight</th><th class="num">Share of lane C</th><th>State</th><th>From</th><th>Until</th><th>Wind-down</th><th>Targets</th></tr></thead><tbody>'+
+  return '<div class="scroll-box" style="margin-top:12px"><table><thead><tr><th>Competition</th><th class="num">Weight</th><th class="num">Share of market fine-tuning</th><th>State</th><th>From</th><th>Until</th><th>Wind-down</th><th>Targets</th></tr></thead><tbody>'+
     cs.map(function(x){
       return '<tr><td><code>'+esc(x.kind)+':</code></td><td class="num">'+(x.weight!=null?fmt(x.weight,2):"--")+'</td><td class="num">'+(x.frac!=null?pct(x.frac):"--")+'</td><td>'+pill(x.state)+'</td>'+
         '<td>'+(x.from_block?'block '+esc(x.from_block):'<span class="muted">not set</span>')+'</td><td>'+(x.until_block?'block '+esc(x.until_block):'<span class="muted">no end</span>')+'</td>'+
@@ -3113,15 +3363,15 @@ function lcCompetitionsTable(c){
 function renderLcTargets(){
   var el=document.getElementById("lc-targets"), when=document.getElementById("lc-targets-when"); if(!el) return;
   var c=lcDoc();
-  if(!c){ el.className=""; lbPending(el,"No lane-C targets",lcNotLiveText()); when.textContent=""; return; }
+  if(!c){ el.className=""; lbPending(el,"No market fine-tuning targets",lcNotLiveText()); when.textContent=""; return; }
   var ts=(c.targets||[]).slice(), per=c.per_target||{}, wins={}, lcs=(_lc&&_lc.targets)||{};
   lcWins().forEach(function(w){ wins[w.target]=w; if(ts.indexOf(w.target)<0) ts.push(w.target); });
-  if(!ts.length){ el.className=""; lbPending(el,"No lane-C targets","No <code>[lane_c] targets</code> are configured."); when.textContent=""; return; }
+  if(!ts.length){ el.className=""; lbPending(el,"No market fine-tuning targets","No <code>[lane_c] targets</code> are configured."); when.textContent=""; return; }
   when.textContent=ts.length+" targets"+(c.holders_source?" · holders from the "+c.holders_source:"");
   el.className="dom-grid";
   el.innerHTML=ts.map(function(t){
     var pt=per[t]||{}, h=pt.holder||null, w=wins[t]||null, q=lcs[t]||{}, vs=lcVerdicts(t).slice(0,5), html='<div class="dom-card">';
-    html+='<div class="dh"><span class="dn">'+esc(t)+'</span>'+(pt.slot_frac!=null?'<span class="muted">'+pct(pt.slot_frac)+' of lane C</span>':'')+'</div>';
+    html+='<div class="dh"><span class="dn">'+esc(t)+'</span>'+(pt.slot_frac!=null?'<span class="muted">'+pct(pt.slot_frac)+' of market fine-tuning</span>':'')+'</div>';
     var hk=(h&&h.hotkey)||(w&&w.hotkey), uid=h&&h.uid!=null?h.uid:(w?w.uid:null), m=w?Number(w.multiplier):(h&&h.multiplier!=null?Number(h.multiplier):null);
     if(hk){
       html+='<div class="row"><span>Holder</span><b title="'+esc(hk)+'">uid '+esc(uid)+' · '+esc(shortHk(hk))+'</b></div>'+
@@ -3147,7 +3397,7 @@ function renderLcTargets(){
 function renderLcQueue(){
   var el=document.getElementById("lc-queue"), when=document.getElementById("lc-queue-when"); if(!el) return;
   var c=lcDoc(), tr=(c&&c.trainer)||{}, d=_lc||null;
-  if(!c){ lbPending(el,"Lane C not live",lcNotLiveText()); when.textContent=""; return; }
+  if(!c){ lbPending(el,"Market fine-tuning not live",lcNotLiveText()); when.textContent=""; return; }
   var q=(d&&d.queue)||tr.queue||{}, open=(d&&d.open)||tr.open||[], outs=(d&&d.outcomes)||tr.outcomes||[];
   when.textContent=d&&d.block?"status/lane_c.json at block "+d.block:"";
   var qk=Object.keys(q);
@@ -3194,7 +3444,7 @@ function renderLbQueue(){
   var d=_lb;
   if(!d||typeof d!=="object"){
     when.textContent="";
-    lbPending(el,"No lane B queue published",lbDoc().active?"The trainer publishes <code>status/lane_b.json</code> while lane B runs; no entries yet.":lbNotLiveText());
+    lbPending(el,"No model design queue published",lbDoc().active?"The trainer publishes <code>status/lane_b.json</code> while model design runs; no entries yet.":lbNotLiveText());
     return;
   }
   when.textContent="status/lane_b.json at block "+(d.block!=null?d.block:"--")+(d.as_of?" · "+timeAgo(d.as_of):"");
@@ -3202,7 +3452,7 @@ function renderLbQueue(){
       outs=laneRows(d.outcomes).slice(-8).reverse(), def=laneRows(d.deferred);
   var queued=q.queued_depth!=null?q.queued_depth:ents.filter(function(e){ return e.status!=="in_flight"; }).length;
   var html='<div class="gate-row">'+
-    statCell("Queued", esc(fmtCount(queued)), "funded entries waiting for a lane"+(q.pending_reveal_count?" &middot; "+esc(fmtCount(q.pending_reveal_count))+" awaiting reveal":""))+
+    statCell("Queued", esc(fmtCount(queued)), "funded entries waiting for a training slot"+(q.pending_reveal_count?" &middot; "+esc(fmtCount(q.pending_reveal_count))+" awaiting reveal":""))+
     statCell("In flight", esc(fmtCount(open.length)), esc(fmtCount(d.legs_per_domain))+" leg(s) per target &middot; "+(d.leg_hours!=null?esc(fmt(d.leg_hours,1))+" h legs":"--"))+
     statCell("Awaiting settlement", esc(fmtCount(d.finished)), esc(fmtCount(d.pending_merges))+" pending merge(s) &middot; "+esc(fmtCount(def.length))+" deferred")+
   '</div>';
@@ -3249,7 +3499,7 @@ function renderMinerQueue(){
   when.textContent=src.length?"status at block "+src.join(" · "):"";
   el.innerHTML=laneTable(["Lane","Miner","Target(s)","Status","Reason"], rows.map(function(r){
     return '<tr><td>'+esc(r.lane)+'</td>'+minerCell(r.hotkey,null)+'<td>'+(r.targets?targetTags(r.targets):'<span class="muted">--</span>')+'</td><td>'+esc(String(r.stage||"--").replace(/_/g," "))+'</td><td>'+esc(r.reason||"--")+'</td></tr>';
-  }), (_lb||_lc||_ld)?"no queued entries in lanes B, C or D":"no lane queue published yet");
+  }), (_lb||_lc||_ld)?"no queued entries in model design, market fine-tuning or model training":"no queue published yet");
   var vel=document.getElementById("mq-verdicts"); if(!vel) return;
   var vs=[];
   rows.forEach(function(r){
@@ -3269,13 +3519,13 @@ function renderMinerQueue(){
 function renderLcSettle(){
   var el=document.getElementById("lc-settle"), when=document.getElementById("lc-settle-when"); if(!el) return;
   var c=lcDoc();
-  if(!c){ when.textContent=""; lbPending(el,"Lane C not live",lcNotLiveText()); return; }
+  if(!c){ when.textContent=""; lbPending(el,"Market fine-tuning not live",lcNotLiveText()); return; }
   var src=(_lc&&Array.isArray(_lc.settlements))?_lc.settlements:((c.trainer&&c.trainer.settlements)||[]);
   var rows=laneRows(src).slice(-8).reverse();
   when.textContent=rows.length?rows.length+" newest settlement record"+(rows.length===1?"":"s"):"";
   el.innerHTML=laneTable(["Round","#Entries","Record"],
     rows.map(function(s){
-      return '<tr><td title="'+esc(s.round_id||"")+'">'+esc(shortRoundId(s.round_id)||"--")+'</td><td class="num">'+esc(fmtCount(s.entries))+'</td><td>'+(s.key?'<code title="'+esc(s.digest||"")+'">'+esc(s.key)+'</code>':'<span class="muted">no lane C record</span>')+'</td></tr>';
+      return '<tr><td title="'+esc(s.round_id||"")+'">'+esc(shortRoundId(s.round_id)||"--")+'</td><td class="num">'+esc(fmtCount(s.entries))+'</td><td>'+(s.key?'<code title="'+esc(s.digest||"")+'">'+esc(s.key)+'</code>':'<span class="muted">no market fine-tuning record</span>')+'</td></tr>';
     }), "no settlements yet");
 }
 
@@ -3301,17 +3551,17 @@ function loadLdReports(){
     if(_ldMissing[k]&&Date.now()-_ldMissing[k]<POLL_MS) return;
     _ldInflight[k]=true;
     fetchJSON("lane-d/reports/lane_d_report_"+k+".json",{bust:false})
-      .then(function(r){ delete _ldInflight[k]; delete _ldMissing[k]; if(r&&typeof r==="object") _ldReports[k]=r; if(_page==="laned") renderLaneD(); })
+      .then(function(r){ delete _ldInflight[k]; delete _ldMissing[k]; if(r&&typeof r==="object") _ldReports[k]=r; renderOverview(); if(_page==="laned") renderLaneD(); })
       .catch(function(){ delete _ldInflight[k]; _ldMissing[k]=Date.now(); });
   });
 }
 function loadLaneD(){
-  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; loadLdReports(); renderMinerQueue(); if(_page==="laned") renderLaneD(); if(_page==="train") renderTrain(); }).catch(function(){});
+  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; loadLdReports(); renderMinerQueue(); renderOverview(); if(_page==="laned") renderLaneD(); if(_page==="train") renderTrain(); }).catch(function(){});
   fetchJSON("lane-d/receipts/latest.json").then(function(d){ _ldReceipt=(d&&typeof d==="object")?d:null; if(_page==="laned") renderLaneD(); }).catch(function(){});
 }
 function ldReport(b){ return (b!=null&&_ldReports[String(b)])||null; }
 function ldNotLiveText(){
-  return "The validator publishes <code>status/lane_d.json</code> once lane D is armed (a signed overlay at an era boundary). Nothing is published yet, so there are no entries to show.";
+  return "The validator publishes <code>status/lane_d.json</code> once model training is armed (a signed overlay at an era boundary). Nothing is published yet, so there are no entries to show.";
 }
 function ldKingLabel(k){
   if(!k||typeof k!=="object") return '<span class="muted">--</span>';
@@ -3320,16 +3570,16 @@ function ldKingLabel(k){
 }
 function renderLdThrone(){
   var el=document.getElementById("ld-throne"), when=document.getElementById("ld-throne-when"); if(!el) return;
-  document.getElementById("ld-title").innerHTML="Lane D throne"+infoTip("Lane D","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. Each settlement judges an entry on up to 5,000 unseen live windows plus exactly 5,000 public windows, weighted 40% live / 60% public. It is crowned when it beats both the lane D king and the house (a BF16 cast of the lane A king) by the crown bar, gains on each half and passes the public-benchmark gate. Until a miner is crowned the house holds the throne.");
+  document.getElementById("ld-title").innerHTML="Model training title"+infoTip("Model training","Submit miner-trained BF16 weights for the fixed cascade_pyramid architecture. Each settlement judges an entry on up to 5,000 unseen live windows plus exactly 5,000 public windows, weighted 40% live / 60% public. It is crowned when it beats both the model training king and the house (a BF16 cast of the synthetic data king) by the crown bar, gains on each half and passes the public-benchmark gate. Until a miner is crowned the house holds the title.");
   var d=_ld;
-  if(!d){ when.textContent=""; lbPending(el,"Lane D not live",ldNotLiveText()); return; }
+  if(!d){ when.textContent=""; lbPending(el,"Model training not live",ldNotLiveText()); return; }
   var rep=ldReport(d.boundary), p=(rep&&rep.params)||{}, k=d.king||{}, eb=ldEpochBlocks(), fl=d.floors||{};
   when.textContent="status/lane_d.json at block "+(d.block!=null?d.block:"--")+(rep&&rep.boundary_ts?" · settled "+fmtUtc(rep.boundary_ts):"");
   var state=d.lane==="open"?'<span class="heat-pill adv">● open</span>':'<span class="heat-pill nofit">'+esc(d.lane||"--")+'</span>';
   var tenure=rep&&rep.crown_bar&&rep.crown_bar.tenure!=null?Number(rep.crown_bar.tenure):(k.tenure_blocks!=null?Math.floor(Number(k.tenure_blocks)/eb):null);
-  var kingSub=k.house?"BF16 cast of the frozen lane A king; no miner crowned yet":("crowned at block "+esc(k.since_boundary)+(tenure!=null?" &middot; tenure "+esc(tenure)+" settlement"+(tenure===1?"":"s"):""));
+  var kingSub=k.house?"BF16 cast of the final synthetic data king; no miner crowned yet":("crowned at block "+esc(k.since_boundary)+(tenure!=null?" &middot; tenure "+esc(tenure)+" settlement"+(tenure===1?"":"s"):""));
   var bar=rep&&rep.crown_bar?pctFine(rep.crown_bar.margin):"--";
-  var barSub=rep?("gain LCB to take the throne at tenure "+esc(tenure)+(p.d_margin_start!=null?" &middot; falls "+pctFine(p.d_margin_start)+" &rarr; "+pctFine(p.d_margin)+" over "+esc(fmtCount(p.d_margin_warmup_settlements))+" settlements":"")):"awaiting the signed report of block "+esc(d.boundary);
+  var barSub=rep?("gain LCB to take the title at tenure "+esc(tenure)+(p.d_margin_start!=null?" &middot; falls "+pctFine(p.d_margin_start)+" &rarr; "+pctFine(p.d_margin)+" over "+esc(fmtCount(p.d_margin_warmup_settlements))+" settlements":"")):"awaiting the signed report of block "+esc(d.boundary);
   var share=rep&&rep.pay&&rep.pay.share!=null?rep.pay.share:p.share;
   var court=Array.isArray(p.court_weights)?p.court_weights.map(function(w){ return Math.round(Number(w)*100); }).join("/"):"";
   var armed=rep&&Array.isArray(rep.armed_contexts)?rep.armed_contexts:null;
@@ -3351,7 +3601,7 @@ function renderLdThrone(){
 function renderLdQueue(){
   var el=document.getElementById("ld-queue"), when=document.getElementById("ld-queue-when"); if(!el) return;
   var d=_ld;
-  if(!d){ when.textContent=""; lbPending(el,"No lane D entries",ldNotLiveText()); return; }
+  if(!d){ when.textContent=""; lbPending(el,"No model training entries",ldNotLiveText()); return; }
   var q=laneRows(d.queue);
   when.textContent=q.length+" open entr"+(q.length===1?"y":"ies")+" · FIFO by reveal";
   el.innerHTML=laneTable(["Entry","Miner","#Context","Status","Reason","#Windows","#Clusters","Revealed","#Reveal deadline"],
@@ -3361,7 +3611,7 @@ function renderLdQueue(){
         '<td><span class="heat-pill '+(e.status==="pending"?'wait':'nofit')+'">'+esc(e.status||"--")+'</span></td><td><code>'+esc(e.reason||"--")+'</code></td>'+
         '<td class="num">'+esc(fmtCount(pr.windows))+' / '+esc(fmtCount(pr.min_windows))+'</td><td class="num">'+esc(fmtCount(pr.clusters))+' / '+esc(fmtCount(pr.min_clusters))+'</td>'+
         '<td>'+esc(fmtUtc(e.reveal_ts))+'</td><td class="num">block '+esc(fmtCount(e.reveal_deadline_block))+'</td></tr>';
-    }), "no entries yet &mdash; the lane D queue is empty");
+    }), "no entries yet &mdash; the model training queue is empty");
 }
 function ldOutcomePill(o){
   var cls=o==="crowned"?"adv":(o==="cleared"?"wait":"nofit");
@@ -3370,7 +3620,7 @@ function ldOutcomePill(o){
 function renderLdSettle(){
   var el=document.getElementById("ld-settle"), when=document.getElementById("ld-settle-when"); if(!el) return;
   var d=_ld, rc=_ldReceipt;
-  if(!d&&!rc){ when.textContent=""; lbPending(el,"No lane D settlements",ldNotLiveText()); return; }
+  if(!d&&!rc){ when.textContent=""; lbPending(el,"No model training settlements",ldNotLiveText()); return; }
   var html="";
   if(rc){
     var ok=rc.status!=="absent";
@@ -3399,7 +3649,7 @@ function renderLdSettle(){
 function renderLaneD(){ renderLdThrone(); renderLdQueue(); renderLdSettle(); }
 function renderLaneC(){ renderLcStatus(); renderLcTargets(); renderLcQueue(); renderLcSettle(); }
 function renderLaneB(){ renderLbGate(); renderLbSat(); renderLbDomains(); renderLbQueue(); renderLbPay(); renderLbEnter(); renderLbMoe(); }
-function renderV2(){ renderV2Strip(); renderHeader(); renderLaneALadder(); renderSentinel(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); if(_page==="laned") renderLaneD(); }
+function renderV2(){ renderV2Strip(); renderHeader(); renderLaneALadder(); renderSentinel(); renderOverview(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); if(_page==="laned") renderLaneD(); }
 (function(){
   var bs=document.querySelectorAll("[data-satm]");
   for(var i=0;i<bs.length;i++) bs[i].addEventListener("click", function(){
@@ -3410,14 +3660,229 @@ function renderV2(){ renderV2Strip(); renderHeader(); renderLaneALadder(); rende
 })();
 
 
+// ── redesign 2026-12-18: rewards, the competitions and each tab's stat grid ──
+// Every number here comes from a feed: the reward shares and margins from the
+// effective config the status docs carry (status/v2.json lane_b / lane_c,
+// status/lane_d.json config + the latest signed lane D report), the kings
+// from the signed receipts and status/lane_d.json. Nothing is assumed.
+var TAB_NAMES = {laned:"model training", laneb:"model design", lanec:"market fine-tuning", main:"synthetic data", train:"benchmarks"};
+var COMP_ORDER = ["laned","laneb","lanec","main"];
+var COMP_COLORS = {laned:"var(--m-train)", laneb:"var(--m-design)", lanec:"var(--m-market)", main:"var(--m-synth)"};
+var COURT_SEATS = ["King","Previous king","King before that"];
+var DASH = "—";
+function shareText(x){
+  if(x==null||!isFinite(x)) return DASH;
+  var v=Math.round(Number(x)*1000)/10;
+  return (v%1===0?v.toFixed(0):v.toFixed(1))+"%";
+}
+function ldLatestReport(){
+  var bs=ldBoundaries();
+  for(var i=0;i<bs.length;i++){ var r=ldReport(bs[i]); if(r) return r; }
+  return null;
+}
+function numOr(){ for(var i=0;i<arguments.length;i++){ var v=arguments[i]; if(v!=null&&v!==""&&isFinite(Number(v))) return Number(v); } return null; }
+// The four competitions as the page shows them: live or finished, the king,
+// the share of the rewards and the margin to win.
+function competitionsNow(){
+  var out={};
+  var ld=(_ld&&typeof _ld==="object")?_ld:null, k=ld&&ld.king&&typeof ld.king==="object"?ld.king:null;
+  var cd=(ld&&ld.config)||{}, rep=ldLatestReport(), rp=(rep&&rep.params)||{};
+  var dLive=ld?ld.lane==="open":null;
+  out.laned={known:!!ld, live:dLive,
+    share:ld?(dLive?numOr(cd.share, rep&&rep.pay&&rep.pay.share, rp.share):0):null,
+    king:k&&k.house!==true&&k.hotkey?{hotkey:String(k.hotkey)}:null,
+    margin:rep&&rep.crown_bar?numOr(rep.crown_bar.margin):null,
+    waiting:ld?laneRows(ld.queue).length:null};
+  var lb=_v2&&_v2.lane_b, pol=(_v2&&_v2.policy&&_v2.policy.lane_b)||{}, bw=lbWins()[0]||null;
+  var bLive=lb?!!lb.active:null, bq=_lb&&_lb.queue;
+  var bUntil=numOr(lb&&lb.until_block, pol.until_block), blk=numOr(_v2&&_v2.block);
+  out.laneb={known:!!lb, live:bLive,
+    share:lb?(bLive?numOr(lb.payout&&lb.payout.share, lb.share, pol.share):0):null,
+    king:bw&&bw.hotkey?{hotkey:String(bw.hotkey), uid:bw.uid}:null,
+    margin:lb?numOr(lb.verdict&&lb.verdict.gain_margin, pol.gain_margin):null,
+    open:lb?(bLive&&!!(lb.gate&&lb.gate.open)&&!(bUntil>0&&blk!=null&&blk>bUntil)):null,
+    waiting:bq&&typeof bq==="object"?numOr(bq.queued_depth, laneRows(bq.entries).length):null};
+  var lc=lcDoc(), cw=lcWins()[0]||null, holder=null;
+  if(!cw&&lc&&lc.per_target) Object.keys(lc.per_target).forEach(function(t){ var h=lc.per_target[t]&&lc.per_target[t].holder; if(h&&h.hotkey&&!holder) holder=h; });
+  var cLive=lc?(lc.state?lc.state==="live":!!lc.active):null, cq=_lc&&_lc.queue;
+  out.lanec={known:!!lc, live:cLive,
+    share:lc?(cLive?numOr(lc.share, lc.payout&&lc.payout.share):0):null,
+    king:cw&&cw.hotkey?{hotkey:String(cw.hotkey), uid:cw.uid}:(holder?{hotkey:String(holder.hotkey), uid:holder.uid}:null),
+    margin:lc?numOr(lc.verdict&&lc.verdict.gain_margin):null,
+    closest:lcClosest(),
+    waiting:cq&&typeof cq==="object"?numOr(cq.queued, 0):null};
+  // synthetic data: the share the other three leave (they are carved from it)
+  var others=[out.laned.share, out.laneb.share, out.lanec.share], sum=0, all=true;
+  others.forEach(function(x){ if(x==null) all=false; else sum+=x; });
+  var aShare=all?Math.max(0, Math.round((1-sum)*1e6)/1e6):null, rg=reigns(), last=rg.length?rg[rg.length-1]:null;
+  out.main={known:all, live:aShare==null?null:aShare>0, share:aShare,
+    king:last&&last.hotkey?{hotkey:String(last.hotkey), uid:last.uid}:null, final:aShare===0};
+  return out;
+}
+// The best gain LCB of a market fine-tuning entry that did not win (signed
+// receipt rows' lane C verdicts), as a fraction.
+function lcClosest(){
+  var best=null;
+  ((_index&&_index.rounds)||[]).forEach(function(r){
+    (r.lane_c_verdicts||[]).forEach(function(v){
+      var g=Number(v&&v.gain_lcb);
+      if(v&&v.passed===false&&isFinite(g)&&(best==null||g>best)) best=g;
+    });
+  });
+  return best;
+}
+function compShares(c){ return COMP_ORDER.map(function(k){ return {key:k, share:c[k].share, hasKing:!!c[k].king&&k!=="main"}; }); }
+// A config / JSON lane key as the page names it ("lane_a" -> "synthetic data").
+function compName(k){ var m={lane_a:"synthetic data", lane_b:"model design", lane_c:"market fine-tuning", lane_d:"model training"}; return m[String(k||"")]||String(k||""); }
+function setTxt(id, v){ var el=document.getElementById(id); if(el) el.textContent=v; }
+function setHtm(id, v){ var el=document.getElementById(id); if(el) el.innerHTML=v; }
+function renderRewards(){
+  var c=competitionsNow(), shares=compShares(c), known=shares.every(function(s){ return s.share!=null; });
+  var bar=document.getElementById("rw-bar");
+  if(!known){
+    setTxt("rw-now", DASH);
+    if(bar){ bar.innerHTML='<div class="rw-seg empty">'+DASH+'</div>'; bar.setAttribute("aria-label","Reward shares are not published yet."); }
+    return;
+  }
+  var paid=shares.filter(function(s){ return s.hasKing&&s.share>0; }), burned=shares.filter(function(s){ return !s.hasKing&&s.share>0&&s.key!=="main"; });
+  var a=c.main;
+  var txt="Right now ";
+  txt+=paid.length?listAnd(paid.map(function(s){ return TAB_NAMES[s.key]; }))+(paid.length===1?" has a king and pays out its ":" have kings and pay out their ")+listAnd(paid.map(function(s){ return shareText(s.share); })):"no competition has a king";
+  if(burned.length) txt+="; "+listAnd(burned.map(function(s){ return TAB_NAMES[s.key]; }))+(burned.length===1?" has":" have")+" no winner yet, so "+(burned.length===1?"its ":"their ")+listAnd(burned.map(function(s){ return shareText(s.share); }))+(burned.length===1?" is":" are")+" burned";
+  txt+=". In all, "+shareText(paidShare(shares))+" of the rewards are paid out.";
+  setTxt("rw-now", txt);
+  var segs=shares.filter(function(s){ return s.share>0; });
+  if(bar){
+    bar.innerHTML=segs.map(function(s){
+      var name=TAB_NAMES[s.key], state=s.key==="main"?"paid":(s.hasKing?"paid":"burned"), isPaid=s.key==="main"||s.hasKing;
+      var label=shareText(s.share)+(s.share>=0.2?" · "+name:"")+" · "+state;
+      return '<div class="rw-seg'+(isPaid?' paid':'')+'" style="flex-grow:'+(s.share*100).toFixed(2)+';'+(isPaid?'background:'+COMP_COLORS[s.key]:'border-color:'+COMP_COLORS[s.key])+'" title="'+esc(shareText(s.share)+" · "+name+" · "+state)+'">'+esc(label)+'</div>';
+    }).join("")||'<div class="rw-seg empty">'+DASH+'</div>';
+    bar.setAttribute("aria-label", segs.map(function(s){ return TAB_NAMES[s.key]+" "+shareText(s.share)+(s.key==="main"||s.hasKing?" paid":" burned"); }).join("; ")+(a.share===0?"; synthetic data 0%.":"."));
+  }
+  setTxt("rw-legend", "filled = paid out · outlined = no winner yet, so burned rather than paid for weak work"+(a.share===0?" · synthetic data is finished and receives 0%":""));
+}
+function listAnd(xs){ if(!xs.length) return ""; if(xs.length===1) return xs[0]; return xs.slice(0,-1).join(", ")+" and "+xs[xs.length-1]; }
+function renderCompetitions(){
+  var c=competitionsNow(), live=0, done=0, winners=[];
+  COMP_ORDER.forEach(function(k){
+    var x=c[k];
+    if(x.live===true) live++; else if(x.live===false) done++;
+    if(k!=="main"&&x.king) winners.push(TAB_NAMES[k]);
+    var head=DASH;
+    if(x.live!=null){
+      head=x.live?("live · "+(k==="main"?"":(x.king?"has a winner · ":"no winner yet · "))+shareText(x.share)):("finished · "+shareText(x.share));
+    }
+    setTxt("ch-"+k, head);
+    var kc=document.getElementById("ck-"+k);
+    if(kc){
+      if(k==="main") kc.innerHTML=x.king?(x.final?"Cascade I, final":'<span class="addr" title="'+esc(x.king.hotkey)+'">'+esc(shortHk(x.king.hotkey))+'</span>'):(x.known?'<span class="soft">None yet</span>':DASH);
+      else kc.innerHTML=x.king?'<span class="addr" title="'+esc(x.king.hotkey)+'">'+esc(shortHk(x.king.hotkey))+'</span>':(x.known?'<span class="soft">None yet</span>':DASH);
+    }
+  });
+  setTxt("cw-laned", c.laned.margin!=null?"Beat the king by "+shareText(c.laned.margin):DASH);
+  setTxt("cw-laneb", c.laneb.known?((c.laneb.margin!=null?"Improve on the base by "+shareText(c.laneb.margin)+", and also beat the model training king":"Also beat the model training king")+"."+(c.laneb.open===false?" Not open to new entries right now.":"")):DASH);
+  setTxt("cw-lanec", c.lanec.margin!=null?"Beat the base model by "+shareText(c.lanec.margin)+", then confirm."+(c.lanec.king?"":(c.lanec.closest!=null?" Closest entry so far: "+shareText(Math.max(0,c.lanec.closest))+".":"")):DASH);
+  setHtm("cw-main", c.main.live===false?'<span class="soft">Closed to new entries</span>':(c.main.live?"Open":DASH));
+  var parts=[];
+  if(live||done) parts.push(WORDS_CAP(live)+(live===1?" is":" are")+" live"+(done?" and "+WORDS_LOW(done)+(done===1?" has":" have")+" finished":"")+".");
+  if(c.laned.known&&c.laneb.known&&c.lanec.known) parts.push(winners.length?(winners.length===1?"Only "+winners[0]+" has a winner so far.":listAnd(winners).replace(/^./,function(x){ return x.toUpperCase(); })+" have winners so far."):"No competition has a winner yet.");
+  setTxt("comp-now", parts.join(" ")||DASH);
+}
+var NUM_WORDS=["none","one","two","three","four"];
+function WORDS_LOW(n){ return NUM_WORDS[n]||String(n); }
+function WORDS_CAP(n){ var w=WORDS_LOW(n); return w.charAt(0).toUpperCase()+w.slice(1); }
+function utcShort(sec){
+  var t=Number(sec); if(!isFinite(t)||!(t>0)) return DASH;
+  var d=new Date(t<1e12?t*1000:t), mo=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  function p2(x){ return x<10?"0"+x:String(x); }
+  return d.getUTCDate()+" "+mo[d.getUTCMonth()]+" "+p2(d.getUTCHours())+":"+p2(d.getUTCMinutes());
+}
+function dateLong(sec){
+  var t=Number(sec); if(!isFinite(t)||!(t>0)) return null;
+  var d=new Date(t<1e12?t*1000:t), mo=["January","February","March","April","May","June","July","August","September","October","November","December"];
+  return d.getUTCDate()+" "+mo[d.getUTCMonth()]+" "+d.getUTCFullYear();
+}
+// Wall-clock seconds of a block, extrapolated from status/chain.json.
+function blockSec(b){ var cn=chainNow(); b=Number(b); if(!cn||!(b>0)) return null; return (Date.now()+(b-cn.est)*cn.bt*1000)/1000; }
+function renderModelTraining(){
+  var c=competitionsNow().laned, ld=_ld, k=ld&&ld.king, rep=ldLatestReport(), rp=(rep&&rep.params)||{}, cd=(ld&&ld.config)||{};
+  setTxt("md-king", c.king?shortHk(c.king.hotkey):(c.known?"None yet":DASH));
+  var since=k&&k.house!==true?blockSec(k.since_boundary):null;
+  setTxt("md-since", c.king?(since!=null?"King since "+dateLong(since):"King since block "+k.since_boundary):(c.known?"No miner holds the title yet":DASH));
+  var link=document.getElementById("md-model"), url=c.king?laneDKingUrl(k):"";
+  if(link){ link.hidden=!url; if(url) link.href=url; }
+  setTxt("md-margin", c.margin!=null?shareText(c.margin):DASH);
+  setTxt("md-margin-text", c.margin!=null?shareText(c.margin):DASH);
+  setTxt("md-share", c.share!=null?shareText(c.share):DASH);
+  var cw=Array.isArray(cd.court_weights)?cd.court_weights:(Array.isArray(rp.court_weights)?rp.court_weights:null);
+  setTxt("md-share-q", cw?(cw.length>1?"Split between the king and the "+(cw.length-1===1?"one":WORDS_LOW(cw.length-1))+" before it":"All to the king"):DASH);
+  setTxt("md-waiting", c.waiting!=null?String(c.waiting):DASH);
+  var court=rep&&rep.pay?laneRows(rep.pay.court):[], share=c.share;
+  setHtm("md-paid", court.length&&cw?court.map(function(s,i){
+    var w=cw[i]!=null?Number(cw[i]):null, seat=COURT_SEATS[i]||("Earlier king "+i);
+    return '<tr><th scope="row">'+esc(seat)+'</th><td class="addr">'+(s.uid!=null?esc(s.uid):'<span class="soft">burned</span>')+'</td>'+
+      '<td class="r">'+esc(shareText(w))+'</td><td class="r">'+esc(w!=null&&share!=null?shareText(w*share):DASH)+'</td></tr>';
+  }).join(""):'<tr><td colspan="4">'+DASH+'</td></tr>');
+  var reps=ldBoundaries().map(ldReport).filter(function(r){ return !!r; }).slice(0,4);
+  setHtm("md-rounds", reps.length?reps.map(function(r){
+    var won=r.crowned&&r.pay&&laneRows(r.pay.court)[0], uid=won&&won.uid!=null?won.uid:null;
+    return '<tr><td class="addr">'+esc(utcShort(r.boundary_ts))+'</td><td class="r">'+esc(String((r.judged||[]).length))+'</td><td>'+(r.crowned?"New king: "+esc(uid!=null?uid:shortDigest(r.crowned)):"King holds")+'</td></tr>';
+  }).join(""):'<tr><td colspan="3">'+DASH+'</td></tr>');
+}
+function renderCompTabs(){
+  var c=competitionsNow();
+  var b=c.laneb;
+  setTxt("mb-king", b.king?shortHk(b.king.hotkey):(b.known?"None yet":DASH));
+  setTxt("mb-king-q", b.known?(b.open===false?"Not open to new entries right now":(b.king?"Miner id "+(b.king.uid!=null?b.king.uid:DASH):"No winner yet")):DASH);
+  setTxt("mb-margin", b.margin!=null?shareText(b.margin):DASH);
+  setTxt("mb-share", b.share!=null?shareText(b.share):DASH);
+  setTxt("mb-share-q", b.known?(b.king?"Paid to the king":"Burned until someone wins"):DASH);
+  setTxt("mb-waiting", b.waiting!=null?String(b.waiting):DASH);
+  var m=c.lanec;
+  setTxt("mc-king", m.king?shortHk(m.king.hotkey):(m.known?"None yet":DASH));
+  setTxt("mc-king-q", m.known?(m.king?"Miner id "+(m.king.uid!=null?m.king.uid:DASH):"No winner yet"):DASH);
+  setTxt("mc-margin", m.margin!=null?shareText(m.margin):DASH);
+  setTxt("mc-closest", m.closest!=null&&!m.king?"Closest entry so far: "+shareText(Math.max(0,m.closest)):(m.known?"Then a confirming round":DASH));
+  setTxt("mc-share", m.share!=null?shareText(m.share):DASH);
+  setTxt("mc-share-q", m.known?(m.king?"Paid to the king":"Burned until someone wins"):DASH);
+  setTxt("mc-waiting", m.waiting!=null?String(m.waiting):DASH);
+  var a=c.main, sc=scoredRounds();
+  setTxt("ma-king", a.king?shortHk(a.king.hotkey):DASH);
+  setTxt("ma-state", a.live==null?DASH:(a.live?"Live":"Finished"));
+  var last=sc.length?sc[sc.length-1]:null;
+  setTxt("ma-state-q", a.live===false?(last&&last.published_at?"Last judged on "+dateLong(Date.parse(last.published_at)):"Closed to new entries"):(a.live?"Open to new entries":DASH));
+  setTxt("ma-share", a.share!=null?shareText(a.share):DASH);
+  setTxt("ma-rounds", _index?String(sc.length):DASH);
+  setTxt("ma-rounds-q", _index?"in the published round history":DASH);
+}
+function renderOverview(){ renderRewards(); renderCompetitions(); renderModelTraining(); renderCompTabs(); }
+// The model training king's public Hub repo (cascade/lane_d/publish.py
+// hub_repo): {ns}/laned-king-c{context}-{lowercased first 8 of the hotkey}.
+var LANE_D_HUB = "https://hub.hippius.com/", LANE_D_HUB_NS = "cascade", LANE_D_CONTEXT = 4096;
+function laneDKingUrl(k){
+  var repo=k&&(k.hub_repo||k.repo);
+  if(repo&&/^[a-z0-9._\/-]+$/.test(String(repo))) return LANE_D_HUB+String(repo);
+  var hk=k&&k.hotkey?String(k.hotkey):""; if(!/^[A-Za-z0-9]{8}/.test(hk)) return "";
+  return LANE_D_HUB+LANE_D_HUB_NS+"/laned-king-c"+LANE_D_CONTEXT+"-"+hk.slice(0,8).toLowerCase();
+}
+(function(){
+  var b=document.getElementById("md-tip-btn"), w=document.getElementById("md-tipwrap");
+  if(b&&w) b.addEventListener("click", function(){ var open=w.className.indexOf(" open")<0; w.className=open?w.className+" open":w.className.replace(" open",""); b.setAttribute("aria-expanded", open?"true":"false"); });
+  // tabs: arrow keys move between them (WAI-ARIA tabs pattern)
+  document.addEventListener("keydown", function(e){
+    var t=e.target; if(!t||!t.getAttribute||t.getAttribute("role")!=="tab") return;
+    var order=["laned","laneb","lanec","main","train"], i=order.indexOf(t.dataset.ptab), n=null;
+    if(e.key==="ArrowRight") n=order[(i+1)%order.length];
+    else if(e.key==="ArrowLeft") n=order[(i+order.length-1)%order.length];
+    else if(e.key==="Home") n=order[0]; else if(e.key==="End") n=order[order.length-1];
+    if(n==null) return;
+    e.preventDefault(); setPage(n);
+    var nb=document.getElementById("tab-"+n); if(nb&&nb.focus) nb.focus();
+  });
+})();
+
 // ── wiring ──────────────────────────────────────────────────────────────────
-document.getElementById("theme-toggle").addEventListener("click",function(){
-  var dark=document.documentElement.dataset.theme!=="dark";
-  document.documentElement.dataset.theme=dark?"dark":"light";
-  localStorage.setItem("cascDashTheme",dark?"dark":"light");
-  this.textContent=dark?"LIGHT":"DARK";
-  renderChart();
-});
 document.getElementById("chart-mode").addEventListener("click",function(){
   _chartMode=_chartMode==="geomean"?"lcb":"geomean";
   this.textContent=_chartMode==="geomean"?"Geomean":"LCB/Margin";
@@ -3426,7 +3891,6 @@ document.getElementById("chart-mode").addEventListener("click",function(){
   renderChart();
 });
 document.getElementById("smooth").addEventListener("input",function(){ _smooth=Number(this.value); renderChart(); });
-document.getElementById("theme-toggle").textContent=document.documentElement.dataset.theme==="dark"?"LIGHT":"DARK";
 
 // Multiple validators publish into the shared rolling index (entries keyed by
 // round_id + validator_hotkey). The notebook renders one row per round, picked
@@ -3468,11 +3932,17 @@ _dataState="loading"; renderAll();
 // (2026-07-21). The anchored prefix is single-writer and signature-anchored
 // (same trail validator bootstrap trusts); shared stays as a fallback only.
 var RECEIPT_ANCHOR="5FcCsoB2R5M55RdrNrvPQv7xmLJRFzs7R7C73UUSxgUCyfsw";
-var _page="main";
+var _page="laned";
 function setPage(p){
   _page=p;
   var tabs=document.querySelectorAll(".page-tabs .btn");
-  for(var i=0;i<tabs.length;i++) tabs[i].classList.toggle("active", tabs[i].dataset.ptab===p);
+  for(var i=0;i<tabs.length;i++){
+    var on=tabs[i].dataset.ptab===p;
+    tabs[i].classList.toggle("active", on);
+    tabs[i].setAttribute("aria-selected", on?"true":"false");
+    tabs[i].setAttribute("tabindex", on?"0":"-1");
+  }
+  var kick=document.getElementById("tabs-kicker"); if(kick) kick.textContent="03 \u00b7 "+(TAB_NAMES[p]||p);
   document.getElementById("page-main").hidden = p!=="main";
   document.getElementById("page-train").hidden = p!=="train";
   document.getElementById("page-laneb").hidden = p!=="laneb";
@@ -3778,7 +4248,7 @@ function laneDKings(ld){
     if(!k||typeof k!=="object"||k.house===true) return;
     var b=k.bench, s=ldBenchSix(b); if(!s) return;
     var since=k.since_boundary!=null&&isFinite(Number(k.since_boundary))?Number(k.since_boundary):null;
-    out.push({current:current, label:current?"Lane D king":"Lane D prior king · "+shortHk(k.hotkey?String(k.hotkey):""),
+    out.push({current:current, label:current?"Model training king":"Model training prior king · "+shortHk(k.hotkey?String(k.hotkey):""),
       hotkey:k.hotkey?String(k.hotkey):"", digest:k.digest?String(k.digest):"", since:since,
       six:s.six, n:s.n, complete:b.complete===true&&s.n===SUITES.length, revisions:ldRevisions(b),
       asOf:typeof b.as_of==="string"?b.as_of:""});
@@ -3883,9 +4353,9 @@ function modelPoints(rows){
     if(!_paretoHistory&&!k.current) return;
     var point={id:"laned:"+(k.digest||i),label:k.label,kind:k.current?"laned":"laned-prior",
       parameters:ldSize.total,active:ldSize.active,
-      sizeSource:ldSize.total!=null?"lane D contract size ("+LANE_D_PRESET+")":ldSize.source,
+      sizeSource:ldSize.total!=null?"model training contract size ("+LANE_D_PRESET+")":ldSize.source,
       mase:k.six[suite+"_mase"],crps:k.six[suite+"_crps"],ld:k,revisions:k.revisions,
-      source:"Lane D · "+shortHk(k.hotkey)+" · validator bench"+(k.complete?"":" · "+ldPartial(k))};
+      source:"Model training · "+shortHk(k.hotkey)+" · validator bench"+(k.complete?"":" · "+ldPartial(k))};
     if(validLoss(point.mase)&&validLoss(point.crps)) laned.push(point); else ldPending.push(point);
   });
   var current=kings.filter(function(p){ return p.kind==="current"; })[0];
@@ -4026,18 +4496,18 @@ function renderPareto(rows){
   var skipped=all.length-points.length, ldN=points.filter(isLaneDPoint).length, kings=points.length-refs.length-ldN;
   var suiteLabel=(SUITES.filter(function(su){ return su.key===_paretoBenchmark; })[0]||{}).label||_paretoBenchmark;
   document.getElementById("pareto-status").textContent=refs.length+" models · "+front.length+" on frontier · "+kings+" king"+(kings===1?'':'s')+
-    (ldN?' · '+ldN+' lane D king'+(ldN===1?'':'s'):'')+(data.ldPending.length?' · lane D '+suiteLabel+' pending':'')+
+    (ldN?' · '+ldN+' model training king'+(ldN===1?'':'s'):'')+(data.ldPending.length?' · model training '+suiteLabel+' pending':'')+
     (skipped?' · '+skipped+' missing size/score or different data revision':'')+(data.pending?' · current checkpoint pending':'');
   var note=_paretoCatalog&&_paretoCatalog.benchmarks&&_paretoCatalog.benchmarks[_paretoBenchmark];
   var pipeline=refs.some(function(p){ return p.source==="same-pipeline reference"; });
   document.getElementById("train-ref-status").textContent=note?(pipeline?'Published + same-pipeline references':'Published reference')+' · '+(note.n_configs||'')+' configurations':
     pipeline?'Same-pipeline model reference':'Reference models pending for this benchmark';
   document.getElementById("pareto-help").innerHTML=infoTip("Pareto frontier",
-    "A reference model is on the frontier when no other plotted reference is both smaller/better on one axis and at least as good on the other. Both axes favour lower values. Size means total checkpoint parameters, not active MoE parameters. In MASE × CRPS, dot size indicates total parameters. Lane D kings (squares) are the validator's public-benchmark sweep of the lane D king's weights, read from status/lane_d.json (display only, never scoring); a suite not swept yet is listed as pending. Lane D's architecture is fixed, so its size is the "+LANE_D_PRESET+" contract's total parameter count. "+
+    "A reference model is on the frontier when no other plotted reference is both smaller/better on one axis and at least as good on the other. Both axes favour lower values. Size means total checkpoint parameters, not active MoE parameters. In MASE × CRPS, dot size indicates total parameters. Model training kings (squares) are the validator's public-benchmark sweep of the model training king's weights, read from status/lane_d.json (display only, never scoring); a suite not swept yet is listed as pending. Model training's architecture is fixed, so its size is the "+LANE_D_PRESET+" contract's total parameter count. "+
     (note&&note.note||"Only measured scores for this benchmark are shown; missing results are never substituted.")+" Known data-revision mismatches with the current king are excluded. Older records without revision metadata remain historical comparisons. King points use the last scored checkpoint per reign; arrows follow settlement order, not the best benchmark score. Dashed segments mark the reference frontier, not measured intermediate models.");
   function rank(p){ return p.kind==="current"?0:p.kind==="laned"?1:2; }
   function status(p){
-    return p.kind==="current"?'Current king':p.kind==="king"?'Prior king':isLaneDPoint(p)?(p.kind==="laned"?'Lane D king':'Lane D prior king')+(p.ld.complete?'':' · '+ldPartial(p.ld)):p.frontier?'Frontier':'Reference';
+    return p.kind==="current"?'Current king':p.kind==="king"?'Prior king':isLaneDPoint(p)?(p.kind==="laned"?'Model training king':'Model training prior king')+(p.ld.complete?'':' · '+ldPartial(p.ld)):p.frontier?'Frontier':'Reference';
   }
   document.getElementById("pareto-rows").innerHTML=(points.slice().sort(function(a,b){
     return rank(a)-rank(b)||a.x-b.x;
@@ -4099,9 +4569,9 @@ function renderTrainStats(rows, info){
   // kings have a number on the same data revision the lower one is tagged best.
   if(lastK||ldk){
     var ref=trainReference(rows), lanes=[];
-    if(lastK) lanes.push({name:"Lane A", six:lastK.e.six, revisions:lastK.e.revisions, ctx:lastK.row.label+".", attr:"data-metric"});
-    if(ldk) lanes.push({name:"Lane D", six:ldk.six, revisions:ldk.revisions, ld:true, attr:"data-ld-metric",
-      ctx:"Lane D king "+shortHk(ldk.hotkey)+", validator bench"+(ldk.asOf?" as of "+ldk.asOf:"")+(ldk.complete?".":", "+ldPartial(ldk)+".")});
+    if(lastK) lanes.push({name:"Synthetic data", six:lastK.e.six, revisions:lastK.e.revisions, ctx:lastK.row.label+".", attr:"data-metric"});
+    if(ldk) lanes.push({name:"Model training", six:ldk.six, revisions:ldk.revisions, ld:true, attr:"data-ld-metric",
+      ctx:"Model training king "+shortHk(ldk.hotkey)+", validator bench"+(ldk.asOf?" as of "+ldk.asOf:"")+(ldk.complete?".":", "+ldPartial(ldk)+".")});
     function revisionOf(revisions, key){
       var suite=key.split("_")[0], revisionKey=suite==="gifteval"?"gift-eval":suite;
       return revisions&&revisions[revisionKey];
@@ -4123,7 +4593,7 @@ function renderTrainStats(rows, info){
       SUITES.map(function(su){ return '<th scope="col">'+esc(su.label)+'</th>'; }).join("")+'</tr></thead><tbody>'+
       lanes.map(function(lane){ return ["mase","crps"].map(function(metric){
         var label=(ldk?lane.name+" ":"")+metric.toUpperCase(), help=(metric==="mase"?"Point-forecast loss, scaled against a seasonal-naive forecast. Lower is better.":"Probabilistic forecast loss. Lower is better.")+
-          (lane.ld?" Lane D king: the validator's public-benchmark sweep of its weights (status/lane_d.json, display only)."+(ldk.complete?"":" "+ldPartial(ldk)+"; the remaining suites are swept one per settlement."):"");
+          (lane.ld?" Model training king: the validator's public-benchmark sweep of its weights (status/lane_d.json, display only)."+(ldk.complete?"":" "+ldPartial(ldk)+"; the remaining suites are swept one per settlement."):"");
         return '<tr><th scope="row">'+esc(label)+infoTip(label,help)+'</th>'+SUITES.map(function(su){
           var key=su.key+"_"+metric, tag=beat(lane,key), top=best(lane,key);
           var v=lane.ld&&lane.six[key]==null?'<span class="muted">pending</span>':fmt(lane.six[key],4);
@@ -4133,7 +4603,7 @@ function renderTrainStats(rows, info){
       }).join(""); }).join("")+'</tbody></table></div>';
   }
   el.innerHTML=matrix+(tiles.length?'<div class="lineage-heading">King lineage'+infoTip("King lineage","Training accumulated along the current king checkpoint's warm-start ancestry. Measured counts are used where available; unresolved legs use the contracted budget.")+'</div><div class="train-tiles lineage-grid">'+tiles.join("")+'</div>':'')+
-    (!lastK?'<div class="empty">'+(ldk?'Lane A king':'Current king')+' benchmark pending</div>':'');
+    (!lastK?'<div class="empty">'+(ldk?'Synthetic data king':'Current king')+' benchmark pending</div>':'');
   when.textContent=lastK&&lastK.row.r.published_at?"benched round settled "+timeAgo(lastK.row.r.published_at):"";
 }
 // ── best model across lanes (owner 2026-11-30) ──────────────────────────
@@ -4197,21 +4667,21 @@ function renderBestModel(rows){
   var aV=e?'<b title="'+esc(e.hotkey)+'">'+esc(shortHk(e.hotkey))+'</b>'+(e.size?' <span class="muted">'+esc(e.size)+'</span>':''):(ptr?'<span title="'+esc(ptr)+'">'+esc(shortDigest(ptr.split("@").pop().replace(/^sha256:/,"")))+'</span>':'<span class="muted">--</span>');
   var aS=nums(b.a.gift,b.a.score)+(e?"":(ptr?" &middot; sitting king not benched yet":""));
   var d=b.d, dV, dS;
-  if(d.state==="house"){ dV='<b>held by the house</b>'; dS="the house is a BF16 copy of the lane A king; no miner holds lane D yet"; }
+  if(d.state==="house"){ dV='<b>held by the house</b>'; dS="the house is a BF16 copy of the synthetic data king; no miner holds model training yet"; }
   else if(d.state==="miner"){
     dV='<b title="'+esc(d.hotkey)+'">'+esc(shortHk(d.hotkey))+'</b> <span class="muted" title="'+esc(d.digest)+'">'+esc(shortDigest(d.digest))+'</span>';
     dS=(d.gift?nums(d.gift,b.dScore)+" (validator full bench, display only)":"public benchmark: not published yet")+(d.since!=null?" &middot; crowned at block "+esc(d.since):"");
   } else { dV='<span class="muted">--</span>'; dS="waiting for status/lane_d.json"; }
-  var why={house:"the lane D king is a copy of it", compared:"lower GIFT-Eval geomean(CRPS, MASE)",
+  var why={house:"the model training king is a copy of it", compared:"lower GIFT-Eval geomean(CRPS, MASE)",
            d_unpublished:"the only king with published benchmark numbers", a_pending:"not compared yet: its benchmark is pending",
-           no_d:"no lane D king loaded"}[b.why]||"";
+           no_d:"no model training king loaded"}[b.why]||"";
   el.innerHTML='<div class="gate-row">'+
-    statCell("Best model", '<b>'+(b.best==="d"?"Lane D king":"Lane A king")+'</b>', esc(why))+
-    statCell("Lane A king"+(b.best==="a"?tag:""), aV, aS)+
-    statCell("Lane D king"+(b.best==="d"?tag:""), dV, dS)+
+    statCell("Best model", '<b>'+(b.best==="d"?"Model training king":"Synthetic data king")+'</b>', esc(why))+
+    statCell("Synthetic data king"+(b.best==="a"?tag:""), aV, aS)+
+    statCell("Model training king"+(b.best==="d"?tag:""), dV, dS)+
   '</div>';
-  if(note) note.textContent="Lane B experts merge into the lane A king"+(merged!=null?" ("+merged+" merged so far)":"")+", so lane B has no separate entry. Combined = geomean(CRPS, MASE); lower is better.";
-  if(when) when.textContent=_ld&&_ld.block!=null?"lane D status at block "+_ld.block:"";
+  if(note) note.textContent="Model design expert blocks merge into the synthetic data king"+(merged!=null?" ("+merged+" merged so far)":"")+", so model design has no separate entry. Combined = geomean(CRPS, MASE); lower is better.";
+  if(when) when.textContent=_ld&&_ld.block!=null?"model training status at block "+_ld.block:"";
 }
 function renderTrain(){
   if(!document.getElementById("train-charts")) return;
@@ -4226,8 +4696,8 @@ function renderTrainTable(rows){
   var out=[];
   // lane D kings (status/lane_d.json bench) first: unswept suites are pending
   laneDKings(_ld).forEach(function(k){
-    var round="Lane D"+(k.current&&k.since!=null?" · since block "+k.since:"")+(k.complete?"":" · "+ldPartial(k));
-    out.push('<tr><td title="'+esc(k.digest)+'">'+esc(round)+'</td><td><span class="role-pill '+(k.current?'king':'chal')+'">'+(k.current?'&#9819; lane D king':'lane D prior king')+'</span></td>'+
+    var round="Model training"+(k.current&&k.since!=null?" · since block "+k.since:"")+(k.complete?"":" · "+ldPartial(k));
+    out.push('<tr><td title="'+esc(k.digest)+'">'+esc(round)+'</td><td><span class="role-pill '+(k.current?'king':'chal')+'">'+(k.current?'&#9819; model training king':'model training prior king')+'</span></td>'+
       '<td title="'+esc(k.hotkey)+'">'+esc(shortHk(k.hotkey))+'</td><td>'+esc(LANE_D_PRESET)+'</td>'+
       SCORE_KEYS.map(function(key){ return '<td class="num">'+(k.six[key]==null?'<span class="muted">pending</span>':fmt(k.six[key],4))+'</td>'; }).join("")+
       '<td class="num"><b>'+fmt(sixGeomean(k.six))+'</b></td><td class="num"><span class="muted">--</span></td></tr>');
@@ -4237,7 +4707,7 @@ function renderTrainTable(rows){
     var es=row.entries.filter(function(e){ return _trainScope==="all"||e.role==="king"; }).slice().sort(function(a,b){ return (a.role==="king"?0:1)-(b.role==="king"?0:1)||((a.geo==null?1e9:a.geo)-(b.geo==null?1e9:b.geo)); });
     es.forEach(function(e){
       var rel=(e.role!=="king"&&kg&&e.geo!=null)?(e.geo-kg)/kg*100:null;
-      var pill=e.role==="king"?'<span class="role-pill king">&#9819; king</span>':'<span class="role-pill chal">challenger</span>'+(e.crowned?' <span class="crown" title="Took the throne this round">&#9819;</span>':'');
+      var pill=e.role==="king"?'<span class="role-pill king">&#9819; king</span>':'<span class="role-pill chal">challenger</span>'+(e.crowned?' <span class="crown" title="Took the title this round">&#9819;</span>':'');
       out.push('<tr'+(e.crowned?' class="throne"':'')+'><td title="'+esc(row.id)+'">'+esc(row.label)+'</td><td>'+pill+'</td>'+
         '<td title="'+esc(e.hotkey)+'">'+(e.uid!=null?'uid '+esc(e.uid)+' · ':'')+esc(shortHk(e.hotkey))+'</td><td>'+esc(e.size||"--")+'</td>'+
         SCORE_KEYS.map(function(k){ return '<td class="num">'+fmt(e.six[k],4)+'</td>'; }).join("")+
@@ -4276,7 +4746,7 @@ function poll(){
   loadPromotion();
   fetchJSON("receipts/"+RECEIPT_ANCHOR+"/latest.json")
     .catch(function(){ return fetchJSON("receipts/latest.json"); })
-    .then(function(d){ _latest=d; loadLastScored(); renderField(); renderHeat(); renderCohort(); renderV2Strip(); renderLaneALadder(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); }).catch(function(){});
+    .then(function(d){ _latest=d; loadLastScored(); renderField(); renderHeat(); renderCohort(); renderV2Strip(); renderLaneALadder(); renderOverview(); if(_page==="laneb") renderLaneB(); if(_page==="lanec") renderLaneC(); }).catch(function(){});
   // Live chain status (validator poll cadence). The first live doc resets the
   // new-marker baseline, so ● new only ever flags a commit that appeared while
   // THIS page was watching real data. On failure keep the last good doc (or the
@@ -4291,9 +4761,9 @@ function poll(){
   // v2 status (trainer, unsigned): go-live, lane-B driver state, MoE health
   fetchJSON("status/v2.json").then(function(d){ _v2=d; if(_rawIndex&&v2FromBlock()!==(_index&&_index.v2_from_block)){ _index=v2Scope(_rawIndex); renderAll(); } renderV2(); renderTrain(); renderWarm(); renderWarmHistory(); }).catch(function(){});
   // lane-C queue (trainer, unsigned; absent while lane C is off)
-  fetchJSON("status/lane_c.json").then(function(d){ _lc=d; renderMinerQueue(); if(_page==="lanec") renderLaneC(); }).catch(function(){});
+  fetchJSON("status/lane_c.json").then(function(d){ _lc=d; renderMinerQueue(); renderOverview(); if(_page==="lanec") renderLaneC(); }).catch(function(){});
   // lane-B funded queue + legs (trainer, unsigned; absent while lane B is off)
-  fetchJSON("status/lane_b.json").then(function(d){ _lb=d; renderMinerQueue(); if(_page==="laneb") renderLaneB(); }).catch(function(){});
+  fetchJSON("status/lane_b.json").then(function(d){ _lb=d; renderMinerQueue(); renderOverview(); if(_page==="laneb") renderLaneB(); }).catch(function(){});
   // lane D (validator): status/lane_d.json, its signed reports, the latest receipt
   loadLaneD();
 }

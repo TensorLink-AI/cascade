@@ -7,13 +7,16 @@ Two self-contained pages, both reading the validator's public-read receipts —
 rolling-intake queue and era state the trainer publishes) straight from the
 manifest bucket:
 
-* ``cascade/website/index.html`` — the technical dashboard ("notebook"): live
-  settlement, verdict, era and queue, per-round history.
-* ``cascade/website/stakeholders.html`` — the stakeholder scoreboard: the
-  king's GIFT-Eval gap to a few headline leaderboard models, five big-number
-  tiles (lineage tokens, competitions, miners, merged experts, v2 status) and
-  one trend chart. It also reads ``status/v2.json`` (trainer) and
-  ``benchmarks/leaderboard-reference.json`` — the versioned
+* ``cascade/website/index.html`` — the mining dashboard (served at ``/``):
+  where the rewards go, the four competitions, one tab per competition with
+  its stat grid and technical panels (live settlement, verdict, era and
+  queue, per-round history), benchmarks and the terms.
+* ``cascade/website/stakeholders.html`` — the scoreboard (served at
+  ``/scoreboard``; redesign 2026-12-18): how much of the GIFT-Eval gap to
+  Timestral-209M the king has closed, four tiles, the ranking against the
+  leaderboard's models, the step chart of kings and the two Cascade models.
+  It also reads ``status/v2.json`` (trainer), ``status/lane_d.json``
+  (validator) and ``benchmarks/leaderboard-reference.json`` — the versioned
   ``cascade/website/data/gift-eval-reference.json`` this script uploads
   alongside the pages (refresh it with
   ``scripts/refresh_leaderboard_reference.py``).

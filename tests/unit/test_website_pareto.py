@@ -160,28 +160,28 @@ def test_lane_d_kings_join_the_pareto_rows_tiles_and_checkpoints(tmp_path):
     els = _train_render(tmp_path, _lane_d_status(PARTIAL, FULL), "renderTrain()")
     rows, stats, table = _html(els, "pareto-rows"), _html(els, "train-stats"), _html(els, "train-rows")
     # size axis: the lane D contract preset's total parameter count (1.23B)
-    assert "Lane D king" in rows and "1.23B" in rows and "0.7006" in rows and "0.4824" in rows
-    assert "partial (3/4 suites)" in rows and "Lane D prior king" in rows and "0.7486" in rows
+    assert "Model training king" in rows and "1.23B" in rows and "0.7006" in rows and "0.4824" in rows
+    assert "partial (3/4 suites)" in rows and "Model training prior king" in rows and "0.7486" in rows
     assert "Timestral-5M" in rows                    # lane A references still render
     assert 'data-metric="gifteval_crps">0.4700' in stats    # the lane A king's row is unchanged
     ld = stats.split('data-ld-metric="gifteval_crps">', 1)[1].split("</td>", 1)[0]
     assert ld.startswith("0.4824")
     fev = stats.split('data-ld-metric="fev_crps">', 1)[1].split("</td>", 1)[0]
     assert "pending" in fev and "0.6081" not in fev          # the current king's FEV is not swept
-    assert "Lane A MASE" in stats and "Lane D CRPS" in stats and "partial (3/4 suites)" in stats
-    assert "lane D king" in table and "lane D prior king" in table and "cascade-moe-v2-120m" in table
+    assert "Synthetic data MASE" in stats and "Model training CRPS" in stats and "partial (3/4 suites)" in stats
+    assert "model training king" in table and "model training prior king" in table and "cascade-moe-v2-120m" in table
     assert "pending" in table
     for html in (rows, stats, table):
         assert "undefined" not in html and "NaN" not in html
-    assert "lane D king" in _html(els, "pareto-status")
+    assert "model training king" in _html(els, "pareto-status")
 
 
 def test_missing_lane_d_suite_is_pending_not_plotted(tmp_path):
     els = _train_render(tmp_path, _lane_d_status(PARTIAL), "_paretoBenchmark='fev'; renderTrain()",
                         "if(modelPoints(trainRows().rows).laned.length) throw Error('plotted a suite never swept')")
     rows = _html(els, "pareto-rows")
-    assert "Lane D king" in rows and "FEV pending" in rows
-    assert "lane D FEV pending" in _html(els, "pareto-status")
+    assert "Model training king" in rows and "FEV pending" in rows
+    assert "model training FEV pending" in _html(els, "pareto-status")
 
 
 @pytest.mark.parametrize("lane_d", [None, _lane_d_status(None), _lane_d_status(PARTIAL, house=True),
@@ -192,7 +192,7 @@ def test_lane_a_renders_unchanged_without_a_lane_d_bench(tmp_path, lane_d):
     assert "Timestral-5M" in rows and 'data-metric="gifteval_crps">0.4700' in stats
     assert 'scope="row">MASE' in stats and "king" in table
     for html in (rows, stats, table):
-        assert "Lane D" not in html and "lane D" not in html and "data-ld-metric" not in html
+        assert "Model training" not in html and "model training" not in html and "data-ld-metric" not in html
 
 
 def test_lane_d_points_never_join_the_lane_a_trajectory(tmp_path):
