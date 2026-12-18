@@ -250,7 +250,8 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
     assert "Cascade II" in t("ranking") and "Cascade I" in t("ranking") and "current king" in t("ranking")
     assert "leaderboard of " in t("rank-date") and "—" not in t("rank-date")
     assert t("st-ahead") not in ("", "—")
-    assert t("live-text").startswith("live · updated 3 min ago")
+    # as_of was 3 min old when the fixture was built; the render may run later
+    assert re.fullmatch(r"live · updated \d+ min ago", t("live-text")), t("live-text")
     chart = els["chart"]["html"]
     assert "Gap down 67% in" in chart and "MODEL TRAINING COMPETITION" in chart
     assert "Cascade II · current king" in chart and "NEW KING" in chart
