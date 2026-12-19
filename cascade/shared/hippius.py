@@ -2126,13 +2126,51 @@ def publish_pool_snapshot(
     return meta
 
 
-def fetch_pool_snapshot(store: S3Store, meta: PoolSnapshotMeta, dest_dir: Path | str) -> Path:
-    """Download a snapshot tar, verify its sha256 against the index, and unpack."""
+SNAPSHOT_CACHE_KEEP = 8
+_SNAPSHOT_DIR = re.compile(r"^snapshot-(\d+)-[0-9a-f]{12}$")
+
+
+def fetch_pool_snapshot(store: S3Store, meta: PoolSnapshotMeta, dest_dir: Path | str, *,
+                        prune_keep: int = 0) -> Path:
+    """Download a snapshot tar, verify its sha256 against the index, and unpack.
+
+    ``prune_keep`` > 0: ``dest_dir`` is one entry of a snapshot CACHE
+    directory — afterwards keep only the newest ``prune_keep`` cached
+    snapshots there (:func:`prune_snapshot_cache`)."""
     data = store.get_bytes(meta.key)
     got = tar_cid_digest(data)
     if got != meta.sha256:
         raise StorageError(f"pool_snapshot_digest_mismatch: {got} != {meta.sha256}")
-    return unpack_tar_to_dir(data, dest_dir)
+    out = unpack_tar_to_dir(data, dest_dir)
+    if prune_keep > 0:
+        prune_snapshot_cache(Path(dest_dir).parent, keep=prune_keep, protect=Path(dest_dir))
+    return out
+
+
+def prune_snapshot_cache(cache_dir: Path | str, *, keep: int,
+                         protect: Path | str | None = None) -> list[Path]:
+    """Delete all but the newest ``keep`` ``snapshot-<block>-<sha12>`` dirs
+    (by block) in ``cache_dir``; ``protect`` is never deleted. Anything else
+    in the directory is left alone. Every cached snapshot is re-fetchable by
+    its index entry (sha256-verified), so this only bounds disk.
+
+    2026-12-18: the validator fetched ~8 snapshots a day (77 MB each) and
+    deleted none — 309 dirs, ~0.5 GB/day, the box at 1.5 GB free."""
+    root = Path(cache_dir)
+    try:
+        entries = [(int(m.group(1)), d) for d in root.iterdir()
+                   if d.is_dir() and (m := _SNAPSHOT_DIR.match(d.name))]
+    except OSError:
+        return []
+    keep_set = {d for _, d in sorted(entries, key=lambda e: e[0], reverse=True)[:max(1, keep)]}
+    if protect is not None:
+        keep_set.add(Path(protect))
+    gone = []
+    for _, d in entries:
+        if d not in keep_set:
+            shutil.rmtree(d, ignore_errors=True)
+            gone.append(d)
+    return gone
 
 
 def pool_backup_s3_store(storage: object, *, bucket: str) -> S3Store | None:

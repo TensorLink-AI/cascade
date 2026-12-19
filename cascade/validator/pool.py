@@ -186,11 +186,11 @@ class BucketWindowSource:
         src = self._cache.get(meta.sha256)
         if src is not None:
             return src
-        from ..shared.hippius import fetch_pool_snapshot
+        from ..shared.hippius import SNAPSHOT_CACHE_KEEP, fetch_pool_snapshot
 
         dest = self.cache_dir / f"snapshot-{meta.effective_block}-{meta.sha256[:12]}"
         try:
-            fetch_pool_snapshot(self.store, meta, dest)
+            fetch_pool_snapshot(self.store, meta, dest, prune_keep=SNAPSHOT_CACHE_KEEP)
         except Exception as e:  # noqa: BLE001
             raise PoolError(f"snapshot_fetch_failed (block>={meta.effective_block}): {e}") from e
         src = window_source_from_dir(
