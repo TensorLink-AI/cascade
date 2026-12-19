@@ -317,10 +317,18 @@ def evidence(args) -> dict:
 
 
 def _reports(state_path: Path) -> list[dict]:
+    return list(_iter_reports(state_path))
+
+
+def _iter_reports(state_path: Path):
+    """Every persisted report, ascending, ONE AT A TIME. The reports total
+    hundreds of MB (2026-12-18: 166 reports, 491 MB, the largest 19.5 MB):
+    loading them all at once broke king-check's 256 MB systemd cap every
+    hour. Jobs that only walk the reports use this, never :func:`_reports`."""
     from ..validator.lane_d_state import persisted_report_boundaries, report_path
 
-    return [_read_json(report_path(state_path, b), f"report {b}")
-            for b in persisted_report_boundaries(state_path)]
+    for b in persisted_report_boundaries(state_path):
+        yield _read_json(report_path(state_path, b), f"report {b}")
 
 
 def _state(state_path: Path) -> dict:
@@ -430,7 +438,7 @@ def king_check(args) -> dict:
     if args.path_unit is not None and (found := _path_unit_problem(args.path_unit, args.state)):
         problems["path_unit"] = [found]
     crowned = 0
-    for report in _reports(args.state):
+    for report in _iter_reports(args.state):
         if report.get("crowned") is None:
             continue
         crowned += 1
@@ -636,7 +644,7 @@ def king_publish(args) -> dict:
     index = _local_index(args.index, args.signer_ss58)
     have = {k["digest"]: k for k in (index or {}).get("kings") or ()}
     planned: list[dict] = []
-    for report in _reports(args.state):
+    for report in _iter_reports(args.state):
         crowned, b = report.get("crowned"), report.get("boundary")
         if crowned is None:
             continue
