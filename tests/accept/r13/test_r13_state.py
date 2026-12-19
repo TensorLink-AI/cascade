@@ -188,3 +188,40 @@ def test_mirror_sync_never_touches_first_seen(tmp_path):
     assert s3.got == ["data/f/2026-11-20.parquet"]
     assert out == {"downloaded": 1, "unchanged": 1}
     assert (forge / "first_seen" / "records.jsonl").read_text() == "ours\n"
+
+
+def test_mirror_sync_downloads_in_parallel_and_fails_on_any_error(tmp_path):
+    import threading
+    import time
+
+    m = mod()
+    forge = tmp_path / "tsforge"
+    keys = {f"data/f/{i:03d}.parquet": b"x" * (i + 1) for i in range(40)}
+    live, peak, lock = [0], [0], threading.Lock()
+
+    class _Slow(_S3):
+        def download_file(self, bucket, key, dest):
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            time.sleep(0.01)
+            super().download_file(bucket, key, dest)
+            with lock:
+                live[0] -= 1
+
+    s3 = _Slow(keys)
+    out = m.mirror_sync(s3, bucket="b", forge_dir=forge, workers=8)
+    assert out == {"downloaded": 40, "unchanged": 0}
+    assert sorted(s3.got) == sorted(keys)
+    assert peak[0] > 1
+    assert all((forge / k).read_bytes() == v for k, v in keys.items())
+    assert m.mirror_sync(_S3(keys), bucket="b", forge_dir=forge) == {"downloaded": 0,
+                                                                      "unchanged": 40}
+
+    class _Broken(_S3):
+        def download_file(self, bucket, key, dest):
+            raise OSError("boom")
+
+    (forge / "data" / "f" / "000.parquet").unlink()
+    with pytest.raises(OSError):
+        m.mirror_sync(_Broken(keys), bucket="b", forge_dir=forge, workers=4)

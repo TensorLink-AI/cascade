@@ -1542,10 +1542,22 @@ def state_push(store, *, prefix: str, log_dir: Path, pool_d: Path | None) -> dic
     return out
 
 
-def mirror_sync(client, *, bucket: str, forge_dir: Path) -> dict:
+MIRROR_SYNC_WORKERS = 16
+
+
+def mirror_sync(client, *, bucket: str, forge_dir: Path,
+                workers: int = MIRROR_SYNC_WORKERS) -> dict:
     """Delta-pull the forge mirror, never touching ``first_seen/`` (our own
-    append-only log lives there). Download when missing or the size differs."""
-    n_get = n_keep = 0
+    append-only log lives there). Download when missing or the size differs.
+
+    Downloads run on ``workers`` threads: the forge is ~650k small objects and
+    a serial pull (~2.5 obj/s) takes ~3 days on a fresh builder, so the
+    2026-12-19 first build hit the unit's 3 h TimeoutStartSec. Any download
+    error still fails the step."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    todo: list[tuple[str, Path]] = []
+    n_keep = 0
     pager = client.get_paginator("list_objects_v2")
     for page in pager.paginate(Bucket=bucket):
         for obj in page.get("Contents") or []:
@@ -1557,10 +1569,17 @@ def mirror_sync(client, *, bucket: str, forge_dir: Path) -> dict:
             if dest.is_file() and dest.stat().st_size == int(obj.get("Size", -1)):
                 n_keep += 1
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            client.download_file(bucket, key, str(dest))
-            n_get += 1
-    return {"downloaded": n_get, "unchanged": n_keep}
+            todo.append((key, dest))
+
+    def _get(item: tuple[str, Path]) -> None:
+        key, dest = item
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        client.download_file(bucket, key, str(dest))
+
+    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+        for _ in ex.map(_get, todo):
+            pass
+    return {"downloaded": len(todo), "unchanged": n_keep}
 
 
 def _pool_d_store(chain_toml: Path):
