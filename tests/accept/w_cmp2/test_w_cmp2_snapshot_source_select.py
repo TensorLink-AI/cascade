@@ -46,7 +46,7 @@ def test_w_cmp2_snapshot_for_passes_the_spec_to_load_snapshot(tmp_path, monkeypa
                            key="pool_mkt/snapshots/block-90.tar")
     monkeypatch.setattr(hippius, "read_pool_index", lambda store, prefix: {"snapshots": []})
     monkeypatch.setattr(hippius, "select_snapshot", lambda index, block: meta)
-    monkeypatch.setattr(hippius, "fetch_pool_snapshot", lambda store, m, dest: None)
+    monkeypatch.setattr(hippius, "fetch_pool_snapshot", lambda store, m, dest, **kw: None)
     seen = []
 
     def fake_load(dest, **kw):
