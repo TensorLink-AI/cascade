@@ -1,4 +1,10 @@
-"""The "best model" panel on both dashboards and the lane D wording.
+"""The "best model" panel on the miner dashboard and the lane D wording.
+
+Redesign 2026-12-18: the scoreboard no longer compares the two kings; it
+names Cascade II (the lane D king) and Cascade I (the final lane A king) by
+spec, so only the lane D helpers it shares with the dashboard are pinned
+there. Visible copy names lane A "synthetic data", lane B "model design" and
+lane D "model training" (never "lane").
 
 Owner 2026-11-30: the stakeholder page and the miner dashboard's Benchmarks
 tab name the single best model across lane A and lane D. Lane B experts merge
@@ -26,7 +32,9 @@ REPO = Path(__file__).resolve().parents[2]
 WEB = REPO / "cascade" / "website"
 INDEX = WEB / "index.html"
 STAKE = WEB / "stakeholders.html"
-SHARED = ("posNum", "giftPair", "ldKingBench", "giftScore", "bestModel")
+# the lane D king helpers both pages use; giftScore / bestModel are the
+# dashboard's best-model rule only
+SHARED = ("posNum", "giftPair", "ldKingBench", "laneDKingUrl")
 HK = "5LaneDMiner" + "m" * 37
 DIGEST = "d" * 64
 A_SCORE = (SIX["gifteval_crps"] * SIX["gifteval_mase"]) ** 0.5
@@ -51,7 +59,7 @@ def _fn(html: str, name: str) -> str:
 
 
 def _lane_d_section(html: str) -> str:
-    m = re.search(r'<details class="sec">\s*<summary[^>]*><span>Lane D &middot; open weights</span>.*?</details>',
+    m = re.search(r'<details class="sec">\s*<summary[^>]*><span>How model training is judged</span>.*?</details>',
                   html, re.S)
     assert m, "the lane D section of the main page is missing"
     return m.group(0)
@@ -67,7 +75,7 @@ def test_lane_d_section_says_live_not_unarmed():
                  "judging starts 24 h after the entry",
                  "short, medium and long horizon mix", "exactly 5,000 public windows",
                  "GiftEvalPretrain", "RMISC", "40% live / 60% public",
-                 "the house (the lane A king cast to BF16)",
+                 "the house (the synthetic data king cast to BF16)",
                  "3 % falling to 1 % over 32 settlements", "gain on each half",
                  "public-benchmark gate", "status/lane_d.json"):
         assert fact in sec, f"lane D section is missing {fact!r}"
@@ -85,24 +93,24 @@ def test_no_stale_lane_d_wording_on_either_page():
 # ── static: same rule on both pages, wired into each page ────────────────────
 
 
-def test_both_pages_share_one_best_model_rule():
+def test_both_pages_share_one_lane_d_king_rule():
     ix, st = _page(INDEX), _page(STAKE)
     for name in SHARED:
         assert _fn(ix, name) == _fn(st, name), f"{name}() differs between the two pages"
+    for name in ("giftScore", "bestModel"):
+        assert _fn(ix, name)
 
 
 def test_best_model_panel_is_wired_on_both_pages():
     ix, st = _page(INDEX), _page(STAKE)
-    train = ix.split('<div id="page-train" hidden>', 1)[1].split("<!-- /page-train -->", 1)[0]
+    train = ix.split('<div id="page-train"', 1)[1].split("<!-- /page-train -->", 1)[0]
     assert 'id="best-model"' in train and 'id="best-note"' in train
     assert "renderBestModel(rows)" in _fn(ix, "renderTrain")
     assert 'if(_page==="train") renderTrain()' in _fn(ix, "loadLaneD")
-    assert 'id="best"' in st
-    assert "renderBest()" in _fn(st, "renderAll")
     assert 'fetchJSON("status/lane_d.json")' in _fn(st, "poll")
-    for html in (ix, st):
-        assert "Lane B experts merge into the lane A king" in html
-        assert "not published yet" in html and "held by the house" in html
+    assert "ldKingBench(k)" in _fn(st, "cascadeII")
+    assert "Model design expert blocks merge into the synthetic data king" in ix
+    assert "not published yet" in ix and "held by the house" in ix
 
 
 # ── renders ──────────────────────────────────────────────────────────────────
@@ -132,18 +140,19 @@ def _renders(tmp_path: Path, lane_d: dict | None) -> tuple[str, str, str]:
         f"_bench[{json.dumps(bench['round_id'])}]={json.dumps(bench)}",
         "setPage('train')", "renderTrain()"], tmp_path)
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
-    return _html(ix, "best-model"), _html(ix, "best-note"), _html(st, "best")
+    # the scoreboard's Cascade II card and ranking (no best-of comparison there)
+    return _html(ix, "best-model"), _html(ix, "best-note"), _html(st, "c2-text") + _html(st, "ranking")
 
 
 @needs_node
 def test_house_holds_lane_d_so_the_lane_a_king_is_best(tmp_path):
     panel, note, st = _renders(tmp_path, _lane_d(HOUSE_KING))
-    assert "<b>Lane A king</b>" in panel and 'Lane A king<span class="best-tag">best</span>' in panel
-    assert "held by the house" in panel and "BF16 copy of the lane A king" in panel
+    assert "<b>Synthetic data king</b>" in panel and 'Synthetic data king<span class="best-tag">best</span>' in panel
+    assert "held by the house" in panel and "BF16 copy of the synthetic data king" in panel
     assert "0.4700" in panel and "0.6900" in panel and f"{A_SCORE:.4f}" in panel
-    assert "Lane B experts merge into the lane A king" in note and "merged so far" in note
-    assert '<div class="best-head">Lane A king' in st and "held by the house" in st
-    assert "0.470" in st and "0.690" in st and "Lane B experts merge into the lane A king" in st
+    assert "Model design expert blocks merge into the synthetic data king" in note and "merged so far" in note
+    # no miner holds model training: no Cascade II on the scoreboard
+    assert st.startswith("\u2014") and "Cascade II" not in st and "0.690" in st
     for html in (panel, st):
         assert "undefined" not in html and "NaN" not in html
 
@@ -151,9 +160,9 @@ def test_house_holds_lane_d_so_the_lane_a_king_is_best(tmp_path):
 @needs_node
 def test_miner_lane_d_king_without_numbers_says_not_published(tmp_path):
     panel, _note, st = _renders(tmp_path, _lane_d(_miner_king()))
-    assert "<b>Lane A king</b>" in panel and "not published yet" in panel
+    assert "<b>Synthetic data king</b>" in panel and "not published yet" in panel
     assert HK[:8] in panel and DIGEST[:12] in panel and "9597600" in panel
-    assert '<div class="best-head">Lane A king' in st and "not published yet" in st and HK[:8] in st
+    assert "It took the title on" in st and "less accurate" not in st and "Cascade II" not in st
     assert "the only king with published benchmark numbers" in panel
 
 
@@ -165,9 +174,10 @@ def test_miner_lane_d_king_without_numbers_says_not_published(tmp_path):
 @needs_node
 def test_published_lane_d_numbers_are_compared_on_gift_geomean(tmp_path, bench, winner):
     panel, _note, st = _renders(tmp_path, _lane_d(_miner_king(**bench)))
-    assert f"<b>Lane {winner} king</b>" in panel
-    assert f'Lane {winner} king<span class="best-tag">best</span>' in panel
-    assert f'<div class="best-head">Lane {winner} king' in st
+    name = {"A": "Synthetic data", "D": "Model training"}[winner]
+    assert f"<b>{name} king</b>" in panel
+    assert f'{name} king<span class="best-tag">best</span>' in panel
+    assert "Cascade II" in st and "accurate than Timestral-209M" in st
     assert "lower GIFT-Eval geomean(CRPS, MASE)" in panel
     assert "not published yet" not in panel
 
@@ -181,7 +191,7 @@ def test_published_lane_d_numbers_are_compared_on_gift_geomean(tmp_path, bench, 
 @needs_node
 def test_malformed_lane_d_king_never_invents_numbers(tmp_path, king):
     panel, _note, st = _renders(tmp_path, _lane_d(king))
-    assert "<b>Lane A king</b>" in panel and '<div class="best-head">Lane A king' in st
+    assert "<b>Synthetic data king</b>" in panel and "Cascade II" not in st
     for html in (panel, st):
         assert "undefined" not in html and "NaN" not in html and "0.1000" not in html
 
@@ -189,5 +199,5 @@ def test_malformed_lane_d_king_never_invents_numbers(tmp_path, king):
 @needs_node
 def test_no_lane_d_status_keeps_the_lane_a_king(tmp_path):
     panel, _note, st = _renders(tmp_path, None)
-    assert "<b>Lane A king</b>" in panel and "waiting for status/lane_d.json" in panel
-    assert '<div class="best-head">Lane A king' in st and "waiting for status/lane_d.json" in st
+    assert "<b>Synthetic data king</b>" in panel and "waiting for status/lane_d.json" in panel
+    assert st.startswith("\u2014") and "Cascade II" not in st

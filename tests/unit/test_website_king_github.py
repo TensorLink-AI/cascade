@@ -1,7 +1,8 @@
-"""Both dashboards link the sitting king's generator to its GitHub archive
+"""The mining dashboard links the sitting king's generator to its GitHub archive
 (``champions/king``, re-synced from the on-chain commitment by
 ``.github/workflows/king-sync.yml``), keeping the exact registry digest as a
-secondary link. Text checks only."""
+secondary link. Text checks only. The scoreboard (redesign 2026-12-18) shows
+no generator link: its reader gets the model, not the generator code."""
 
 from __future__ import annotations
 
@@ -14,7 +15,7 @@ WEBSITE = Path(__file__).resolve().parents[2] / "cascade" / "website"
 KING_GITHUB = "https://github.com/TensorLink-AI/cascade/tree/main/champions/king"
 
 
-@pytest.mark.parametrize("page", ["index.html", "stakeholders.html"])
+@pytest.mark.parametrize("page", ["index.html"])
 def test_king_generator_links_to_the_github_archive(page: str):
     html = (WEBSITE / page).read_text(encoding="utf-8")
     assert re.search(rf'var KING_GITHUB\s*=\s*"{re.escape(KING_GITHUB)}"', html), f"{page}: KING_GITHUB missing"

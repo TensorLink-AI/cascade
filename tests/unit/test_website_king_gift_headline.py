@@ -5,12 +5,11 @@ receipt (no post-round king) and an empty bench report, so the king's last
 signed GIFT-Eval report fell out of the dashboards' newest-N bench scan and
 the stakeholder page showed "benchmark pending" for a king that HAS signed
 numbers. Both pages now also load the newest rounds that name a post-round
-king, however old. Owner 2026-12-02: the stakeholder hero's PRIMARY king is
-the lane D king (status/lane_d.json king.bench, validator full bench, display
-only; hotkey, digest, Hub model link, bench_method, BOOM/TIME/FEV when
-present), measured against the reference on the selected metric; the frozen
-lane A king's last signed numbers stay as a secondary line. "Pending" only
-when the lane D king's bench has no GIFT-Eval pair.
+king, however old. Redesign 2026-12-18: the scoreboard's current king is
+Cascade II, the lane D king (status/lane_d.json king.bench, validator full
+bench, display only); its "still to go" gap is measured on GIFT-Eval MASE
+against Timestral-209M and is "—" while that bench has no GIFT-Eval pair. The
+closed lane A's final king stays in the ranking as Cascade I.
 
 Renders need ``node`` (CI) and reuse the fixture bucket and harness of
 ``test_website_render.py``. Fixture JSON only, no network. Torch-free.
@@ -72,21 +71,22 @@ def _closed_lane_a(*, lane_a_bench: bool = True, lane_d: dict | None = None) -> 
     return fx, rid
 
 
-def _stake(fx: dict, tmp_path, metric: str = "mase") -> tuple[str, str]:
-    calls = ["renderAll()"] + ([f"_metric={json.dumps(metric)}; renderHero();"] if metric != "mase" else [])
+def _stake(fx: dict, tmp_path, metric: str = "mase") -> dict:
+    calls = ["renderAll()"] + ([f"pickMetric({json.dumps(metric)})"] if metric != "mase" else [])
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", calls, tmp_path)
-    return _html(st, "hero"), _html(st, "best")
+    return {k: _html(st, k) for k in ("ranking", "t-togo", "c1-text", "c2-text", "progress-text", "chart-rows")} | {
+        "download": st["c2-download"]}
 
 
 @needs_node
 def test_stakeholders_finds_the_frozen_lane_a_king_in_an_older_report(tmp_path):
     fx, rid = _closed_lane_a()
-    hero, best = _stake(fx, tmp_path)
-    assert "lane A king MASE <b>0.690</b>" in hero and f"settlement {rid[:8]}" in hero
-    assert "awaiting the king" not in hero and "pending" not in hero
-    assert "lane A king ahead of Timestral-209M" in hero or "lane A king behind Timestral-209M" in hero
-    assert "0.470" in best and "0.690" in best and "benchmark pending" not in best
-    assert f"settlement {rid[:8]}" in best
+    st = _stake(fx, tmp_path)
+    # Cascade I (the closed competition's final king) keeps its signed numbers
+    assert "Cascade I" in st["ranking"] and "0.690" in st["ranking"]
+    gap = (0.69 / _ref("mase") - 1) * 100
+    assert f"finished {abs(gap):.1f}% " in st["c1-text"]
+    assert "synthetic data" in st["chart-rows"]
 
 
 @needs_node
@@ -106,51 +106,47 @@ HUB_D = "https://hub.hippius.com/cascade/laned-king-c4096-" + HK_D[:8].lower()
 
 
 @needs_node
-def test_lane_d_king_is_the_primary_king_with_its_identity(tmp_path):
-    fx, rid = _closed_lane_a(lane_d=_lane_d(LIVE_D))
-    hero, best = _stake(fx, tmp_path)
-    assert "lane D king MASE <b>0.749</b> (validator full bench, display only)" in hero
-    assert "observed_mask/3" in hero
-    assert "BOOM CRPS 0.381 / MASE 0.646" in hero and "TIME CRPS 0.552" in hero and "FEV CRPS 0.608" in hero
-    assert HK_D[:8] in hero and DIGEST_D[:8] in hero and f'href="{HUB_D}"' in hero
-    # the frozen lane A king stays as a secondary line
-    assert "frozen lane A king MASE <b>0.690</b> (last signed)" in hero and f"settlement {rid[:8]}" in hero
-    assert "validator full bench, display only" in best and "0.520" in best and "0.749" in best
-    for html in (hero, best):
-        assert "undefined" not in html and "NaN" not in html
+def test_lane_d_king_is_cascade_ii_with_its_model_link(tmp_path):
+    fx, _rid = _closed_lane_a(lane_d=_lane_d(LIVE_D))
+    st = _stake(fx, tmp_path)
+    assert "Cascade II" in st["ranking"] and "0.749" in st["ranking"]
+    # the final synthetic data king stays in the ranking as Cascade I
+    assert "Cascade I<" in st["ranking"] and "0.690" in st["ranking"]
+    assert st["download"]["hidden"] is False
+    for html in st.values():
+        assert "undefined" not in str(html) and "NaN" not in str(html)
 
 
 @pytest.mark.parametrize("metric,d_bench", [
-    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}),   # lane A lower: lane D still primary
+    ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.7486}),   # synthetic data lower: model training still current
     ("mase", {"gifteval_crps": 0.5198, "gifteval_mase": 0.60}),
     ("crps", {"gifteval_crps": 0.40, "gifteval_mase": 0.80}),
     ("crps", {"gifteval_crps": 0.50, "gifteval_mase": 0.60}),
 ])
 @needs_node
-def test_hero_headline_measures_the_lane_d_king(tmp_path, metric, d_bench):
+def test_still_to_go_measures_the_lane_d_king(tmp_path, metric, d_bench):
     fx, _rid = _closed_lane_a(lane_d=_lane_d(d_bench))
-    hero, _best = _stake(fx, tmp_path, metric)
-    kv = d_bench[f"gifteval_{metric}"]
-    gap = (kv / _ref(metric) - 1) * 100
-    word = "ahead of" if gap <= 0 else "behind"
-    assert f'<div class="hv">{abs(gap):.1f}<span class="u">%</span></div>' in hero
-    assert f"lane D king {word} Timestral-209M" in hero and "lane A king ahead" not in hero
-    assert "lane A king behind" not in hero
-    assert f'lane D king {"CRPS" if metric == "crps" else "MASE"} <b>{kv:.3f}</b>' in hero
+    st = _stake(fx, tmp_path, metric)
+    # the tile reads the best-single-guess measure whatever the toggle shows
+    gap = (d_bench["gifteval_mase"] / _ref("mase") - 1) * 100
+    assert st["t-togo"] == f"{abs(gap):.1f}%"
+    word = "less" if gap >= 0 else "more"
+    assert f"{abs(gap):.1f}% {word} accurate than Timestral-209M" in st["c2-text"]
+    # the ranking follows the toggle
+    assert f"{d_bench[f'gifteval_{metric}']:.3f}" in st["ranking"]
 
 
 @needs_node
-def test_pending_only_when_the_lane_d_king_has_no_gift_pair(tmp_path):
-    # lane A has no signed report but the lane D king has numbers: not pending
+def test_dash_only_when_the_lane_d_king_has_no_gift_pair(tmp_path):
+    # synthetic data has no signed report but the model training king has numbers
     fx, _rid = _closed_lane_a(lane_a_bench=False, lane_d=_lane_d(LIVE_D))
-    hero, _best = _stake(fx, tmp_path)
-    assert "pending" not in hero and "awaiting the king" not in hero
-    assert "lane D king MASE <b>0.749</b>" in hero
-    assert "lane D king ahead of Timestral-209M" in hero or "lane D king behind Timestral-209M" in hero
-    # the lane D king's bench has no GIFT pair: pending, the frozen lane A
-    # king's numbers still shown as the secondary line, nothing invented
-    fx, rid = _closed_lane_a(lane_d=_lane_d({"boom_crps": 0.38, "boom_mase": 0.64}))
-    hero, _best = _stake(fx, tmp_path)
-    assert "awaiting the lane D king&rsquo;s GIFT-Eval bench" in hero and '<div class="hv pend">' in hero
-    assert "frozen lane A king MASE <b>0.690</b>" in hero and "lane D king MASE" not in hero
-    assert HK_D[:8] in hero and "undefined" not in hero and "NaN" not in hero
+    st = _stake(fx, tmp_path)
+    gap = (LIVE_D["gifteval_mase"] / _ref("mase") - 1) * 100
+    assert st["t-togo"] == f"{abs(gap):.1f}%" and st["c1-text"] == "\u2014"
+    # the model training king's bench has no GIFT pair: "—", never the
+    # synthetic data king's numbers in its place, nothing invented
+    fx, _rid = _closed_lane_a(lane_d=_lane_d({"boom_crps": 0.38, "boom_mase": 0.64}))
+    st = _stake(fx, tmp_path)
+    assert st["t-togo"] == "\u2014" and "Cascade II" not in st["ranking"]
+    assert "Cascade I" in st["ranking"] and "0.690" in st["ranking"]
+    assert "undefined" not in st["c2-text"] and "NaN" not in st["c2-text"]
