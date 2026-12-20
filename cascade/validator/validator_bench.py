@@ -433,6 +433,23 @@ class ValidatorBenchMixin:
                          if k != HW_KEY}
             if not current or data_pins != current:
                 hit = None
+        # W-BMASK (#972/#973/#988): a cached side is reused only when its rows
+        # were swept with this release's bench method (observed_mask/2). Rows
+        # cached or seeded from a report swept before the cutover (unstamped =
+        # impute/0) are swept again, so a published report never pairs a king
+        # swept one way with a challenger swept the other. Injected sweeps own
+        # their method (tests), as for the data revisions above.
+        if (hit is not None
+                and getattr(self, "bench_sweep_fn", None) is None
+                and getattr(self, "bench_sweep_many_fn", None) is None):
+            from ..eval.benchmarks import BENCH_METHOD
+
+            rows = hit.get("rows")
+            # every suite stamped with it (an unstamped suite is impute/0)
+            if not isinstance(rows, dict) or not rows or any(
+                    not isinstance(v, dict) or v.get("bench_method") != BENCH_METHOD
+                    for v in rows.values()):
+                hit = None
         if hit is not None and getattr(self, "bench_lease", None) is not None:
             from .bench_lease import HW_KEY
 
