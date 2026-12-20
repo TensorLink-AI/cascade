@@ -806,7 +806,7 @@ class WeightsMixin:
         prev = last[0]
         if not 0 <= age < WEIGHTS_RATE_LIMIT_BLOCKS or len(prev) != len(vec):
             return False
-        if any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(prev, vec)):
+        if any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(prev, vec, strict=True)):
             return False
         log.info("round=%s weights unchanged: the same vector landed %d blocks ago (chain "
                  "rate limit %d), nothing to push: %s", round_id, age,
