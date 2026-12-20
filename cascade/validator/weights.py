@@ -502,6 +502,9 @@ class WeightsMixin:
                                                lb_block if lane_b_on else None)
             if lane_b_on:
                 vec, pay = self._lane_b_vector(client, reward_uids, n_uids, lb_block)
+                if self._unchanged_on_chain(client, round_id, vec):
+                    self._last_lane_b_pay = pay
+                    return vec
                 if client.set_weight_vector(list(vec)) is False:  # type: ignore[attr-defined]
                     return self._weights_not_set(round_id)
                 self._last_lane_b_pay = pay
@@ -510,12 +513,14 @@ class WeightsMixin:
                 with contextlib.suppress(Exception):
                     self._last_weight_block = int(client.current_block())  # type: ignore[attr-defined]
                 return vec
+            vec = tuple(decayed_share_vector(
+                reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid))
+            if self._unchanged_on_chain(client, round_id, vec):
+                return vec
             if client.set_equal_share_weights(  # type: ignore[attr-defined]
                     reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid,
             ) is False:
                 return self._weights_not_set(round_id)
-            vec = tuple(decayed_share_vector(
-                reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid))
             log.info("round=%s weights set: reward_uids=%s (n_uids=%d, burn_uid=%d)",
                      round_id, reward_uids or [self.cfg.scoring.burn_uid], n_uids,
                      self.cfg.scoring.burn_uid)
@@ -579,6 +584,10 @@ class WeightsMixin:
                 policy, boundary=boundary, king_since_block=self.state.king_since_block,
                 ladder=(ladder[1] if ladder is not None and ladder[0] == str(round_id)
                         else None))
+        if self._unchanged_on_chain(client, round_id, vec):
+            self._last_lane_b_pay = pay
+            self._last_lane_c_pay = pay_c
+            return vec
         if client.set_weight_vector(list(vec)) is False:  # type: ignore[attr-defined]
             return self._weights_not_set(round_id)
         self._last_lane_b_pay = pay
@@ -777,6 +786,32 @@ class WeightsMixin:
         if court is None:
             return []
         return [None if u is None else int(u) for u in court]
+
+    def _unchanged_on_chain(self, client: object, round_id: str, vec) -> bool:
+        """True when ``vec`` is exactly the vector that landed fewer than
+        WEIGHTS_RATE_LIMIT_BLOCKS ago: the chain already holds it and would
+        refuse the push on its rate limit. Nothing is pushed or stamped and
+        the caller records ``vec`` (the vector in force), not the empty
+        not-set one. 2026-12-19: the interval re-assert lands ~2 min before
+        each settlement verdict, so 6 of 8 settlement pushes were refused
+        ("weight set NOT accepted") although the chain had the same weights
+        and the receipt recorded an empty vector."""
+        last = getattr(self, "_last_pushed", None)
+        if last is None or self._last_weight_block is None:
+            return False
+        try:
+            age = int(client.current_block()) - int(self._last_weight_block)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — unknown age: push as before
+            return False
+        prev = last[0]
+        if not 0 <= age < WEIGHTS_RATE_LIMIT_BLOCKS or len(prev) != len(vec):
+            return False
+        if any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(prev, vec)):
+            return False
+        log.info("round=%s weights unchanged: the same vector landed %d blocks ago (chain "
+                 "rate limit %d), nothing to push: %s", round_id, age,
+                 WEIGHTS_RATE_LIMIT_BLOCKS, {u: round(w, 4) for u, w in enumerate(vec) if w > 0})
+        return True
 
     @staticmethod
     def _weights_not_set(round_id: str) -> tuple[float, ...]:

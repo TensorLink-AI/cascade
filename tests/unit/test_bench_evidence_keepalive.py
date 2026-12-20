@@ -204,3 +204,41 @@ def test_failed_push_records_nothing(cfg):
     r = _runner(cfg)
     assert not r._apply_weights(client, "round-x", [7])
     assert getattr(r, "_last_pushed", None) is None
+
+
+def test_unchanged_vector_inside_rate_limit_is_not_pushed_or_alarmed(cfg, caplog):
+    r, client, vec = _pushed(cfg)
+    client.block = 1011                      # a settlement right after a re-assert
+    with caplog.at_level("INFO"):
+        again = r._apply_weights(client, "round-y", [7])
+    assert again == vec                      # the receipt records the vector in force
+    assert len(client.equal_calls) == 1      # no second push
+    assert r._last_weight_block == 1000      # the re-assert clock is not reset
+    assert "weights unchanged" in caplog.text and "NOT accepted" not in caplog.text
+
+
+def test_changed_vector_or_past_rate_limit_still_pushes(cfg):
+    r, client, _ = _pushed(cfg)
+    client.block = 1011
+    assert r._apply_weights(client, "round-y", [7, 9])   # new vector: pushed
+    assert len(client.equal_calls) == 2
+    client.block = 1011 + 100
+    assert r._apply_weights(client, "round-z", [7, 9])   # same vector, limit passed
+    assert len(client.equal_calls) == 3
+
+
+def test_policy_vector_unchanged_inside_rate_limit_is_not_pushed(cfg):
+    from cascade.shared.emission import EmissionPolicy
+
+    client = _Client()
+    r = _runner(cfg)
+    pol = EmissionPolicy(king_share=0.1)
+    vec = r._apply_weights(client, "round-x", [7])
+    assert vec
+    first = r._set_policy_vector(client, "round-p", [7], 256, pol, 1000, None)
+    r._last_pushed = (tuple(first), {})
+    r._last_weight_block = 1000
+    n = len(client.vec_calls)
+    client.block = 1050
+    assert r._set_policy_vector(client, "round-q", [7], 256, pol, 1000, None) == first
+    assert len(client.vec_calls) == n
