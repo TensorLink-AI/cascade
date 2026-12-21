@@ -712,7 +712,7 @@ figure.chart figcaption span+span{color:var(--muted)}
     <p class="feed-note" id="feed-note" hidden></p>
   </div>
   <div class="tiles" id="tiles">
-    <div class="tile"><span class="label">still to go</span><span class="v" id="t-togo">&mdash;</span><span class="q">Less accurate than <span class="ref-name">Timestral-209M</span></span></div>
+    <div class="tile"><span class="label">still to go</span><span class="v" id="t-togo">&mdash;</span><span class="q" id="t-togo-q">Less accurate than <span class="ref-name">Timestral-209M</span></span></div>
     <div class="tile"><span class="label">rival models beaten</span><span class="v" id="t-beaten">&mdash;</span><span class="q" id="t-beaten-q">&mdash;</span></div>
     <div class="tile"><span class="label">since launch</span><span class="v" id="t-weeks">&mdash;</span><span class="q" id="t-weeks-q">&mdash;</span></div>
     <div class="tile"><span class="label">cost to use</span><span class="v">Free</span><span class="q">For anyone to use, change and build on (MIT licence)</span></div>
@@ -1247,7 +1247,14 @@ function renderHero(){
   }
   setHtml("progress-text", text);
   // tiles
-  setText("t-togo", p.now!=null?pct1(p.now*100):"—");
+  // in the headline's unit (share of the starting gap), so 88% + 12% reads as 100%;
+  // the distance to the target itself is the tile's explanation
+  var left=p.closed!=null&&p.now!=null?Math.max(0, 100-Math.round(p.closed*100)):null;
+  var ref='<span class="ref-name">'+esc(REF_HEADLINE)+'</span>';
+  setText("t-togo", left!=null?left+"%":p.now!=null?pct1(p.now*100):"—");
+  setHtml("t-togo-q", left!=null&&p.now!=null
+    ?"Of the gap. Our best model is "+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate than "+ref
+    :"Less accurate than "+ref);
   var beaten=d&&posNum(d.mase)&&posNum(d.crps)&&_lb?rivalsBeaten(d, rivals()):null;
   setText("t-beaten", beaten?String(beaten.length):"—");
   setText("t-beaten-q", beaten?(beaten.length?listNames(beaten.map(possessive))+", on both measures":"None yet on both measures"):"—");

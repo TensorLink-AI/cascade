@@ -246,7 +246,8 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
     assert t("gap-closed") == "88%"
     assert t("gap-closed-sub") == "of the gap closed since launch."
     assert "By " in t("progress-text") and " our best model was 6.3% less accurate." in t("progress-text")
-    assert t("t-togo") == "6.3%"
+    assert t("t-togo") == "12%"                       # 88% closed + 12% left
+    assert "Of the gap. Our best model is 6.3% less accurate than Timestral-209M" in t("t-togo-q")
     assert t("t-weeks") == "7 weeks" and "The competition opened on" in t("t-weeks-q")
     assert "A seasonal naive forecast, which repeats the last season, is 52.1% less accurate " \
         "than Timestral-209M" in t("progress-text")
