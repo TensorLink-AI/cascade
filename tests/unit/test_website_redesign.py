@@ -343,7 +343,8 @@ def test_mining_renders_fixture_feeds(tmp_path):
         return " ".join((_visible(els.get(k, {}).get("html") or "") + " " +
                          _visible(str(els.get(k, {}).get("text") or ""))).split())
 
-    assert t("ch-laned").startswith("live · has a winner · 50%")
+    assert t("ch-laned") == "live · has a winner 50% of rewards"
+    assert '<span class="cstat">' in els["ch-laned"]["html"]
     assert t("ck-laned") == HK_D[:8] + "…" + HK_D[-4:]
     assert t("cw-laned") == "Beat the king by 3%"
     assert t("md-margin") == "3%" and t("md-share") == "50%"
