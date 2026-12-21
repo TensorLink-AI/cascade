@@ -425,3 +425,12 @@ def test_every_competition_has_a_linked_agent_guide():
         assert f'<a href="{name}">' in index, f"the competitions table does not link {name}"
         assert f"(./{name})" in hub, f"llms.txt does not list {name}"
     assert "mkt:returns" not in hub
+
+
+def test_scoreboard_metric_deep_links():
+    # /scoreboard#mase and /scoreboard#crps open the ranking and chart on that
+    # measure; the toggle writes the hash back so a view can be shared
+    html = (REPO / "cascade/website/stakeholders.html").read_text()
+    assert "function metricFromUrl()" in html and 'addEventListener("hashchange"' in html
+    assert 'history.replaceState(null, "", location.pathname+location.search+"#"+m)' in html
+    assert 'typeof location==="undefined"' in html          # stub DOMs and old hosts
