@@ -61,6 +61,9 @@ from cascade.shared.hippius import (
 # scripts/refresh_leaderboard_reference.py, which writes the packaged copy).
 LEADERBOARD_REFERENCE_KEY = "benchmarks/leaderboard-reference.json"
 FRONTIER_REFERENCE_KEY = "benchmarks/model-frontier.json"
+# One agent guide per competition, beside llms.txt (the index guide).
+COMPETITION_GUIDES = ("llms-model-training.txt", "llms-model-design.txt",
+                      "llms-market-fine-tuning.txt", "llms-synthetic-data.txt")
 # The live lane queue docs the dashboard's lanes B/C/D queue and verdict
 # sections read (trainer: lanes B, C; validator: lane D). Published by those
 # services, not by this script; listed so the operator can check them.
@@ -94,6 +97,8 @@ def main() -> None:
         pages.append((WEBSITE_STAKEHOLDERS_KEY, _read_asset(WEBSITE_STAKEHOLDERS_KEY)))
     favicon = _read_asset("favicon.svg")
     agents = _read_asset("llms.txt")
+    # the per-competition agent guides the dashboard's competitions table links
+    guides = {name: _read_asset(name) for name in COMPETITION_GUIDES}
     frontier = _read_asset("data/benchmark-models.json")
     reference = _read_asset("data/gift-eval-reference.json") if args.only in ("all", "stakeholders") else None
 
@@ -102,6 +107,8 @@ def main() -> None:
             print(f"[dry-run] would publish {len(html)} B {key} to {base}/")
         print(f"[dry-run] would publish {len(favicon)} B favicon.svg to {base}/")
         print(f"[dry-run] would publish {len(agents)} B llms.txt to {base}/")
+        for name, text in guides.items():
+            print(f"[dry-run] would publish {len(text)} B {name} to {base}/")
         print(f"[dry-run] would publish {len(frontier)} B {FRONTIER_REFERENCE_KEY} to {base}/")
         if reference is not None:
             print(f"[dry-run] would publish {len(reference)} B {LEADERBOARD_REFERENCE_KEY} to {base}/")
@@ -115,6 +122,11 @@ def main() -> None:
         store.put_text("llms.txt", agents, content_type="text/plain; charset=utf-8", acl="public-read")
     except Exception:  # noqa: BLE001 — match providers that reject canned ACLs
         store.put_text("llms.txt", agents, content_type="text/plain; charset=utf-8")
+    for name, text in guides.items():
+        try:
+            store.put_text(name, text, content_type="text/plain; charset=utf-8", acl="public-read")
+        except Exception:  # noqa: BLE001 — match providers that reject canned ACLs
+            store.put_text(name, text, content_type="text/plain; charset=utf-8")
     for key, html in pages:
         publish_website(store, html, key=key)
     try:

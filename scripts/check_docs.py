@@ -28,7 +28,9 @@ def guide_paths(root=ROOT):
     return sorted({*(root / "docs").glob("*.md"),
                    *(root / name for name in ("README.md", "AGENTS.md", "CLAUDE.md",
                      "agent.md", "llms.txt", "scripts/README.md", "benchmarks/README.md",
-                     "cascade/website/llms.txt"))})
+                     "cascade/website/llms.txt")),
+                   # the per-competition agent guides the mining dashboard links
+                   *(root / "cascade/website").glob("llms-*.txt")})
 
 
 def config_reference(root=ROOT):
@@ -357,7 +359,10 @@ def link_issues(paths, root=ROOT):
     # Bind each to its writer's actual string constants instead of ignoring JSON links.
     published = {"receipts/index.json": "cascade/shared/hippius.py",
                  "status/v2.json": "cascade/shared/v2_status.py",
-                 "status/chain.json": "cascade/shared/chain_status.py"}
+                 "status/chain.json": "cascade/shared/chain_status.py",
+                 "status/lane_b.json": "cascade/trainer/lane_b_driver.py",
+                 "status/lane_c.json": "cascade/trainer/lane_c_driver.py",
+                 "status/lane_d.json": "cascade/validator/lane_d_status.py"}
     for path in paths:
         text = re.sub(r"^```[^\n]*\n.*?^```", "", path.read_text(), flags=re.M | re.S)
         for target in re.findall(r"\]\(([^)\s]+)(?:\s+[^)]*)?\)", text):
@@ -365,7 +370,8 @@ def link_issues(paths, root=ROOT):
                 continue
             destination, _, anchor = unquote(target.strip("<>")).partition("#")
             route = destination.removeprefix("./")
-            if path == root / "cascade/website/llms.txt" and route in published:
+            if path.parent == root / "cascade/website" and path.name.startswith("llms") \
+                    and route in published:
                 constants = {n.value for n in ast.walk(ast.parse((root / published[route]).read_text()))
                              if isinstance(n, ast.Constant) and isinstance(n.value, str)}
                 if route not in constants:

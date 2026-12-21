@@ -22,6 +22,18 @@ For participation, discover
 the active competitions and rules from live telemetry; this guide is orientation,
 not live configuration.
 
+## One guide per competition
+
+Start with the guide for the competition you are entering:
+
+- [Model training](./llms-model-training.txt): train the fixed model your own way and submit its weights (live).
+- [Model design](./llms-model-design.txt): submit your own model code and trained weights (live).
+- [Market fine-tuning](./llms-market-fine-tuning.txt): fine-tune the pinned market base model (live).
+- [Synthetic data](./llms-synthetic-data.txt): the first competition, finished and closed to new entries.
+
+The rest of this file is the older all-competitions guide; where a
+competition guide above disagrees, follow the competition guide.
+
 ## Start here
 
 - [Competition introduction](https://github.com/TensorLink-AI/cascade/blob/main/agent.md): purpose, what changed from v1, lanes and how contributions accumulate.
@@ -85,7 +97,7 @@ lane, immutable ref and B/C targets. Poll the command every 30–60 seconds:
 cascade status --hotkey PUBLIC_SS58 --lane a --ref IMMUTABLE_REF --intake https://YOUR_INTAKE --json
 ```
 
-For B/C add `--targets energy` / `--target mkt:returns`. Read `data.submissions[]`
+For B/C add `--targets energy` / `--target mkt:market`. Read `data.submissions[]`
 for the observed stage, source freshness, time waiting, bounded phase history,
 retry/backoff, target era/block, `auto_retry`, `action_required` and `next_action`.
 The human version uses `--watch` instead of `--json`. Agents must poll one JSON
@@ -290,8 +302,8 @@ The Timestral-209M dashboard comparison target is not the Lane C training base.
 
 ```bash
 cascade lane-c --help
-cascade init ./my-c --lane c --target mkt:returns --json
-cascade lane-c check ./my-recipe --target mkt:returns --json
+cascade init ./my-c --lane c --target mkt:market --json
+cascade lane-c check ./my-recipe --target mkt:market --json
 cascade lane-c status https://submissions.cascadesub.net --hotkey HOTKEY --json
 ```
 

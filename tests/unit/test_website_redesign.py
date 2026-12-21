@@ -408,3 +408,19 @@ def test_scoreboard_chart_explains_the_seasonal_naive_baseline():
     assert 'class="info" aria-label="About the seasonal naive baseline"' in html
     assert "the standard reference baseline for time-series forecasting models" in html
     assert ".info:hover::after,.info:focus::after" in html
+
+
+def test_every_competition_has_a_linked_agent_guide():
+    from scripts.publish_website import COMPETITION_GUIDES
+
+    site = REPO / "cascade/website"
+    index = (site / "index.html").read_text()
+    vercel = json.loads((site / "vercel.json").read_text())
+    assert any(h["source"] == "/llms-:competition.txt" for h in vercel["headers"])
+    hub = (site / "llms.txt").read_text()
+    for name in COMPETITION_GUIDES:
+        guide = site / name
+        assert guide.exists() and guide.read_text().startswith("# Cascade — "), name
+        assert f'<a href="{name}">' in index, f"the competitions table does not link {name}"
+        assert f"(./{name})" in hub, f"llms.txt does not list {name}"
+    assert "mkt:returns" not in hub
