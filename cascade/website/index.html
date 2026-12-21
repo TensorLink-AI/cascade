@@ -1359,7 +1359,7 @@ a:hover { color:var(--ink); }
 .rsec { padding-top:100px; display:flex; flex-direction:column; gap:22px; }
 .rsec.first { padding-top:64px; }
 .rsec.last { padding-bottom:64px; }
-.rsec h1 { margin:0; font-weight:800; font-size:clamp(36px,4.4vw,60px); letter-spacing:-.045em; line-height:1.2; }
+.rsec h1 { margin:0; font-weight:800; font-size:clamp(36px,4.4vw,60px); letter-spacing:-.045em; line-height:1.32; }
 .rsec h1 span { background:var(--hl); padding:.02em .12em .08em; -webkit-box-decoration-break:clone; box-decoration-break:clone; }
 .rsec h2 { margin:0; font-weight:800; font-size:44px; letter-spacing:-.045em; line-height:1.05; }
 @media (max-width:640px) { .rsec h2 { font-size:34px; } }
@@ -1385,6 +1385,8 @@ a:hover { color:var(--ink); }
 .t2.p thead th { padding:16px; border-bottom:0; }
 .t2.p tbody td { padding:14px 16px; }
 .t2 .cstat, .t2 .cshare { display:block; white-space:nowrap; }
+#page-main.closed #v2-strip, #page-main.closed #next-round, #page-main.closed #la-ladder-wrap,
+#page-main.closed div:has(> .section-label > #live-title) { display:none !important; }
 .t2 .cshare { margin-top:2px; opacity:.8; }
 /* the row label sits on the first line of its cells (16px text, 24px line) */
 .t2.p tbody th[scope="row"] { line-height:24px; }
@@ -1563,7 +1565,7 @@ details.tech-more[open] > summary { margin-bottom:22px; }
       <details class="sec">
         <summary class="section-label"><span>How model training is judged</span><span class="muted">live since block 9590400</span></summary>
         <div class="panel">
-          <p>Model training takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from synthetic data. Each settlement judges entries on up to 5,000 unseen live windows (new data that arrived after the entry; the embargo is 0 h and judging starts 24 h after the entry) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 40% live / 60% public. To take the title a challenger must beat both the model training king and the house (the synthetic data king cast to BF16) by the crown bar (3 % falling to 1 % over 32 settlements), gain on each half, and pass the drawn public-benchmark gate.</p>
+          <p>Model training takes miner-trained BF16 weights for the fixed cascade_pyramid architecture. It is live: a signed overlay armed it at block 9590400 and gave it half of the emission, taken from synthetic data. Each settlement judges entries on up to 5,000 unseen live windows (new data that arrived after the entry; the embargo is 0 h and judging starts 24 h after the entry) in a short, medium and long horizon mix, plus exactly 5,000 public windows (GiftEvalPretrain and RMISC, split by number of series), weighted 40% live / 60% public. To take the title a challenger must beat both the model training king and the house (the synthetic data king cast to BF16) by the crown bar (fixed at 3 % live; read the current bar in the signed report), gain on each half, and pass the drawn public-benchmark gate.</p>
           <p>Check <code>status/lane_d.json</code> and the model training entry of <code>cascade status --json</code> for its live state. Guide: <a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/LANE_D.md">docs/LANE_D.md</a>.</p>
         </div>
       </details>
@@ -1690,7 +1692,7 @@ details.tech-more[open] > summary { margin-bottom:22px; }
 
   <div id="page-main" class="tabpanel" role="tabpanel" aria-labelledby="tab-main" hidden>
     <h2>How the first competition finished.</h2>
-    <p class="body2">Synthetic data fixed the model and let miners change only the data it learned from. Its final winner, Cascade I, set the first score to beat in model training.</p>
+    <p class="body2">Synthetic data fixed the model and let miners change only the data it learned from. Its winner, Cascade I, set the first score to beat in model training.</p>
     <div class="st2">
       <div><span class="lbl">final king &middot; miner&rsquo;s address</span><span class="v addr" id="ma-king">&mdash;</span><span class="q">Cascade I</span></div>
       <div><span class="lbl">status</span><span class="v" id="ma-state">&mdash;</span><span class="q" id="ma-state-q">&mdash;</span></div>
@@ -1699,6 +1701,7 @@ details.tech-more[open] > summary { margin-bottom:22px; }
     </div>
     <div class="tech">
       <h3>Technical detail.</h3>
+      <p class="body2" id="ma-closed-note" hidden>Synthetic data is finished. Below are its final king and past rounds; it has no live rounds, countdowns or share of rewards any more.</p>
       <div class="meta2">
           <span><span class="crown">♛</span> KING GENERATOR: <a id="king-link" href="https://github.com/TensorLink-AI/cascade/tree/main/champions/king" target="_blank" rel="noopener" title="The king's generator code, archived on GitHub (champions/king — one commit per reign)">TensorLink-AI/cascade · champions/king</a> <span id="king-hotkey" class="muted"></span></span>
           <span>Warm start: <a id="warm-start-link" target="_blank" rel="noopener" hidden></a><span id="warm-start-state">awaiting status</span></span>
@@ -3597,7 +3600,7 @@ function renderLdThrone(){
   var tenure=rep&&rep.crown_bar&&rep.crown_bar.tenure!=null?Number(rep.crown_bar.tenure):(k.tenure_blocks!=null?Math.floor(Number(k.tenure_blocks)/eb):null);
   var kingSub=k.house?"BF16 cast of the final synthetic data king; no miner crowned yet":("crowned at block "+esc(k.since_boundary)+(tenure!=null?" &middot; tenure "+esc(tenure)+" settlement"+(tenure===1?"":"s"):""));
   var bar=rep&&rep.crown_bar?pctFine(rep.crown_bar.margin):"--";
-  var barSub=rep?("gain LCB to take the title at tenure "+esc(tenure)+(p.d_margin_start!=null?" &middot; falls "+pctFine(p.d_margin_start)+" &rarr; "+pctFine(p.d_margin)+" over "+esc(fmtCount(p.d_margin_warmup_settlements))+" settlements":"")):"awaiting the signed report of block "+esc(d.boundary);
+  var barSub=rep?("gain LCB to take the title at tenure "+esc(tenure)+(p.d_margin_start!=null&&Number(p.d_margin_start)!==Number(p.d_margin)?" &middot; falls "+pctFine(p.d_margin_start)+" &rarr; "+pctFine(p.d_margin)+" over "+esc(fmtCount(p.d_margin_warmup_settlements))+" settlements":p.d_margin!=null?" &middot; fixed":"")):"awaiting the signed report of block "+esc(d.boundary);
   var share=rep&&rep.pay&&rep.pay.share!=null?rep.pay.share:p.share;
   var court=Array.isArray(p.court_weights)?p.court_weights.map(function(w){ return Math.round(Number(w)*100); }).join("/"):"";
   var armed=rep&&Array.isArray(rep.armed_contexts)?rep.armed_contexts:null;
@@ -3783,6 +3786,11 @@ function renderRewards(){
 function listAnd(xs){ if(!xs.length) return ""; if(xs.length===1) return xs[0]; return xs.slice(0,-1).join(", ")+" and "+xs[xs.length-1]; }
 function renderCompetitions(){
   var c=competitionsNow(), live=0, done=0, winners=[];
+  // a finished synthetic data tab shows its final state only: no live strip,
+  // countdown, "this round" field or king-reward ladder
+  var pm=document.getElementById("page-main"), closed=c.main&&c.main.live===false;
+  if(pm) pm.classList.toggle("closed", !!closed);
+  var cn=document.getElementById("ma-closed-note"); if(cn) cn.hidden=!closed;
   COMP_ORDER.forEach(function(k){
     var x=c[k];
     if(x.live===true) live++; else if(x.live===false) done++;
@@ -3793,7 +3801,7 @@ function renderCompetitions(){
       '</span><span class="cshare">'+esc(shareText(x.share))+' of rewards</span>');
     var kc=document.getElementById("ck-"+k);
     if(kc){
-      if(k==="main") kc.innerHTML=x.king?(x.final?"Cascade I, final":'<span class="addr" title="'+esc(x.king.hotkey)+'">'+esc(shortHk(x.king.hotkey))+'</span>'):(x.known?'<span class="soft">None yet</span>':DASH);
+      if(k==="main") kc.innerHTML=x.king?(x.final?"Cascade I, the first competition’s winner":'<span class="addr" title="'+esc(x.king.hotkey)+'">'+esc(shortHk(x.king.hotkey))+'</span>'):(x.known?'<span class="soft">None yet</span>':DASH);
       else kc.innerHTML=x.king?'<span class="addr" title="'+esc(x.king.hotkey)+'">'+esc(shortHk(x.king.hotkey))+'</span>':(x.known?'<span class="soft">None yet</span>':DASH);
     }
   });

@@ -289,7 +289,8 @@ def test_scoreboard_plots_earlier_model_training_kings(tmp_path):
     chart = els["chart"]["html"]
     # kings days apart: the older label yields to the newer, its marker keeps a tooltip
     assert "<title>6.6% · NEW KING · " in chart
-    assert ">6.6% · NEW KING</text>" not in chart and "Cascade II · current king · 6.3%" in chart
+    assert ">6.6% · NEW KING</text>" not in chart
+    assert ">Cascade II · current king</text>" in chart and ">6.3% behind</text>" in chart
     assert els["gap-closed"]["text"] == "52.1% → 6.3%"  # still measured from seasonal naive
     assert "undefined" not in _all_text(els) and "NaN" not in _all_text(els)
 

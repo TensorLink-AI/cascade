@@ -587,7 +587,7 @@ a:hover{color:var(--ink)}
 
 /* headline */
 .headline{padding-top:72px}
-h1{margin:0;font-weight:800;font-size:clamp(40px,4.8vw,68px);letter-spacing:-.045em;line-height:1.2;text-wrap:balance}
+h1{margin:0;font-weight:800;font-size:clamp(40px,4.8vw,68px);letter-spacing:-.045em;line-height:1.32;text-wrap:balance}
 .band-hl{background:var(--hl);color:var(--ink);padding:.02em .12em .08em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
 .lede{padding-top:44px}
 .lede p{margin:0;font-size:20px;line-height:1.55;color:var(--ink-80);text-wrap:pretty}
@@ -723,7 +723,7 @@ figure.chart figcaption span+span{color:var(--muted)}
 <section class="wrap sec" aria-labelledby="h-compare">
   <span class="kicker">01 &middot; how it compares</span>
   <h2 id="h-compare">Closing the gap to Timestral-209M.</h2>
-  <p class="body18">We call the best model so far the king. Anyone can take its place by beating it, so progress comes in steps: the line drops when a stronger model takes over, and stays flat while the king holds its title.</p>
+  <p class="body18">We call the best model so far the king. Anyone can take its place by beating it, so progress comes in steps: the line moves when a new king takes over, and stays flat while the king holds its title. Kings win on live data, so a new king can score slightly differently on this public benchmark.</p>
 
   <div class="toggle-row">
     <div class="toggle" role="group" aria-label="Accuracy measure">
@@ -752,7 +752,7 @@ figure.chart figcaption span+span{color:var(--muted)}
         <svg id="chart" viewBox="0 0 1000 320" role="img" aria-label="How far Cascade's best model trails Timestral-209M: waiting for published results."></svg>
       </div>
       <table class="sr-only" id="chart-table"><caption>How far Cascade&rsquo;s best model trails Timestral-209M at each new king</caption><thead><tr><th scope="col">Date</th><th scope="col">Competition</th><th scope="col">Gap</th></tr></thead><tbody id="chart-rows"></tbody></table>
-      <figcaption><span>how far we trail <span class="ref-name">timestral-209m</span><button type="button" class="info" aria-label="About the seasonal naive baseline" data-info="The line starts at seasonal naive, the standard reference baseline for time-series forecasting models: it simply repeats the last season. GIFT-Eval scores every model relative to seasonal naive, so seasonal naive scores exactly 1.0 on both measures, and a model is only useful once it beats it."><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7v4M8 4.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></span><span>lower is better &middot; drops when a new king is crowned</span></figcaption>
+      <figcaption><span>how far we trail <span class="ref-name">timestral-209m</span><button type="button" class="info" aria-label="About the seasonal naive baseline" data-info="The line starts at seasonal naive, the standard reference baseline for time-series forecasting models: it simply repeats the last season. GIFT-Eval scores every model relative to seasonal naive, so seasonal naive scores exactly 1.0 on both measures, and a model is only useful once it beats it."><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7v4M8 4.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></span><span>lower is better &middot; moves when a new king is crowned</span></figcaption>
     </figure>
   </div>
 </section>
@@ -1142,8 +1142,11 @@ function launchMs(){
   return blockMs(g.from_block);
 }
 // When the model training competition began: status/lane_d.json config.from_block.
+// status/lane_d.json carries no config block on mainnet: fall back to the
+// block the signed overlay armed model training at.
+var LANE_D_FROM_BLOCK = 9590400;
 function trainingStartMs(){
-  var c=_ld&&_ld.config; return c&&Number(c.from_block)>0?blockMs(c.from_block):null;
+  var c=_ld&&_ld.config; return blockMs(c&&Number(c.from_block)>0?c.from_block:LANE_D_FROM_BLOCK);
 }
 // One point per king crowning, oldest first, on `metric`: each synthetic
 // data reign at its first signed reading, each earlier model training king
@@ -1272,7 +1275,7 @@ function rankRows(metric){
   });
   var d=cascadeII(), a=cascadeI();
   if(d&&posNum(d[metric])) rows.push({name:"Cascade II", org:"Cascade · current king", v:d[metric], kind:"king"});
-  if(a&&posNum(a[metric])) rows.push({name:"Cascade I", org:"Cascade · first winner", v:a[metric], kind:"first"});
+  if(a&&posNum(a[metric])) rows.push({name:"Cascade I", org:"Cascade · first competition’s winner", v:a[metric], kind:"first"});
   rows.sort(function(x,y){ return x.v-y.v; });
   return rows;
 }
@@ -1341,8 +1344,11 @@ function renderChart(){
   if(headline)
     out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">'+esc(headline)+'</text>');
   out.push('<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>');
-  out.push('<text x="975" y="270" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">AS ACCURATE AS '+esc(REF_HEADLINE.toUpperCase())+'</text>');
-  var lm=launchMs();
+  // the target label sits on the left, after the launch marker: the right of
+  // the 0% line is where the current king's line runs
+  var lm=launchMs(), tgt="AS ACCURATE AS "+REF_HEADLINE.toUpperCase();
+  var tx=lm!=null?66+(11+tick(lm).length)*7.3+28:66;
+  out.push('<text x="'+tx.toFixed(1)+'" y="270" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">'+esc(tgt)+'</text>');
   if(lm!=null) out.push('<text x="66" y="270" font-family="IBM Plex Mono, monospace" font-size="12" fill="#B3A68C">&larr; LAUNCHED '+esc(tick(lm))+'</text>');
   var d="M"+X(pts[0].at).toFixed(1)+" "+sc.y(pts[0].gap).toFixed(1);
   for(var i=1;i<pts.length;i++) d+=" H"+X(pts[i].at).toFixed(1)+" V"+sc.y(pts[i].gap).toFixed(1);
@@ -1350,7 +1356,7 @@ function renderChart(){
   if(pts.length>1) out.push('<path d="'+d+'" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>');
   var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
   // captions value labels must clear: [x from, x to, baseline y]
-  var fixed=[[975-(16+REF_HEADLINE.length)*7.9, 975, 270]];
+  var fixed=[[tx, tx+tgt.length*7.9, 270]];
   if(lm!=null) fixed.push([66, 66+(11+tick(lm).length)*7.3, 270]);
   if(headline) fixed.push([965-26*14, 965, 84]);
   pts.forEach(function(q,i){
@@ -1366,9 +1372,14 @@ function renderChart(){
       if(!q.king) labs.push({x:x+(drop?28:0), py:y, text:lab});
     }
     if(q.king){
-      var cap="Cascade II · current king · "+pct1(q.gap*100), cw=cap.length*8.6, cx=Math.min(x+17, CH.x1-cw);
-      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-10).toFixed(1)+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">'+esc(cap)+'</text>');
-      fixed.push([cx, cx+cw, y-10]);
+      // two lines at the king's own marker: right of it when there is room,
+      // else ending at it (never slid over an earlier king's marker)
+      var cap="Cascade II · current king", val=pct1(q.gap*100)+(q.gap>=0?" behind":" ahead");
+      var cw=cap.length*8.6, right=x+14+cw<=CH.x1, cx=right?x+14:x-14, anchor=right?"start":"end";
+      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-30).toFixed(1)+'" text-anchor="'+anchor+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">'+esc(cap)+'</text>');
+      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-12).toFixed(1)+'" text-anchor="'+anchor+'" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">'+esc(val)+'</text>');
+      fixed.push(right?[cx, cx+cw, y-30]:[cx-cw, cx, y-30]);
+      fixed.push(right?[cx, cx+val.length*7.9, y-12]:[cx-val.length*7.9, cx, y-12]);
     }
     if(x-lastTick>=60){ ticks.push('<text x="'+x.toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(q.at))+'</text>'); lastTick=x; }
   });
@@ -1380,7 +1391,8 @@ function renderChart(){
   for(var j=labs.length-1;j>=0;j--){
     var L=labs[j], w=L.text.length*7.9+10, a=L.x-w/2, b=L.x+w/2;
     var spots=[L.py+28, L.py-14].filter(function(y){ return y>=CH.yTop+12&&y<=CH.yBase-6; });
-    var free=spots.filter(function(y){ return !drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(y-r[2])<18; }); });
+    // 13px text: baselines 15px apart do not touch
+    var free=spots.filter(function(y){ return !drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(y-r[2])<15; }); });
     if(!free.length) continue;
     drawn.push([a,b,free[0]]);
     vals.unshift('<text x="'+L.x.toFixed(1)+'" y="'+free[0].toFixed(1)+'">'+esc(L.text)+'</text>');
@@ -1398,7 +1410,7 @@ function renderCards(){
   setText("c1-label", "synthetic data · finished "+(a&&a.end!=null?dayMonthYear(a.end):"—"));
   if(a){
     var ga=gap(a[HERO_METRIC], tv);
-    setText("c1-text", "The final winner of our first competition"+(lm!=null&&a.end!=null?", which ran from "+dayMonth(lm)+" to "+dayMonthYear(a.end):"")+"."+
+    setText("c1-text", "Our first competition’s winner"+(lm!=null&&a.end!=null?", which ran from "+dayMonth(lm)+" to "+dayMonthYear(a.end):"")+"."+
       (ga!=null?" It finished "+Math.abs(ga).toFixed(1)+"% "+(ga>=0?"less":"more")+" accurate than "+REF_HEADLINE+".":""));
   } else setText("c1-text", "—");
   var dl=document.getElementById("c2-download");
