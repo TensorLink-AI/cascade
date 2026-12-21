@@ -115,6 +115,19 @@ def test_fund_refuses_bad_target_lists(tmp_path, value, code):
     assert status == 400 and body["code"] == code and lane_b.entries() == []
 
 
+def test_fund_refuses_model_design_and_an_arch_only_lane_b(tmp_path):
+    # live 2026-12-14 (overlay seq 14): lane B's only slot is `arch` (model
+    # design), entered through its own intake; a funded expert-generator leg
+    # on it would be paid for and never judged
+    intake, _, lane_b, _ = _intake(tmp_path)
+    status, body = intake.lane_b_fund(_h(**{LANE_B_TARGETS_HEADER: "arch"}))
+    assert status == 409 and body["code"] == "lane_b_expert_retired"
+    intake.lane_b_targets = ("arch",)                       # the live slot list
+    status, body = intake.lane_b_fund(_h())                  # an expert target
+    assert status == 409 and body["code"] == "lane_b_expert_retired"
+    assert "/v1/lane-b-arch/submit" in body["message"] and lane_b.entries() == []
+
+
 def test_fund_needs_a_matching_reveal_and_lane_b_on(tmp_path):
     intake, _, lane_b, _ = _intake(tmp_path, resolve=lambda hk, t, r: None)
     assert intake.lane_b_fund(_h())[1]["code"] == "not_revealed"
