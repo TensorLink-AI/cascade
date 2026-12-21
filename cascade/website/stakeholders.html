@@ -698,7 +698,7 @@ figure.chart figcaption span+span{color:var(--muted)}
 </div>
 
 <div class="wrap lede">
-  <p>Demand, energy use, prices: Cascade builds models that predict what comes next. Independent developers around the world compete to improve them, and we test every entry in public on real data, including data that arrived after it was submitted. The best model is free for anyone to use. The competition runs on Bittensor, an open network that pays people for useful AI work.</p>
+  <p>Demand, energy use, prices: each is a time series, a measurement recorded over time. Cascade builds a time-series foundation model: one model, trained on many kinds of series, that predicts what comes next in data it has never seen, with no retraining. Independent developers around the world compete to improve it, and we test every entry in public on real data, including data that arrived after it was submitted. The best model is free for anyone to use. The competition runs on Bittensor, an open network that pays people for useful AI work.</p>
 </div>
 
 <div class="wrap progress">
@@ -709,7 +709,7 @@ figure.chart figcaption span+span{color:var(--muted)}
       <span class="s" id="gap-closed-sub">behind the target so far.</span>
     </div>
     <p class="body18" id="progress-text">&mdash;</p>
-    <p class="caveat">Scores come from GIFT-Eval, one public benchmark, so they show part of the picture.</p>
+    <p class="caveat">Scores come from GIFT-Eval, the standard public benchmark for time-series foundation models. One benchmark shows only part of the picture.</p>
     <p class="feed-note" id="feed-note" hidden></p>
   </div>
   <div class="tiles" id="tiles">
@@ -1234,7 +1234,7 @@ function renderHero(){
     :p.closed!=null&&words?"of the gap closed in "+words+".":"of the gap closed so far.");
   var text="—";
   if(p.first&&p.now!=null&&t){
-    var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s forecasting model and the target we’re chasing":"");
+    var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s time-series foundation model and the target we’re chasing":"");
     text=p.first.baseline
       ?"A seasonal naive forecast, which repeats the last season, is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
       :"On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
