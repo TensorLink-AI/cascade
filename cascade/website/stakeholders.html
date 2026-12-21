@@ -1179,11 +1179,11 @@ function crownings(metric){
     if(at!=null&&g!=null) pts.push({at:at, gap:g, comp:"synthetic data", king:false});
   });
   pts=pts.concat(priorKingPoints(metric, tv));
+  var d=cascadeII();
+  if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
   // the starting point only while a trained king follows it
   var bp=pts.length?baselinePoint(metric, tv):null;
   if(bp) pts.push(bp);
-  var d=cascadeII();
-  if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
   pts.sort(function(a,b){ return a.at-b.at; });
   return pts;
 }
