@@ -244,7 +244,8 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
 
     # progress is measured from a seasonal naive forecast (52.1% behind)
     assert t("gap-closed") == "88%"
-    assert "of the gap closed in" in t("gap-closed-sub")
+    assert t("gap-closed-sub") == "of the gap closed since launch."
+    assert "By " in t("progress-text") and " our best model was 6.3% less accurate." in t("progress-text")
     assert t("t-togo") == "6.3%"
     assert t("t-weeks") == "7 weeks" and "The competition opened on" in t("t-weeks-q")
     assert "A seasonal naive forecast, which repeats the last season, is 52.1% less accurate " \
@@ -255,7 +256,7 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
     # as_of was 3 min old when the fixture was built; the render may run later
     assert re.fullmatch(r"live · updated \d+ min ago", t("live-text")), t("live-text")
     chart = els["chart"]["html"]
-    assert "Gap down 88% in" in chart and "MODEL TRAINING COMPETITION" in chart
+    assert "Gap down 88% since launch" in chart and "MODEL TRAINING COMPETITION" in chart
     assert "52.1% · SEASONAL NAIVE" in chart
     assert "Cascade II · current king" in chart and "NEW KING" in chart
     assert t("chart-rows").count("synthetic data") == 2 and "model training" in t("chart-rows")

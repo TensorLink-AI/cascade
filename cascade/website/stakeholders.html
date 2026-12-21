@@ -1226,14 +1226,17 @@ function renderHero(){
   var p=progress(HERO_METRIC), t=target(), d=cascadeII();
   setText("gap-closed", p.closed!=null?Math.round(p.closed*100)+"%":"—");
   var words=spanWords(p.weeks);
-  setText("gap-closed-sub", p.closed!=null&&words?"of the gap closed in "+words+".":"of the gap closed so far.");
+  // measured from the seasonal naive baseline at launch: "since launch", so it
+  // never reads against the weeks-since-launch tile
+  setText("gap-closed-sub", p.closed!=null&&p.first&&p.first.baseline?"of the gap closed since launch."
+    :p.closed!=null&&words?"of the gap closed in "+words+".":"of the gap closed so far.");
   var text="—";
   if(p.first&&p.now!=null&&t){
     var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s forecasting model and the target we’re chasing":"");
     text=p.first.baseline
       ?"A seasonal naive forecast, which repeats the last season, is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
       :"On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
-    if(p.pts.length>1&&p.nowAt!=null) text+=" By "+esc(dayMonth(p.nowAt))+" it was "+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate.";
+    if(p.pts.length>1&&p.nowAt!=null) text+=" By "+esc(dayMonth(p.nowAt))+(p.first.baseline?" our best model was ":" it was ")+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate.";
     if(d&&posNum(d[HERO_METRIC])){
       var s=standing(d[HERO_METRIC], rivals().filter(function(r){ return r.name!==REF_HEADLINE; }).map(function(r){ return {name:possessive(r), score:r[HERO_METRIC]}; }));
       var parts=[];
@@ -1330,8 +1333,9 @@ function renderChart(){
   for(var w=0; w<=sc.top; w+=sc.step) labels.push('<text x="50" y="'+(sc.y(w/100)+4).toFixed(1)+'">'+w+'%</text>');
   out.push('<g stroke="rgba(232,225,211,0.14)">'+grid.join("")+'</g>');
   out.push('<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C" text-anchor="end">'+labels.join("")+'</g>');
-  if(p.closed!=null&&spanWords(p.weeks))
-    out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">Gap down '+Math.round(p.closed*100)+'% in '+esc(spanWords(p.weeks))+'</text>');
+  var headline=p.closed==null?null:p.first&&p.first.baseline?"since launch":spanWords(p.weeks)?"in "+spanWords(p.weeks):null;
+  if(headline)
+    out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">Gap down '+Math.round(p.closed*100)+'% '+esc(headline)+'</text>');
   out.push('<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>');
   out.push('<text x="975" y="270" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">AS ACCURATE AS '+esc(REF_HEADLINE.toUpperCase())+'</text>');
   var lm=launchMs();
@@ -1344,7 +1348,7 @@ function renderChart(){
   // captions value labels must clear: [x from, x to, baseline y]
   var fixed=[[975-(16+REF_HEADLINE.length)*7.9, 975, 270]];
   if(lm!=null) fixed.push([66, 66+(11+tick(lm).length)*7.3, 270]);
-  if(p.closed!=null&&spanWords(p.weeks)) fixed.push([965-26*14, 965, 84]);
+  if(headline) fixed.push([965-26*14, 965, 84]);
   pts.forEach(function(q,i){
     var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
     var lab=pct1(q.gap*100)+(q.baseline?" · SEASONAL NAIVE":drop&&!q.king?" · NEW KING":"");
