@@ -280,6 +280,10 @@ def test_scoreboard_plots_earlier_model_training_kings(tmp_path):
     rows = _visible(els["chart-rows"]["html"] or "")
     assert rows.count("model training") == 2 and rows.count("synthetic data") == 2
     assert "6.6%" in rows
+    chart = els["chart"]["html"]
+    # kings days apart: the older label yields to the newer, its marker keeps a tooltip
+    assert "<title>6.6% · NEW KING · " in chart
+    assert ">6.6% · NEW KING</text>" not in chart and ">6.3%</text>" in chart
     assert els["gap-closed"]["text"] == "67%"          # the first point is unchanged
     assert "undefined" not in _all_text(els) and "NaN" not in _all_text(els)
 

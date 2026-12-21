@@ -1317,15 +1317,25 @@ function renderChart(){
   for(var i=1;i<pts.length;i++) d+=" H"+X(pts[i].at).toFixed(1)+" V"+sc.y(pts[i].gap).toFixed(1);
   d+=" H"+CH.x1;
   if(pts.length>1) out.push('<path d="'+d+'" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>');
-  var marks=[], vals=[], ticks=[], lastTick=-1e9;
+  var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
   pts.forEach(function(q,i){
     var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
-    marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"></rect>');
     var lab=pct1(q.gap*100)+(drop&&!q.king?" · NEW KING":"");
-    vals.push('<text x="'+(x+(drop&&!q.king?28:0)).toFixed(1)+'" y="'+(y+28).toFixed(1)+'">'+esc(lab)+'</text>');
+    marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
+    labs.push({x:x+(drop&&!q.king?28:0), y:y+28, text:lab});
     if(q.king) out.push('<text x="'+Math.min(x+17,820).toFixed(1)+'" y="'+(y-10).toFixed(1)+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">Cascade II · current king</text>');
     if(x-lastTick>=60){ ticks.push('<text x="'+x.toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(q.at))+'</text>'); lastTick=x; }
   });
+  // Value labels, newest first: one that would overlap a label already drawn
+  // is left off (kings crowned days apart); its marker keeps a tooltip and
+  // the table below lists every value. 13px IBM Plex Mono is ~7.9px a glyph.
+  var drawn=[];
+  for(var j=labs.length-1;j>=0;j--){
+    var L=labs[j], w=L.text.length*7.9+10, a=L.x-w/2, b=L.x+w/2;
+    if(drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(L.y-r[2])<18; })) continue;
+    drawn.push([a,b,L.y]);
+    vals.unshift('<text x="'+L.x.toFixed(1)+'" y="'+L.y.toFixed(1)+'">'+esc(L.text)+'</text>');
+  }
   if(split!=null&&split>t0&&split<t1&&Math.abs(X(split)-lastTick)>=60) ticks.push('<text x="'+X(split).toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(split))+'</text>');
   ticks.push('<text x="980" y="306" text-anchor="end">TODAY</text>');
   out.push('<g fill="#EE6254">'+marks.join("")+'</g>');
