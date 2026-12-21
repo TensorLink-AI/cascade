@@ -76,7 +76,7 @@ def test_lane_d_section_says_live_not_unarmed():
                  "short, medium and long horizon mix", "exactly 5,000 public windows",
                  "GiftEvalPretrain", "RMISC", "40% live / 60% public",
                  "the house (the synthetic data king cast to BF16)",
-                 "3 % falling to 1 % over 32 settlements", "gain on each half",
+                 "fixed at 3 % live", "gain on each half",
                  "public-benchmark gate", "status/lane_d.json"):
         assert fact in sec, f"lane D section is missing {fact!r}"
 
