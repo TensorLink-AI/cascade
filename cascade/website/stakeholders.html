@@ -654,6 +654,13 @@ figure.chart{flex:1 1 100%;min-width:0;margin:0;border:1px solid var(--rule);pad
 .chart-in svg{width:100%;height:auto;display:block}
 figure.chart figcaption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 2px 2px;font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
 figure.chart figcaption span+span{color:var(--muted)}
+/* info tooltip (CSS only): shown on hover and keyboard focus */
+.info{position:relative;display:inline-flex;align-items:center;margin-left:6px;padding:2px;border:0;background:none;color:var(--muted);cursor:help;vertical-align:middle}
+.info:hover,.info:focus-visible{color:var(--coral)}
+.info:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
+.info::after{content:attr(data-info);position:absolute;left:-8px;bottom:calc(100% + 10px);width:min(340px,80vw);padding:12px 14px;background:var(--raised);border:1px solid var(--rule);color:var(--ink);font:500 13px/1.5 var(--font-sans);letter-spacing:0;text-transform:none;text-align:left;white-space:normal;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .15s;z-index:5}
+.info:hover::after,.info:focus::after{opacity:1;visibility:visible}
+@media (prefers-reduced-motion:reduce){.info::after{transition:none}}
 
 /* then and now */
 .cards{display:flex;flex-wrap:wrap;gap:48px;margin-top:10px}
@@ -743,7 +750,7 @@ figure.chart figcaption span+span{color:var(--muted)}
         <svg id="chart" viewBox="0 0 1000 320" role="img" aria-label="How far Cascade's best model trails Timestral-209M: waiting for published results."></svg>
       </div>
       <table class="sr-only" id="chart-table"><caption>How far Cascade&rsquo;s best model trails Timestral-209M at each new king</caption><thead><tr><th scope="col">Date</th><th scope="col">Competition</th><th scope="col">Gap</th></tr></thead><tbody id="chart-rows"></tbody></table>
-      <figcaption><span>how far we trail <span class="ref-name">timestral-209m</span></span><span>lower is better &middot; drops when a new king is crowned</span></figcaption>
+      <figcaption><span>how far we trail <span class="ref-name">timestral-209m</span><button type="button" class="info" aria-label="About the seasonal naive baseline" data-info="The line starts at seasonal naive, the standard reference baseline for time-series forecasting models: it simply repeats the last season. GIFT-Eval scores every model relative to seasonal naive, so seasonal naive scores exactly 1.0 on both measures, and a model is only useful once it beats it."><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7v4M8 4.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></span><span>lower is better &middot; drops when a new king is crowned</span></figcaption>
     </figure>
   </div>
 </section>
@@ -1153,17 +1160,15 @@ function priorKingPoints(metric, tv){
   });
   return out;
 }
-// The untrained architecture: the chart's starting point (placed at launch).
-// GIFT-Eval of the random-init cascade-moe-v2-120m checkpoint
-// (ckpt-14349492220266598742-cascade-moe-v2-120m-random-init-sb9396000,
-// sha256:77192e39…), the king check's random-init reference in the main
-// validator's signed bench report bench_v/round-13868933348537893417.json
-// (created block 9468008, GIFT-Eval revision 30841734). Fixed history: the
-// random-init model of the first v2 seed epoch never changes.
-var RANDOM_INIT = {mase:1.9596478858568185, crps:1.4140481129077027};
-function randomInitPoint(metric, tv){
-  var at=launchMs(), v=RANDOM_INIT[metric];
-  return at!=null&&posNum(v)?{at:at, gap:gapRatio(v, tv), comp:"random init", king:false, init:true}:null;
+// The starting point (placed at launch): a seasonal naive forecast, "repeat
+// the last season". GIFT-Eval scores here are geometric means of per-config
+// ratios to Seasonal Naive (benchmarks/cascade_benchmark aggregate over
+// gifteval_seasonal_naive.json; scripts/refresh_leaderboard_reference.py),
+// so seasonal naive is exactly 1 on both measures by construction.
+var SEASONAL_NAIVE = {mase:1, crps:1};
+function baselinePoint(metric, tv){
+  var at=launchMs(), v=SEASONAL_NAIVE[metric];
+  return at!=null&&posNum(v)?{at:at, gap:gapRatio(v, tv), comp:"seasonal naive baseline", king:false, baseline:true}:null;
 }
 function crownings(metric){
   var t=target(), tv=t&&t[metric]; if(!posNum(tv)) return [];
@@ -1175,8 +1180,8 @@ function crownings(metric){
   });
   pts=pts.concat(priorKingPoints(metric, tv));
   // the starting point only while a trained king follows it
-  var ri=pts.length?randomInitPoint(metric, tv):null;
-  if(ri) pts.push(ri);
+  var bp=pts.length?baselinePoint(metric, tv):null;
+  if(bp) pts.push(bp);
   var d=cascadeII();
   if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
   pts.sort(function(a,b){ return a.at-b.at; });
@@ -1224,8 +1229,8 @@ function renderHero(){
   var text="—";
   if(p.first&&p.now!=null&&t){
     var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s forecasting model and the target we’re chasing":"");
-    text=p.first.init
-      ?"Our models start untrained. At random initialisation the architecture is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
+    text=p.first.baseline
+      ?"A seasonal naive forecast, which repeats the last season, is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
       :"On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
     if(p.pts.length>1&&p.nowAt!=null) text+=" By "+esc(dayMonth(p.nowAt))+" it was "+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate.";
     if(d&&posNum(d[HERO_METRIC])){
@@ -1285,12 +1290,9 @@ function renderRanking(){
 }
 // The step chart: how far the king trails the target, one point per crowning.
 var CH = {W:1000, H:320, x0:106, x1:980, yTop:40, yBase:280};
-// The axis fits the trained kings: the random-init point (~200%) is drawn
-// off scale at the top edge with its true value, so the steps between kings
-// stay readable.
 function chartScale(pts){
-  var mx=0; pts.forEach(function(p){ if(!p.init&&p.gap*100>mx) mx=p.gap*100; });
-  var top=Math.max(5, Math.ceil(mx/5)*5), step=top>30?10:5;
+  var mx=0; pts.forEach(function(p){ if(p.gap*100>mx) mx=p.gap*100; });
+  var top=Math.max(5, Math.ceil(mx/5)*5), step=top>100?25:top>30?10:5;
   if(top%step) top+=step-top%step;
   return {top:top, step:step, y:function(g){ return CH.yBase-Math.max(0,Math.min(top,g*100))/top*(CH.yBase-CH.yTop); }};
 }
@@ -1340,11 +1342,10 @@ function renderChart(){
   var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
   pts.forEach(function(q,i){
     var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
-    var lab=pct1(q.gap*100)+(q.init?" · RANDOM INIT":drop&&!q.king?" · NEW KING":"");
-    if(q.init){
-      // off scale: an up arrow on the top edge, the label starting at the point
-      lab="↑ "+lab+" (OFF SCALE)";
-      marks.push('<polygon points="'+(x-7).toFixed(1)+','+(y+6).toFixed(1)+' '+(x+7).toFixed(1)+','+(y+6).toFixed(1)+' '+x.toFixed(1)+','+(y-8).toFixed(1)+'"><title>'+esc(lab+" · "+tick(q.at))+'</title></polygon>');
+    var lab=pct1(q.gap*100)+(q.baseline?" · SEASONAL NAIVE":drop&&!q.king?" · NEW KING":"");
+    if(q.baseline){
+      // a baseline, not a king: a hollow marker, the label starting at the point
+      marks.push('<rect x="'+(x-5).toFixed(1)+'" y="'+(y-5).toFixed(1)+'" width="10" height="10" fill="#141B17" stroke="#EE6254" stroke-width="2"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
       labs.push({x:x-6+lab.length*7.9/2, y:y+28, text:lab});
     }else{
       marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
