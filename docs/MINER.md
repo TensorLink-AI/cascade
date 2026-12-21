@@ -6,16 +6,18 @@ on your compute account. Local training experiments need suitable compute too.
 
 | Lane | You submit | You compete for | Instructions |
 |---|---|---|---|
-| A | A deterministic Python generator of synthetic time series | **Closed to new challengers from block 9586800**; the king (uid 164) is frozen as the reference for lanes B and D | [Steps 1–7](#1-install) |
-| B | A generator and up to the allowed number of targets | Improve selected experts, then pass merge acceptance when enabled | [Lane B](#13-cascade-v2-and-domain-experts-lane-b) |
-| C | An eligible MarketCast fine-tuning recipe, optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
-| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat both the lane D king and the lane A king on up to 5000 private live windows (all unseen data) and 5000 public windows; crowned at the first verdict. Until the first crown, D's 50% stays with the lane A king | [Lane D](LANE_D.md) |
+| A (finished) | A deterministic Python generator of synthetic time series | **Finished: closed to new challengers at block 9586800**; its final king (Cascade I) became the house entry in lane D | [Steps 1–7](#1-install) (record) |
+| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks plus weights (slot `arch`), through the signed intake | Beat the sitting design king and the Model training king on CRPS gain over the pinned base; the one slot holds lane B's 35%. The expert-generator flow below is retired (not judged) | [LANE_B_V2.md](LANE_B_V2.md), [retired experts](#13-cascade-v2-and-domain-experts-lane-b) |
+| C | An eligible MarketCast fine-tuning recipe (target `mkt:market`), optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
+| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat the lane D king by the crown bar (fixed at 3% live; read `crown_bar` / `params.d_margin` in the signed report) on up to 5000 private live windows (all unseen data) and 5000 public windows; crowned at the first verdict. Before the first miner crown the house (the final lane A king) holds the throne | [Lane D](LANE_D.md) |
 
 **One competition brief per lane** (intent, scoring and pay numbers with a
 worked example, strategies, costs, refusals, FAQ):
-[lane A](MINER_LANE_A.md) · [lane B](MINER_LANE_B.md) ·
+[lane A (finished)](MINER_LANE_A.md) · [lane B Model design](LANE_B_V2.md)
+([retired experts](MINER_LANE_B.md)) ·
 [lane C, MarketCast](MINER_LANE_C_MARKETCAST.md) · [lane D](MINER_LANE_D.md).
-`cascade rules a|b|c|d` prints each lane's live values from `chain.toml`.
+`cascade rules a|b|c|d` prints each lane's values from the checked-in
+`chain.toml`; signed overlays override them on mainnet (`cascade status --json`).
 
 The submission contract (what the code must be) is [INTERFACE.md](INTERFACE.md).
 This guide is the end-to-end walkthrough.
@@ -1420,13 +1422,22 @@ you, point it at [AGENTS.md](../AGENTS.md).
 
 ## 13. cascade v2 and domain experts (lane B)
 
+> **Retired.** The expert-generator flow in this section is not judged while
+> lane B's only slot is `arch` (Model design, live since block 9723600 via
+> signed overlay seq 14). Do not fund an expert leg. Model design entries go
+> through the signed intake
+> (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`);
+> see [LANE_B_V2.md](LANE_B_V2.md) and
+> [llms-model-design.txt](../cascade/website/llms-model-design.txt). The rest
+> of this section describes the retired lane.
+
 V2 starts a fresh Cascade MoE lineage under `[v2.training]`. A's generators
 train the full model. B's generators train selected experts inside that model.
 B opens separately from A: an activation block alone does not bypass its
 measured-lineage and routing checks. Use fresh `cascade status --json`.
 
-On mainnet, lanes B, C and D open together at block 9586800 under the
-launch overlay's split A 0 / B 35 / C 15 / D 50. The
+On mainnet, lanes B, C and D opened at block 9586800 (lane D armed from
+9590400) under the launch overlay's split A 0 / B 35 / C 15 / D 50. The
 [reward schedule](#rewards-allocation-burn-and-progression) explains the
 template tables, slot pay and burns.
 
@@ -2333,9 +2344,10 @@ Lane D needs no compute keys: you train on your own hardware, on any data
 and with any recipe, and the operator pays for evaluation. Nothing is rented
 on your provider account. Use a dedicated hotkey: a lane D commit replaces
 that hotkey's lane A pointer. Lane D's template ships unarmed
-(`[lane_d] from_block = 0`). On mainnet the signed launch overlay armed it at
-block 9586800 (with lane B, and lane C's template block), live-only at
-first. Signed overlays now set `public_weight = 0.6`, so lane D scores a
+(`[lane_d] from_block = 0`). On mainnet the signed overlays arm it from
+block 9590400 (the launch was block 9586800), live-only at first; the crown
+bar is fixed at 3% live (read `crown_bar` / `params.d_margin` in the signed
+report). Signed overlays now set `public_weight = 0.6`, so lane D scores a
 live half (40%) and a public half (60%). Every live window is unseen by the
 entry; the embargo is 0 h and judging waits 24 h (seq 13). Check `cascade status --json` before you
 submit. The [lane D brief](MINER_LANE_D.md) covers scoring, pay and tips.

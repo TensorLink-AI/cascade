@@ -3,8 +3,8 @@
 This is the competition brief for lane C, whose one competition today is
 MarketCast. The full recipe reference is [MARKETCAST.md](MARKETCAST.md), and
 the walkthrough is [MINER.md lane C](MINER.md#14-marketcast-lane-c-the-composite-mktmarket-target--dec-ca-0064).
-The live numbers are in `cascade rules c`, read from the same `chain.toml`
-the trainer and validators load.
+`cascade rules c` prints the checked-in `chain.toml`; on mainnet signed
+overlays override it, so read live values from `cascade status --json`.
 
 ```bash
 cascade rules c            # headline lane C and MarketCast rules
@@ -70,7 +70,8 @@ cascade lane-c status https://submissions.cascadesub.net --hotkey <ss58>
 - **Per window,** CRPS is scaled by the seasonal-naive error. Windows are
   grouped into cells (asset class × horizon × 6 h block), each clipped to
   [1/4, 4] against the base.
-- **The pass rule.** The composite gain's LCB must be ≥ `gain_margin` (1%)
+- **The pass rule.** The composite gain's LCB must be ≥ `gain_margin` (0.9% live
+  since signed overlay seq 17; 1% shipped)
   with a positive point gain, at alpha corrected for your coldkey's entries.
   You need at least `min_windows` (200) windows, `min_clusters` (8) clusters
   and 8 time blocks. No suite and no guard (MASE, QLIKE, tails) may be
@@ -78,10 +79,11 @@ cascade lane-c status https://submissions.cascadesub.net --hotkey <ss58>
   with EWMA volatility, seasonal AR(1)), and its 50% / 80% intervals and
   5% / 95% tails must be calibrated.
 - **Embargo-data eval (no forward wait).** Your training data must end at
-  least `embargo_days` (30) before you submit. Every suite and horizon is
+  least `embargo_days` (16 live since signed overlay seq 15; 30 shipped)
+  before you submit. Every suite and horizon is
   judged on windows drawn from the embargo: the `embargo_eval_days` (14 live;
   28 shipped) before your leg's dispatch, which your recipe could not train
-  on. Up to `backtest_windows_per_cell` (1 live; 48 shipped) windows are drawn
+  on. Up to `backtest_windows_per_cell` (4 live since seq 17; 48 shipped) windows are drawn
   per asset, series and
   horizon, ranked by a hash of the settlement's block hash, so nobody can pick
   them in advance. When the network sets `backtest_pick = "newest"` (owner
@@ -129,7 +131,8 @@ pay burns. A new holder that beats you replaces you earlier.
 
 **Worked example at the owner-proposed split A0 / B35 / C15 / D50.** This is
 the owner's proposal (plan rev6.24, set by the launch overlay), not a
-guaranteed live value. Check `cascade rules c` for `share`. A holder
+guaranteed live value. Check `cascade status --json` for the live `share`
+(`cascade rules c` shows only the template). A holder
 confirmed at any LCB receives **15% of emissions for 60 eras (30 days)**
 live, then nothing. Under the shipped defaults it would be 25 eras (12.5
 days) at LCB 0.03 and 40 eras (20 days) at 0.05 or more.
@@ -296,7 +299,7 @@ is skipped and logged.
   imports a blocked module. Refused before a pod is rented. During the leg, a
   hook exception or exported weights that are not the base's structure fail
   it as your fault.
-- **Embargo:** training data ending less than 30 days before submission, or a
+- **Embargo:** training data ending less than `embargo_days` (16 live) before submission, or a
   generator that embeds series from the embargo window
   (`embargo_series_embedded`, checked by the trainer before the leg).
 - **Targets:** anything but `mkt:market` (generic `domain:` / `freq:` /
@@ -339,7 +342,7 @@ published once its snapshot ends `embargo_days` (30) days plus 72 h before the
 earliest dispatch of any entry still to be judged; by then its bars are in
 the public post-embargo bars too.
 
-**Am I competitive?** `gain_lcb` must be at least `gain_margin` (1%) with a
+**Am I competitive?** `gain_lcb` must be at least `gain_margin` (0.9% live) with a
 positive `gain`, and `passed` true on both stages. To take the slot you also
 need a strictly higher LCB than the current holder (`holder` in the report).
 
@@ -366,14 +369,15 @@ LCB than the holder's.
 **How long until a verdict?** The first settlement after your leg finishes.
 An inconclusive entry waits at most about 13 h (`verdict_wait_blocks`).
 
-**When does MarketCast open?** At block 9,586,800 (about 2026-11-25 22:28
-UTC) on mainnet, with lanes B and D. Read `from_block` in `cascade rules c`.
+**Is MarketCast open?** Yes: it opened on mainnet at block 9,586,800 (about
+2026-11-25 22:28 UTC). Read `lanes` in `cascade status --json` for what is
+admitting now.
 
 **Will there be other lane C competitions?** Possibly. New competitions are
 defined by a spec in a signed overlay (DEC-CA-0075), so they can start at an
 era boundary without a validator release. Each has its own targets, start,
-optional end and weight in lane C's pool. `cascade rules c` and
-`cascade status --json` list what is live. Your leg's embargo values are
+optional end and weight in lane C's pool. `cascade status --json` lists what
+is live (`cascade rules c` shows only the checked-in `chain.toml`). Your leg's embargo values are
 recorded when it dispatches, so a later overlay change does not move them.
 
 **Do I need a GPU of my own?** Only for local tests. Live legs rent on your

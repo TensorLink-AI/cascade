@@ -146,6 +146,21 @@ def _board(report: dict | None) -> dict | None:
             "gate": None if gate is None else json.loads(json.dumps(gate))}
 
 
+def _config(cfg: Any) -> dict:
+    """The effective ``[lane_d]`` terms the public pages show (redesign
+    2026-12-18): when the competition began (and ends), its share of the
+    rewards and where it is carved from, the court split and the crown bar's
+    schedule. A restatement of the running config; the signed report of each
+    settlement stays the record of what was applied."""
+    ld = cfg.lane_d
+    return {"from_block": int(ld.from_block), "until_block": int(ld.until_block or 0),
+            "share": float(ld.share), "takes_from": str(ld.takes_from),
+            "reward_prior_kings": int(ld.reward_prior_kings),
+            "court_weights": [float(w) for w in ld.court_weights],
+            "d_margin_start": float(ld.d_margin_start), "d_margin": float(ld.d_margin),
+            "d_margin_warmup_settlements": int(ld.d_margin_warmup_settlements)}
+
+
 def _sentinel(cfg: Any, king: dict, *, era_block: int | None, era_block_hash: str | None,
               store: Any) -> dict | None:
     from ..shared.sentinel import sentinel_armed, settlement_era_start
@@ -187,6 +202,7 @@ def build_lane_d_status(cfg: Any, *, state: dict, report: dict | None, block: in
         "reason_enum": list(REASON_ENUM),
         "floors": {"min_windows": int(cfg.lane_d.min_windows),
                    "min_clusters": int(cfg.lane_d.min_clusters)},
+        "config": _config(cfg),
         "king": king,
         "house": {"digest": house["digest"], "reveal_ts": int(house["reveal_ts"])},
         "prior_kings": [{"digest": p["digest"], "hotkey": p.get("hotkey"),

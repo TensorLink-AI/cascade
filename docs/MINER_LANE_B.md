@@ -1,5 +1,14 @@
 # Lane B miner guide: domain and suite experts
 
+> **Retired.** This expert-generator lane is not judged while lane B's only
+> slot is `arch` (Model design, live on mainnet since block 9,723,600 via
+> signed overlay seq 14). Do not fund an expert leg (`cascade lane-b fund`).
+> Model design entries go through the arch intake
+> (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`):
+> see [LANE_B_V2.md](LANE_B_V2.md) and the agent guide
+> [llms-model-design.txt](../cascade/website/llms-model-design.txt). The rest
+> of this brief describes the retired expert lane.
+
 This is the competition brief for lane B. The step-by-step walkthrough and
 every refusal code are in [MINER.md lane B](MINER.md#13-cascade-v2-and-domain-experts-lane-b).
 The live numbers are in `cascade rules b`, which reads the same `chain.toml`

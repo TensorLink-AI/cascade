@@ -1,5 +1,12 @@
 # Lane B v2 — Track A (`arch`)
 
+**Live status:** live on mainnet since block 9,723,600 via signed overlay
+seq 14 (lane B's only slot is `arch`, share 0.35, paid to its holder
+indefinitely). The repo template's `enabled = false` and the DRAFT overlay
+wording below are historical. Entry is via the signed intake
+(`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`); the
+agent guide is [llms-model-design.txt](../cascade/website/llms-model-design.txt).
+
 Lane B v2 judges miner **model code**: a small Python package built from the
 repo's own `cascade_pyramid` MoE blocks, plus `weights.safetensors` and
 `config.json`. One lane B slot (`["arch"]`), pure king of the hill. The code is

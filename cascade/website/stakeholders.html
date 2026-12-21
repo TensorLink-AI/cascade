@@ -6,21 +6,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>cascade · scoreboard</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<meta name="description" content="Cascade (Bittensor SN91) scoreboard: how close the king model is to the best public forecasters on GIFT-Eval, the training behind it, and the competition that produced it.">
+<meta name="description" content="Cascade scoreboard: AI that forecasts anything that moves through time. How far the best model has come on the GIFT-Eval public benchmark, and how far it still has to go.">
 <style>
-/* ============================================================
-   cascade — stakeholder scoreboard
-   Self-contained. Palette, type and layout language mirror the
-   technical dashboard (index.html), including the brand faces
-   (Fraunces wordmark · Manrope headings · Hanken Grotesk body ·
-   IBM Plex Mono metrics), inlined below exactly as index.html
-   carries them.
-
-   Owner 2026-10-10: few numbers, little text. Three blocks only:
-   the GIFT-Eval gap to the best public models (hero + ranked bars),
-   five big-number tiles, one trend chart. Labels and tooltips carry
-   the definitions; the mining dashboard (index.html) carries detail.
-   ============================================================ */
 /* Brand faces, inlined exactly as index.html carries them
    (Fraunces · Manrope · Hanken Grotesk · IBM Plex Mono). */
 /* vietnamese */
@@ -545,335 +532,264 @@
   src: url("data:font/woff2;base64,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") format('woff2');
   unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
+</style>
+<style>
+/* ============================================================
+   cascade — scoreboard (owner redesign 2026-12-18,
+   design/scoreboard-design.dc.html). For an investor, KOL or
+   partner who has never heard of Cascade: what it does, how far
+   it has come, how far it still has to go. No jargon, no token or
+   price content. Every number comes from a published feed; the
+   mining dashboard (index.html) carries the detail.
+   Square corners, no shadows, rules rather than boxes.
+   ============================================================ */
 :root {
-  --clay:#BF5B3D; --clay-700:#8C3F29;
-  --sage:#7E9B7E; --sage-700:#526B51; --sage-300:#A9C1A9;
-  --saffron:#DBA047; --saffron-600:#C4882F;
-  --slate:#33404E; --slate-500:#55677A; --slate-400:#7E8EA0;
-  --bone-light:#F4ECE3;
-  --mist:#F1F3EE; --mist-card:#F8FAF6; --mist-border:#DBE1D7;
-
+  --ground:#141B17; --raised:#1A231E; --band:#212B25; --hl:#4B6152;
+  --ink:#E8E1D3; --ink-80:rgba(232,225,211,0.8); --muted:#B3A68C;
+  --rule:rgba(232,225,211,0.4); --rule-faint:rgba(232,225,211,0.14);
+  --coral:#EE6254; --dot-ref:#7A7F70; --live:#7E9A8C;
   --font-display:'Fraunces',Georgia,'Times New Roman',serif;
-  --font-title:'Manrope',system-ui,-apple-system,sans-serif;
-  --font-sans:'Hanken Grotesk',system-ui,-apple-system,'Segoe UI',sans-serif;
-  --font-mono:'IBM Plex Mono',ui-monospace,'SF Mono',Menlo,monospace;
-
-  --paper:var(--mist); --surface:var(--mist-card); --ink:#2E3A47;
-  --muted:#526376; --faint:var(--slate-400);
-  --line:1px dashed var(--mist-border);
-  --line-faint:1px dotted rgba(51,64,78,0.16);
-  --accent:var(--sage); --accent-deep:var(--sage-700);
-  --good:var(--sage-700); --warn:var(--saffron-600); --bad:var(--clay);
-  --bar:rgba(51,64,78,0.18); --bar-us:var(--sage);
-  --track:rgba(126,155,126,.18);
-}
-[data-theme="dark"] {
-  --paper:#232D38; --surface:#29343F; --ink:var(--bone-light);
-  --muted:#A8B4C0; --faint:#8A99A8;
-  --line:1px dashed rgba(229,219,201,0.26);
-  --line-faint:1px dotted rgba(229,219,201,0.14);
-  --accent:var(--sage-300); --accent-deep:var(--sage-300);
-  --good:var(--sage-300); --warn:var(--saffron); --bad:#E07A5F;
-  --bar:rgba(229,219,201,0.22); --bar-us:var(--sage-300);
-  --track:rgba(169,193,169,.16);
-}
-*{box-sizing:border-box;margin:0;padding:0}
-[hidden]{display:none!important}
-body{background:var(--paper);color:var(--ink);font:14.5px/1.5 var(--font-sans);
-  display:flex;justify-content:center;min-height:100vh;-webkit-font-smoothing:antialiased;
-  transition:background .2s,color .2s}
-.page{width:100%;max-width:1080px;padding:24px 40px 90px;display:flex;flex-direction:column;gap:34px}
-a{color:var(--accent-deep);text-decoration:none}
-a:hover{text-decoration:underline}
-
-/* top bar */
-#top-bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
-  border-bottom:var(--line);padding:8px 0;font-family:var(--font-mono);font-size:11px;
-  text-transform:uppercase;letter-spacing:.05em;color:var(--faint)}
-#top-bar b{color:var(--ink);font-weight:600}
-.tb-group{display:flex;gap:18px;align-items:center;flex-wrap:wrap}
-#tb-live{color:var(--good);font-weight:700;letter-spacing:.08em}
-.ldot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--good);margin-right:5px;vertical-align:1px}
-.net-badge{font-weight:700;letter-spacing:.08em;padding:3px 9px;border:1px solid currentColor;border-radius:2px}
-.net-badge.net-mainnet{color:var(--sage-700)}
-[data-theme="dark"] .net-badge.net-mainnet{color:var(--sage-300)}
-.net-badge.net-testnet{color:#BF5B3D;background:rgba(191,91,61,.10)}
-.btn{background:none;border:var(--line);color:var(--ink);font:600 10px/1 var(--font-mono);
-  text-transform:uppercase;letter-spacing:.06em;padding:6px 11px;cursor:pointer;border-radius:2px}
-.btn:hover{background:var(--accent);color:var(--bone-light);border-color:var(--accent);text-decoration:none}
-.btn.on{outline:2px solid var(--accent);outline-offset:-2px}
-.soc{display:inline-flex;gap:13px;align-items:center}
-.soc a{color:var(--faint);display:inline-flex;align-items:center}
-.soc a:hover{color:var(--ink)}
-.soc svg{width:15px;height:15px;display:block;fill:currentColor}
-.data-banner{padding:9px 14px;border-radius:3px;font-size:13px}
-.data-banner.loading{color:var(--muted);border:1px dashed rgba(127,127,127,.4)}
-.data-banner.offline{color:#BF5B3D;background:rgba(191,91,61,.10);border:1px solid rgba(191,91,61,.45);font-weight:600}
-
-.header{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}
-.header .wordmark{font-family:var(--font-display);font-weight:900;font-size:40px;letter-spacing:-.03em;color:var(--accent);line-height:1}
-.header .tagline{font-family:var(--font-mono);font-size:11px;color:var(--faint);text-transform:uppercase;letter-spacing:.09em}
-
-/* labels: one style for every section kicker */
-.kicker{font-family:var(--font-mono);font-size:10.5px;font-weight:600;text-transform:uppercase;
-  letter-spacing:.14em;color:var(--faint);display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:baseline}
-.kicker .r{letter-spacing:.06em;font-weight:500}
-[title]{cursor:help}
-button[title],a[title]{cursor:pointer}
-
-/* ── hero: gap to the best ── */
-.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:26px 44px;align-items:start;
-  border-top:var(--line);border-bottom:var(--line);padding:22px 0 26px}
-.hero .big{display:flex;flex-direction:column;gap:8px}
-.hero .hv{font-family:var(--font-mono);font-weight:600;font-size:clamp(52px,7vw,88px);line-height:.95;letter-spacing:-.02em;color:var(--ink)}
-.hero .hv .u{font-size:.36em;color:var(--muted);font-weight:500;letter-spacing:0}
-.hero .hv.pend{font-size:clamp(34px,4vw,46px);color:var(--faint);font-weight:500}
-.hero .hl{font-family:var(--font-title);font-weight:800;font-size:clamp(17px,1.8vw,21px);letter-spacing:-.01em}
-.hero .hl.ahead{color:var(--good)}
-.hero .hl.behind{color:var(--warn)}
-.hero .hq{font-family:var(--font-mono);font-size:11.5px;color:var(--muted)}
-.hero .place{display:inline-flex;gap:8px;align-items:baseline;font-family:var(--font-mono);font-size:12px;color:var(--muted);margin-top:4px}
-.hero .place b{font-size:20px;color:var(--ink)}
-.metric-tog{display:inline-flex;gap:6px}
-/* ranked bars: shorter = better (lower error) */
-.rank{display:flex;flex-direction:column;gap:7px;margin-top:10px}
-.rk{display:grid;grid-template-columns:minmax(92px,150px) minmax(0,1fr) 58px;gap:10px;align-items:center;font-family:var(--font-mono);font-size:12px}
-.rk .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink)}
-.rk .n small{color:var(--faint);font-size:10px;margin-left:5px}
-.rk .t{position:relative;height:14px;background:var(--track);border-radius:2px}
-.rk .f{position:absolute;left:0;top:0;bottom:0;border-radius:2px;background:var(--bar)}
-.rk .v{text-align:right;color:var(--muted)}
-.rk.us .n{font-weight:700}
-.rk.us .f{background:var(--bar-us)}
-.rk.us .v{color:var(--ink);font-weight:700}
-.rk.best .n::after{content:" ◆";color:var(--warn);font-size:9px}
-.rank-foot{font-family:var(--font-mono);font-size:10px;color:var(--faint);margin-top:8px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
-
-/* ── tiles ── */
-.tiles{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px}
-.tile{border:var(--line);background:var(--surface);padding:14px 14px 12px;min-width:0;display:flex;flex-direction:column;gap:6px}
-.tile .k{font-family:var(--font-mono);font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tile .bar{width:20px;height:3px;background:var(--accent);border-radius:1px}
-.tile.s-pend .bar{background:var(--saffron)}
-.tile.s-off .bar{background:var(--faint);opacity:.55}
-.tile .v{font-family:var(--font-mono);font-weight:600;font-size:clamp(24px,2.7vw,34px);line-height:1.05;color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.tile.s-pend .v,.tile.s-off .v{color:var(--faint);font-weight:500}
-.tile .q{font-family:var(--font-mono);font-size:10.5px;color:var(--muted);line-height:1.4}
-@media (max-width:960px){.tiles{grid-template-columns:repeat(3,minmax(0,1fr))}}
-@media (max-width:560px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
-
-/* ── trend ── */
-.chart-wrap{width:100%;aspect-ratio:2.6/1;min-height:200px}
-.chart-wrap svg{width:100%;height:100%;display:block}
-.chart-meta{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-family:var(--font-mono);font-size:10.5px;text-transform:uppercase;letter-spacing:.04em;margin-top:8px;color:var(--muted)}
-.legend{display:flex;gap:14px;align-items:center;flex-wrap:wrap}
-.legend span{display:inline-flex;align-items:center;gap:6px}
-.swatch{width:16px;height:3px;display:inline-block}
-.swatch.dashed{background:repeating-linear-gradient(90deg,currentColor 0 4px,transparent 4px 7px)}
-.foot{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);border-top:var(--line-faint);padding-top:12px;display:flex;gap:14px;flex-wrap:wrap}
-.best-head{font-family:var(--font-title);font-weight:800;font-size:clamp(17px,1.8vw,21px);letter-spacing:-.01em;margin:4px 0 12px}
-.best-head .s{font-family:var(--font-mono);font-weight:500;font-size:11.5px;color:var(--muted);letter-spacing:0;margin-left:8px}
-.best-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
-.best-card{border:var(--line);background:var(--surface);padding:14px 16px 12px;min-width:0;display:flex;flex-direction:column;gap:6px}
-.best-card.is-best{border-style:solid;border-color:var(--accent)}
-.best-card .k{font-family:var(--font-mono);font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--faint);display:flex;justify-content:space-between;gap:8px}
-.best-card .k .tag{color:var(--good);font-weight:700}
-.best-card .who{font-family:var(--font-mono);font-weight:600;font-size:15px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.best-card .nums{display:flex;gap:18px;flex-wrap:wrap;font-family:var(--font-mono);font-size:12px;color:var(--muted)}
-.best-card .nums b{color:var(--ink);font-size:15px;font-weight:600}
-.best-card .q{font-family:var(--font-mono);font-size:10.5px;color:var(--muted);line-height:1.4}
-.best-note{font-family:var(--font-mono);font-size:10.5px;color:var(--faint);margin-top:8px}
-
-@media (max-width:760px){
-  .page{padding:18px 16px 64px;gap:26px}
-  .hero{grid-template-columns:1fr;gap:18px}
-  .best-grid{grid-template-columns:1fr}
-  .header .wordmark{font-size:32px}
-  .chart-wrap{aspect-ratio:1.6/1}
-}
-
-.info-icon { display:inline-flex; align-items:center; justify-content:center; padding:2px 4px; margin-left:4px; border:0; background:transparent; color:var(--muted); font:15px/1 var(--font-sans); vertical-align:middle; cursor:help; text-transform:none; }
-.info-icon:hover, .info-icon:focus-visible { color:var(--ink); }
-.info-icon:focus-visible { outline:2px solid var(--good); outline-offset:2px; }
-.info-tooltip { position:fixed; z-index:100; width:min(360px,calc(100vw - 24px)); max-height:calc(100vh - 24px); overflow:auto; padding:12px 14px; border:1px solid var(--muted); background:var(--paper); color:var(--ink); box-shadow:0 4px 18px rgba(0,0,0,.15); font:13px/1.55 var(--font-sans); white-space:normal; text-transform:none; letter-spacing:normal; pointer-events:none; }
-
-/* Dashboard adaptation of https://www.cascade.industries/styles/cascade-v2.css.
-   Keep the landing site's Manrope/Fraunces/IBM Plex Mono roles and forest palette. */
-:root {
   --font-sans:'Manrope',system-ui,-apple-system,sans-serif;
-  --font-body:var(--font-sans);
-  --paper:#F3EFE6; --surface:#FCF9F2; --ink:#141B17;
-  --muted:#596258; --faint:#737B70;
-  --line:1px solid rgba(20,27,23,.22); --line-faint:1px solid rgba(20,27,23,.12);
-  --chal:#485F50; --chal-line:#485F50; --good:#3F6550;
-  --accent:#485F50; --accent-deep:#3F6550; --brand-coral:#EE6254;
-  --king:#141B17; --hatch:rgba(72,95,80,.07);
+  --font-mono:'IBM Plex Mono',ui-monospace,'SF Mono',Menlo,monospace;
+  --gutter:clamp(24px, 6vw, 92px);
+  color-scheme:dark;
 }
-:root[data-theme="dark"] {
-  --paper:#141B17; --surface:#1B2520; --ink:#E8E1D3;
-  --muted:#AFAF9F; --faint:#929B8E;
-  --line:1px solid rgba(232,225,211,.25); --line-faint:1px solid rgba(232,225,211,.12);
-  --chal:#485F50; --chal-line:#A9C1A9; --good:#A9C1A9;
-  --accent:#A9C1A9; --accent-deep:#A9C1A9; --king:#E8E1D3;
-  --hatch:rgba(169,193,169,.08); --bar:rgba(232,225,211,.24);
-  --bar-us:#A9C1A9; --track:rgba(169,193,169,.16);
-}
-body { font-family:var(--font-sans); font-size:14px; }
-a:hover { color:var(--brand-coral); }
-::selection { background:var(--brand-coral); color:#141B17; }
-:focus-visible { outline:2px solid var(--brand-coral); outline-offset:3px; }
-.page { gap:28px; }
-.header { align-items:flex-start; text-align:left; }
-.header .wordmark, .wordmark { color:var(--ink); font-family:var(--font-display); font-weight:600; }
-.header .meta { align-items:flex-start; text-align:left; margin-top:4px; text-transform:none; }
-.header .tagline { color:var(--muted); font-family:var(--font-mono); letter-spacing:.12em; }
-.section-label { border-bottom:var(--line-faint); margin-bottom:16px; }
-.section-label > span:first-child, .kicker > span:first-child {
-  font-family:var(--font-title); font-size:20px; font-weight:800;
-  letter-spacing:-.04em; text-transform:none;
-}
-.kicker { align-items:center; }
-.btn, #theme-toggle { min-height:34px; padding:9px 12px; font-family:var(--font-mono); font-weight:400; letter-spacing:.09em; border:var(--line); }
-.page-tabs { gap:8px; }
-.page-tabs .btn { min-height:40px; padding:12px 16px; }
-.page-tabs .btn.active, .btn.on { background:#485F50; color:#E8E1D3; border-color:#485F50; }
-.btn:hover, #theme-toggle:hover { background:var(--brand-coral); color:#141B17; border-color:var(--brand-coral); }
-.panel, .verdict, .dom-card, .train-tiles .tile { border:var(--line); background:var(--surface); }
-.stat .k, .tile .k, .lineage-heading { font-family:var(--font-mono); font-weight:400; letter-spacing:.08em; }
-.train-tiles .tile .k { display:flex; align-items:center; justify-content:space-between; gap:4px; white-space:normal; overflow:visible; }
-.info-icon { flex:none; color:var(--muted); }
-.info-icon:hover, .info-icon[aria-expanded="true"] { color:var(--brand-coral); }
-.benchmark-matrix thead th { color:var(--ink); font-family:var(--font-title); font-size:15px; font-weight:800; letter-spacing:-.025em; text-transform:none; }
-.benchmark-matrix tbody th { text-align:left; }
-.benchmark-matrix td { color:var(--ink); padding-top:20px; padding-bottom:20px; }
-.benchmark-matrix tr:last-child td, .benchmark-matrix tr:last-child th { border-bottom:0; }
-.lineage-heading { margin-top:16px; }
-.tile .v, .stat .v { font-family:var(--font-mono); }
-.hero .hv { font-family:var(--font-title); font-weight:800; letter-spacing:-.045em; }
-.v2-state.live { color:var(--good); }
-@media (max-width:640px) {
-  .section-label > span:first-child, .kicker > span:first-child { font-size:17px; }
-  .page-tabs .btn { padding:10px; min-height:38px; letter-spacing:.04em; }
-  .benchmark-matrix thead th { font-size:11px; }
-  .benchmark-matrix td { font-size:15px; padding-top:16px; padding-bottom:16px; }
-}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;background:var(--ground)}
+body{font-family:var(--font-sans);font-weight:500;color:var(--ink);min-height:100vh;-webkit-font-smoothing:antialiased}
+a{color:var(--coral)}
+a:hover{color:var(--ink)}
+:focus-visible{outline:2px solid var(--coral);outline-offset:3px}
+::selection{background:var(--coral);color:var(--ground)}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.wrap{max-width:1280px;margin:0 auto;padding-left:var(--gutter);padding-right:var(--gutter)}
+.mono{font-family:var(--font-mono)}
+.label{font-family:var(--font-mono);font-size:12px;letter-spacing:.14em;text-transform:uppercase;color:var(--muted)}
+.kicker{font-family:var(--font-mono);font-size:13.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--coral)}
+.btn{display:inline-flex;align-items:center;height:48px;padding:0 18px;border:1px solid var(--ink);color:var(--ink);background:transparent;
+  font-family:var(--font-mono);font-size:13px;letter-spacing:.12em;text-transform:uppercase;text-decoration:none;border-radius:0;cursor:pointer}
+.btn:hover{background:var(--coral);color:var(--ground);border-color:var(--coral)}
+.btn.solid{background:var(--ink);color:var(--ground)}
+.btn.solid:hover{background:var(--coral);border-color:var(--coral)}
 
+/* nav */
+.nav{padding-top:22px;padding-bottom:22px;display:flex;flex-wrap:wrap;gap:14px 32px;align-items:center;justify-content:space-between}
+.brand{display:flex;gap:14px;align-items:center}
+.brand img{height:40px;width:auto;display:block}
+.wordmark{font-family:var(--font-display);font-weight:500;font-size:32px;letter-spacing:-.01em;line-height:1;color:var(--ink)}
+.brand .label{letter-spacing:.16em;margin-left:10px}
+.nav-r{display:flex;gap:24px;align-items:center;flex-wrap:wrap}
+.live{display:flex;gap:8px;align-items:center;font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.live i{width:8px;height:8px;background:var(--live);display:inline-block}
+.live.off i{background:var(--coral)}
+.net-badge{font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--coral);border:1px solid var(--coral);padding:4px 8px}
 
-/* Numeric summaries share a frame and fine internal rules, like a table. */
-.tiles { grid-template-columns:repeat(5,minmax(0,1fr)); }
-.header .meta a { overflow-wrap:anywhere; }
-th + th, td + td { border-inline-start:var(--line-faint); }
-th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
-.benchmark-matrix th, .benchmark-matrix td { border-bottom:var(--line-faint); }
-.benchmark-matrix th, .benchmark-matrix td, .benchmark-matrix tbody tr:hover td { background:var(--surface); }
-.benchmark-matrix tbody tr:hover { background:var(--surface); }
-#train-stats { display:block; }
-.lineage-heading { padding:4px 0 12px; }
-.lineage-grid, .tiles { gap:0; border:var(--line); overflow:hidden; }
-.lineage-grid > .tile, .tiles > .tile { border:0; border-inline-end:var(--line-faint); min-height:88px; padding:14px 16px; }
-.lineage-grid > .tile:last-child, .tiles > .tile:last-child { border-inline-end:0; }
-.lineage-grid > .tile.hl { border-inline-end:var(--line-faint); background:var(--surface); }
-.verdict { padding:0; gap:0; overflow:hidden; }
-.verdict::before { display:none; }
-.verdict > .stat { padding:14px 16px; border-inline-end:var(--line-faint); border-bottom:var(--line-faint); min-height:80px; }
-.stat .k { display:flex; align-items:center; justify-content:space-between; gap:4px; white-space:normal; overflow:visible; }
-.gate-row { gap:0; border:var(--line-faint); }
-.gate-row:has(> .gate-cell:nth-child(4)) { grid-template-columns:repeat(4,minmax(0,1fr)); }
-.gate-cell { min-width:0; padding:14px; border-inline-end:var(--line-faint); }
-.gate-cell:last-child { border-inline-end:0; }
-.dom-card { gap:0; }
-.dom-card .dh { padding-bottom:12px; border-bottom:var(--line-faint); }
-.dom-card .row { padding:8px 0; border-bottom:var(--line-faint); }
-.dom-card .sec-k { margin-top:12px; padding:10px 0; border-top:0; }
-@media (max-width:1000px) and (min-width:641px) {
-  .tiles { grid-template-columns:repeat(3,minmax(0,1fr)); }
-  .lineage-grid > .tile, .tiles > .tile { border-bottom:var(--line-faint); }
-  .lineage-grid > .tile:nth-child(3), .tiles > .tile:nth-child(3) { border-inline-end:0; }
-  .lineage-grid > .tile:nth-child(n+4), .tiles > .tile:nth-child(n+4) { border-bottom:0; }
-  .lineage-grid > .tile:last-child, .tiles > .tile:last-child { grid-column:span 2; }
-}
-@media (max-width:860px) {
-  .gate-row, .gate-row:has(> .gate-cell:nth-child(4)) { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .gate-cell { border-bottom:var(--line-faint); }
-  .gate-cell:nth-child(2n) { border-inline-end:0; }
-  .gate-cell:last-child:nth-child(odd) { grid-column:span 2; }
-  .gate-cell:last-child { border-bottom:0; }
-  .gate-row:has(> .gate-cell:nth-child(4)) .gate-cell:nth-child(n+3) { border-bottom:0; }
-}
-@media (max-width:640px) {
-  .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .lineage-grid > .tile, .tiles > .tile { border-bottom:var(--line-faint); padding:12px; }
-  .lineage-grid > .tile:nth-child(2n), .tiles > .tile:nth-child(2n) { border-inline-end:0; }
-  .lineage-grid > .tile:last-child, .tiles > .tile:last-child { grid-column:span 2; border-bottom:0; }
-  .verdict > .stat, .gate-cell { padding:12px; }
-}
+/* headline */
+.headline{padding-top:72px}
+h1{margin:0;font-weight:800;font-size:clamp(40px,4.8vw,68px);letter-spacing:-.045em;line-height:1.32;text-wrap:balance}
+.band-hl{background:var(--hl);color:var(--ink);padding:.02em .12em .08em;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.lede{padding-top:44px}
+.lede p{margin:0;font-size:20px;line-height:1.55;color:var(--ink-80);text-wrap:pretty}
 
+/* progress so far */
+.progress{padding-top:64px;display:flex;flex-wrap:wrap;gap:48px 72px;align-items:flex-start}
+.progress-l{flex:1 1 460px;min-width:0;display:flex;flex-direction:column;gap:20px}
+.bignum{display:flex;flex-direction:column;gap:10px}
+.bignum .n{font-weight:800;font-size:132px;line-height:.92;letter-spacing:-.05em}
+.bignum .s{font-weight:800;font-size:28px;letter-spacing:-.03em}
+.bignum .n.pair{font-size:clamp(56px,7vw,92px);white-space:nowrap}
+.body18{margin:0;font-size:18px;line-height:1.6;color:var(--ink-80);text-wrap:pretty}
+.caveat{margin:0;font-size:15px;line-height:1.55;color:var(--muted);text-wrap:pretty}
+.feed-note{margin:0;font-family:var(--font-mono);font-size:12px;letter-spacing:.08em;color:var(--muted)}
+.tiles{flex:1 1 520px;min-width:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid var(--rule);border-left:1px solid var(--rule)}
+@media (max-width:640px){.tiles{grid-template-columns:minmax(0,1fr)}}
+.tile{border-right:1px solid var(--rule);border-bottom:1px solid var(--rule);padding:22px 24px 24px;background:var(--raised);display:flex;flex-direction:column;gap:8px;min-width:0}
+.tile .v{font-weight:800;font-size:48px;letter-spacing:-.045em;line-height:1}
+.tile .q{font-size:15px;line-height:1.45;color:var(--ink-80)}
+
+/* sections */
+.sec{padding-top:120px;display:flex;flex-direction:column;gap:22px}
+.sec.last{padding-bottom:64px}
+h2{margin:0;font-weight:800;font-size:44px;letter-spacing:-.045em;line-height:1.05;text-wrap:balance}
+@media (max-width:640px){h2{font-size:34px}.bignum .n{font-size:96px}}
+h3{margin:0;font-weight:800;font-size:30px;letter-spacing:-.04em}
+
+/* toggle */
+.toggle-row{display:flex;flex-wrap:wrap;gap:14px 24px;align-items:center;margin-top:6px}
+.toggle{display:flex;flex-wrap:wrap}
+.toggle button{height:48px;padding:0 18px;border:1px solid var(--ink);border-radius:0;background:transparent;color:var(--ink);
+  font-family:var(--font-mono);font-size:13px;letter-spacing:.12em;text-transform:uppercase;cursor:pointer}
+.toggle button+button{border-left:0}
+.toggle button[aria-pressed="true"]{background:var(--ink);color:var(--ground)}
+.toggle-def{font-size:15px;line-height:1.45;color:var(--muted);flex:1 1 360px}
+
+/* ranking + standing */
+.compare{display:flex;flex-wrap:wrap;gap:48px 72px;margin-top:10px}
+.ranking{flex:1 1 560px;max-width:760px;min-width:0;display:flex;flex-direction:column}
+.rank-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-bottom:12px;border-bottom:1px solid var(--rule)}
+.rk{display:flex;align-items:center;gap:18px;padding:12px 0;border-bottom:1px solid var(--rule-faint)}
+.rk .who{width:190px;flex:none;display:flex;flex-direction:column;gap:2px;min-width:0}
+.rk .nm{font-size:17px;letter-spacing:-.01em;font-weight:500}
+.rk.em .nm{font-weight:800}
+.rk .org{font-family:var(--font-mono);font-size:11.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--muted)}
+.rk .track{flex:1;position:relative;height:20px;min-width:40px}
+.rk .track::before{content:"";position:absolute;left:0;right:0;top:9px;height:1px;background:rgba(232,225,211,0.2)}
+.rk .dot{position:absolute;top:4px;width:12px;height:12px;margin-left:-6px;background:var(--dot-ref);box-sizing:border-box}
+.rk.target .dot{background:var(--ink)}
+.rk.king .dot{background:var(--coral)}
+.rk.first .dot{background:transparent;border:2px solid var(--ink)}
+.rk .val{width:56px;flex:none;text-align:right;font-family:var(--font-mono);font-size:15px}
+.rank-foot{display:flex;justify-content:space-between;gap:12px;padding:10px 74px 0 208px;font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink)}
+.rank-foot span+span{color:var(--muted)}
+@media (max-width:640px){.rk .who{width:132px}.rk{gap:12px}.rank-foot{padding:10px 0 0}}
+.stands{flex:1 1 300px;min-width:0;display:flex;flex-direction:column;align-self:flex-start}
+.stands>.label{padding-bottom:12px;border-bottom:1px solid var(--rule)}
+.st-row{padding:16px 0;border-bottom:1px solid var(--rule-faint);display:flex;flex-direction:column;gap:6px}
+.st-row:last-child{border-bottom:0}
+.st-row .v{font-weight:800;font-size:20px;letter-spacing:-.02em;line-height:1.35}
+
+/* chart */
+figure.chart{flex:1 1 100%;min-width:0;margin:0;border:1px solid var(--rule);padding:9px;align-self:flex-start}
+.chart-in{background:var(--raised);padding:20px 16px 8px}
+.chart-in svg{width:100%;height:auto;display:block}
+figure.chart figcaption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 2px 2px;font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
+figure.chart figcaption span+span{color:var(--muted)}
+.ref-name{white-space:nowrap}
+/* info tooltip (CSS only): shown on hover and keyboard focus */
+.info{position:relative;display:inline-flex;align-items:center;margin-left:6px;padding:2px;border:0;background:none;color:var(--muted);cursor:help;vertical-align:middle}
+.info:hover,.info:focus-visible{color:var(--coral)}
+.info:focus-visible{outline:2px solid var(--coral);outline-offset:2px}
+.info::after{content:attr(data-info);position:absolute;left:-8px;bottom:calc(100% + 10px);width:min(340px,80vw);padding:12px 14px;background:var(--raised);border:1px solid var(--rule);color:var(--ink);font:500 13px/1.5 var(--font-sans);letter-spacing:0;text-transform:none;text-align:left;white-space:normal;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .15s;z-index:5}
+.info:hover::after,.info:focus::after{opacity:1;visibility:visible}
+@media (prefers-reduced-motion:reduce){.info::after{transition:none}}
+
+/* then and now */
+.cards{display:flex;flex-wrap:wrap;gap:48px;margin-top:10px}
+.card{flex:1 1 400px;min-width:0;border-top:1px solid var(--rule);padding-top:20px;display:flex;flex-direction:column;gap:14px}
+.card.now{border-top:3px solid var(--ink);padding-top:18px}
+.card p{margin:0;font-size:17px;line-height:1.55;color:var(--ink-80);text-wrap:pretty}
+
+/* next steps + footer */
+.ctas{display:flex;flex-wrap:wrap;gap:14px}
+.foot{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:64px;padding-top:18px;border-top:1px solid var(--rule);
+  font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--muted)}
+.foot .links{display:flex;gap:22px;flex-wrap:wrap}
 </style>
 </head>
 <body>
 
-<div class="page">
-
-  <div id="top-bar">
-    <div class="tb-group">
-      <span id="net-badge" class="net-badge net-mainnet">MAINNET</span>
-      <span id="tb-live" hidden><i class="ldot"></i>LIVE</span>
-      <span>SUBNET <b id="tb-netuid">--</b></span>
-      <span>UPDATED <b id="tb-updated">--</b></span>
-    </div>
-    <div class="tb-group">
-      <span class="soc" id="soc-links"></span>
-      <a class="btn" href="index.html">Mining dashboard →</a>
-      <a class="btn" href="llms.txt">Agents</a>
-      <button id="theme-toggle" class="btn">DARK</button>
-    </div>
-  </div>
-
-  <div id="data-banner" class="data-banner loading" hidden></div>
-
-  <div class="header">
+<header class="wrap nav">
+  <div class="brand">
+    <img src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzNDcgMjg4IiB3aWR0aD0iMzQ3IiBoZWlnaHQ9IjI4OCI+CjxwYXRoIGZpbGw9IiNFODU3NEYiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEyOC43LDdMMTQzLjcsN0wxNDUuMyw4TDE0OSw4TDE1OS43LDEyLjNMMTY5LjMsMTlMMTcwLjcsMTlMMTg0LjMsMjhMMTg3LjcsMjlMMTg4LDMwTDE5Mi43LDMyTDE5MywzM0wyOTUuMyw5NEwyOTYuNyw5NEwzMjMuNywxMTFMMzMxLDEyMC43TDMzNCwxMzFMMzM0LDE3MC4zTDMzMCwxNjEuM0wzMjIsMTUzTDMyMiwxMzEuN0wzMjAsMTI1LjdMMzE1LjcsMTIwTDMwOC43LDExNUwyOTguNywxMTBMMjU5LjcsODZMMjU4LjMsODZMMTk1LjcsNDhMMTk0LjMsNDhMMTgwLjcsMzlMMTcyLjMsMzVMMTYyLDI4TDE1MSwyMkwxNDUsMjBMMTI4LjMsMjBMMTIyLjMsMjJMNTkuNyw1OUw1OC4zLDU5TDU0LjcsNjJMMzQuMyw3M0wyMyw4MS4zTDIwLDg3LjNMMjAsOTMuM0wyNSwxMDBMMzMuMywxMDVMMzQuNywxMDdMMzYuNywxMDdMNDYsMTExLjdMNjUuMywxMjMuN0w2Ny43LDEyNEw3OC43LDEzMUw4NCwxMzNMOTIuMywxMzlMMTEwLDE0OC4zTDExMS4zLDE1MEwxMjEsMTU0TDEyNC4zLDE1N0wxMjcuNywxNThMMTI4LDE1OUwxNTksMTc3TDE2MywxODEuM0wxNjYsMTg3LjNMMTY3LDE5MkwxNjcsMjI2LjdMMTY2LDIyOS4zTDE2NSwyMjlMMTY0LDIyNkwxNTUsMjE4LjdMMTU1LDE5NEwxNTMsMTg5LjNMMTQ4LDE4NEwxMjEuMywxNjlMMTE3LjcsMTY2TDkzLjMsMTUzTDg5LjcsMTUwTDc5LjMsMTQ1TDc1LjcsMTQyTDU2LjMsMTMyTDQ1LjcsMTI1TDQyLjMsMTI0TDM4LjcsMTIxTDI1LjMsMTE0TDIwLjMsMTEwTDE5LDExMEwxOSwxMzQuN0wyMSwxMzkuN0wyNS4zLDE0NC43TDIzLjcsMTQ1LjdMMTkuMywxNDUuN0wxOC43LDE0Ni43TDEyLjcsMTQ1TDkuMywxNDFMOC43LDEzNi43TDcsMTM2LjNMNyw4Ny4zTDksODAuM0wxMyw3My4zTDI0LjcsNjRMNzksMzNMODQuMywyOUw5MywyNUw5My4zLDI0TDExOC4zLDEwTDEyOC43LDdaIj48L3BhdGg+CjxwYXRoIGZpbGw9IiMzRDYwODgiIGZpbGwtcnVsZT0iZXZlbm9kZCIgZD0iTTEzMSw1MUwxNDMsNTFMMTU3LjcsNTZMMjgzLjMsMTMxTDI4Ni43LDEzMkwzMjAuMywxNTNMMzIyLjMsMTUzTDMzMCwxNjEuM0wzMzQsMTcwLjNMMzM0LDIzOUwzMzMsMjAzLjNMMzMyLDIwMUwzMjksMTk4LjNMMzIxLjMsMTkzLjdMMzIyLjcsMTgzLjdMMzIyLDE3My4zTDMxOSwxNjYuM0wzMTYsMTYzTDI1OC43LDEyOUwyNTcuMywxMjlMMjUyLDEyNUwyNDUuMywxMjJMMjM1LDExNUwyMjMuMywxMDlMMjEzLDEwMkwyMDEuMyw5NkwxNTMuNyw2N0wxNDYuNyw2NEwxMzkuNyw2M0wxMjksNjRMMTE2LjMsNzBMMTA3LjcsNzZMMTA0LjMsNzdMNjcuNyw5OUw0NywxMTBMNDUuNywxMTJMMzMuMywxMDUuN0wzOS4zLDEwMUw0Niw5OEw1Ni43LDkxTDYwLDkwTDYwLjMsODlMODAuNyw3OEw4NC4zLDc1TDg3LjcsNzRMMTE1LjMsNTdMMTIzLjMsNTNMMTMxLDUxWk0xMzQsOTVMMTQ0LjMsOTUuN0wxMjYuNyw5N0wxMzQsOTVaTTE1NSw5OEwxNjIuNywxMDFMMTczLjMsMTA4TDE3MCwxMDdMMTY5LjcsMTA2TDE1NSw5OFpNMTE5LjMsOTlMMTIwLjMsOTkuN0w5Mi43LDExNUwxMTkuMyw5OVpNMTczLjcsMTA4TDIwOS4zLDEyOC43TDIwOC4zLDEyOUwyMDgsMTI4TDE5OSwxMjMuN0wxOTgsMTIyTDE3Ni4zLDExMC43TDE3My43LDEwOFpNMTYwLjMsMTEzTDE2Ni4zLDExN0wxNjEuMywxMTQuN0wxNjAuMywxMTNaTTkxLjMsMTE1TDkyLjMsMTE1LjdMODUuMywxMTlMODUsMTIwTDgzLjMsMTIwTDc4LjcsMTIzLjdMNzcsMTIzLjdMOTEuMywxMTVaTTEwMC4zLDEyM0wxMDAuNywxMjRMOTQuNywxMjdMMTAwLjMsMTIzWk0xNzcsMTIzTDE3OC43LDEyM0wxODUuMywxMjhMMTc3LjMsMTI0TDE3NywxMjNaTTIwOS43LDEyOUwyMTQuNywxMzFMMjUxLjMsMTUzTDI0MS4zLDE0OEwyMzYsMTQ0TDIzNC4zLDE0NEwyMzAuNywxNDFMMjI1LjMsMTM5TDIyMC4zLDEzNUwyMTUuMywxMzNMMjA5LjcsMTI5Wk0xOTQuNywxMzNMMjA2LjMsMTQwTDE5Ni4zLDEzNUwxOTQuMywxMzMuN0wxOTQuNywxMzNaTTIxMiwxNDNMMjQxLjcsMTYwTDIzOC4zLDE1OUwyMzQuNywxNTZMMjE3LjMsMTQ3TDIxMiwxNDNaTTE4LjMsMTU0LjNMMTkuMywxNTQuN0wxOSwxNzkuN0wxOCwxNzZMMTguMywxNTQuM1pNMjU2LjcsMTU2TDI2OC43LDE2Mi43TDI2My4zLDE2MC43TDI1Ni43LDE1NlpNMjQ3LDE2M0wyNTEuNywxNjVMMjYwLjMsMTcxTDI1Mi4zLDE2N0wyNDcsMTYzWk0yNjkuMywxNjNMMzA4LjcsMTg1TDMyMSwxOTNMMzEwLjMsMTg3LjdMMzA5LDE4NkwyOTcsMTc5TDI5NS4zLDE3OUwyOTEuNywxNzZMMjkwLDE3NkwyODQuNywxNzJMMjgzLDE3MkwyNjkuMywxNjNaTTI2Ny43LDE3NS4zTDI3MSwxNzYuM0wyNzQuMywxNzlMMjY3LjcsMTc1LjNaTTI3NC43LDE3OUwyODAuMywxODEuM0wyODMsMTg0TDI3NC43LDE3OVpNMzA0LDE5NUwzMTYuNywyMDJMMzE5LjcsMjA2TDMxNS43LDIwMkwzMDcuMywxOThMMzA0LDE5NVpNMzIwLDIwNi43TDMyMywyMTEuN0wzMjIuNywyMjdMMzIyLDIxMUwzMjAsMjA2LjdaTTMwNy43LDIyNEwzMTQuMywyMjcuN0wzMDcuNywyMjRaTTE2Ni4zLDIyNi43TDE2Ni43LDI0Ni4zTDE2NS43LDIzMC43TDE2Ni4zLDIyNi43Wk0zMjguMywyNzBMMzI5LDI3MC4zTDMyOCwyNzEuN0wzMjMuMywyNzVMMzI4LjMsMjcwWk0yOTYsMjgxLjNMMzA4LjcsMjgxLjdMMjk2LDI4MS4zWiI+PC9wYXRoPgo8cGF0aCBmaWxsPSIjNkE4RkI1IiBmaWxsLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik0xMzgsOTUuN0wxNTEsOTYuN0wxNTkuMywxMDBMMTg1LjcsMTE2TDE5OCwxMjJMMTk5LDEyMy43TDIwMSwxMjRMMjA4LjMsMTI5TDIwOS43LDEyOC43TDIxMS4zLDEzMC43TDIyMC4zLDEzNUwyMjUuMywxMzlMMjMwLjcsMTQxTDIzNC4zLDE0NEwyMzYsMTQ0TDI0MS4zLDE0OEwyNDQuNywxNDlMMjY3LDE2Mi43TDI2OSwxNjIuN0wyODMsMTcyTDI4NC43LDE3MkwyOTAsMTc2TDI5MS43LDE3NkwyOTUuMywxNzlMMjk3LDE3OUwzMDQsMTgzTDMxMC4zLDE4Ny43TDMyMS4zLDE5M0wzMjMsMTk1TDMyOSwxOTguM0wzMzIsMjAxTDMzMywyMDMuM0wzMzQsMjM5TDMzMy4zLDI0Mi43TDMzMiwyNDIuN0wzMzAsMjM4TDMyMi43LDIzMS43TDMyMywyMTEuN0wzMTkuNywyMDVMMzE2LjcsMjAyTDMwOC4zLDE5OEwzMDUsMTk1TDMwMi43LDE5NUwyOTgsMTkxLjNMMjk0LjMsMTkwLjNMMjkwLjcsMTg3TDI4OC4zLDE4N0wyODYuNywxODVMMjgzLjMsMTg0LjNMMjgyLDE4Mi4zTDI3OCwxODBMMjc0LjMsMTc5TDI2OSwxNzUuM0wyNjcuMywxNzUuM0wyNjUuNywxNzMuM0wyNjQsMTczLjNMMjY0LDE3Mi4zTDI2Mi4zLDE3Mi4zTDI2Mi4zLDE3MS4zTDI2MC4zLDE3MUwyNTEuNywxNjVMMjQzLjMsMTYxLjdMMjQzLDE2MC4zTDI0MS4zLDE2MC4zTDI0MS43LDE1OS4zTDI0MCwxNTguM0wyMzUuNywxNTZMMjM0LjMsMTU2LjNMMjM0LjcsMTU1LjNMMjIyLDE0OUwyMTQuNywxNDRMMjExLjcsMTQzLjNMMjA4LDE0MC4zTDIwNi4zLDE0MC4zTDIwNi4zLDEzOS4zTDE5NS43LDEzM0wxOTQsMTMzLjNMMTkzLjcsMTMyTDE4NywxMjkuM0wxODYuNywxMjhMMTg1LjcsMTI4LjNMMTc4LjcsMTIzTDE3Ni43LDEyMy4zTDE3NC43LDEyMUwxNzMuMywxMjEuM0wxNjkuNywxMThMMTY2LjMsMTE3LjNMMTY2LDExNkwxNjMuMywxMTUuM0wxNjAuNywxMTNMMTU5LjcsMTEzLjNMMTU5LjMsMTEyLjNMMTU3LjcsMTEyLjNMMTU3LjcsMTExLjNMMTU1LjcsMTExLjNMMTU1LjMsMTEwLjNMMTUzLjMsMTEwTDE1My43LDEwOS4zTDE1MS43LDEwOS4zTDE1MS4zLDEwOC4zTDE0OC4zLDEwNy4zTDE0MC43LDEwNi4zTDEzMCwxMDdMMTI5LjMsMTA4LjNMMTI3LDEwOC4zTDEyNC43LDExMC4zTDEyMS4zLDExMUwxMjAuNywxMTIuM0wxMTksMTEyLjNMMTE2LDExNUwxMTQuMywxMTVMMTEzLjcsMTE2LjNMMTEyLjMsMTE2TDEwMy4zLDEyMi4zTDEwMC4zLDEyM0w5NC43LDEyN0w5Mi43LDEyNy4zTDkyLjcsMTI4LjNMODcsMTMwTDg0LjcsMTMyLjdMNzkuMywxMzFMNzIuMywxMjYuN0w5MiwxMTZMOTIuMywxMTVMOTQsMTE1TDk0LjMsMTE0TDEwMi43LDExMEwxMjEsOTguN0wxMjIuNyw5OUwxMjYuMyw5N0wxMzgsOTUuN1oiPjwvcGF0aD4KPHBhdGggZmlsbD0iIzdCQTM5MSIgZmlsbC1ydWxlPSJldmVub2RkIiBkPSJNNy43LDEzNi4zTDksMTM3LjNMOS4zLDE0MUwxMi43LDE0NUwxOC43LDE0Ni43TDE5LjMsMTQ1LjdMMjYsMTQ0LjdMMjksMTQ2LjdMMjksMTQ3LjdMMzEsMTQ3LjdMMzAuNywxNDguN0wzNiwxNTAuN0w0Ni43LDE1Ny43TDQ4LjMsMTU3LjdMNDguMywxNTguN0w1MCwxNTguN0w1MCwxNTkuN0w1MS43LDE1OS43TDU1LDE2Mi43TDU3LDE2Mi43TDY0LjMsMTY3LjdMNjYsMTY3LjdMNzMsMTcyLjdMNzUsMTczTDc0LjcsMTczLjdMNzYuMywxNzMuN0w3Ni4zLDE3NC43TDgxLjMsMTc2LjdMODIsMTc4TDg1LDE3OC43TDkyLjMsMTgzLjdMOTQsMTgzLjdMOTcuMywxODYuN0wxMDEsMTg3LjdMMTAyLjMsMTg5LjdMMTA2LDE5MC43TDEwNiwxOTEuN0wxMDcuNywxOTEuN0wxMTEuMywxOTQuN0wxMTMsMTk0LjdMMTE1LDE5Ni43TDExOC4zLDE5Ny43TDExOC4zLDE5OC43TDEyNCwyMDFMMTI1LjMsMjAyLjdMMTI3LDIwMi43TDEzNC4zLDIwNy43TDEzNiwyMDcuN0wxMzYsMjA4LjdMMTQwLjMsMjEwTDE0MS4zLDIxMS43TDE0NC43LDIxMi43TDE0Ni4zLDIxNC43TDE0OC4zLDIxNC43TDE1MC4zLDIxNi43TDE1NSwyMThMMTU2LDIyMEwxNjQsMjI2TDE2NiwyMzAuN0wxNjYuNywyNDYuN0wxNjUuMywyNTUuM0wxNjQuMywyNTZMMTYzLDI2MS4zTDE1OS4zLDI2NS4zTDE1NC43LDI2OEwxNDcuMywyNjguN0wxNDEuNywyNjdMMTQyLDI2Ni4zTDE0MC4zLDI2Ni4zTDE0MCwyNjUuM0wxMzcuNywyNjVMMTMwLjcsMjYwLjNMMTI2LjcsMjU5TDEyNSwyNThMMTI1LjMsMjU3LjNMMTIxLDI1NkwxMjEuMywyNTUuM0wxMjAsMjU1LjNMMTE5LjcsMjU0LjNMMTE0LjcsMjUyLjNMMTE0LjcsMjUxLjNMMTEyLDI1MUwxMTAuNywyNDkuM0wxMDksMjQ5LjNMMTA4LjcsMjQ4LjNMOTYuNywyNDIuM0w5Ni4zLDI0MS4zTDk0LjcsMjQxLjNMOTQuNywyNDAuM0w5MywyNDAuM0w5MSwyMzguM0w4OC43LDIzOEw4NS43LDIzNS4zTDgwLDIzM0w3OC43LDIzMS4zTDczLjMsMjI5LjNMNzEuNywyMjcuM0w2NS43LDIyNUw1NywyMTkuM0w1NC43LDIxOUw0OCwyMTQuM0w0NiwyMTRMNDYuMywyMTMuM0w0NC43LDIxMy4zTDQ0LjcsMjEyLjNMNDQsMjEzTDQyLjcsMjExLjNMNDEuMywyMTEuN0wzOC43LDIwOS4zTDIzLjcsMjAyTDE1LDE5Ni4zTDEzLDE5NC4zTDEyLjcsMTkyLjNMMTEuNywxOTIuM0wxMS43LDE5MUwxMCwxOTBMNy43LDE4M0w3LjcsMTM2LjNaTTE0MSwxMzhMMTU2LjcsMTM5TDE1OC4zLDE0MC43TDE2NC4zLDE0Mi43TDE2NC4zLDE0My43TDE2OS43LDE0NS43TDE2OS43LDE0Ni43TDE3MS43LDE0Ni43TDE3MS43LDE0Ny43TDE3OC43LDE1MC43TDE3OC43LDE1MS43TDE4My4zLDE1My43TDE4My4zLDE1NC43TDE4NywxNTUuN0wxODcuMywxNTYuN0wxODguNywxNTYuM0wxOTIuNywxNTkuN0wxOTQuMywxNTkuN0wxOTQuMywxNjAuN0wxOTkuMywxNjIuN0wxOTkuMywxNjMuN0wyMDMsMTY0LjdMMjAzLDE2NS43TDIwNi43LDE2Ni43TDIwOC43LDE2OC43TDIxMC4zLDE2OC43TDIxMiwxNzAuN0wyMTQsMTcwLjdMMjE0LDE3MS43TDIxOC43LDE3My43TDIxOC43LDE3NC43TDIyMSwxNzQuN0wyMzMuMywxODIuN0wyMzcsMTgzLjdMMjM4LjcsMTg1LjdMMjQyLDE4Ni43TDI0NywxOTAuN0wyNDksMTkwLjdMMjQ5LDE5MS43TDI1MC43LDE5MS43TDI1MSwxOTIuN0wyNTQuMywxOTMuN0wyNTQuMywxOTQuN0wyNTYsMTk0LjdMMjU2LDE5NS43TDI2My4zLDE5OC43TDI2My4zLDE5OS43TDI2NC43LDE5OS4zTDI2NS4zLDIwMC43TDI2Ni4zLDIwMC4zTDI3MiwyMDQuN0wyNzQsMjA0LjdMMjc0LDIwNS43TDI3Ny4zLDIwNi43TDI3Ny4zLDIwNy43TDI4Mi43LDIwOS43TDI4My4zLDIxMUwyODUuMywyMTFMMjkwLDIxMy43TDI5MCwyMTQuN0wyOTcsMjE3LjdMMjk3LDIxOC43TDI5OC43LDIxOC43TDMwOS4zLDIyNS43TDMxNi4zLDIyOC43TDMxNi4zLDIyOS43TDMxOCwyMjkuN0wzMjEuMywyMzJMMzIyLjcsMjMxTDMyMy4zLDIzMi43TDMzMCwyMzhMMzMyLDI0Mi43TDMzNCwyNDNMMzM0LDI1OS4zTDMzMy4zLDI1OUwzMzMsMjYzLjNMMzMwLjMsMjY4LjNMMzI5LjMsMjY4LjNMMzI5LjMsMjY5LjdMMzIyLDI3Ni4zTDMxMy4zLDI4MC4zTDMwOS4zLDI4MS4zTDI5NS4zLDI4MS4zTDI5My43LDI4MC4zTDI5MCwyODAuM0wyODkuMywyNzkuM0wyODQsMjc4TDI4My43LDI3N0wyODIuMywyNzcuN0wyNzcuNywyNzQuM0wyNzYuMywyNzQuN0wyNzUuNywyNzMuM0wyNzQsMjczLjNMMjc0LDI3Mi4zTDI2NiwyNjlMMjY0LjcsMjY3LjNMMjU3LDI2NEwyNTcuMywyNjMuM0wyNTYsMjYzLjNMMjU1LjcsMjYyLjNMMjU0LDI2Mi4zTDI0Ni4zLDI1Ny4zTDI0NC43LDI1Ny4zTDI0MywyNTUuM0wyNDEuMywyNTUuM0wyNDEsMjU0LjNMMjI2LDI0N0wyMjYuMywyNDYuM0wyMjUsMjQ2LjNMMjI0LjcsMjQ1LjNMMjIwLjcsMjQ0TDIxOS43LDI0Mi4zTDIxOCwyNDJMMjE3LDIzOS43TDIxNy43LDIzNS43TDIyMC4zLDIzMy43TDIzMS4zLDIzMi43TDIzMi43LDIzMS43TDIzNiwyMzJMMjM3LjcsMjMwLjdMMjQxLjMsMjMwLjdMMjQxLjMsMjI5LjdMMjUwLjMsMjI3LjdMMjUwLjMsMjI2LjdMMjUzLjcsMjI2LjdMMjUzLjcsMjI1LjdMMjYwLjcsMjIzLjdMMjYxLDIyMi43TDI2NC43LDIyMS43TDI3MywyMTYuM0wyNzAsMjE1LjNMMjY5LjcsMjE0TDI2OCwyMTRMMjY4LjMsMjEzLjNMMjY2LjcsMjEzLjNMMjY2LjcsMjEyLjNMMjY1LDIxMi4zTDI2NC43LDIxMUwyNjMuMywyMTEuN0wyNjIuNywyMTAuM0wyNTUuNywyMDcuM0wyNTUuNywyMDYuM0wyNTQsMjA2LjNMMjUzLjcsMjA1LjNMMjUwLjcsMjA0LjNMMjUwLjcsMjAzLjNMMjQ4LjcsMjAzLjNMMjQ1LDIwMC4zTDIzOS43LDE5OC4zTDIzOCwxOTYuM0wyMzIuMywxOTQuM0wyMzAuNywxOTIuM0wyMjcuMywxOTEuN0wyMjcsMTkwLjNMMjE1LjcsMTg1TDIxNC43LDE4My4zTDIwNy43LDE4MC4zTDIwNy43LDE3OS4zTDIwMiwxNzcuM0wyMDEuNywxNzYuM0wxOTguNywxNzUuM0wxOTguNywxNzQuM0wxOTUuMywxNzMuN0wxOTMuNywxNzEuM0wxOTAuNywxNzFMMTg5LjcsMTY5LjNMMTg4LDE2OS4zTDE4OCwxNjguM0wxODYuMywxNjguM0wxODYsMTY3LjNMMTgyLjcsMTY2LjNMMTgyLjcsMTY1LjNMMTc2LjMsMTYzTDE2OS43LDE1OC4zTDE1NiwxNTEuM0wxNDcuMywxNTBMMTQ3LjcsMTQ5LjNMMTQwLjcsMTQ5LjNMMTQxLDE1MEwxMzAsMTUyLjNMMTIzLjcsMTU2TDExNiwxNTEuM0wxMTEuMywxNTBMMTEzLjMsMTQ3LjNMMTE2LjcsMTQ2LjdMMTE3LjMsMTQ1LjNMMTI0LjcsMTQyLjdMMTI1LjcsMTQxLjNMMTI3LDE0MS43TDEyOCwxNDAuM0wxMzMuNywxMzkuN0wxMzUuMywxMzguM0wxNDEuMywxMzguN0wxNDEsMTM4Wk0xOC43LDE1NC4zTDE4LjMsMTc5LjdMMjAuMywxODUuM0wyNi4zLDE5MUwyOCwxOTAuN0wzMS4zLDE5My43TDM2LjMsMTk1LjdMMzgsMTk3LjdMNDMuNywxOTkuN0w0NS4zLDIwMS43TDUwLjMsMjAzLjdMNTAuMywyMDQuN0w1Mi4zLDIwNC43TDUyLjMsMjA1LjdMNTUuMywyMDYuM0w1NiwyMDcuN0w2MywyMTAuN0w2Ni43LDIxMy43TDY4LjMsMjEzLjdMNjguMywyMTQuN0w3Ni4zLDIxOEw3Ny43LDIxOS43TDgzLDIyMkw4Mi43LDIyMi43TDg4LDIyNC43TDkwLjMsMjI3TDkyLjMsMjI3TDk3LDIzMC43TDk4LjcsMjMwLjdMOTksMjMxLjdMMTA0LDIzMy43TDEwNC4zLDIzNC43TDEwNi4zLDIzNUwxMDYsMjM1LjdMMTA3LjcsMjM1LjdMMTExLjMsMjM4LjdMMTE0LjMsMjM5LjNMMTE1LDI0MC43TDExOC4zLDI0MS43TDEyMC4zLDI0My43TDEyNCwyNDQuN0wxMjkuMywyNDguN0wxMzYuMywyNTEuN0wxMzYuMywyNTIuN0wxMzcuNywyNTIuM0wxMzguMywyNTMuN0wxNDAsMjUzLjdMMTQwLjMsMjU0LjdMMTQ2LjMsMjU3LjdMMTUxLDI1Ni43TDE1My43LDI1M0wxNTQuMywyNDFMMTUzLjcsMjM0TDE0OS43LDIyOC4zTDEzOC43LDIyMS4zTDEzNywyMjEuM0wxMzMsMjE4LjNMMTI4LDIxNi4zTDEyNy43LDIxNS4zTDEyNC43LDIxNC4zTDEyNC43LDIxMy4zTDEyMS4zLDIxMi4zTDEyMS4zLDIxMS4zTDExNi43LDIxMEwxMTMuNywyMDcuM0wxMTAuNywyMDYuM0wxMTAuNywyMDUuM0wxMDksMjA1LjNMMTA4LjcsMjA0LjNMMTA4LDIwNUwxMDEuNywyMDAuM0w5OCwxOTkuM0w5OC4zLDE5OC4zTDk2LjcsMTk4LjNMOTQuNywxOTYuM0w5MS43LDE5NS43TDkxLDE5NC4zTDg1LDE5Mkw4My43LDE5MC4zTDc1LDE4Nkw3NS4zLDE4NS4zTDczLDE4NUw3MS43LDE4My4zTDcwLjcsMTgzLjdMNjUuMywxODAuN0w2NC43LDE3OS4zTDU5LDE3N0w1OS4zLDE3Ni4zTDU0LDE3NC4zTDUwLjcsMTcxLjNMNDUuNywxNjkuM0w0NS43LDE2OC4zTDQzLDE2OEwzOS43LDE2NUwzOC43LDE2NS4zTDM2LjMsMTYzLjNMMzIuNywxNjIuM0wzMi43LDE2MS4zTDMxLDE2MS4zTDMwLjcsMTYwLjNMMTguNywxNTQuM1pNMjgzLjcsMjI0TDI3OSwyMjdMMjc4LjMsMjI2LjNMMjc1LjMsMjI5TDI2NywyMzIuM0wyNjcuMywyMzNMMjY1LDIzNEwyNjQuMywyMzMuM0wyNjMuNywyMzQuN0wyNTMuMywyMzcuM0wyNTMsMjM4LjNMMjQ2LDIzOS4zTDI0NS4zLDI0MC4zTDI0MS4zLDI0MEwyMzguMywyNDEuN0wyNDAsMjQxLjdMMjQyLDI0NEwyNDQuNywyNDQuM0wyNDcsMjQ2LjdMMjQ4LjMsMjQ2LjdMMjQ4LjMsMjQ3LjdMMjQ5LjcsMjQ3LjNMMjUwLjMsMjQ4LjdMMjUyLDI0OC43TDI1MiwyNDkuN0wyNTUuMywyNTAuN0wyNTUuMywyNTEuN0wyNTksMjUyLjdMMjU5LDI1My43TDI2Ni4zLDI1Ni43TDI2Ni4zLDI1Ny43TDI3MiwyNTkuN0wyNzIuMywyNjAuN0wyNzUuMywyNjEuN0wyNzUuMywyNjIuN0wyNzcuMywyNjIuN0wyNzcuMywyNjMuN0wyNzkuMywyNjMuN0wyNzkuMywyNjQuN0wyODEuMywyNjQuN0wyODEuMywyNjUuN0wyODcuNywyNjcuN0wyODgsMjY4LjdMMjkwLjMsMjY4LjdMMjkxLDI2OS43TDMwNS4zLDI3MC43TDMwNS43LDI2OS43TDMxMS43LDI2OUwzMTIuNywyNjcuN0wzMTcuNywyNjUuN0wzMTguNywyNjMuN0wzMTkuNywyNjMuN0wzMjIuNywyNTcuM0wzMjEuNywyNDcuM0wzMjAuNywyNDdMMzE5LjcsMjQ0TDMxNS43LDI0MC4zTDMxNC4zLDI0MC43TDMxMy43LDIzOS4zTDMxMi43LDIzOS43TDMwNi43LDIzNS4zTDMwNS43LDIzNS43TDMwMi43LDIzMy4zTDI5NC43LDIzMEwyOTAsMjI2LjNMMjgzLjcsMjI0WiI+PC9wYXRoPgo8L3N2Zz4=" alt="Cascade">
     <span class="wordmark">cascade</span>
-    <span class="tagline">Scoreboard · Bittensor SN91</span>
+    <span class="label">scoreboard</span>
+    <span id="net-badge" class="net-badge" hidden>testnet</span>
+  </div>
+  <div class="nav-r">
+    <span class="live off" id="live"><i aria-hidden="true"></i><span id="live-text">status feed offline</span></span>
+    <a class="btn" href="/">for miners &rarr;</a>
+  </div>
+</header>
+
+<main>
+<div class="wrap headline">
+  <h1><span class="band-hl">AI that forecasts anything that moves through time.</span></h1>
+</div>
+
+<div class="wrap lede">
+  <p>Demand, energy use, prices: each is a time series, a measurement recorded over time. Cascade builds a time-series foundation model: one model, trained on many kinds of series, that predicts what comes next in data it has never seen, with no retraining. Independent developers around the world compete to improve it, and we test every entry in public on real data, including data that arrived after it was submitted. The best model is free for anyone to use. The competition runs on Bittensor, an open network that pays people for useful AI work.</p>
+</div>
+
+<div class="wrap progress">
+  <div class="progress-l">
+    <span class="kicker">progress so far</span>
+    <div class="bignum">
+      <span class="n" id="gap-closed">&mdash;</span>
+      <span class="s" id="gap-closed-sub">behind the target so far.</span>
+    </div>
+    <p class="body18" id="progress-text">&mdash;</p>
+    <p class="caveat">Scores come from GIFT-Eval, the standard public benchmark for time-series foundation models. One benchmark shows only part of the picture.</p>
+    <p class="feed-note" id="feed-note" hidden></p>
+  </div>
+  <div class="tiles" id="tiles">
+    <div class="tile"><span class="label">still to go</span><span class="v" id="t-togo">&mdash;</span><span class="q" id="t-togo-q">Less accurate than <span class="ref-name">Timestral-209M</span></span></div>
+    <div class="tile"><span class="label">rival models beaten</span><span class="v" id="t-beaten">&mdash;</span><span class="q" id="t-beaten-q">&mdash;</span></div>
+    <div class="tile"><span class="label">since launch</span><span class="v" id="t-weeks">&mdash;</span><span class="q" id="t-weeks-q">&mdash;</span></div>
+    <div class="tile"><span class="label">cost to use</span><span class="v">Free</span><span class="q">For anyone to use, change and build on (MIT licence)</span></div>
+  </div>
+</div>
+
+<section class="wrap sec" aria-labelledby="h-compare">
+  <span class="kicker">01 &middot; how it compares</span>
+  <h2 id="h-compare">Closing the gap to Timestral-209M.</h2>
+  <p class="body18">We call the best model so far the king. Anyone can take its place by beating it, so progress comes in steps: the line moves when a new king takes over, and stays flat while the king holds its title. Kings win on live data, so a new king can score slightly differently on this public benchmark.</p>
+
+  <div class="toggle-row">
+    <div class="toggle" role="group" aria-label="Accuracy measure">
+      <button type="button" id="m-mase" aria-pressed="true">best single guess</button>
+      <button type="button" id="m-crps" aria-pressed="false">range of outcomes</button>
+    </div>
+    <span class="toggle-def" id="metric-def">How far a model&rsquo;s single best forecast misses, on average. This is the measure most people mean by accuracy.</span>
   </div>
 
-  <!-- 1. the one question: how close is the king to the best public models -->
-  <section>
-    <div class="kicker"><span>GIFT-Eval · vs Timestral-209M</span>
-      <span class="r"><span class="metric-tog">
-        <button class="btn on" data-metric="mase" title="Point-forecast accuracy: MASE, Seasonal-Naive-normalised geometric mean over the 97 GIFT-Eval configs (the leaderboard's own aggregation). Lower is better.">MASE</button>
-        <button class="btn" data-metric="crps" title="Probabilistic accuracy: CRPS (mean weighted quantile loss), same aggregation. Lower is better.">CRPS</button>
-      </span></span></div>
-    <div class="hero" id="hero"></div>
-  </section>
-
-  <!-- 1b. the single best model across lane A and lane D (owner 2026-11-30) -->
-  <section>
-    <div class="kicker"><span>Best model · lane A or lane D</span><span class="r">GIFT-Eval</span></div>
-    <div id="best"></div>
-  </section>
-
-  <!-- 2. big numbers -->
-  <section>
-    <div class="tiles" id="tiles"></div>
-  </section>
-
-  <!-- 3. one trend -->
-  <section>
-    <div class="kicker"><span id="trend-title">King vs Timestral-209M</span><span class="r" id="trend-when"></span></div>
-    <div class="chart-wrap"><svg id="chart-gap" preserveAspectRatio="none" role="img"
-      aria-label="The king's GIFT-Eval gap to the reference model, by settlement"></svg></div>
-    <div class="chart-meta">
-      <span class="legend">
-        <span><i class="swatch" style="background:var(--accent)"></i>King</span>
-        <span><i class="swatch dashed" style="color:var(--warn)"></i><span id="trend-ref">Timestral-209M</span></span>
-      </span>
-      <span id="trend-note">--</span>
+  <div class="compare">
+    <div class="ranking">
+      <div class="rank-head label"><span id="rank-metric">forecast error &middot; best single guess (MASE)</span><span id="rank-date">leaderboard of &mdash;</span></div>
+      <div id="ranking"><div class="rk"><div class="who"><span class="nm">&mdash;</span></div><div class="track"></div><span class="val">&mdash;</span></div></div>
+      <div class="rank-foot"><span>&larr; more accurate</span><span>less accurate &rarr;</span></div>
     </div>
-  </section>
 
-  <div class="foot" id="foot"></div>
+    <div class="stands">
+      <span class="label">where cascade ii stands</span>
+      <div class="st-row"><span class="label">ahead of</span><span class="v" id="st-ahead">&mdash;</span></div>
+      <div class="st-row"><span class="label">level with</span><span class="v" id="st-level">&mdash;</span></div>
+      <div class="st-row"><span class="label">still behind</span><span class="v" id="st-behind">&mdash;</span></div>
+    </div>
 
-</div>
+    <figure class="chart">
+      <div class="chart-in">
+        <svg id="chart" viewBox="0 0 1000 320" role="img" aria-label="How far Cascade's best model trails Timestral-209M: waiting for published results."></svg>
+      </div>
+      <table class="sr-only" id="chart-table"><caption>How far Cascade&rsquo;s best model trails Timestral-209M at each new king</caption><thead><tr><th scope="col">Date</th><th scope="col">Competition</th><th scope="col">Gap</th></tr></thead><tbody id="chart-rows"></tbody></table>
+      <figcaption><span>how far we trail <span class="ref-name">timestral-209m</span><button type="button" class="info" aria-label="About the seasonal naive baseline" data-info="The line starts at seasonal naive, the standard reference baseline for time-series forecasting models: it simply repeats the last season. GIFT-Eval scores every model relative to seasonal naive, so seasonal naive scores exactly 1.0 on both measures, and a model is only useful once it beats it."><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7v4M8 4.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button></span><span>lower is better &middot; moves when a new king is crowned</span></figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="wrap sec" aria-labelledby="h-then">
+  <span class="kicker">02 &middot; then and now</span>
+  <h2 id="h-then">Two competitions, two models.</h2>
+  <p class="body18">The first competition fixed the model and let developers change only the data it learned from. The second lets them train the model any way they like, and it moved the score much further.</p>
+  <div class="cards">
+    <div class="card">
+      <span class="label" id="c1-label">synthetic data &middot; finished &mdash;</span>
+      <h3>Cascade I</h3>
+      <p id="c1-text">&mdash;</p>
+    </div>
+    <div class="card now">
+      <span class="label">model training &middot; current king</span>
+      <h3>Cascade II</h3>
+      <p id="c2-text">&mdash;</p>
+      <div><a class="btn" id="c2-download" href="#" target="_blank" rel="noopener" hidden>download the model &rarr;</a></div>
+    </div>
+  </div>
+</section>
+
+<section class="wrap sec last" aria-labelledby="h-next">
+  <span class="kicker">03 &middot; next steps</span>
+  <h2 id="h-next">Get the full picture.</h2>
+  <p class="body18" id="next-text">Talk to the team directly on Telegram.</p>
+  <div class="ctas">
+    <a class="btn solid" id="cta-overview" href="#" hidden>read the overview &rarr;</a>
+    <a class="btn" id="cta-contact" href="#" target="_blank" rel="noopener" hidden>talk to the team on Telegram &rarr;</a>
+  </div>
+  <footer class="foot">
+    <span>scores update from signed reports &middot; rival scores from the gift-eval leaderboard</span>
+    <span class="links"><a href="/">for miners</a><a href="https://github.com/TensorLink-AI/cascade">github</a><a href="https://x.com/cascade_sn91">x</a></span>
+  </footer>
+</section>
+</main>
 
 <script>
 // ── config ──────────────────────────────────────────────────────────────────
@@ -891,96 +807,112 @@ var ENDPOINTS = [
 // Trust anchor: the validator whose signed trail every panel pins (collapseByRound).
 var RECEIPT_ANCHOR = "5FcCsoB2R5M55RdrNrvPQv7xmLJRFzs7R7C73UUSxgUCyfsw";
 var POLL_MS = 120000;
-// receipts/index.json is a rolling window of this many rows (RECEIPT_INDEX_MAX_KEEP)
-var INDEX_MAX_KEEP = 400;
-// The headline reference: the leaderboard model the hero measures the gap to.
+// The target: the leaderboard model every gap on this page is measured to.
 var REF_HEADLINE = "Timestral-209M";
-// Contracted budget of ONE king leg (chain.toml [training]: hours × reference
-// throughput, series-points). Used for the lineage only before v2 is live;
-// from v2 the trainer's own lineage counter (status/v2.json) is read instead.
-var LEG_BUDGET = { train_h: 3.0, ref_tps: 3700000 };
-// v2's [v2.training] is an explicit update budget (training_steps, batch
-// sequences × context points per step), read from the published contract in
-// status/v2.json; these are the announced values as the fallback.
-var V2_LEG_BUDGET = { steps: 23841, batch: 512, ctx: 4096 };
-function v2LegPoints(){
-  var c=(_v2&&_v2.training_contract&&_v2.training_contract.body)||{}, d=V2_LEG_BUDGET;
-  var steps=Number(c.training_steps)>0?Number(c.training_steps):d.steps;
-  var batch=Number(c.batch_size)>0?Number(c.batch_size):d.batch, ctx=Number(c.context_length)>0?Number(c.context_length):d.ctx;
-  return steps*batch*ctx;
-}
+// Owner inputs (redesign 2026-12-18): the "next steps" buttons. Each button
+// stays hidden while its constant is empty.
+var OVERVIEW_URL = "";
+var CONTACT_URL = "https://t.me/cascade_sn91";   // the team's Telegram (owner 2026-12-21)
+// Two models whose scores differ by at most this RELATIVE amount read as
+// "level" (0.0025 = 0.25%). Owner to confirm the value.
+var LEVEL_REL = 0.0025;
+// The live dot turns to "status feed offline" when status/chain.json is
+// missing or its as_of is older than this.
+var STALE_MS = 30 * 60 * 1000;
+// The hero, the tiles and the two cards read the best-single-guess measure.
+var HERO_METRIC = "mase";
 var BENCH_SCAN_MAX = 60, BENCH_RETRY_NEWEST = 6;
-// Lane A closed 2026-12 with a frozen king: every settlement since publishes a
-// rejected receipt and an empty bench report, so the king's last signed
-// GIFT-Eval numbers drift out of the newest BENCH_SCAN_MAX rounds. The scan
-// also loads the newest KING_BENCH_LOOKBACK rounds that name a post-round
-// king, wherever they sit in the index (index.html does the same).
+// Lane A closed with its king in place: every settlement since publishes a
+// rejected receipt and an empty bench report, so the king's signed GIFT-Eval
+// numbers drift out of the newest BENCH_SCAN_MAX rounds. The scan also loads
+// the newest KING_BENCH_LOOKBACK rounds that name a post-round king.
 var KING_BENCH_LOOKBACK = 48;
-var ERA_BLOCKS_FALLBACK = 3600;
-var KING_GITHUB = "https://github.com/TensorLink-AI/cascade/tree/main/champions/king";
-var HUB_BASE = "https://hub.hippius.com/models/", HUB_REF = "main";
-var COMMUNITY = {
-  x:       "https://x.com/cascade_sn91",
-  discord: "https://discord.com/channels/799672011265015819/1524889682520047776",
-  github:  "https://github.com/TensorLink-AI/cascade"
+// Display names of the leaderboard's makers (the reference file carries the
+// research group's full name).
+var MAKER_NAMES = { "Google Research": "Google", "AWS": "Amazon", "Salesforce AI Research": "Salesforce" };
+var METRICS = {
+  mase: { label: "best single guess (MASE)", word: "best single guess",
+          def: "How far a model’s single best forecast misses, on average. This is the measure most people mean by accuracy." },
+  crps: { label: "range of outcomes (CRPS)", word: "range of outcomes",
+          def: "How well a model predicts the full range of likely outcomes, not just its single best guess. This matters when planning for risk." }
 };
+var MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+var WORDS = ["zero","one","two","three","four","five","six","seven","eight","nine","ten"];
+var WEEK_MS = 7 * 86400000;
 
-var _index = null, _chain = null, _v2 = null, _lb = null, _gens = 0, _state = "loading", _metric = "mase";
-
-// v2 era scope (2026-11-04, owner: the dashboards must reset to the fresh
-// round): every settlement before the v2 activation block is history from the
-// previous contract, not this competition — tiles, tables and miner counts read
-// only rounds at or after it. The block comes from status/v2.json golive
-// .from_block once loaded; V2_FROM_BLOCK is the announced value as a fallback.
-var V2_FROM_BLOCK = 9399600;
-var _rawIndex = null;
-function v2FromBlock(){ var b=_v2&&_v2.golive&&Number(_v2.golive.from_block); return b>0?b:V2_FROM_BLOCK; }
-function v2Scope(idx){
-  if(!idx||!idx.rounds) return idx;
-  var from=v2FromBlock(), out={};
-  for(var k in idx) if(Object.prototype.hasOwnProperty.call(idx,k)) out[k]=idx[k];
-  out.rounds=idx.rounds.filter(function(r){
-    var b=Number(r.era_start_block)>0?Number(r.era_start_block):Number(r.epoch_start_block||0);
-    return b>=from;
+// ── computed values (pure; tests/unit/test_website_redesign.py) ────────────
+function posNum(v){ return typeof v==="number"&&isFinite(v)&&v>0; }
+// How much less accurate `score` is than the target's `ref` (a fraction;
+// positive = behind the target). Both are errors: lower is better.
+function gapRatio(score, ref){ return (posNum(score)&&posNum(ref))?(score-ref)/ref:null; }
+// The same as a percentage to one decimal place (13.84 -> 13.8).
+function gap(score, ref){ var g=gapRatio(score, ref); return g==null?null:Math.round(g*1000)/10; }
+// Share of the first recorded gap that has been closed since (0.5 = half).
+function gapClosed(first, now){
+  if(first==null||now==null||!isFinite(first)||!isFinite(now)||!(first>0)) return null;
+  return (first-now)/first;
+}
+// Whole weeks between two instants, rounded.
+function spanWeeks(fromMs, toMs){
+  if(fromMs==null||toMs==null||!isFinite(fromMs)||!isFinite(toMs)||toMs<fromMs) return null;
+  return Math.round((toMs-fromMs)/WEEK_MS);
+}
+// "four weeks"; words up to ten, then digits.
+function spanWords(n){
+  if(n==null||!isFinite(n)) return null;
+  if(n<1) return "under a week";
+  if(n===1) return "one week";
+  return (n<=10?WORDS[n]:String(n))+" weeks";
+}
+// Each rival relative to `king` on one metric: ahead (king's error lower),
+// level (within LEVEL_REL relative of the rival) or behind.
+// rivals: [{name, score}]. Ahead is listed worst rival first, behind best first.
+function standing(king, rivals){
+  var out={ahead:[], level:[], behind:[]};
+  if(!posNum(king)) return out;
+  (rivals||[]).forEach(function(r){
+    if(!posNum(r.score)) return;
+    var rel=(king-r.score)/r.score;
+    if(Math.abs(rel)<=LEVEL_REL) out.level.push(r);
+    else if(rel<0) out.ahead.push(r);
+    else out.behind.push(r);
   });
-  out.v2_from_block=from; out.pre_v2_rounds=idx.rounds.length-out.rounds.length;
-  // v2 not announced yet (no status/v2.json block) and nothing settled at or
-  // after the fallback block: there is no v2 history to show — keep the index
-  // whole rather than render an empty competition
-  var announced=!!(_v2&&_v2.golive&&Number(_v2.golive.from_block)>0);
-  if(!out.rounds.length&&!announced) return idx;
+  out.ahead.sort(function(a,b){ return b.score-a.score; });
+  out.level.sort(function(a,b){ return a.score-b.score; });
+  out.behind.sort(function(a,b){ return a.score-b.score; });
   return out;
 }
-var _bench = {}, _benchMissing = {}, _benchInflight = {};
+// Rivals the king is ahead of on BOTH measures (level does not count).
+// king: {mase, crps}; rivals: [{name, mase, crps}].
+function rivalsBeaten(king, rivals){
+  if(!king) return [];
+  var m=standing(king.mase, (rivals||[]).map(function(r){ return {name:r.name, score:r.mase}; })).ahead;
+  var c=standing(king.crps, (rivals||[]).map(function(r){ return {name:r.name, score:r.crps}; })).ahead;
+  var inC={}; c.forEach(function(r){ inC[r.name]=1; });
+  var byName={}; (rivals||[]).forEach(function(r){ byName[r.name]=r; });
+  return m.filter(function(x){ return inC[x.name]; }).map(function(x){ return byName[x.name]; });
+}
+// Whole weeks since the competition opened.
+function weeksSinceLaunch(launchMs, nowMs){
+  if(launchMs==null||nowMs==null||!isFinite(launchMs)||!isFinite(nowMs)||nowMs<launchMs) return null;
+  return Math.floor((nowMs-launchMs)/WEEK_MS);
+}
 
 // ── helpers ─────────────────────────────────────────────────────────────────
-(function initTheme(){
-  var saved = null; try { saved = localStorage.getItem("cascDashTheme"); } catch(e) {}
-  document.documentElement.dataset.theme = saved === "light" ? "light" : "dark";
-})();
 function esc(s){ return String(s==null?"":s).replace(/&/g,"&amp;").replace(/</g,"&lt;")
   .replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
-function splitRef(r){ if(!r) return {repo:"",digest:""}; var i=r.indexOf("@");
-  return i<0?{repo:r,digest:""}:{repo:r.slice(0,i),digest:r.slice(i+1)}; }
-function genUrl(ref){ var p=splitRef(ref); if(!p.repo) return "#";
-  return p.digest.indexOf("hf:")===0 ? "https://huggingface.co/"+p.repo : HUB_BASE+p.repo+"/"+HUB_REF; }
-function num(x,dp){ if(x==null||!isFinite(x)) return "--"; return Number(x).toFixed(dp==null?2:dp); }
-function prettyDay(iso){ var d = iso ? new Date(iso) : null;
-  if(!d || isNaN(d.getTime())) return "--";
-  return d.toLocaleDateString(undefined,{year:"numeric",month:"short",day:"numeric"}); }
-function shortDay(iso){ var d = iso ? new Date(iso) : null;
-  if(!d || isNaN(d.getTime())) return "";
-  return d.toLocaleDateString(undefined,{month:"short",day:"numeric"}); }
-function timeAgo(i){ if(!i) return "--";
-  var s=Math.floor((Date.now()-new Date(i).getTime())/1000); if(s<0)s=0;
-  if(s<60)return s+"s ago"; var m=Math.floor(s/60); if(m<60)return m+"m ago";
-  var h=Math.floor(m/60); if(h<24)return h+"h ago"; return Math.floor(h/24)+"d ago"; }
-function fmtBig(v){ if(v==null||!isFinite(v)) return "--";
-  if(v>=1e12) return (v/1e12).toFixed(v>=1e13?1:2)+"T"; if(v>=1e9) return Math.round(v/1e9)+"B";
-  if(v>=1e6) return (v/1e6).toFixed(1)+"M"; if(v>=1e3) return Math.round(v/1e3)+"k"; return String(Math.round(v)); }
-function fmtDur(s){ if(s==null||!isFinite(s)) return "--"; s=Math.max(0,Math.round(s));
-  var d=Math.floor(s/86400), h=Math.floor((s%86400)/3600), m=Math.floor((s%3600)/60);
-  return d?d+"d "+h+"h":(h?h+"h "+m+"m":m+"m"); }
+function ms(iso){ var t=iso?Date.parse(iso):NaN; return isFinite(t)?t:null; }
+function dayMonth(t){ if(t==null) return "—"; var d=new Date(t); return d.getUTCDate()+" "+MONTHS[d.getUTCMonth()]; }
+function dayMonthYear(t){ if(t==null) return "—"; return dayMonth(t)+" "+new Date(t).getUTCFullYear(); }
+function tick(t){ var d=new Date(t); return d.getUTCDate()+" "+MONTHS[d.getUTCMonth()].slice(0,3).toUpperCase(); }
+function pct1(g){ return g==null?"—":Math.abs(g).toFixed(1)+"%"; }
+function listNames(xs){
+  if(!xs.length) return "";
+  if(xs.length===1) return xs[0];
+  return xs.slice(0,-1).join(", ")+" and "+xs[xs.length-1];
+}
+function maker(org){ org=String(org||""); return MAKER_NAMES[org]||org; }
+function possessive(r){ return r.org?maker(r.org)+"’s "+r.name:r.name; }
 
 var _jsonMemo = {};
 var FETCH_TIMEOUT_MS = 15000;
@@ -1031,14 +963,32 @@ function collapseByRound(d){
   return out;
 }
 
-// ── domain ──────────────────────────────────────────────────────────────────
+// ── state ───────────────────────────────────────────────────────────────────
+var _index = null, _rawIndex = null, _chain = null, _v2 = null, _lb = null, _ld = null;
+var _metric = "mase", _failed = {};
+var _bench = {}, _benchMissing = {}, _benchInflight = {};
+
+// v2 era scope: settlements before the v2 activation block belong to the
+// previous contract. The block comes from status/v2.json golive.from_block.
+var V2_FROM_BLOCK = 9399600;
+function v2FromBlock(){ var b=_v2&&_v2.golive&&Number(_v2.golive.from_block); return b>0?b:V2_FROM_BLOCK; }
+function v2Scope(idx){
+  if(!idx||!idx.rounds) return idx;
+  var from=v2FromBlock(), out={};
+  for(var k in idx) if(Object.prototype.hasOwnProperty.call(idx,k)) out[k]=idx[k];
+  out.rounds=idx.rounds.filter(function(r){
+    var b=Number(r.era_start_block)>0?Number(r.era_start_block):Number(r.epoch_start_block||0);
+    return b>=from;
+  });
+  var announced=!!(_v2&&_v2.golive&&Number(_v2.golive.from_block)>0);
+  if(!out.rounds.length&&!announced) return idx;
+  return out;
+}
+
+// ── domain: the synthetic data competition's kings (signed bench reports) ──
 function allRounds(){ return (_index && _index.rounds) || []; }
 function scoredRounds(){ return allRounds().filter(function(r){ return r.status==="scored"; }); }
 function byBlock(rs){ return rs.slice().sort(function(a,b){ return (a.epoch_start_block||0)-(b.epoch_start_block||0); }); }
-function eraBlocks(){ var c=_chain||(_index&&_index.chain)||{};
-  if(Number(c.era_blocks)>0) return Number(c.era_blocks);
-  var eb=Number(c.epoch_blocks)||ERA_BLOCKS_FALLBACK; return eb<ERA_BLOCKS_FALLBACK?ERA_BLOCKS_FALLBACK:eb; }
-
 // GIFT-Eval readings off a bench report entry (BenchScores keys; read flat,
 // .scores or .bench_scores).
 function giftOf(e){
@@ -1048,9 +998,8 @@ function giftOf(e){
   if(!s||!(s.gifteval_mase>0)||!(s.gifteval_crps>0)) return null;
   return {mase:s.gifteval_mase, crps:s.gifteval_crps};
 }
-// DEC-CA-0063: from [v2] bench_source_from_block the lane-A bench numbers of
-// winners / the king live in the MAIN validator's report (bench_v/…); the
-// trainer's report then carries only the init. Merge both (by pointer).
+// DEC-CA-0063: the main validator's report (bench_v/…) and the trainer's
+// (benchmarks/…) are merged by pointer.
 function fetchBenchRound(id){
   var a=fetchJSON("benchmarks/round-"+id+".json",{bust:false}).catch(function(){ return null; });
   var b=fetchJSON("bench_v/round-"+id+".json",{bust:false}).catch(function(){ return null; });
@@ -1066,9 +1015,6 @@ function fetchBenchRound(id){
     var m={}; for(var k in x[0]) m[k]=x[0][k]; m.entries=out; return m;
   });
 }
-// The rounds whose bench reports the page loads, oldest first: the newest
-// BENCH_SCAN_MAX rounds plus the newest KING_BENCH_LOOKBACK rounds that name a
-// post-round king (kingSeries reads only those), however old.
 function benchScanRounds(){
   var all=byBlock(allRounds()), tail=all.length-BENCH_SCAN_MAX, kings=0, out=[];
   for(var i=all.length-1;i>=0;i--){
@@ -1087,15 +1033,13 @@ function scanBench(){
     if(_benchMissing[id]&&!newest[id]) return;
     _benchInflight[id]=true;
     fetchBenchRound(id)
-      .then(function(d){ delete _benchInflight[id]; delete _benchMissing[id]; _bench[id]=d; renderHero(); renderBest(); renderTrend(); })
+      .then(function(d){ delete _benchInflight[id]; delete _benchMissing[id]; _bench[id]=d; renderAll(); })
       .catch(function(){ delete _benchInflight[id]; _benchMissing[id]=true; });
   });
 }
-// Every settlement's post-round KING checkpoint on GIFT-Eval, oldest first
-// (signed reports). Per round the entry of the round's post_round_king_hotkey:
-// in a crowning round the role "king" entry is the DEFENDER (the deposed
-// king) and the new king is the challenger entry. One point per (round, size);
-// rejected / no-contest rows name no post-round king and are skipped.
+// Every settlement's post-round KING checkpoint on GIFT-Eval, oldest first.
+// In a crowning round the role "king" entry is the DEFENDER and the new king
+// is the challenger entry. One point per (round, size).
 function kingSeries(){
   var out=[];
   byBlock(allRounds()).forEach(function(r){
@@ -1116,12 +1060,9 @@ function kingSeries(){
   });
   return out;
 }
-// The king view the hero, trend and footer share: the newest point, the
-// series of that point's model size only (toto2-4m and v2 sizes are never
-// joined on one line), and whether the newest point is the SITTING king's —
-// current only when its pointer equals status/v2.json king.pointer and its
-// hotkey is the newest scored round's post-round king (index.html
-// kingTrajectory); otherwise it is pending.
+// The newest point's model size only (sizes are never joined on one line),
+// and whether the newest point is the sitting king's (status/v2.json
+// king.pointer).
 function kingView(){
   var ks=kingSeries(); if(!ks.length) return {series:[], king:null, current:false, size:""};
   var last=ks[ks.length-1], size=last.size;
@@ -1130,121 +1071,9 @@ function kingView(){
   var current=(!expected||last.hotkey===String(expected))&&(!ptr||last.pointer===String(ptr));
   return {series:ks.filter(function(p){ return p.size===size; }), king:last, current:current, size:size};
 }
-// The leaderboard reference (benchmarks/leaderboard-reference.json, refreshed
-// by scripts/refresh_leaderboard_reference.py from the GIFT-Eval space). The
-// "cascade" reading is the same aggregation as the king's signed numbers.
-function refModels(){ return (_lb && _lb.models) || []; }
-function refVal(m, metric){ var c=m&&m.cascade; var v=c?c[metric]:null; return (typeof v==="number"&&isFinite(v))?v:null; }
-function headlineRef(){ var ms=refModels(); for(var i=0;i<ms.length;i++) if(ms[i].model===REF_HEADLINE) return ms[i]; return null; }
-function placeInField(v, metric){
-  var f=_lb&&_lb.field&&_lb.field[metric]; if(!f||!f.length||v==null) return null;
-  var better=0; f.forEach(function(x){ if(x<v) better++; });
-  return {pos:better+1, of:f.length+1};
-}
 
-// ── render: hero ────────────────────────────────────────────────────────────
-// Owner 2026-12-02: lane A is closed with a frozen king, so the hero's
-// PRIMARY king is the lane D king: status/lane_d.json king.bench, the
-// validator's full public bench of a miner-held lane D king (display only,
-// never scoring; ldKingBench), with its hotkey, weights digest, Hub model and
-// bench_method. The frozen lane A king's last signed GIFT-Eval report
-// (kingView) stays as a secondary line. "Pending" only when the lane D king's
-// bench has no GIFT-Eval pair. While the house holds lane D (a BF16 copy of
-// the lane A king) or no lane D status is loaded, the lane A king is primary.
-// The lane D king's public Hub repo (cascade/lane_d/publish.py hub_repo):
-// {ns}/laned-king-c{context}-{lowercased first 8 of the hotkey}.
-var LANE_D_HUB = "https://hub.hippius.com/", LANE_D_HUB_NS = "cascade", LANE_D_CONTEXT = 4096;
-function laneDKingUrl(k){
-  var repo=k&&(k.hub_repo||k.repo);
-  if(repo&&/^[a-z0-9._\/-]+$/.test(String(repo))) return LANE_D_HUB+String(repo);
-  var hk=k&&k.hotkey?String(k.hotkey):""; if(!/^[A-Za-z0-9]{8}/.test(hk)) return "";
-  return LANE_D_HUB+LANE_D_HUB_NS+"/laned-king-c"+LANE_D_CONTEXT+"-"+hk.slice(0,8).toLowerCase();
-}
-function heroKings(){
-  var kvw=kingView(), k=_ld&&typeof _ld==="object"&&_ld.king&&typeof _ld.king==="object"?_ld.king:null;
-  var a=kvw.king?{lane:"A", crps:kvw.king.crps, mase:kvw.king.mase, king:kvw.king, current:kvw.current}:null;
-  var d=null;
-  if(k&&k.house!==true){
-    var b=k.bench&&typeof k.bench==="object"?k.bench:{}, g=ldKingBench(k), extra=[];
-    [["BOOM","boom"],["TIME","time"],["FEV","fev"]].forEach(function(x){
-      if(posNum(b[x[1]+"_crps"])&&posNum(b[x[1]+"_mase"])) extra.push({name:x[0], crps:b[x[1]+"_crps"], mase:b[x[1]+"_mase"]});
-    });
-    d={lane:"D", crps:g?g.crps:null, mase:g?g.mase:null, gift:!!g, extra:extra,
-       hotkey:k.hotkey?String(k.hotkey):"", digest:k.digest?String(k.digest):"", url:laneDKingUrl(k),
-       at:b.as_of?String(b.as_of):"", method:b.bench_method?String(b.bench_method):""};
-  }
-  return {primary:d||a, a:a, d:d};
-}
-function renderHero(){
-  var el=document.getElementById("hero"), hk=heroKings(), p=hk.primary;
-  var ref=headlineRef(), metric=_metric, label=metric==="mase"?"MASE":"CRPS";
-  var kv=p&&posNum(p[metric])?p[metric]:null, rv=ref?refVal(ref,metric):null;
-  var big, rows=[];
-  if(kv!=null&&rv!=null){
-    var gap=(kv/rv-1)*100, ahead=gap<=0;
-    big='<div class="hv">'+num(Math.abs(gap),1)+'<span class="u">%</span></div>'+
-      '<div class="hl '+(ahead?"ahead":"behind")+'">lane '+p.lane+' king '+(ahead?"ahead of ":"behind ")+esc(ref.model)+'</div>';
-  } else if(kv!=null){
-    big='<div class="hv pend">&mdash;</div><div class="hq">awaiting the leaderboard reference</div>';
-  } else if(rv!=null){
-    big='<div class="hv pend">&mdash;</div><div class="hl">'+esc(ref.model)+' '+num(rv,3)+'</div>'+
-      '<div class="hq">'+(p&&p.lane==="D"?'pending &mdash; awaiting the lane D king&rsquo;s GIFT-Eval bench':'awaiting the king&rsquo;s first signed GIFT-Eval report')+'</div>';
-  } else {
-    big='<div class="hv pend">&mdash;</div><div class="hq">awaiting the leaderboard reference</div>';
-  }
-  var d=hk.d, a=hk.a;
-  if(d){
-    if(d.gift) big+='<div class="hq" title="status/lane_d.json king.bench · GIFT-Eval CRPS '+num(d.crps,4)+' · MASE '+num(d.mase,4)+'">'+
-      'lane D king '+label+' <b>'+num(d[metric],3)+'</b> (validator full bench, display only)'+(d.method?' · '+esc(d.method):'')+(d.at?' · '+esc(prettyDay(d.at)):'')+'</div>';
-    if(d.extra.length) big+='<div class="hq">'+d.extra.map(function(x){ return esc(x.name)+' CRPS '+num(x.crps,3)+' / MASE '+num(x.mase,3); }).join(' · ')+'</div>';
-    big+='<div class="hq"><span title="'+esc(d.hotkey)+'">'+esc(shortId(d.hotkey))+'</span> · <span title="'+esc(d.digest)+'">weights '+esc(shortId(d.digest))+'</span>'+
-      (d.url?' · <a href="'+esc(d.url)+'" target="_blank" rel="noopener">model</a>':'')+'</div>';
-  }
-  if(a&&posNum(a[metric])){
-    var king=a.king, sec=p!==a;
-    big+='<div class="hq" title="Lane A king checkpoint, signed bench report of settlement '+esc(king.round_id)+' (the trainer&rsquo;s, or the main validator&rsquo;s once [v2] bench_source = validator)">'+
-      (sec?'frozen ':'')+'lane A king '+label+' <b>'+num(a[metric],3)+'</b>'+(sec?' (last signed)':'')+(king.size?' · '+esc(king.size):'')+' · settlement '+esc(String(king.round_id).slice(0,8))+' · '+esc(prettyDay(king.at))+'</div>';
-    if(!a.current) big+='<div class="hq" title="The newest benched king checkpoint is not the one status/v2.json names as the sitting king">pending &mdash; the sitting lane A king&rsquo;s checkpoint is not benched yet</div>';
-  }
-  if(kv!=null){
-    var pl=placeInField(kv,metric);
-    if(pl) big+='<div class="place" title="Where the lane '+p.lane+' king&rsquo;s '+label+' geomean would sit among the leaderboard&rsquo;s '+(pl.of-1)+
-      ' entries without test-data leakage (by geomean; the board itself sorts by mean rank)">would place <b>#'+pl.pos+'</b> of '+pl.of+'</div>';
-    if(IS_TESTNET) big+='<div class="hq" title="Testnet benches a truncated battery (cascade_bench_max_series)">testnet battery is truncated &mdash; not comparable</div>';
-  }
-  refModels().forEach(function(m){ var v=refVal(m,metric); if(v!=null) rows.push({name:m.model, org:m.org, v:v, us:false, pos:m.leaderboard&&m.leaderboard.position}); });
-  [d,a].forEach(function(c){ if(c&&posNum(c[metric])) rows.push({name:"Cascade king", org:"SN91 · lane "+c.lane+(c.lane==="A"&&d?" (frozen)":""), v:c[metric], us:true}); });
-  rows.sort(function(a,b){ return a.v-b.v; });
-  var max=0; rows.forEach(function(r){ if(r.v>max) max=r.v; });
-  var bestRef=null; rows.forEach(function(r){ if(!r.us&&(!bestRef||r.v<bestRef.v)) bestRef=r; });
-  var bars=rows.map(function(r){
-    var w=max>0?Math.max(2,r.v/max*100):0;
-    return '<div class="rk'+(r.us?' us':'')+(r===bestRef?' best':'')+'" title="'+esc(r.name+(r.org?" · "+r.org:"")+" · "+label+" "+num(r.v,4)+
-      (r.pos?" · leaderboard #"+r.pos+" (mean rank)":""))+'">'+
-      '<span class="n">'+esc(r.name)+(r.org?'<small>'+esc(r.org)+'</small>':'')+'</span>'+
-      '<span class="t"><i class="f" style="width:'+w.toFixed(1)+'%"></i></span>'+
-      '<span class="v">'+num(r.v,3)+'</span></div>';
-  }).join("");
-  var foot=_lb?('<span title="'+esc((_lb.readings&&_lb.readings.cascade)||"")+'">'+label+' · Seasonal-Naive = 1.00 · lower is better</span>'+
-      '<a href="'+esc(_lb.source||"#")+'" target="_blank" rel="noopener" title="Space revision '+esc(_lb.space_revision||"")+'">leaderboard · '+esc(prettyDay(_lb.retrieved_at))+'</a>'):'';
-  el.innerHTML='<div class="big">'+big+'</div><div><div class="rank">'+(bars||'<div class="hq">no reference models loaded</div>')+'</div>'+
-    '<div class="rank-foot">'+foot+'</div></div>';
-}
-
-// ── render: best model across lanes ─────────────────────────────────────────
-// Owner 2026-11-30: name the single best model across lane A and lane D.
-// Lane B experts merge INTO the lane A king (status/v2.json lane_b
-// .merged_total), so lane B has no separate entry. The lane D king is the
-// validator's status/lane_d.json king {digest, hotkey, house, since_boundary,
-// tenure_blocks}. While king.house is true the lane D king IS the house, a
-// BF16 copy of the lane A king, so the best model is the lane A king. A
-// miner-held lane D king has no published public-benchmark numbers yet: an
-// optional king.bench / king.public (GIFT-Eval CRPS and MASE) is compared on
-// the same GIFT-Eval readings as the hero, by geomean(CRPS, MASE), and the
-// lower is best; without it the lane A king stays the benchmarked best.
-// Never invents numbers. Same rule as index.html bestModel().
-var _ld = null;
-function posNum(v){ return typeof v==="number"&&isFinite(v)&&v>0; }
+// ── domain: the model training king (status/lane_d.json) ───────────────────
+// Same helpers as index.html (tests/unit/test_website_best_model.py).
 function giftPair(o){
   if(!o||typeof o!=="object") return null;
   var c=null, m=null;
@@ -1260,337 +1089,389 @@ function ldKingBench(k){
   for(var i=0;i<keys.length;i++){ var g=giftPair(k[keys[i]]); if(g) return g; }
   return null;
 }
-function giftScore(g){ return g&&posNum(g.crps)&&posNum(g.mase)?Math.sqrt(g.crps*g.mase):null; }
-// a: the lane A king {hotkey, pointer, crps, mase, ...} or null; ld: the
-// status/lane_d.json document or null. Returns which lane holds the best
-// model ("a" | "d") and why ("house" | "compared" | "d_unpublished" |
-// "a_pending" | "no_d").
-function bestModel(a, ld){
-  var aG=a&&posNum(a.crps)&&posNum(a.mase)?{crps:a.crps, mase:a.mase}:null;
-  var k=ld&&typeof ld==="object"&&ld.king&&typeof ld.king==="object"?ld.king:null;
-  var d={state:k?(k.house===true?"house":"miner"):"none",
-         hotkey:k&&k.hotkey?String(k.hotkey):"", digest:k&&k.digest?String(k.digest):"",
-         since:k&&k.since_boundary!=null&&isFinite(Number(k.since_boundary))?Number(k.since_boundary):null,
-         gift:k&&k.house!==true?ldKingBench(k):null};
-  var best="a", why="no_d", as=giftScore(aG), ds=giftScore(d.gift);
-  if(d.state==="house") why="house";
-  else if(d.state==="miner"){
-    if(as!=null&&ds!=null){ why="compared"; if(ds<as) best="d"; }
-    else why=ds==null?"d_unpublished":"a_pending";
-  }
-  return {best:best, why:why, a:{king:a||null, gift:aG, score:as}, d:d, dScore:ds};
+// The model training king's public Hub repo (cascade/lane_d/publish.py
+// hub_repo): {ns}/laned-king-c{context}-{lowercased first 8 of the hotkey}.
+var LANE_D_HUB = "https://hub.hippius.com/", LANE_D_HUB_NS = "cascade", LANE_D_CONTEXT = 4096;
+function laneDKingUrl(k){
+  var repo=k&&(k.hub_repo||k.repo);
+  if(repo&&/^[a-z0-9._\/-]+$/.test(String(repo))) return LANE_D_HUB+String(repo);
+  var hk=k&&k.hotkey?String(k.hotkey):""; if(!/^[A-Za-z0-9]{8}/.test(hk)) return "";
+  return LANE_D_HUB+LANE_D_HUB_NS+"/laned-king-c"+LANE_D_CONTEXT+"-"+hk.slice(0,8).toLowerCase();
 }
-function shortId(s){ s=String(s||""); return s.length>16?s.slice(0,8)+"…"+s.slice(-4):(s||"--"); }
-function renderBest(){
-  var el=document.getElementById("best"); if(!el) return;
-  var kvw=kingView(), king=kvw.king, ptr=_v2&&_v2.king&&_v2.king.pointer?String(_v2.king.pointer):"";
-  var a=king?{hotkey:king.hotkey, pointer:king.pointer, crps:king.crps, mase:king.mase, size:king.size, round_id:king.round_id}:null;
-  var b=bestModel(a, _ld), lb=_v2&&_v2.lane_b, merged=lb&&lb.merged_total!=null&&isFinite(Number(lb.merged_total))?Number(lb.merged_total):null;
-  function nums(g, score){
-    if(!g) return '<div class="nums"><span>benchmark pending</span></div>';
-    return '<div class="nums"><span>CRPS <b>'+num(g.crps,3)+'</b></span><span>MASE <b>'+num(g.mase,3)+'</b></span>'+
-      '<span title="geomean(CRPS, MASE): one number for both GIFT-Eval readings; lower is better">combined <b>'+num(score,3)+'</b></span></div>';
+// Wall-clock time of a block: extrapolated from status/chain.json (its block
+// and as_of), else from status/v2.json at 12 s a block.
+function blockMs(b){
+  b=Number(b); if(!(b>0)) return null;
+  var anchors=[[_chain&&_chain.current_block, _chain&&_chain.as_of, _chain&&_chain.block_time_s],
+               [_v2&&_v2.block, _v2&&_v2.as_of, 12]];
+  for(var i=0;i<anchors.length;i++){
+    var a=anchors[i], ab=Number(a[0]), at=ms(a[1]), s=Number(a[2])>0?Number(a[2]):12;
+    if(ab>0&&at!=null) return at+(b-ab)*s*1000;
   }
-  var aWho=king?esc(shortId(king.hotkey))+(king.size?' · '+esc(king.size):''):(ptr?'<span title="'+esc(ptr)+'">'+esc(shortId(splitRef(ptr).digest||ptr))+'</span>':'--');
-  var aQ=king?('signed bench report, settlement '+esc(String(king.round_id).slice(0,8))+' · '+esc(prettyDay(king.at))+(kvw.current?'':' · pending: the sitting king is not benched yet')):'awaiting the king&rsquo;s first signed GIFT-Eval report';
-  var cardA='<div class="best-card'+(b.best==="a"?' is-best':'')+'"><div class="k"><span>Lane A king</span>'+(b.best==="a"?'<span class="tag">best</span>':'')+'</div>'+
-    '<div class="who" title="'+esc(king?king.pointer:ptr)+'">'+aWho+'</div>'+nums(b.a.gift,b.a.score)+'<div class="q">'+aQ+'</div></div>';
-  var d=b.d, dWho, dNums, dQ;
-  if(d.state==="house"){
-    dWho='held by the house'; dNums='<div class="nums"><span>same model as the lane A king</span></div>';
-    dQ='the house is a BF16 copy of the lane A king; no miner holds lane D yet';
-  } else if(d.state==="miner"){
-    dWho='<span title="'+esc(d.hotkey)+'">'+esc(shortId(d.hotkey))+'</span>';
-    dNums=d.gift?nums(d.gift,b.dScore):'<div class="nums"><span>public benchmark: not published yet</span></div>';
-    dQ=(d.gift?'validator full bench, display only · ':'')+'<span title="'+esc(d.digest)+'">weights '+esc(shortId(d.digest))+'</span>'+(d.since!=null?' · crowned at block '+esc(d.since):'');
+  return null;
+}
+
+// ── the page's numbers ──────────────────────────────────────────────────────
+function refModels(){
+  return ((_lb&&_lb.models)||[]).map(function(m){
+    var c=m&&m.cascade||{};
+    return {name:String(m.model||""), org:String(m.org||""), mase:posNum(c.mase)?c.mase:null, crps:posNum(c.crps)?c.crps:null};
+  }).filter(function(m){ return m.name&&(m.mase!=null||m.crps!=null); });
+}
+function target(){ var ms_=refModels(); for(var i=0;i<ms_.length;i++) if(ms_[i].name===REF_HEADLINE) return ms_[i]; return null; }
+// Cascade II: the model training competition's current king.
+function cascadeII(){
+  var k=_ld&&typeof _ld==="object"&&_ld.king&&typeof _ld.king==="object"?_ld.king:null;
+  if(!k||k.house===true) return null;
+  var g=ldKingBench(k);
+  return {hotkey:k.hotkey?String(k.hotkey):"", mase:g?g.mase:null, crps:g?g.crps:null,
+          at:blockMs(k.since_boundary), url:laneDKingUrl(k)};
+}
+// Cascade I: the synthetic data competition's final king (its last signed
+// reading), and when that competition's last judged round settled.
+function cascadeI(){
+  var kv=kingView(), k=kv.king; if(!k) return null;
+  var last=byBlock(scoredRounds()).pop();
+  return {hotkey:k.hotkey, mase:k.mase, crps:k.crps, end:last?ms(last.published_at):null};
+}
+// When the competition opened: status/v2.json golive (commit_open_at_utc,
+// else the go-live block's time).
+function launchMs(){
+  var g=_v2&&_v2.golive; if(!g) return null;
+  var t=ms(g.commit_open_at_utc); if(t!=null) return t;
+  return blockMs(g.from_block);
+}
+// When the model training competition began: status/lane_d.json config.from_block.
+// status/lane_d.json carries no config block on mainnet: fall back to the
+// block the signed overlay armed model training at.
+var LANE_D_FROM_BLOCK = 9590400;
+function trainingStartMs(){
+  var c=_ld&&_ld.config; return blockMs(c&&Number(c.from_block)>0?c.from_block:LANE_D_FROM_BLOCK);
+}
+// One point per king crowning, oldest first, on `metric`: each synthetic
+// data reign at its first signed reading, each earlier model training king
+// (status/lane_d.json prior_kings) at its bench block, then the current
+// model training king at its crowning block.
+// prior_kings carry no crowning block (cascade/validator/lane_d.py
+// _king_record), so an earlier king is placed at bench.boundary, the
+// settlement its public bench was read at: at or a few settlements after
+// its crowning (the current king's ran 3 settlements after).
+function priorKingPoints(metric, tv){
+  var ks=_ld&&Array.isArray(_ld.prior_kings)?_ld.prior_kings:[], out=[];
+  ks.forEach(function(k){
+    if(!k||typeof k!=="object"||k.house===true) return;
+    var g=ldKingBench(k), at=k.bench&&typeof k.bench==="object"?blockMs(k.bench.boundary):null;
+    if(g&&at!=null&&posNum(g[metric])) out.push({at:at, gap:gapRatio(g[metric], tv), comp:"model training", king:false});
+  });
+  return out;
+}
+// The starting point (placed at launch): a seasonal naive forecast, "repeat
+// the last season". GIFT-Eval scores here are geometric means of per-config
+// ratios to Seasonal Naive (benchmarks/cascade_benchmark aggregate over
+// gifteval_seasonal_naive.json; scripts/refresh_leaderboard_reference.py),
+// so seasonal naive is exactly 1 on both measures by construction.
+var SEASONAL_NAIVE = {mase:1, crps:1};
+function baselinePoint(metric, tv){
+  var at=launchMs(), v=SEASONAL_NAIVE[metric];
+  return at!=null&&posNum(v)?{at:at, gap:gapRatio(v, tv), comp:"seasonal naive baseline", king:false, baseline:true}:null;
+}
+function crownings(metric){
+  var t=target(), tv=t&&t[metric]; if(!posNum(tv)) return [];
+  var pts=[], prev=null;
+  kingView().series.forEach(function(p){
+    if(p.hotkey===prev) return; prev=p.hotkey;
+    var at=ms(p.at), g=gapRatio(p[metric], tv);
+    if(at!=null&&g!=null) pts.push({at:at, gap:g, comp:"synthetic data", king:false});
+  });
+  pts=pts.concat(priorKingPoints(metric, tv));
+  var d=cascadeII();
+  if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
+  // the starting point only while a trained king follows it
+  var bp=pts.length?baselinePoint(metric, tv):null;
+  if(bp) pts.push(bp);
+  pts.sort(function(a,b){ return a.at-b.at; });
+  return pts;
+}
+// The headline numbers on one metric.
+function progress(metric){
+  var pts=crownings(metric), t=target(), d=cascadeII();
+  // the current king is Cascade II while a miner holds model training (its
+  // gap is "—" until its public bench is published); before that, the last
+  // synthetic data king
+  var last=pts.length?pts[pts.length-1]:null;
+  var now=d?(t&&posNum(d[metric])?gapRatio(d[metric], t[metric]):null):(last?last.gap:null);
+  var nowAt=d?d.at:(last?last.at:null);
+  var first=pts.length?pts[0]:null;
+  var closed=first&&pts.length>1?gapClosed(first.gap, now):null;
+  return {pts:pts, first:first, now:now, nowAt:nowAt, closed:closed,
+          weeks:first?spanWeeks(first.at, nowAt):null};
+}
+function rivals(){ return refModels(); }
+
+// ── render ──────────────────────────────────────────────────────────────────
+function setText(id, v){ var el=document.getElementById(id); if(el) el.textContent=v; }
+function setHtml(id, v){ var el=document.getElementById(id); if(el) el.innerHTML=v; }
+function renderLive(){
+  var el=document.getElementById("live"), at=_chain&&ms(_chain.as_of), now=Date.now();
+  var fresh=at!=null&&now-at<=STALE_MS;
+  if(el) el.className="live"+(fresh?"":" off");
+  if(!fresh){ setText("live-text","status feed offline"); return; }
+  var m=Math.max(0,Math.floor((now-at)/60000));
+  setText("live-text","live · updated "+(m<1?"just now":m+" min ago"));
+}
+function renderNotes(){
+  var names={lb:"leaderboard reference", ld:"model training status", v2:"competition status", index:"round history"};
+  var miss=Object.keys(_failed).filter(function(k){ return _failed[k]; }).map(function(k){ return names[k]||k; });
+  var el=document.getElementById("feed-note"); if(!el) return;
+  el.hidden=!miss.length;
+  el.textContent=miss.length?"Not available right now: "+listNames(miss)+".":"";
+}
+function renderHero(){
+  var p=progress(HERO_METRIC), t=target(), d=cascadeII();
+  var words=spanWords(p.weeks), base=p.first&&p.first.baseline&&p.now!=null;
+  // From the seasonal naive baseline: the two distances to the target in one
+  // unit (52.1% → 6.3% behind), never a share of a share beside them.
+  var el=document.getElementById("gap-closed"); if(el) el.classList.toggle("pair", !!base);
+  setText("gap-closed", base?pct1(p.first.gap*100)+" → "+pct1(p.now*100):p.closed!=null?Math.round(p.closed*100)+"%":"—");
+  setText("gap-closed-sub", base?(p.now>=0?"behind ":"ahead of ")+REF_HEADLINE+", from launch to now."
+    :p.closed!=null&&words?"of the gap closed in "+words+".":"of the gap closed so far.");
+  var text="—";
+  if(p.first&&p.now!=null&&t){
+    var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s time-series foundation model and the target we’re chasing":"");
+    text=p.first.baseline
+      ?"A seasonal naive forecast, which repeats the last season, is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
+      :"On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
+    if(p.pts.length>1&&p.nowAt!=null) text+=" By "+esc(dayMonth(p.nowAt))+(p.first.baseline?" our best model was ":" it was ")+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate.";
+    if(d&&posNum(d[HERO_METRIC])){
+      var s=standing(d[HERO_METRIC], rivals().filter(function(r){ return r.name!==REF_HEADLINE; }).map(function(r){ return {name:possessive(r), score:r[HERO_METRIC]}; }));
+      var parts=[];
+      if(s.ahead.length) parts.push("already ahead of "+esc(listNames(s.ahead.map(function(r){ return r.name; }))));
+      if(s.level.length) parts.push("level with "+esc(listNames(s.level.map(function(r){ return r.name; }))));
+      if(parts.length) text+=" It is "+parts.join(", and ")+".";
+    }
+  }
+  setHtml("progress-text", text);
+  // tiles
+  setText("t-togo", p.now!=null?pct1(p.now*100):"—");
+  setHtml("t-togo-q", (p.now!=null&&p.now<0?"More":"Less")+' accurate than <span class="ref-name">'+esc(REF_HEADLINE)+'</span>');
+  var beaten=d&&posNum(d.mase)&&posNum(d.crps)&&_lb?rivalsBeaten(d, rivals()):null;
+  setText("t-beaten", beaten?String(beaten.length):"—");
+  setText("t-beaten-q", beaten?(beaten.length?listNames(beaten.map(possessive))+", on both measures":"None yet on both measures"):"—");
+  var lm=launchMs(), wk=weeksSinceLaunch(lm, Date.now());
+  setText("t-weeks", wk!=null?wk+(wk===1?" week":" weeks"):"—");
+  setText("t-weeks-q", lm!=null?"The competition opened on "+dayMonthYear(lm):"—");
+}
+function renderToggle(){
+  var on=_metric==="mase";
+  var a=document.getElementById("m-mase"), b=document.getElementById("m-crps");
+  if(a) a.setAttribute("aria-pressed", on?"true":"false");
+  if(b) b.setAttribute("aria-pressed", on?"false":"true");
+  setText("metric-def", METRICS[_metric].def);
+  setText("rank-metric", "forecast error · "+METRICS[_metric].label);
+}
+function rankRows(metric){
+  var rows=refModels().filter(function(m){ return m[metric]!=null; }).map(function(m){
+    return {name:m.name, org:m.name===REF_HEADLINE?(maker(m.org)?maker(m.org)+" · target":"target"):maker(m.org), v:m[metric], kind:m.name===REF_HEADLINE?"target":"ref"};
+  });
+  var d=cascadeII(), a=cascadeI();
+  if(d&&posNum(d[metric])) rows.push({name:"Cascade II", org:"Cascade · current king", v:d[metric], kind:"king"});
+  if(a&&posNum(a[metric])) rows.push({name:"Cascade I", org:"Cascade · first competition’s winner", v:a[metric], kind:"first"});
+  rows.sort(function(x,y){ return x.v-y.v; });
+  return rows;
+}
+function renderRanking(){
+  var metric=_metric, rows=rankRows(metric);
+  setText("rank-date", "leaderboard of "+(_lb&&ms(_lb.retrieved_at)!=null?dayMonthYear(ms(_lb.retrieved_at)):"—"));
+  if(!rows.length){
+    setHtml("ranking", '<div class="rk"><div class="who"><span class="nm">—</span></div><div class="track"></div><span class="val">—</span></div>');
   } else {
-    dWho='--'; dNums='<div class="nums"><span>no lane D status loaded</span></div>'; dQ='waiting for status/lane_d.json';
+    var lo=Math.min.apply(null, rows.map(function(r){ return r.v; })), hi=Math.max.apply(null, rows.map(function(r){ return r.v; }));
+    var span=hi-lo||hi*0.05||1; lo-=span*0.15; hi+=span*0.12;
+    setHtml("ranking", rows.map(function(r){
+      var left=Math.max(0,Math.min(1,(r.v-lo)/(hi-lo)))*100, em=r.kind!=="ref";
+      return '<div class="rk '+r.kind+(em?' em':'')+'"><div class="who"><span class="nm">'+esc(r.name)+'</span><span class="org">'+esc(r.org)+'</span></div>'+
+        '<div class="track"><div class="dot" style="left:'+left.toFixed(1)+'%"></div></div><span class="val">'+r.v.toFixed(3)+'</span></div>';
+    }).join(""));
   }
-  var cardD='<div class="best-card'+(b.best==="d"?' is-best':'')+'"><div class="k"><span>Lane D king</span>'+(b.best==="d"?'<span class="tag">best</span>':'')+'</div>'+
-    '<div class="who">'+dWho+'</div>'+dNums+'<div class="q">'+dQ+'</div></div>';
-  var why={house:"the lane D king is a copy of it",
-           compared:"lower GIFT-Eval geomean(CRPS, MASE)",
-           d_unpublished:"the only king with published benchmark numbers",
-           a_pending:"not compared yet: its benchmark is pending",
-           no_d:"no lane D king loaded"}[b.why]||"";
-  var head='<div class="best-head">'+(b.best==="d"?'Lane D king':'Lane A king')+'<span class="s">'+esc(why)+'</span></div>';
-  var note='<div class="best-note">Lane B experts merge into the lane A king'+(merged!=null?' ('+esc(merged)+' merged so far)':'')+', so lane B has no separate entry.</div>';
-  el.innerHTML=head+'<div class="best-grid">'+cardA+cardD+'</div>'+note;
+  var d=cascadeII(), s=standing(d?d[metric]:null, refModels().map(function(r){ return {name:possessive(r), score:r[metric]}; }));
+  var has=d&&posNum(d[metric])&&_lb;
+  function names(xs){ return has?(xs.length?listNames(xs.map(function(r){ return r.name; })):"None"):"—"; }
+  setText("st-ahead", names(s.ahead)); setText("st-level", names(s.level)); setText("st-behind", names(s.behind));
 }
-
-// ── render: tiles ───────────────────────────────────────────────────────────
-// Explanations live behind an info icon: hover, keyboard focus, or tap.
-function infoTip(label, text){
-  if(!text) return "";
-  return '<button type="button" class="info-icon" aria-label="About '+esc(label)+'" aria-expanded="false" data-info="'+esc(text)+'"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="6.5" stroke="currentColor"/><path d="M8 7v4M8 4.5v.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>';
+// The step chart: how far the king trails the target, one point per crowning.
+var CH = {W:1000, H:320, x0:106, x1:980, yTop:40, yBase:280};
+function chartScale(pts){
+  var mx=0; pts.forEach(function(p){ if(p.gap*100>mx) mx=p.gap*100; });
+  var top=Math.max(5, Math.ceil(mx/5)*5), step=top>100?25:top>30?10:5;
+  if(top%step) top+=step-top%step;
+  return {top:top, step:step, y:function(g){ return CH.yBase-Math.max(0,Math.min(top,g*100))/top*(CH.yBase-CH.yTop); }};
 }
-(function infoHelp(){
-  var active=null, box=null, pinned=false;
-  function hide(){
-    if(active){ active.setAttribute("aria-expanded","false"); active.removeAttribute("aria-describedby"); }
-    if(box) box.hidden=true;
-    active=null; pinned=false;
-  }
-  function show(button, pin){
-    if(active!==button) hide();
-    if(!box){ box=document.createElement("div"); box.id="info-tooltip"; box.className="info-tooltip"; box.setAttribute("role","tooltip"); document.body.appendChild(box); }
-    active=button; pinned=!!pin; box.textContent=button.dataset.info; box.hidden=false;
-    button.setAttribute("aria-expanded","true"); button.setAttribute("aria-describedby",box.id);
-    position();
-  }
-  function position(){
-    if(!active||!box||box.hidden) return;
-    var r=active.getBoundingClientRect(), w=box.offsetWidth, h=box.offsetHeight;
-    if(!active.isConnected||r.bottom<0||r.top>window.innerHeight){ hide(); return; }
-    box.style.left=Math.max(12,Math.min(r.left,window.innerWidth-w-12))+"px";
-    box.style.top=Math.max(12,r.bottom+h+20>window.innerHeight?r.top-h-8:r.bottom+8)+"px";
-  }
-  function trigger(event){ return event.target.closest&&event.target.closest(".info-icon"); }
-  document.addEventListener("mouseover",function(event){ var b=trigger(event); if(b&&!pinned) show(b,false); });
-  document.addEventListener("mouseout",function(event){ if(trigger(event)===active&&!pinned) hide(); });
-  document.addEventListener("focusin",function(event){ var b=trigger(event); if(b) show(b,false); });
-  document.addEventListener("focusout",function(event){ if(trigger(event)===active) hide(); });
-  document.addEventListener("click",function(event){
-    var b=trigger(event);
-    if(!b){ hide(); return; }
-    if(active===b&&pinned) hide(); else show(b,true);
-  });
-  document.addEventListener("keydown",function(event){ if(event.key==="Escape") hide(); });
-  window.addEventListener("resize",position);
-  window.addEventListener("scroll",position,true);
-})();
-
-function tileHtml(o){
-  return '<div class="tile s-'+(o.state||"live")+'">'+
-    '<span class="k">'+esc(o.k)+infoTip(o.k,o.title)+'</span><span class="bar"></span>'+
-    '<div class="v">'+o.v+'</div><div class="q">'+(o.q||"")+'</div></div>';
+function chartSummary(metric, pts){
+  var name=METRICS[metric].word;
+  if(!pts.length) return "How far Cascade's best model trails "+REF_HEADLINE+" on its "+name+": waiting for published results.";
+  return "How far Cascade's best model trails "+REF_HEADLINE+" on its "+name+": "+pts.map(function(p,i){
+    return pct1(p.gap*100)+(i===pts.length-1&&pts.length>1?" from ":" on ")+dayMonth(p.at);
+  }).join(", ")+".";
 }
-function v2Live(){ return !!(_v2&&_v2.golive&&_v2.golive.state==="live"); }
-// Tokens on the king lineage: from v2 the trainer's own lineage counter (every
-// finished era's king leg); before it, one contracted leg per promotion
-// generation plus the king's own (the training tab's lineage depth).
-// v2 restarted lane A from a fresh random init, so its lineage counts only
-// the promotions that activated at or after [v2] from_block (_v2Gens, walked
-// from the newest record back); the v1 generations trained a different model.
-function lineageTokens(){
-  var lb=_v2&&_v2.lane_b&&_v2.lane_b.gate;
-  if(v2Live()&&lb&&Number(lb.lineage_tokens)>0) return {v:Number(lb.lineage_tokens), src:"v2"};
-  if(!allRounds().length) return null;
-  if(v2Live()){
-    var ws=_v2&&_v2.warm_start, g=_v2Gens!=null?_v2Gens:(ws&&ws.mode==="random_init"?0:null);
-    if(g==null) return null;
-    return {v:(g+1)*v2LegPoints(), src:"contract", legs:g+1, per:v2LegPoints()};
-  }
-  var legs=(_gens||0)+1, per=LEG_BUDGET.train_h*3600*LEG_BUDGET.ref_tps;
-  return {v:legs*per, src:"contract", legs:legs, per:per};
-}
-// Count the promotion generations that start at or after the v2 block:
-// newest first, stopping at the first one older than v2 (records are
-// immutable, so each is fetched once).
-var _v2Gens=null, _genStart={};
-function walkV2Gens(latest){
-  var from=v2FromBlock(), eb=eraBlocks(), n=0;
-  function step(g){
-    if(g<1){ _v2Gens=n; renderTiles(); return; }
-    var done=function(start){ if(start>=from){ n++; step(g-1); } else { _v2Gens=n; renderTiles(); } };
-    if(_genStart[g]!=null) return done(_genStart[g]);
-    fetchJSON("promotions/gen-"+g+".json",{bust:false}).then(function(rec){
-      var era=Number(rec&&rec.effective_era)||0;
-      _genStart[g]=(era&&eb)?era*eb:(Number(rec&&rec.fired_block)||0);
-      done(_genStart[g]);
-    }).catch(function(){});
-  }
-  step(latest);
-}
-function competitions(){
-  var rs=allRounds(); if(!rs.length) return null;
-  var eras={}, legs=0, eb=eraBlocks();
-  rs.forEach(function(r){
-    var b=Number(r.era_start_block)>0?Number(r.era_start_block):Math.floor(Number(r.epoch_start_block||0)/eb)*eb;
-    eras[b]=1;
-    if(r.status!=="scored") return;
-    var k=Number(r.cohort_k)||0;
-    if(!k&&r.cohort_lcbs) k=Object.keys(r.cohort_lcbs).length;
-    if(!k&&r.chal_hotkey) k=1;
-    legs+=k;
-  });
-  return {settlements:rs.length, eras:Object.keys(eras).length, legs:legs};
-}
-function miners(){
-  var seen={}, latest=null;
-  byBlock(scoredRounds()).forEach(function(r){
-    [r.king_hotkey, r.chal_hotkey].forEach(function(h){ if(h) seen[h]=1; });
-    Object.keys(r.cohort_lcbs||{}).forEach(function(h){ seen[h]=1; });
-    if(r.n_participants!=null) latest=r.n_participants;
-  });
-  var n=Object.keys(seen).length; return n?{n:n, latest:latest}:null;
-}
-function renderTiles(){
-  var t=[], lt=lineageTokens(), c=competitions(), m=miners(), cap=allRounds().length>=INDEX_MAX_KEEP;
-  t.push(tileHtml({k:"Lineage tokens", v:lt?fmtBig(lt.v):"&mdash;", state:lt?"live":"pend",
-    q:lt?(lt.src==="v2"?"king lineage · trainer counter":lt.legs+" leg"+(lt.legs===1?"":"s")+" · contract"):"awaiting first round",
-    title:lt?(lt.src==="v2"?"Series-points trained on the king lineage, counted by the trainer (status/v2.json): one contract budget per finished era king leg."
-      :"Series-points behind the king's checkpoint: one contracted leg ("+fmtBig(lt.per)+") per promotion generation"+(v2Live()?" since v2's fresh start":"")+" plus its own."):""}));
-  t.push(tileHtml({k:"Competitions", v:c?String(c.settlements):"&mdash;", state:c?"live":"pend",
-    q:c?(c.eras+" era"+(c.eras===1?"":"s")+" · "+c.legs+" challenger leg"+(c.legs===1?"":"s")):"awaiting first round",
-    title:"Settlements = signed round receipts"+(cap?" (the index keeps the latest "+INDEX_MAX_KEEP+")":"")+
-      "; eras = distinct 12 h eras they settle; challenger legs = challengers judged against the king (the cohort of each settlement)."}));
-  t.push(tileHtml({k:"Miners", v:m?String(m.n):"&mdash;", state:m?"live":"pend",
-    q:m?(m.latest!=null?m.latest+" eligible now":"judged"):"awaiting first round",
-    title:"Distinct miner hotkeys judged as king or challenger in the record; 'eligible now' = the latest settlement's participant set."}));
-  var lb=_v2&&_v2.lane_b, merged=lb&&lb.merged_total!=null?Number(lb.merged_total):null;
-  t.push(tileHtml({k:"Experts merged", v:v2Live()&&lb&&lb.active&&merged!=null?String(merged):"&mdash;", state:v2Live()&&lb&&lb.active?"live":"off",
-    q:v2Live()&&lb&&lb.active?((lb.domains||[]).length+" domains · lane B "+(lb.gate&&lb.gate.open?"open":"gated")):"lane B not launched",
-    title:"Domain-expert legs (lane B) whose change passed the gain test and every guard and was merged into the king's next era."}));
-  var g=_v2&&_v2.golive, gv="&mdash;", gq="go-live not announced", gs="off", gt="v2 = Cascade MoE Base + domain-expert lane";
-  if(g&&g.state==="live"){ gv="Live"; gs="live"; gq="since block "+g.from_block; }
-  else if(g&&g.state==="scheduled"){
-    gv="#"+g.from_block; gs="pend";
-    var secs=liveEta(g); gq=secs!=null?"in ~"+fmtDur(secs):"scheduled";
-  }
-  if(_v2&&_v2.model&&_v2.model.total_params) gt="v2 = "+(_v2.model.name||"Cascade MoE Base")+" ("+fmtBig(_v2.model.total_params)+" total / "+fmtBig(_v2.model.active_params)+" active params)";
-  t.push(tileHtml({k:"v2 · MoE", v:gv, q:gq, state:gs, title:gt}));
-  document.getElementById("tiles").innerHTML=t.join("");
-}
-// Blocks to the go-live, extrapolated from the status doc's own block.
-function liveEta(g){
-  if(!_v2||_v2.block==null||!g.from_block) return null;
-  var asOf=_v2.as_of?new Date(_v2.as_of).getTime():Date.now();
-  var est=Number(_v2.block)+Math.max(0,(Date.now()-asOf)/12000);
-  return Math.max(0,(g.from_block-est)*12);
-}
-
-// ── render: trend ───────────────────────────────────────────────────────────
-function renderTrend(){
-  var svg=document.getElementById("chart-gap"), W=1000, H=380, pad={l:70,r:18,t:16,b:40};
-  svg.setAttribute("viewBox","0 0 "+W+" "+H);
-  var ref=headlineRef(), metric=_metric, rv=ref?refVal(ref,metric):null, kvw=kingView(), ks=kvw.series;
-  document.getElementById("trend-title").textContent="King vs "+(ref?ref.model:REF_HEADLINE)+" · GIFT-Eval "+(metric==="mase"?"MASE":"CRPS");
-  document.getElementById("trend-ref").textContent=ref?ref.model:REF_HEADLINE;
-  if(rv==null||!ks.length){
-    svg.innerHTML='<text x="'+(W/2)+'" y="'+(H/2)+'" text-anchor="middle" fill="currentColor" opacity=".55" font-size="16" font-family="IBM Plex Mono,monospace">'+
-      (rv==null?"awaiting the leaderboard reference":"awaiting signed king bench reports")+'</text>';
-    document.getElementById("trend-note").textContent="--"; document.getElementById("trend-when").textContent="";
+function renderChart(){
+  var svg=document.getElementById("chart"); if(!svg) return;
+  var metric=_metric, p=progress(metric), pts=p.pts, now=Date.now(), out=[];
+  svg.setAttribute("aria-label", chartSummary(metric, pts));
+  setHtml("chart-rows", pts.map(function(x){
+    return '<tr><td>'+esc(dayMonthYear(x.at))+'</td><td>'+esc(x.comp)+'</td><td>'+esc(pct1(x.gap*100))+'</td></tr>';
+  }).join(""));
+  if(!pts.length){
+    svg.innerHTML='<text x="500" y="160" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="14" fill="#B3A68C">WAITING FOR PUBLISHED RESULTS</text>';
     return;
   }
-  var pts=ks.map(function(p){ return {at:p.at, v:(p[metric]/rv-1)*100, raw:p[metric], id:p.round_id}; });
-  var vals=pts.map(function(p){ return p.v; }).concat([0]);
-  var lo=Math.min.apply(null,vals), hi=Math.max.apply(null,vals); if(hi===lo){ hi+=1; lo-=1; }
-  var span=hi-lo; lo-=span*0.1; hi+=span*0.1;
-  var n=pts.length;
-  function X(i){ return pad.l+(n<=1?0.5:i/(n-1))*(W-pad.l-pad.r); }
-  function Y(v){ return pad.t+(1-(v-lo)/(hi-lo))*(H-pad.t-pad.b); }
-  var out=[];
-  for(var g=0;g<=4;g++){
-    var v=lo+(hi-lo)*g/4, y=Y(v);
-    out.push('<line x1="'+pad.l+'" x2="'+(W-pad.r)+'" y1="'+y.toFixed(1)+'" y2="'+y.toFixed(1)+'" stroke="currentColor" stroke-opacity=".1"/>');
-    out.push('<text x="'+(pad.l-8)+'" y="'+(y+5).toFixed(1)+'" text-anchor="end" fill="currentColor" opacity=".7" font-size="14" font-family="IBM Plex Mono,monospace">'+(v>0?"+":"")+v.toFixed(1)+'%</text>');
+  var t0=pts[0].at, t1=Math.max(now, pts[pts.length-1].at+1);
+  function X(t){ return CH.x0+(t-t0)/(t1-t0)*(CH.x1-CH.x0); }
+  var sc=chartScale(pts), split=trainingStartMs();
+  if(split!=null&&split>t0&&split<t1){
+    var sx=X(split);
+    out.push('<rect x="'+sx.toFixed(1)+'" y="20" width="'+(CH.x1-sx).toFixed(1)+'" height="260" fill="#212B25"></rect>');
+    out.push('<line x1="'+sx.toFixed(1)+'" x2="'+sx.toFixed(1)+'" y1="20" y2="280" stroke="rgba(232,225,211,0.4)"></line>');
+    out.push('<g font-family="IBM Plex Mono, monospace" font-size="12" letter-spacing="1.4" fill="#B3A68C"><text x="70" y="34">SYNTHETIC DATA COMPETITION</text>'+
+      '<text x="'+(sx+12).toFixed(1)+'" y="34">MODEL TRAINING COMPETITION</text></g>');
   }
-  var y0=Y(0);
-  out.push('<line x1="'+pad.l+'" x2="'+(W-pad.r)+'" y1="'+y0.toFixed(1)+'" y2="'+y0.toFixed(1)+'" stroke="var(--warn)" stroke-width="2" stroke-dasharray="7 5"/>');
-  out.push('<text x="'+(W-pad.r)+'" y="'+(y0-7).toFixed(1)+'" text-anchor="end" fill="var(--warn)" font-size="13" font-family="IBM Plex Mono,monospace">'+esc(ref.model)+' '+num(rv,3)+'</text>');
-  var d=pts.map(function(p,i){ return (i?"L":"M")+X(i).toFixed(1)+" "+Y(p.v).toFixed(1); }).join(" ");
-  if(n>1) out.push('<path d="'+d+'" fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round"/>');
-  pts.forEach(function(p,i){
-    var pend=i===n-1&&!kvw.current;
-    out.push('<circle cx="'+X(i).toFixed(1)+'" cy="'+Y(p.v).toFixed(1)+'" r="'+(i===n-1?5.5:3)+'" fill="'+(pend?'var(--paper)':'var(--accent)')+'" stroke="'+(pend?'var(--accent)':'var(--paper)')+'" stroke-width="'+(pend?2:1.5)+'"><title>'+
-      esc(prettyDay(p.at)+" · king "+num(p.raw,4)+" · "+(p.v>0?"+":"")+p.v.toFixed(2)+"% vs "+ref.model+(pend?" · pending":""))+'</title></circle>');
+  var grid=[], labels=[];
+  for(var v=sc.step; v<=sc.top; v+=sc.step) grid.push('<line x1="60" x2="980" y1="'+sc.y(v/100).toFixed(1)+'" y2="'+sc.y(v/100).toFixed(1)+'"></line>');
+  for(var w=0; w<=sc.top; w+=sc.step) labels.push('<text x="50" y="'+(sc.y(w/100)+4).toFixed(1)+'">'+w+'%</text>');
+  out.push('<g stroke="rgba(232,225,211,0.14)">'+grid.join("")+'</g>');
+  out.push('<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C" text-anchor="end">'+labels.join("")+'</g>');
+  var headline=p.closed==null?null:p.first&&p.first.baseline&&p.now!=null?pct1(p.first.gap*100)+" → "+pct1(p.now*100)+" since launch"
+    :spanWords(p.weeks)?"Gap down "+Math.round(p.closed*100)+"% in "+spanWords(p.weeks):null;
+  if(headline)
+    out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">'+esc(headline)+'</text>');
+  out.push('<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>');
+  // the target label sits on the left, after the launch marker: the right of
+  // the 0% line is where the current king's line runs
+  var lm=launchMs(), tgt="AS ACCURATE AS "+REF_HEADLINE.toUpperCase();
+  var tx=lm!=null?66+(11+tick(lm).length)*7.3+28:66;
+  out.push('<text x="'+tx.toFixed(1)+'" y="270" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">'+esc(tgt)+'</text>');
+  if(lm!=null) out.push('<text x="66" y="270" font-family="IBM Plex Mono, monospace" font-size="12" fill="#B3A68C">&larr; LAUNCHED '+esc(tick(lm))+'</text>');
+  var d="M"+X(pts[0].at).toFixed(1)+" "+sc.y(pts[0].gap).toFixed(1);
+  for(var i=1;i<pts.length;i++) d+=" H"+X(pts[i].at).toFixed(1)+" V"+sc.y(pts[i].gap).toFixed(1);
+  d+=" H"+CH.x1;
+  if(pts.length>1) out.push('<path d="'+d+'" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>');
+  var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
+  // captions value labels must clear: [x from, x to, baseline y]
+  var fixed=[[tx, tx+tgt.length*7.9, 270]];
+  if(lm!=null) fixed.push([66, 66+(11+tick(lm).length)*7.3, 270]);
+  if(headline) fixed.push([965-26*14, 965, 84]);
+  pts.forEach(function(q,i){
+    var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
+    var lab=pct1(q.gap*100)+(q.baseline?" · SEASONAL NAIVE":drop&&!q.king?" · NEW KING":"");
+    if(q.baseline){
+      // a baseline, not a king: a hollow marker, the label starting at the point
+      marks.push('<rect x="'+(x-5).toFixed(1)+'" y="'+(y-5).toFixed(1)+'" width="10" height="10" fill="#141B17" stroke="#EE6254" stroke-width="2"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
+      labs.push({x:x-6+lab.length*7.9/2, py:y, text:lab});
+    }else{
+      marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
+      // the current king's value rides in its caption, not under the point
+      if(!q.king) labs.push({x:x+(drop?28:0), py:y, text:lab});
+    }
+    if(q.king){
+      // two lines at the king's own marker: right of it when there is room,
+      // else ending at it (never slid over an earlier king's marker)
+      var cap="Cascade II · current king", val=pct1(q.gap*100)+(q.gap>=0?" behind":" ahead");
+      var cw=cap.length*8.6, right=x+14+cw<=CH.x1, cx=right?x+14:x-14, anchor=right?"start":"end";
+      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-30).toFixed(1)+'" text-anchor="'+anchor+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">'+esc(cap)+'</text>');
+      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-12).toFixed(1)+'" text-anchor="'+anchor+'" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">'+esc(val)+'</text>');
+      fixed.push(right?[cx, cx+cw, y-30]:[cx-cw, cx, y-30]);
+      fixed.push(right?[cx, cx+val.length*7.9, y-12]:[cx-val.length*7.9, cx, y-12]);
+    }
+    if(x-lastTick>=60){ ticks.push('<text x="'+x.toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(q.at))+'</text>'); lastTick=x; }
   });
-  var ticks=n<=4?pts.map(function(_,i){ return i; }):[0,Math.round((n-1)/3),Math.round(2*(n-1)/3),n-1], seen={};
-  ticks.forEach(function(i){ var lab=shortDay(pts[i].at); if(!lab||seen[lab]) return; seen[lab]=1;
-    out.push('<text x="'+X(i).toFixed(1)+'" y="'+(H-12)+'" text-anchor="'+(i===0?"start":(i===n-1?"end":"middle"))+'" fill="currentColor" opacity=".7" font-size="13" font-family="IBM Plex Mono,monospace">'+esc(lab)+'</text>'); });
-  out.push('<text transform="rotate(-90)" x="'+(-(pad.t+(H-pad.t-pad.b)/2))+'" y="14" text-anchor="middle" fill="currentColor" opacity=".6" font-size="12" font-family="IBM Plex Mono,monospace">gap (below 0 = ahead)</text>');
+  // Value labels, newest first, under the point or else above it, never on a
+  // caption or another label; one with no free place is left off (kings
+  // crowned days apart): its marker keeps a tooltip and the table below lists
+  // every value. 13px IBM Plex Mono is ~7.9px a glyph.
+  var drawn=fixed.slice();
+  for(var j=labs.length-1;j>=0;j--){
+    var L=labs[j], w=L.text.length*7.9+10, a=L.x-w/2, b=L.x+w/2;
+    var spots=[L.py+28, L.py-14].filter(function(y){ return y>=CH.yTop+12&&y<=CH.yBase-6; });
+    // 13px text: baselines 15px apart do not touch
+    var free=spots.filter(function(y){ return !drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(y-r[2])<15; }); });
+    if(!free.length) continue;
+    drawn.push([a,b,free[0]]);
+    vals.unshift('<text x="'+L.x.toFixed(1)+'" y="'+free[0].toFixed(1)+'">'+esc(L.text)+'</text>');
+  }
+  if(split!=null&&split>t0&&split<t1&&Math.abs(X(split)-lastTick)>=60) ticks.push('<text x="'+X(split).toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(split))+'</text>');
+  ticks.push('<text x="980" y="306" text-anchor="end">TODAY</text>');
+  out.push('<g fill="#EE6254">'+marks.join("")+'</g>');
+  out.push('<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3" text-anchor="middle">'+vals.join("")+'</g>');
+  out.push('<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C">'+ticks.join("")+'</g>');
+  if(pts.length<2) out.push('<text x="540" y="200" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C">the chart fills in when a second king is crowned</text>');
   svg.innerHTML=out.join("");
-  var last=pts[n-1];
-  document.getElementById("trend-note").textContent=(kvw.size?kvw.size+" · ":"")+n+" benched settlements · latest "+(last.v>0?"+":"")+last.v.toFixed(1)+"%"+(kvw.current?"":" (pending)");
-  document.getElementById("trend-when").textContent=prettyDay(last.at);
 }
-
-// ── chrome ──────────────────────────────────────────────────────────────────
-var SOC_ICONS = {
-  x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.638 7.584H.474l8.6-9.83L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.486 3.24H4.298Z"/></svg>',
-  discord: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.865-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.058a.082.082 0 0 0 .031.056 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028 14.09 14.09 0 0 0 1.226-1.994.076.076 0 0 0-.041-.106 13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128c.126-.094.252-.192.372-.291a.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.009c.12.099.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.03zM8.02 15.331c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.956-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.956 2.418-2.157 2.418zm7.975 0c-1.183 0-2.157-1.085-2.157-2.419 0-1.333.955-2.419 2.157-2.419 1.21 0 2.176 1.096 2.157 2.42 0 1.333-.946 2.418-2.157 2.418Z"/></svg>',
-  github: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>'
-};
-function renderCommunity(){
-  var el=document.getElementById("soc-links"), names={x:"X", discord:"Discord", github:"GitHub"};
-  el.innerHTML=["x","discord","github"].map(function(k){
-    var url=COMMUNITY[k]; if(!url) return "";
-    return '<a href="'+esc(url)+'" target="_blank" rel="noopener" title="'+names[k]+'" aria-label="'+names[k]+'">'+SOC_ICONS[k]+'</a>';
-  }).join("");
+function renderCards(){
+  var t=target(), a=cascadeI(), d=cascadeII(), lm=launchMs(), tv=t&&t[HERO_METRIC];
+  setText("c1-label", "synthetic data · finished "+(a&&a.end!=null?dayMonthYear(a.end):"—"));
+  if(a){
+    var ga=gap(a[HERO_METRIC], tv);
+    setText("c1-text", "Our first competition’s winner"+(lm!=null&&a.end!=null?", which ran from "+dayMonth(lm)+" to "+dayMonthYear(a.end):"")+"."+
+      (ga!=null?" It finished "+Math.abs(ga).toFixed(1)+"% "+(ga>=0?"less":"more")+" accurate than "+REF_HEADLINE+".":""));
+  } else setText("c1-text", "—");
+  var dl=document.getElementById("c2-download");
+  if(d){
+    var gd=gap(d[HERO_METRIC], tv);
+    setText("c2-text", "The best model so far, from a developer who trained it their own way."+
+      (d.at!=null?" It took the title on "+dayMonthYear(d.at):" It holds the title")+(gd!=null?" and is "+Math.abs(gd).toFixed(1)+"% "+(gd>=0?"less":"more")+" accurate than "+REF_HEADLINE:"")+"."+
+      " It holds the title until someone beats it.");
+    if(dl){ dl.hidden=!d.url; if(d.url) dl.href=d.url; }
+  } else {
+    setText("c2-text", "—");
+    if(dl) dl.hidden=true;
+  }
 }
-function renderFoot(){
-  var kvw=kingView(), king=kvw.king, parts=[];
-  parts.push('<a href="'+KING_GITHUB+'" target="_blank" rel="noopener" title="The sitting king&rsquo;s generator code (champions/king)">king generator</a>');
-  var r=byBlock(scoredRounds()).pop();
-  // a crowning round's king_gen_ref is the DEPOSED king's: the new king's is chal_gen_ref
-  var ref=r&&r.post_round_king_hotkey?(r.dethroned?r.chal_gen_ref:r.king_gen_ref):null;
-  if(ref) parts.push('<a href="'+genUrl(ref)+'" target="_blank" rel="noopener" title="'+esc(ref)+'">registry digest</a>');
-  if(king) parts.push('<span title="'+esc(king.pointer)+'">king checkpoint · settlement '+esc(String(king.round_id).slice(0,8))+(kvw.current?'':' · pending')+'</span>');
-  parts.push('<span>signed receipts · bench reports · leaderboard reference</span>');
-  document.getElementById("foot").innerHTML=parts.join("");
+function renderCtas(){
+  var o=document.getElementById("cta-overview"), c=document.getElementById("cta-contact");
+  if(o){ o.hidden=!OVERVIEW_URL; if(OVERVIEW_URL) o.href=OVERVIEW_URL; }
+  if(c){ c.hidden=!CONTACT_URL; if(CONTACT_URL) c.href=CONTACT_URL; }
+  // the sentence names only what the buttons offer
+  setText("next-text", OVERVIEW_URL&&CONTACT_URL?"Read how Cascade works and where it’s going, or talk to the team directly on Telegram."
+    :OVERVIEW_URL?"Read how Cascade works and where it’s going.":"Talk to the team directly on Telegram.");
 }
 function renderChrome(){
-  var sub=(_index&&_index.subnet)||{};
-  document.getElementById("tb-netuid").textContent=sub.netuid!=null?("#"+sub.netuid):"--";
-  document.getElementById("tb-updated").textContent=_index&&_index.updated_at?timeAgo(_index.updated_at):"--";
-  document.getElementById("tb-live").hidden=_state!=="live";
-  var el=document.getElementById("net-badge");
-  el.textContent=IS_TESTNET?"TESTNET":"MAINNET";
-  el.className="net-badge "+(IS_TESTNET?"net-testnet":"net-mainnet");
+  var b=document.getElementById("net-badge"); if(b) b.hidden=!IS_TESTNET;
   if(IS_TESTNET&&document.title.indexOf("testnet")!==0) document.title="testnet · "+document.title;
-  var b=document.getElementById("data-banner");
-  if(_state==="live"){ b.hidden=true; return; }
-  b.hidden=false;
-  b.className="data-banner "+(_state==="offline"?"offline":"loading");
-  b.textContent=_state==="offline"?"Can’t reach the public record right now — showing nothing rather than stale numbers.":"Loading the public record…";
+  renderLive(); renderNotes();
 }
-function renderAll(){ renderChrome(); renderHero(); renderBest(); renderTiles(); renderTrend(); renderFoot(); }
-
-document.getElementById("theme-toggle").addEventListener("click", function(){
-  var dark=document.documentElement.dataset.theme!=="dark";
-  document.documentElement.dataset.theme=dark?"dark":"light";
-  try { localStorage.setItem("cascDashTheme", dark?"dark":"light"); } catch(e) {}
-  this.textContent=dark?"LIGHT":"DARK";
-});
-document.getElementById("theme-toggle").textContent=document.documentElement.dataset.theme==="dark"?"LIGHT":"DARK";
+function renderAll(){ renderChrome(); renderHero(); renderToggle(); renderRanking(); renderChart(); renderCards(); renderCtas(); }
+function pickMetric(m){ if(!METRICS[m]) return; _metric=m; renderToggle(); renderRanking(); renderChart(); }
 (function(){
-  var bs=document.querySelectorAll("[data-metric]");
-  for(var i=0;i<bs.length;i++) bs[i].addEventListener("click", function(){
-    _metric=this.dataset.metric;
-    for(var j=0;j<bs.length;j++) bs[j].classList.toggle("on", bs[j]===this);
-    renderHero(); renderTrend();
-  });
+  var a=document.getElementById("m-mase"), b=document.getElementById("m-crps");
+  if(a) a.addEventListener("click", function(){ pickMetric("mase"); });
+  if(b) b.addEventListener("click", function(){ pickMetric("crps"); });
 })();
 
-var _pollN=0;
 function poll(){
-  _pollN++;
   fetchJSON("receipts/index.json")
-    .then(function(d){ _rawIndex=collapseByRound(d); _index=v2Scope(_rawIndex); _state="live"; renderAll(); scanBench(); })
-    .catch(function(){ _state="offline"; renderChrome(); });
-  fetchJSON("status/chain.json").then(function(d){ _chain=d; renderTiles(); }).catch(function(){});
-  // v2 status (trainer, unsigned): go-live, lineage counter, merged experts
-  fetchJSON("status/v2.json").then(function(d){ _v2=d; if(_rawIndex){ _index=v2Scope(_rawIndex); renderAll(); } else { renderTiles(); renderBest(); } }).catch(function(){});
-  if(_pollN===1||_pollN%10===0||!_lb)
-    fetchJSON("benchmarks/leaderboard-reference.json").catch(function(){
+    .then(function(d){ _rawIndex=collapseByRound(d); _index=v2Scope(_rawIndex); _failed.index=false; renderAll(); scanBench(); })
+    .catch(function(){ _index=_rawIndex=null; _failed.index=true; renderAll(); });
+  fetchJSON("status/chain.json").then(function(d){ _chain=(d&&typeof d==="object")?d:null; renderAll(); })
+    .catch(function(){ _chain=null; renderAll(); });
+  // competition status (trainer, unsigned): go-live and the sitting king pointer
+  fetchJSON("status/v2.json").then(function(d){ _v2=d; if(_rawIndex) _index=v2Scope(_rawIndex); _failed.v2=false; renderAll(); })
+    .catch(function(){ _v2=null; _failed.v2=true; renderAll(); });
+  fetchJSON("benchmarks/leaderboard-reference.json").catch(function(){
       // the bucket copy can 403/404: fall back to the packaged reference the
       // static host serves (index.html does the same for the model catalog)
       return fetch("data/gift-eval-reference.json",{cache:"no-cache"}).then(function(response){
         if(!response.ok) throw Error("leaderboard reference unavailable");
         return response.json();
       });
-    }).then(function(d){ if(d&&Array.isArray(d.models)){ _lb=d; renderHero(); renderTrend(); } }).catch(function(){});
-  // lane D (validator, unsigned): the lane D king for the best-model panel
-  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; renderHero(); renderBest(); }).catch(function(){});
-  fetchJSON("promotions/index.json").then(function(d){ _gens=Number(d&&d.latest_generation)||0; walkV2Gens(_gens); renderTiles(); }).catch(function(){});
+    }).then(function(d){ if(d&&Array.isArray(d.models)){ _lb=d; _failed.lb=false; renderAll(); } else throw Error("bad reference"); })
+    .catch(function(){ _lb=null; _failed.lb=true; renderAll(); });
+  // model training (validator, unsigned): the current king and its bench
+  fetchJSON("status/lane_d.json").then(function(d){ _ld=(d&&typeof d==="object")?d:null; _failed.ld=false; renderAll(); })
+    .catch(function(){ _ld=null; _failed.ld=true; renderAll(); });
 }
-renderCommunity();
 renderAll();
 poll();
 setInterval(function(){ if(!document.hidden) poll(); }, POLL_MS);
 document.addEventListener("visibilitychange", function(){ if(!document.hidden) poll(); });
-setInterval(renderTiles, 60000);   // tick the go-live countdown
+setInterval(renderLive, 30000);   // tick "updated N min ago"
 </script>
-</body>
-</html>
+</body></html>

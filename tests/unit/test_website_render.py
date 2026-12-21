@@ -154,7 +154,8 @@ def _bucket(*, v2_from: int, block: int, lane_b: bool) -> dict:
 
 INDEX_CALLS = ["renderAll()", "setPage('laneb')", "renderLaneB()", "setPage('train')",
                "renderTrain()", "setPage('main')", "renderV2Strip()"]
-STAKE_CALLS = ["renderAll()", "_metric='crps'; renderHero(); renderTrend();", "renderTiles()"]
+# the scoreboard (redesign 2026-12-18): render, then flip the accuracy toggle both ways
+STAKE_CALLS = ["renderAll()", "pickMetric('crps')", "pickMetric('mase')"]
 
 
 @pytest.mark.parametrize("era_start,current", [(46800, True), (43200, False), (50400, False)])
@@ -230,22 +231,20 @@ def test_mainnet_today_v2_not_announced(tmp_path):
     assert _html(els, "base-arch") == "toto2"
     assert "not been announced" in _html(els, "lb-gate")
     assert "verdict" in els and _html(els, "verdict")          # lane A renders as before
-    assert "lane A" in _html(els, "v2-split")
+    assert "synthetic data" in _html(els, "v2-split")
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", STAKE_CALLS, tmp_path)
-    tiles = _html(st, "tiles")
-    assert "go-live not announced" in tiles and "Lineage tokens" in tiles
-    hero = _html(st, "hero")
-    assert "Timestral-209M" in hero and "Cascade king" in hero and "% " not in hero[:0]
-    assert "would place" in hero
+    ranking = _html(st, "ranking")
+    assert "Timestral-209M" in ranking and "Cascade I" in ranking    # the final synthetic data king
+    assert "leaderboard of" in _html(st, "rank-date")
 
 
 def test_mainnet_scheduled_counts_down(tmp_path):
     fx = _bucket(v2_from=9_600_000, block=9_500_000, lane_b=False)
     els = _render("index.html", fx, "dashboard.casdesub.net", INDEX_CALLS, tmp_path)
     assert _html(els, "v2-state") == "v2 · block 9600000"
-    assert "lane A goes live at block <b>9600000</b>" in _html(els, "v2-body")
+    assert "synthetic data goes live at block <b>9600000</b>" in _html(els, "v2-body")
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", STAKE_CALLS, tmp_path)
-    assert "#9600000" in _html(st, "tiles") and "in ~" in _html(st, "tiles")
+    assert _html(st, "t-weeks") == "\u2014"          # not open yet: no weeks since launch
 
 
 @pytest.mark.parametrize("b_start", [0, 60000])
@@ -255,12 +254,12 @@ def test_v2_live_with_lane_b_off_or_scheduled(tmp_path, b_start):
     els = _render("index.html", fx, "dashboard.casdesub.net", INDEX_CALLS, tmp_path)
     assert _html(els, "v2-state") == "v2 live"
     if b_start:
-        assert "lane B scheduled at block <b>60000</b>" in _html(els, "v2-body")
+        assert "model design scheduled at block <b>60000</b>" in _html(els, "v2-body")
         assert "full allocation" in _html(els, "lb-gate")
     else:
-        assert "lane A has the full allocation" in _html(els, "v2-body")
-        assert "Lane B has not launched" in _html(els, "lb-gate")
-    assert "Lane B not launched" in _html(els, "lb-domains")
+        assert "synthetic data has the full allocation" in _html(els, "v2-body")
+        assert "Model design has not launched" in _html(els, "lb-gate")
+    assert "Model design not launched" in _html(els, "lb-domains")
 
 
 def test_testnet_live_lane_b(tmp_path):
@@ -269,7 +268,7 @@ def test_testnet_live_lane_b(tmp_path):
     assert _html(els, "v2-state") == "v2 live"
     assert _html(els, "base-arch") == "Cascade MoE Base - 191.5M"
     split = _html(els, "v2-split")
-    assert "lane A 50%" in split and "lane B 35%" in split and "burn 15%" in split
+    assert "synthetic data 50%" in split and "model design 35%" in split and "burn 15%" in split
     gate = _html(els, "lb-gate")
     assert "● open" in gate and "260B" in gate
     doms = _html(els, "lb-domains")
@@ -284,9 +283,7 @@ def test_testnet_live_lane_b(tmp_path):
     assert "block 1" in moe and 'class="dead"' in moe
     assert "metro-v1:expert:" in _html(els, "lb-enter")
     st = _render("stakeholders.html", fx, "testnet.casdesub.net", STAKE_CALLS, tmp_path)
-    tiles = _html(st, "tiles")
-    assert "Live" in tiles and "260B" in tiles and ">1<" in tiles.replace("Experts merged", "")
-    assert "not comparable" in _html(st, "hero")       # testnet's truncated battery
+    assert st["net-badge"]["hidden"] is False          # a testnet host says so
 
 
 def test_nothing_published_renders_pending_states(tmp_path):
@@ -294,7 +291,8 @@ def test_nothing_published_renders_pending_states(tmp_path):
     assert _html(els, "v2-state") == "v2 · status pending"
     assert "not published" in _html(els, "lb-gate")
     st = _render("stakeholders.html", {}, "dashboard.casdesub.net", STAKE_CALLS, tmp_path)
-    assert "awaiting" in _html(st, "hero") and "awaiting" in _html(st, "tiles")
+    assert _html(st, "gap-closed") == "\u2014" and _html(st, "t-togo") == "\u2014"
+    assert "WAITING FOR PUBLISHED RESULTS" in _html(st, "chart")
 
 
 # ── 2026-11-04: a rejected king re-sync receipt superseded the crowning ──────
@@ -356,7 +354,7 @@ def test_index_keeps_the_new_king_behind_a_rejected_resync(tmp_path):
     assert not els["la-ladder-wrap"]["hidden"]
     ladder = _html(els, "la-ladder")
     assert "50%" in ladder and "9464400" in ladder and "king_hk" in ladder
-    assert "lane A" in _html(els, "v2-split")
+    assert "synthetic data" in _html(els, "v2-split")
     reigns = _html(els, "reigns")
     assert "before the index window" in reigns and "genesis" not in reigns and "#1" not in reigns
 
@@ -365,13 +363,14 @@ def test_index_keeps_the_new_king_behind_a_rejected_resync(tmp_path):
 def test_stakeholders_hero_is_the_new_king_not_the_defender(tmp_path, current):
     fx, _rid = _crowning_then_resync(v2_pointer=PTR if current else OLD_PTR.replace("0" * 64, "9" * 64))
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
-    hero = _html(st, "hero")
-    assert "king MASE <b>0.500</b>" in hero and "0.900" not in hero
-    assert ("pending" in hero) != current
-    foot = _html(st, "foot")
-    assert "bob/gen" in foot and "alice/gen" not in foot        # chal_gen_ref on a crowning
-    assert ("pending" in foot) != current
-    assert "toto2-4m" in _html(st, "trend-note")
+    # Cascade I is the crowning's NEW king (the challenger entry), never the defender
+    ranking = _html(st, "ranking")
+    assert "Cascade I" in ranking and "0.500" in ranking and "0.900" not in ranking
+    ref = json.loads((WEB / "data" / "gift-eval-reference.json").read_text())
+    t = next(m for m in ref["models"] if m["model"] == "Timestral-209M")["cascade"]["mase"]
+    rows = _html(st, "chart-rows")
+    assert "synthetic data" in rows and f"{abs(0.5 / t - 1) * 100:.1f}%" in rows
+    assert f"{(0.9 / t - 1) * 100:.1f}%" not in rows
 
 
 def test_stakeholders_trend_never_joins_model_sizes(tmp_path):
@@ -387,13 +386,12 @@ def test_stakeholders_trend_never_joins_model_sizes(tmp_path):
         "if(kingSeries().length!==2) throw Error('both sizes are king points')",
         "if(kingView().series.length!==1||kingView().size!=='toto2-4m') throw Error('sizes joined')"],
         tmp_path)
-    assert "toto2-4m · 1 benched settlements" in _html(st, "trend-note")
+    assert _html(st, "chart-rows").count("<tr>") == 1          # one size on the line
 
 
 def test_stakeholders_hero_falls_back_to_the_packaged_reference(tmp_path):
     fx = _bucket(v2_from=0, block=9_500_000, lane_b=False)
     fx["data/gift-eval-reference.json"] = fx.pop("benchmarks/leaderboard-reference.json")
     st = _render("stakeholders.html", fx, "dashboard.casdesub.net", STAKE_CALLS, tmp_path)
-    hero = _html(st, "hero")
-    assert "Timestral-209M" in hero and "would place" in hero
-    assert "awaiting the leaderboard reference" not in hero
+    assert "Timestral-209M" in _html(st, "ranking")
+    assert _html(st, "rank-date") != "leaderboard of \u2014"

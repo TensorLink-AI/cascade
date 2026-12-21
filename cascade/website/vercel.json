@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "ignoreCommand": "[ \"$VERCEL_GIT_COMMIT_REF\" != \"main\" ]",
+  "ignoreCommand": "case \"$VERCEL_GIT_COMMIT_REF\" in main|feat/website-*) exit 1;; *) exit 0;; esac",
   "rewrites": [
     {
       "source": "/scoreboard",
@@ -239,6 +239,19 @@
     },
     {
       "source": "/llms.txt",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "text/plain; charset=utf-8"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=60"
+        }
+      ]
+    },
+    {
+      "source": "/llms-:competition.txt",
       "headers": [
         {
           "key": "Content-Type",
