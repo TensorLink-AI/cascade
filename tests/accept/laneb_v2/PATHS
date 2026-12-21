@@ -43,3 +43,7 @@ cascade/validator/loop.py
 cascade/validator/main.py
 tests/unit/test_laneb_arch_dispatch.py
 deploy/cascade-laneb-arch-intake.service
+# Pinned reference (owner 2026-12-21): [lane_b_arch.reference] replaces the lane D king as lane B's
+# geometry / param-cap / wall base and vacant-slot bar; no re-check vs the lane D king.
+tests/unit/test_laneb_arch_reference.py
+cascade/website/llms-model-design.txt

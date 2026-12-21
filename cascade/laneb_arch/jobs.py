@@ -22,6 +22,12 @@ the CURRENT lane D king on that settlement's fresh lane B draw. Its row is
 challenger fold; a lost or faulted defence vacates the king at the next fold
 (:func:`cascade.laneb_arch.crown.vacate_reason`).
 
+With a pinned reference (owner 2026-12-21, ``[lane_b_arch.reference]``) no
+defence job is planned, and a job paired against the vacant slot is keyed
+``<settlement>:<entry>:<reference digest>`` (``king_kind = "reference"``);
+its ``pins`` hold ``reference_digest`` / ``reference_params`` where they hold
+``lane_d_digest`` / ``lane_d_king_params`` without one.
+
 Plan-time pins (REVIEW 2026-12-09 lesson 5): ``job["pins"]`` holds the pool
 snapshot sha256, the draw seed, the drawn window-id hash, the lane D king and
 the parameter cap the job was planned with; the run re-derives them and

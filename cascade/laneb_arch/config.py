@@ -15,7 +15,10 @@ The file is optional; absent = the track is OFF. Unknown keys are refused
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
 import tomllib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -36,6 +39,19 @@ WEIGHT_DTYPES = ("F32", "BF16")
 # runtime image digest are filled in at pod time (base_pin_problems refuses
 # the pin until they are).
 BASE_MODEL_REPO = "amazon/chronos-3-large"
+
+# Owner 2026-12-21: the optional [lane_b_arch.reference] table pins a TRAINED
+# checkpoint (the 69.02M Cascade MoE base, deploy/presets/cascade-moe-v2-7m.toml)
+# that replaces the lane D king as lane B's geometry base, parameter-cap base,
+# wall reference and vacant-slot bar, and turns the per-settlement re-check
+# against the lane D king OFF. Absent / empty = the lane D king rule, unchanged.
+REFERENCE_KEYS = ("label", "repo", "revision", "key", "config_sha256", "weights_sha256")
+REFERENCE_FILES = ("config.json", "weights.safetensors")
+_REF_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
+_REF_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,255}")
+_REF_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+-]{0,63}")
+_REF_HEX40 = re.compile(r"[0-9a-f]{40}")
+_REF_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -102,6 +118,11 @@ class ArchConfig:
     base_model: dict = field(default_factory=dict)
     base_floor: float = 0.1             # denominator >= base_floor x the bar's CRPS
     base_clip: float = 2.0              # each per-window term clipped to +- base_clip
+    # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
+    # reference_problems): {label, repo + revision | key, config_sha256,
+    # weights_sha256}. Empty = the CURRENT lane D king plays every reference
+    # role (the pre-2026-12-21 rule, unchanged).
+    reference: dict = field(default_factory=dict)
     # pod
     pod_sku: str = "L40S"
     pod_image: str = ""                 # repo@sha256:<64 hex>; required when enabled
@@ -160,6 +181,10 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("singleton_tol must be in (0, 0.01]")
     out += side_config_problems(c)
     out += base_config_problems(c)
+    if not isinstance(c.reference, dict):
+        out.append("reference must be a table")
+    elif c.reference:
+        out += reference_problems(c.reference)
     if c.pod_sku not in ALLOWED_SKUS:
         out.append(f"pod_sku must be one of {ALLOWED_SKUS} (torch 2.4.1 kernels; never Blackwell)")
     if c.pod_torch != PINNED_TORCH:
@@ -256,6 +281,58 @@ def base_config_problems(c: ArchConfig) -> list[str]:
     return out
 
 
+def reference_problems(ref) -> list[str]:
+    """Why ``ref`` cannot serve as lane B's pinned reference; ``[]`` when it
+    names exactly one source (a Hugging Face ``repo`` at a 40-hex
+    ``revision``, or an object ``key`` prefix in the lane D vault bucket), the
+    sha256 of both checkpoint files and a short ``label``."""
+    if not isinstance(ref, dict) or not ref:
+        return ["reference is not pinned"]
+    out = []
+    unknown = sorted(set(ref) - set(REFERENCE_KEYS))
+    if unknown:
+        out.append(f"reference: unknown keys {unknown} (known {list(REFERENCE_KEYS)})")
+    label = ref.get("label")
+    if not isinstance(label, str) or not _REF_LABEL.fullmatch(label):
+        out.append("reference: label must be a short plain name (<= 64 chars)")
+    repo, rev, key = ref.get("repo"), ref.get("revision"), ref.get("key")
+    hub = repo is not None or rev is not None
+    if hub and key is not None:
+        out.append("reference: name ONE source, repo + revision OR key")
+    elif hub:
+        if not isinstance(repo, str) or not _REF_REPO.fullmatch(repo) or ".." in repo:
+            out.append("reference: repo must be <org>/<name>")
+        if not isinstance(rev, str) or not _REF_HEX40.fullmatch(rev):
+            out.append("reference: revision must be a 40-hex Hub commit")
+    elif key is not None:
+        if (not isinstance(key, str) or not _REF_KEY.fullmatch(key) or ".." in key
+                or "//" in key or key.endswith("/")):
+            out.append("reference: key must be a relative object prefix (no '..', '//', "
+                       "leading or trailing '/')")
+    else:
+        out.append("reference: no source (repo + revision, or key)")
+    for k in ("config_sha256", "weights_sha256"):
+        v = ref.get(k)
+        if not isinstance(v, str) or not _REF_HEX64.fullmatch(v):
+            out.append(f"reference: {k} must be 64 lowercase hex")
+    return out
+
+
+def reference_files(ref) -> dict:
+    """``{file name: sha256}`` of the pinned reference checkpoint."""
+    return {"config.json": str(ref["config_sha256"]),
+            "weights.safetensors": str(ref["weights_sha256"])}
+
+
+def reference_digest(ref) -> str:
+    """The reference's identity: sha256 of the canonical JSON of its two
+    file pins (sorted keys, compact separators). Independent of where it is
+    fetched from and of its label. It names the bar in job keys and verdict
+    rows wherever the lane D king's digest stands without a reference."""
+    blob = json.dumps(reference_files(ref), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 def _digest_ref(ref: str) -> bool:
     if not isinstance(ref, str) or "@sha256:" not in ref:
         return False
@@ -280,6 +357,11 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
         raise ValueError(f"laneb_arch.toml: unknown keys {unknown}")
     if "side_inputs_allowed" in table:
         table = {**table, "side_inputs_allowed": tuple(table["side_inputs_allowed"])}
+    if "reference" in table:
+        # [lane_b_arch.reference] (owner 2026-12-21): a sub-table; anything
+        # else is refused by config_problems ("reference must be a table")
+        ref = table["reference"]
+        table = {**table, "reference": dict(ref) if isinstance(ref, dict) else ref}
     return ArchConfig(**table)
 
 
@@ -359,7 +441,9 @@ def lane_d_param_cap(c: ArchConfig, lane_d_weights) -> tuple[int, int]:
     """``(lane D king params, cap)``: the CURRENT lane D king's element
     count (its weights.safetensors header, torch-free) and
     ``floor(param_cap_factor x`` it). The caller re-reads it every settlement
-    (owner 2026-12-09: the cap is pinned to the current lane D king)."""
+    (owner 2026-12-09: the cap is pinned to the current lane D king). With a
+    pinned reference (owner 2026-12-21) the caller passes the REFERENCE's
+    weights instead: ``(reference params, floor(param_cap_factor x`` them))."""
     from .artifact import base_param_count
 
     base = int(base_param_count(Path(lane_d_weights)))

@@ -40,12 +40,87 @@ seccomp, cgroup caps).
 
   `public_weight = 0` is the earlier live-only rule. Rows carry `target_lcb`
   (the combined LCB), `live_lcb` and `public_weight`.
-- **Both kings.** A challenger to a sitting arch king must also beat the
-  current lane D king on the same windows. The arch king is re-checked
-  against the lane D king every settlement.
+- **Both kings** (the lane D king rule, used while no reference is pinned).
+  A challenger to a sitting arch king must also beat the current lane D king
+  on the same windows. The arch king is re-checked against the lane D king
+  every settlement.
+- **Pinned reference** (owner 2026-12-21, armed by the main validator's
+  `laneb_arch.toml`; see below). When `[lane_b_arch.reference]` is set, a
+  pinned trained checkpoint replaces the lane D king and the competition is
+  plain king of the hill. There is no re-check against the lane D king.
 - **Blame.** An entry's own fault (NaN/inf, malformed output, timeout, caps,
   MoE rule) is a charged loss. Our side's failures are retried and never
   charged.
+
+## Pinned reference (`[lane_b_arch.reference]`)
+
+Owner decision 2026-12-21: lane B moves to the **Cascade MoE Base - 69.02M**
+(preset `deploy/presets/cascade-moe-v2-7m.toml`, alias `7m`: 69,018,208
+total and 7,029,344 active parameters). The bar is a **pinned, trained
+69.02M reference checkpoint**. Lane B entries then compete king of the hill
+among themselves. They are not re-checked against the lane D king.
+
+The rule is armed only by the main validator's `laneb_arch.toml` (lane B
+arch is main-validator-only). It is not a consensus term, and nothing in
+the signed overlays, `chain.toml` or the contract digest changes. Without
+the table, every rule in this document is unchanged: the lane D king plays
+every reference role.
+
+```toml
+[lane_b_arch.reference]
+label = "Cascade MoE Base - 69.02M"
+# ONE source: a public Hugging Face repo at a 40-hex commit ...
+repo = "<org>/<name>"
+revision = "<40-hex commit>"
+# ... or an object prefix in the lane D vault bucket ([lane_d_ops] vault_bucket):
+# key = "lane-b-arch/reference/69.02m"   (objects <key>/config.json, <key>/weights.safetensors)
+config_sha256 = "<64 hex>"
+weights_sha256 = "<64 hex>"
+```
+
+Every key is checked when the file loads (`reference_problems`), like every
+other knob: loading refuses unknown keys, both sources or neither, a
+non-commit revision, or a sha256 that is not 64 lowercase hex. The
+checkpoint is in the lane D format: `config.json` written by
+`pyramid_trainer.save_checkpoint` (`base_arch` + `moe`; the box checks it
+with `lane_d.entry_config.check_entry_config`) and `weights.safetensors`.
+
+When it is set, the reference takes these four roles from the lane D king:
+
+| Role | Lane D king rule (no reference) | Pinned reference |
+|---|---|---|
+| MoE geometry base (`moe_rule`: block count, `d_model`, `expert_hidden`, `shared_hidden`, `top_k`, `experts_per_layer`) | the current lane D king's `config.json` `moe` | the reference's `config.json` `moe` |
+| Parameter cap | `floor(param_cap_factor x` lane D king elements`)` | `floor(param_cap_factor x` reference elements`)`: 75,920,028 for a checkpoint of exactly 69,018,208 elements at the default 1.10 |
+| Wall reference (`k_arch`, `batch_slack`; the pod's `ref/`) | the lane D king | the reference |
+| Bar while the slot is vacant | the lane D king | the reference |
+| Re-check vs the lane D king (defence jobs, `lcb_vs_lane_d`, stale on a lane D king change) | on | **off** |
+
+Further details:
+
+- **Fetch.** The dispatcher fetches the reference the way it fetches the
+  lane D king. Files are streamed to the box cache
+  (`laneb_arch_work/reference/<digest>`), each file is re-hashed against its
+  pinned sha256, and they move into place only when both match. It then
+  pushes them to the pod's `ref/` slot. The request carries both sha256s
+  (`ref.sha256`), and the pod's trusted parent re-hashes `ref/` before
+  anything loads it. A mismatch is an infra failure (ours, retried). A Hub
+  source is fetched at the pinned revision with no credential.
+- **Identity.** The reference's digest is the sha256 of the canonical JSON
+  `{"config.json": <sha>, "weights.safetensors": <sha>}` (sorted keys,
+  compact separators). It does not depend on the source or the label. Job
+  keys use it where they use the lane D king's digest today
+  (`<settlement>:<entry>:<reference digest>`, `king_kind = "reference"`).
+  Rows and job pins carry `reference_digest`, `reference_params` and
+  (rows) `reference_label` instead of `lane_d_digest` and
+  `lane_d_king_params`.
+- **Timing.** The reference has no reveal time. A job against it is bounded
+  by the entry's own reveal: its eval delay and forward margin.
+- **Plain KOTH.** A challenger to a sitting arch king has to beat that king
+  only. While the slot is vacant (or a vacate is pending) it has to beat the
+  reference. Bar faults still vacate a king.
+- **Re-pinning.** A row judged under a different reference, or under the
+  lane D king rule, is folded `stale` and never crowns. A sitting arch king
+  keeps the slot when the reference is armed or re-pinned.
 
 ## Images
 
@@ -97,7 +172,10 @@ It ships with `enabled = false`.
    Caddy). It marks reveals and closes entries the arch ledger finished,
    reading the validator's lane B state read-only.
 4. **Config.** Copy `deploy/laneb_arch.mainnet.toml` next to the validator's
-   state db as `laneb_arch.toml`, then set `enabled = true`.
+   state db as `laneb_arch.toml`, then set `enabled = true`. To arm the
+   pinned reference, fill in `[lane_b_arch.reference]` (commented out in the
+   template) with the trained 69.02M checkpoint's source and sha256s, then
+   restart the main validator outside a scoring window.
 5. **Go-live overlay.** Sign `deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml`
    (one `arch` slot, `gain_margin` 0.03, the split). Before anyone signs it,
    check it against the live overlay with

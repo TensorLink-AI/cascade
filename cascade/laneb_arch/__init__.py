@@ -7,7 +7,11 @@ Python package (their model code), ``weights.safetensors`` and
 Lium judge pod, inside a sandbox, and MUST be made of the repo's own
 ``cascade_pyramid`` MoE blocks (:mod:`.moe_rule`). It is judged paired
 against the sitting arch king (the lane D king while the slot is vacant) on
-lane B's OWN fresh live windows; the public half is a guard only.
+lane B's OWN fresh live windows; the public half is a guard only. When the
+main validator's ``laneb_arch.toml`` pins a trained reference checkpoint
+(``[lane_b_arch.reference]``, owner 2026-12-21), that reference replaces the
+lane D king as the base, the wall reference and the vacant-slot bar, and the
+arch king is never re-checked against the lane D king.
 
 Layout (box = validator box, pod = judge pod):
 

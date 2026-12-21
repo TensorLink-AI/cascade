@@ -16,6 +16,12 @@ passes them in; ``plan_jobs`` pins the draw (pool sha256, seed, window-id
 hash) and the cap on each job, and plans the arch king's DEFENCE job (its
 re-check against the current lane D king) when a king sits.
 
+With a pinned reference (owner 2026-12-21, ``[lane_b_arch.reference]``,
+``Bar.reference_digest``) the reference replaces the lane D king as the
+geometry base, the parameter-cap base, the wall reference (the pod's
+``ref/``) and the bar while the slot is vacant; no defence is planned and a
+challenger to a sitting arch king only has to beat that king.
+
 ``run_job`` drives one job through the ledger stages, emitting one
 cascade-ops event per stage, and ALWAYS terminates the pod it rented
 (``finally``); a restart re-attaches to a running job's recorded pod.
@@ -37,7 +43,14 @@ import numpy as np
 
 from . import SLOT
 from .artifact import ArtifactRefused, check_entry
-from .config import ArchConfig, ConsensusTerms, Timing, effective_pins, timing_in_force
+from .config import (
+    ArchConfig,
+    ConsensusTerms,
+    Timing,
+    effective_pins,
+    reference_files,
+    timing_in_force,
+)
 from .crown import sitting_bar
 from .events import emit
 from .handshake import HandshakeRefused, check_hello
@@ -77,7 +90,15 @@ class ArchEntry:
 
 @dataclass
 class Bar:
-    """The lane D king (always the wall reference) and the sitting arch king."""
+    """The base checkpoint (always the wall reference) and the sitting arch
+    king.
+
+    ``lane_d_dir`` / ``lane_d_context`` / ``lane_d_reveal_ts`` hold the BASE
+    checkpoint the pod's ``ref/`` slot gets: the current lane D king, or,
+    when ``reference_digest`` is set (owner 2026-12-21,
+    ``[lane_b_arch.reference]``), the pinned reference (then
+    ``lane_d_digest`` is "", the reveal ts is 0 and there is no re-check
+    against the lane D king)."""
 
     lane_d_digest: str
     lane_d_dir: Path
@@ -86,6 +107,24 @@ class Bar:
     arch_dir: Path | None = None
     arch_context: int = 0
     arch_reveal_ts: int = 0
+    reference_digest: str = ""
+    reference_label: str = ""
+
+
+def _ref(bar) -> str:
+    """The bar's pinned reference digest, "" under the lane D king rule
+    (also for a duck-typed bar without the field)."""
+    return str(getattr(bar, "reference_digest", "") or "")
+
+
+def _base_pins(bar: Bar, *, param_cap: int, base_params: int) -> dict:
+    """The base checkpoint's plan-time pins (and row provenance): the lane D
+    king's digest and element count, or the pinned reference's."""
+    if _ref(bar):
+        return {"reference_digest": _ref(bar), "param_cap": int(param_cap),
+                "reference_params": int(base_params)}
+    return {"lane_d_digest": str(bar.lane_d_digest), "param_cap": int(param_cap),
+            "lane_d_king_params": int(base_params)}
 
 
 @dataclass
@@ -161,17 +200,20 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
     ``defence_live`` the candidates eligible at ``max(T_arch, T_laneD) +
     margin`` for the sitting arch king's defence (None = no defence planned
     by this call). ``timing`` / ``param_cap`` / ``lane_d_params`` are the
-    values re-read at THIS settlement."""
+    values re-read at THIS settlement (``lane_d_params``: the base
+    checkpoint's element count, the pinned reference's when one is set;
+    then no defence is planned, whatever ``defence_live`` holds)."""
     led = Ledger(state)
     tm = _timing(cfg, timing)
-    king, kind = sitting_bar(state, bar.lane_d_digest, strikes=cfg.bar_fault_strikes)
+    king, kind = sitting_bar(state, bar.lane_d_digest, strikes=cfg.bar_fault_strikes,
+                             reference_digest=_ref(bar))
     t_king = bar.arch_reveal_ts if kind == "arch" else bar.lane_d_reveal_ts
-    common = {"lane_d_digest": str(bar.lane_d_digest), "param_cap": int(param_cap),
-              "lane_d_king_params": int(lane_d_params),
+    common = {**_base_pins(bar, param_cap=param_cap, base_params=lane_d_params),
               "forward_margin_hours": tm.forward_margin_hours,
               "eval_delay_hours": tm.eval_delay_hours, "per_source_cap": tm.per_source_cap}
     out = []
-    if kind == "arch" and defence_live is not None:
+    # pinned reference (owner 2026-12-21): no re-check against the lane D king
+    if kind == "arch" and defence_live is not None and not _ref(bar):
         dk = defence_key(settlement, king, bar.lane_d_digest)
         if led.get(dk) is not None:
             out.append(dk)
@@ -270,7 +312,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             "contexts": list(ctx.contexts), "order": order, "smoke": smoke,
             "smoke_horizon": smoke_h,
             "defence": defence, "audit": audit, "audit_tol": float(ctx.cfg.singleton_tol),
-            "ref": {"context": int(ctx.bar.lane_d_context)},
+            "ref": _ref_spec(ctx),
             "king": ({"context": int(ctx.bar.arch_context), "side_inputs": list(king_side)}
                      if job["king_kind"] == "arch" else None),
             "entry": {"context": int(art.context), "format": art.format_id,
@@ -289,8 +331,9 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             "base": (dict(ctx.cfg.base_model)
                      if ctx.cfg.statistic == "base_skill" and ctx.cfg.base_model else None)}
     (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
-    # the lane D king: only what the trusted loader reads (config.json +
-    # weights.safetensors; its repo-identical model.py / wrapper never travel)
+    # the base checkpoint (the lane D king, or the pinned reference): only
+    # what the trusted loader reads (config.json + weights.safetensors; its
+    # repo-identical model.py / wrapper never travel)
     (req / "ref").mkdir()
     for f in ("config.json", "weights.safetensors"):
         src = Path(ctx.bar.lane_d_dir) / f
@@ -302,6 +345,16 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     live_idx = [i for i, (h, _w) in enumerate(ordered) if h == "live"]
     pub_idx = [i for i, (h, _w) in enumerate(ordered) if h == "public"]
     return ordered, live_idx, pub_idx, facts
+
+
+def _ref_spec(ctx: JobContext) -> dict:
+    """The request's ``ref`` slot: its context, and with a pinned reference
+    (owner 2026-12-21) the sha256 of both files, which the pod re-checks
+    before it loads them (:func:`.pod_job.ref_pin_problem`)."""
+    if _ref(ctx.bar):
+        return {"context": int(ctx.bar.lane_d_context),
+                "sha256": reference_files(ctx.cfg.reference)}
+    return {"context": int(ctx.bar.lane_d_context)}
 
 
 def h_batches(horizons: Sequence[int], batch_windows: int) -> list[list[int]]:
@@ -376,9 +429,7 @@ def _provenance(ctx: JobContext, key: str, job: dict, art, ident: dict, reply: d
             "gpu_peak_mb": ent.get("peak_mb"),
             "unique_params": (ent.get("report") or {}).get("unique_params"),
             "graph_state_elements": ver.get("graph_state_elements"),
-            "param_cap": int(ctx.param_cap),
-            "lane_d_digest": str(ctx.bar.lane_d_digest),
-            "lane_d_king_params": int(ctx.lane_d_params),
+            **_base_provenance(ctx),
             "pool_sha256": pins.get("pool_sha256", ctx.pool_sha256),
             "draw_seed": pins.get("draw_seed"),
             "window_ids_sha256": pins.get("window_ids_sha256"),
@@ -389,6 +440,21 @@ def _provenance(ctx: JobContext, key: str, job: dict, art, ident: dict, reply: d
             "moe_verify": {"consistency": ver.get("consistency"),
                            "ablate_all": abl.get("all_experts_zero"),
                            "ablate_layer_min": min(layer) if layer else None}}
+
+
+def _base_provenance(ctx: JobContext) -> dict:
+    """The row's base-checkpoint fields: ``param_cap``, ``lane_d_digest``,
+    ``lane_d_king_params`` (the lane D king rule), or ``param_cap``,
+    ``reference_digest``, ``reference_params``, ``reference_label`` (a
+    pinned reference, owner 2026-12-21)."""
+    if _ref(ctx.bar):
+        return {"param_cap": int(ctx.param_cap),
+                "reference_digest": _ref(ctx.bar),
+                "reference_params": int(ctx.lane_d_params),
+                "reference_label": str(getattr(ctx.bar, "reference_label", "") or "")}
+    return {"param_cap": int(ctx.param_cap),
+            "lane_d_digest": str(ctx.bar.lane_d_digest),
+            "lane_d_king_params": int(ctx.lane_d_params)}
 
 
 def _base_digest(cfg) -> str | None:
@@ -411,6 +477,8 @@ def _check_pins(ctx: JobContext, job: dict, live: list) -> None:
                  if k in pins and pins[k] != now[k])
     if pins.get("lane_d_digest") and pins["lane_d_digest"] != str(ctx.bar.lane_d_digest):
         bad.append("lane_d_digest")
+    if pins.get("reference_digest") and pins["reference_digest"] != _ref(ctx.bar):
+        bad.append("reference_digest")
     if pins.get("param_cap") and int(pins["param_cap"]) != int(ctx.param_cap):
         bad.append("param_cap")
     if bad:
@@ -435,6 +503,8 @@ def run_job(ctx: JobContext, key: str) -> str:
     try:
         if defence and ctx.bar.arch_dir is None:
             raise JobFailed("no_arch_king_dir", "defence job without the arch king's files")
+        if defence and _ref(ctx.bar):
+            raise JobFailed("defence_off", "a pinned reference turns the lane D re-check off")
         try:
             art = check_entry(_entry_dir(ctx, job), ctx.cfg, param_cap=ctx.param_cap,
                               contexts=ctx.contexts)
@@ -654,9 +724,10 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
 
     v = verdict_vs(bar_q, "bar")
     extra = {}
-    if job["king_kind"] == "arch":
+    if job["king_kind"] == "arch" and not _ref(ctx.bar):
         # owner 2026-12-09: beat BOTH the current lane B (arch) king and the
-        # current lane D king on the same windows
+        # current lane D king on the same windows (a pinned reference, owner
+        # 2026-12-21, turns this off: plain KOTH against the arch king)
         if not ref_q or entry_forecast_problem(ref_q, shapes) is not None:
             raise PodInfraError("lane D king forecasts missing / unusable")
         v, extra = judge_both(v, verdict_vs(ref_q, "lane_d"))

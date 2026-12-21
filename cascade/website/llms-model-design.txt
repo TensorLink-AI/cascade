@@ -52,7 +52,8 @@ is `laneb-arch/1`, or `laneb-arch/2` to opt in to side inputs:
 - `weights.safetensors`: the only weights file, loaded with safetensors only.
   Every float tensor uses the one declared dtype (`weights_dtype`: F32 or
   BF16). Stored elements must stay under a parameter cap tied to the Model
-  training base (`param_cap`, `weights_too_large`).
+  training base, or to the pinned reference once armed (`param_cap`,
+  `weights_too_large`).
 - `config.json`: any JSON object you like. It is passed to `build_model`.
 - `entry.json` fields: `format`, `context` (one of the Model training
   contexts, else `context_not_armed`), `weights_dtype`, `files`, and for `/2`
@@ -71,7 +72,8 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
 
 - Each job runs on a credential-free GPU judge pod. Your code runs only inside
   the sandbox (no network, resource caps). There is a wall-time cap relative
-  to the Model training king and a GPU/host memory cap.
+  to the Model training king (or the pinned reference once armed) and a
+  GPU/host memory cap.
 - Windows follow Model training: fresh live windows from its live pool, each
   with its GIFT band horizon, plus a public half drawn from its public windows.
   Multichannel panels are one `(C, L)` window.
@@ -88,6 +90,19 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
 - The sitting king is re-checked against the Model training king every
   settlement. A king that loses, or cannot run, is vacated, and the slot
   burns until the next crown.
+- Pinned reference (owner decision 2026-12-21; armed only by the main
+  validator's `laneb_arch.toml` `[lane_b_arch.reference]`, so check the
+  verdict rows before relying on it). Once armed, a pinned, trained
+  **Cascade MoE Base - 69.02M** checkpoint (preset `cascade-moe-v2-7m`:
+  69,018,208 total and 7,029,344 active parameters) replaces the Model
+  training king in every role above. It sets the MoE geometry base, the
+  parameter cap (`param_cap_factor` × its stored elements), the wall-time
+  reference, and the bar while the slot is vacant. Competition is then plain
+  king of the hill: a challenger only has to beat the sitting design king (or
+  the reference while the slot is vacant). There is no re-check against, and
+  no `lcb_vs_lane_d` with, the Model training king. Rows judged under it carry
+  `reference_digest`, `reference_params` and `reference_label` instead of
+  `lane_d_digest` / `lane_d_king_params`.
 - Blame: your own faults (NaN/inf, malformed output, timeout, caps, MoE rule)
   are a charged loss. Infrastructure failures are retried and never charged.
 - Pay: one slot holds lane B's share and pays its holder every settlement

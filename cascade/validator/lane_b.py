@@ -498,13 +498,21 @@ class LaneBMixin:
                 emit("fold", "fail", "", reason="lane_b_layout", n=len(problems))
                 log.error("lane B arch: not folding at %d: %s", block, "; ".join(problems))
                 return []
-            king_d = rt.lane_d_king_digest()
-            if not king_d:
-                emit("fold", "fail", "", reason="lane_d_king_unreadable")
-                return []
-            rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
-                        lane_d_king_digest=king_d, terms=rt.terms(self.cfg.lane_b),
-                        strikes=rt.cfg.bar_fault_strikes)
+            ref_d = rt.reference_digest() if hasattr(rt, "reference_digest") else ""
+            if ref_d:
+                # owner 2026-12-21: a pinned reference ([lane_b_arch.reference])
+                # replaces the lane D king; the lane D king is not read
+                rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
+                            lane_d_king_digest="", terms=rt.terms(self.cfg.lane_b),
+                            strikes=rt.cfg.bar_fault_strikes, reference_digest=ref_d)
+            else:
+                king_d = rt.lane_d_king_digest()
+                if not king_d:
+                    emit("fold", "fail", "", reason="lane_d_king_unreadable")
+                    return []
+                rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
+                            lane_d_king_digest=king_d, terms=rt.terms(self.cfg.lane_b),
+                            strikes=rt.cfg.bar_fault_strikes)
         if rows:
             emit("fold", "ok", "", rows=len(rows),
                  crowned=sum(1 for r in rows if r.get("crowned")))
