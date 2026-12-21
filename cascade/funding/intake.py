@@ -191,11 +191,14 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from ..laneb_arch import SLOT as ARCH_SLOT
 from ..shared.lane_b_leg import TRAIN_HOURS_HEADER
 from .gpu_choice import GpuCatalog, GpuChoice, parse_gpu_headers, wall_warning
 from .queue import LIVE_LEG_PHASES, FundedQueue
 from .vault import PayerKeyVault
+
+# Lane B's model design slot (cascade.laneb_arch.SLOT; a literal so the intake
+# never imports the arch package, which older intake trees do not ship).
+ARCH_SLOT = "arch"
 
 __all__ = [
     "FRESHNESS_WINDOW_SECONDS",

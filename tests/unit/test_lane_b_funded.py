@@ -126,6 +126,12 @@ def test_fund_refuses_model_design_and_an_arch_only_lane_b(tmp_path):
     status, body = intake.lane_b_fund(_h())                  # an expert target
     assert status == 409 and body["code"] == "lane_b_expert_retired"
     assert "/v1/lane-b-arch/submit" in body["message"] and lane_b.entries() == []
+    from cascade.funding.intake import ARCH_SLOT
+    try:
+        from cascade.laneb_arch import SLOT
+    except ImportError:          # an intake tree without the arch package
+        return
+    assert ARCH_SLOT == SLOT
 
 
 def test_fund_needs_a_matching_reveal_and_lane_b_on(tmp_path):
