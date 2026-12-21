@@ -264,6 +264,27 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
 
 
 @needs_node
+def test_scoreboard_plots_earlier_model_training_kings(tmp_path):
+    # prior_kings carry no crowning block: each is placed at its bench block.
+    fx = _feeds()
+    ld = fx["status/lane_d.json"]
+    since = ld["king"]["since_boundary"]
+    ld["prior_kings"] = [
+        {"digest": "e" * 64, "hotkey": HK_D_PRIOR, "reveal_ts": 2,
+         "bench": {"boundary": since - 900 * 20, "gifteval_mase": T["mase"] * 1.066,
+                   "gifteval_crps": T["crps"] * 1.08}},
+        {"digest": "g" * 64, "hotkey": "5Older", "reveal_ts": 1},          # no bench: not plotted
+        {"digest": "h" * 64, "hotkey": None, "house": True, "reveal_ts": 1,
+         "bench": {"boundary": since - 900 * 30, "gifteval_mase": T["mase"], "gifteval_crps": T["crps"]}}]
+    els = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
+    rows = _visible(els["chart-rows"]["html"] or "")
+    assert rows.count("model training") == 2 and rows.count("synthetic data") == 2
+    assert "6.6%" in rows
+    assert els["gap-closed"]["text"] == "67%"          # the first point is unchanged
+    assert "undefined" not in _all_text(els) and "NaN" not in _all_text(els)
+
+
+@needs_node
 def test_scoreboard_with_every_feed_missing(tmp_path):
     els = _render("stakeholders.html", {}, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
     for k in ("gap-closed", "t-togo", "t-beaten", "t-weeks", "progress-text", "c1-text", "c2-text",

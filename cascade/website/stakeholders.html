@@ -1137,10 +1137,22 @@ function trainingStartMs(){
   var c=_ld&&_ld.config; return c&&Number(c.from_block)>0?blockMs(c.from_block):null;
 }
 // One point per king crowning, oldest first, on `metric`: each synthetic
-// data reign at its first signed reading, then the model training king at
-// its crowning block.
-// TODO(source): earlier model training kings (status/lane_d.json prior_kings)
-// carry no crowning block, so they cannot be placed on the time axis.
+// data reign at its first signed reading, each earlier model training king
+// (status/lane_d.json prior_kings) at its bench block, then the current
+// model training king at its crowning block.
+// prior_kings carry no crowning block (cascade/validator/lane_d.py
+// _king_record), so an earlier king is placed at bench.boundary, the
+// settlement its public bench was read at: at or a few settlements after
+// its crowning (the current king's ran 3 settlements after).
+function priorKingPoints(metric, tv){
+  var ks=_ld&&Array.isArray(_ld.prior_kings)?_ld.prior_kings:[], out=[];
+  ks.forEach(function(k){
+    if(!k||typeof k!=="object"||k.house===true) return;
+    var g=ldKingBench(k), at=k.bench&&typeof k.bench==="object"?blockMs(k.bench.boundary):null;
+    if(g&&at!=null&&posNum(g[metric])) out.push({at:at, gap:gapRatio(g[metric], tv), comp:"model training", king:false});
+  });
+  return out;
+}
 function crownings(metric){
   var t=target(), tv=t&&t[metric]; if(!posNum(tv)) return [];
   var pts=[], prev=null;
@@ -1149,6 +1161,7 @@ function crownings(metric){
     var at=ms(p.at), g=gapRatio(p[metric], tv);
     if(at!=null&&g!=null) pts.push({at:at, gap:g, comp:"synthetic data", king:false});
   });
+  pts=pts.concat(priorKingPoints(metric, tv));
   var d=cascadeII();
   if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
   pts.sort(function(a,b){ return a.at-b.at; });
