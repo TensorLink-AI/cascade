@@ -779,10 +779,10 @@ figure.chart figcaption span+span{color:var(--muted)}
 <section class="wrap sec last" aria-labelledby="h-next">
   <span class="kicker">03 &middot; next steps</span>
   <h2 id="h-next">Get the full picture.</h2>
-  <p class="body18">Read how Cascade works and where it&rsquo;s going, or talk to the team directly.</p>
+  <p class="body18" id="next-text">Talk to the team directly on Telegram.</p>
   <div class="ctas">
     <a class="btn solid" id="cta-overview" href="#" hidden>read the overview &rarr;</a>
-    <a class="btn" id="cta-contact" href="#" hidden>talk to the team &rarr;</a>
+    <a class="btn" id="cta-contact" href="#" target="_blank" rel="noopener" hidden>talk to the team on Telegram &rarr;</a>
   </div>
   <footer class="foot">
     <span>scores update from signed reports &middot; rival scores from the gift-eval leaderboard</span>
@@ -812,7 +812,7 @@ var REF_HEADLINE = "Timestral-209M";
 // Owner inputs (redesign 2026-12-18): the "next steps" buttons. Each button
 // stays hidden while its constant is empty.
 var OVERVIEW_URL = "";
-var CONTACT_URL = "";
+var CONTACT_URL = "https://t.me/cascade_sn91";   // the team's Telegram (owner 2026-12-21)
 // Two models whose scores differ by at most this RELATIVE amount read as
 // "level" (0.0025 = 0.25%). Owner to confirm the value.
 var LEVEL_REL = 0.0025;
@@ -1429,6 +1429,9 @@ function renderCtas(){
   var o=document.getElementById("cta-overview"), c=document.getElementById("cta-contact");
   if(o){ o.hidden=!OVERVIEW_URL; if(OVERVIEW_URL) o.href=OVERVIEW_URL; }
   if(c){ c.hidden=!CONTACT_URL; if(CONTACT_URL) c.href=CONTACT_URL; }
+  // the sentence names only what the buttons offer
+  setText("next-text", OVERVIEW_URL&&CONTACT_URL?"Read how Cascade works and where it’s going, or talk to the team directly on Telegram."
+    :OVERVIEW_URL?"Read how Cascade works and where it’s going.":"Talk to the team directly on Telegram.");
 }
 function renderChrome(){
   var b=document.getElementById("net-badge"); if(b) b.hidden=!IS_TESTNET;
