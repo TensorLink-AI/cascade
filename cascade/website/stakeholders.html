@@ -654,6 +654,7 @@ figure.chart{flex:1 1 100%;min-width:0;margin:0;border:1px solid var(--rule);pad
 .chart-in svg{width:100%;height:auto;display:block}
 figure.chart figcaption{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 2px 2px;font-family:var(--font-mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase}
 figure.chart figcaption span+span{color:var(--muted)}
+.ref-name{white-space:nowrap}
 /* info tooltip (CSS only): shown on hover and keyboard focus */
 .info{position:relative;display:inline-flex;align-items:center;margin-left:6px;padding:2px;border:0;background:none;color:var(--muted);cursor:help;vertical-align:middle}
 .info:hover,.info:focus-visible{color:var(--coral)}
@@ -1340,29 +1341,41 @@ function renderChart(){
   d+=" H"+CH.x1;
   if(pts.length>1) out.push('<path d="'+d+'" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>');
   var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
+  // captions value labels must clear: [x from, x to, baseline y]
+  var fixed=[[975-(16+REF_HEADLINE.length)*7.9, 975, 270]];
+  if(lm!=null) fixed.push([66, 66+(11+tick(lm).length)*7.3, 270]);
+  if(p.closed!=null&&spanWords(p.weeks)) fixed.push([965-26*14, 965, 84]);
   pts.forEach(function(q,i){
     var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
     var lab=pct1(q.gap*100)+(q.baseline?" · SEASONAL NAIVE":drop&&!q.king?" · NEW KING":"");
     if(q.baseline){
       // a baseline, not a king: a hollow marker, the label starting at the point
       marks.push('<rect x="'+(x-5).toFixed(1)+'" y="'+(y-5).toFixed(1)+'" width="10" height="10" fill="#141B17" stroke="#EE6254" stroke-width="2"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
-      labs.push({x:x-6+lab.length*7.9/2, y:y+28, text:lab});
+      labs.push({x:x-6+lab.length*7.9/2, py:y, text:lab});
     }else{
       marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
-      labs.push({x:x+(drop&&!q.king?28:0), y:y+28, text:lab});
+      // the current king's value rides in its caption, not under the point
+      if(!q.king) labs.push({x:x+(drop?28:0), py:y, text:lab});
     }
-    if(q.king) out.push('<text x="'+Math.min(x+17,820).toFixed(1)+'" y="'+(y-10).toFixed(1)+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">Cascade II · current king</text>');
+    if(q.king){
+      var cap="Cascade II · current king · "+pct1(q.gap*100), cw=cap.length*8.6, cx=Math.min(x+17, CH.x1-cw);
+      out.push('<text x="'+cx.toFixed(1)+'" y="'+(y-10).toFixed(1)+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">'+esc(cap)+'</text>');
+      fixed.push([cx, cx+cw, y-10]);
+    }
     if(x-lastTick>=60){ ticks.push('<text x="'+x.toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(q.at))+'</text>'); lastTick=x; }
   });
-  // Value labels, newest first: one that would overlap a label already drawn
-  // is left off (kings crowned days apart); its marker keeps a tooltip and
-  // the table below lists every value. 13px IBM Plex Mono is ~7.9px a glyph.
-  var drawn=[];
+  // Value labels, newest first, under the point or else above it, never on a
+  // caption or another label; one with no free place is left off (kings
+  // crowned days apart): its marker keeps a tooltip and the table below lists
+  // every value. 13px IBM Plex Mono is ~7.9px a glyph.
+  var drawn=fixed.slice();
   for(var j=labs.length-1;j>=0;j--){
     var L=labs[j], w=L.text.length*7.9+10, a=L.x-w/2, b=L.x+w/2;
-    if(drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(L.y-r[2])<18; })) continue;
-    drawn.push([a,b,L.y]);
-    vals.unshift('<text x="'+L.x.toFixed(1)+'" y="'+L.y.toFixed(1)+'">'+esc(L.text)+'</text>');
+    var spots=[L.py+28, L.py-14].filter(function(y){ return y>=CH.yTop+12&&y<=CH.yBase-6; });
+    var free=spots.filter(function(y){ return !drawn.some(function(r){ return a<r[1]&&b>r[0]&&Math.abs(y-r[2])<18; }); });
+    if(!free.length) continue;
+    drawn.push([a,b,free[0]]);
+    vals.unshift('<text x="'+L.x.toFixed(1)+'" y="'+free[0].toFixed(1)+'">'+esc(L.text)+'</text>');
   }
   if(split!=null&&split>t0&&split<t1&&Math.abs(X(split)-lastTick)>=60) ticks.push('<text x="'+X(split).toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(split))+'</text>');
   ticks.push('<text x="980" y="306" text-anchor="end">TODAY</text>');

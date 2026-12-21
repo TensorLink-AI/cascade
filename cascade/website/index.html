@@ -853,8 +853,8 @@ body {
 /* collapsible secondary sections */
 details.sec > summary.section-label { cursor: pointer; list-style: none; }
 details.sec > summary.section-label::-webkit-details-marker { display: none; }
-details.sec > summary.section-label > span:first-child::before { content: "\25B8\00a0"; color: var(--muted); }
-details.sec[open] > summary.section-label > span:first-child::before { content: "\25BE\00a0"; }
+details.sec > summary.section-label > span:first-child::before { content: "\25B8"; margin-right: 10px; color: var(--muted); }
+details.sec[open] > summary.section-label > span:first-child::before { content: "\25BE"; }
 a { color: var(--chal); text-decoration: none; }
 
 #top-bar {
@@ -1247,7 +1247,7 @@ a:hover { color:var(--brand-coral); }
 /* Numeric summaries share a frame and fine internal rules, like a table. */
 .tiles { grid-template-columns:repeat(5,minmax(0,1fr)); }
 .header .meta a { overflow-wrap:anywhere; }
-th + th, td + td { border-inline-start:var(--line-faint); }
+th + th, td + td { border-inline-start:var(--line-faint); padding-left:14px; }
 th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
 .benchmark-matrix th, .benchmark-matrix td { border-bottom:var(--line-faint); }
 .benchmark-matrix th, .benchmark-matrix td, .benchmark-matrix tbody tr:hover td { background:var(--surface); }
@@ -1388,7 +1388,7 @@ a:hover { color:var(--ink); }
 .t2 .cshare { margin-top:2px; opacity:.8; }
 /* the row label sits on the first line of its cells (16px text, 24px line) */
 .t2.p tbody th[scope="row"] { line-height:24px; }
-.t2 .cname { display:block; margin-top:10px; font-family:var(--font-sans); font-weight:800; font-size:24px; letter-spacing:-.03em; text-transform:none; }
+.t2 .cname { display:block; margin-top:14px; line-height:1.1; font-family:var(--font-sans); font-weight:800; font-size:24px; letter-spacing:-.03em; text-transform:none; }
 .t2 .addr { font-family:var(--font-mono); font-size:15px; }
 .t2 .soft { color:var(--ink-80); }
 .t2 .r { text-align:right; font-family:var(--font-mono); }
@@ -1414,7 +1414,8 @@ a:hover { color:var(--ink); }
 .st2 .v.addr { font-family:var(--font-mono); font-weight:500; font-size:24px; letter-spacing:0; overflow-wrap:anywhere; }
 .st2 .q { font-size:15px; color:var(--ink-80); }
 .st2 .lbl { display:flex; gap:8px; align-items:center; }
-.tip-btn { width:28px; height:28px; border:1px solid var(--muted); background:transparent; color:var(--ink); font-family:var(--font-mono); font-size:13px; padding:0; cursor:pointer; }
+.tip-btn { width:16px; height:16px; border:1px solid var(--muted); background:transparent; color:var(--muted); font-family:var(--font-mono); font-size:10px; line-height:14px; padding:0; cursor:pointer; text-transform:none; letter-spacing:0; }
+.tip-btn:hover, .tip-btn:focus-visible, .tip-btn[aria-expanded="true"] { color:var(--coral); border-color:var(--coral); }
 .tip { display:none; margin-top:6px; max-width:320px; background:var(--ground); border:1px solid var(--rule); color:var(--ink); padding:12px 14px; font-size:14px; line-height:1.45; text-transform:none; letter-spacing:normal; }
 .tipwrap:hover .tip, .tipwrap:focus-within .tip, .tipwrap.open .tip { display:block; }
 .pair { display:flex; flex-wrap:wrap; gap:48px; margin-top:24px; }
@@ -1471,7 +1472,7 @@ details.tech-more[open] > summary { margin-bottom:22px; }
   <h2 id="h-rewards">How rewards are split.</h2>
   <p class="body2">Each competition has its own share of the miners&rsquo; rewards. A share is paid out only while its competition has a king: rewards nobody has earned are burned rather than paid out for weak work. <span id="rw-now">&mdash;</span></p>
   <div class="rw-bar" id="rw-bar" role="img" aria-label="Reward shares are loading."><div class="rw-seg empty">&mdash;</div></div>
-  <span class="lbl" id="rw-legend">filled = paid out &middot; outlined = no winner yet, so burned rather than paid for weak work</span>
+  <span class="lbl" id="rw-legend" style="text-wrap:pretty">filled = paid out &middot; outlined = no winner yet, so burned rather than paid for weak work</span>
 </section>
 
 <section class="wrap rsec" aria-labelledby="h-comps">
@@ -1482,10 +1483,10 @@ details.tech-more[open] > summary { margin-bottom:22px; }
     <table class="t2 p" style="min-width:960px">
       <thead><tr id="comp-head">
         <th scope="col" style="width:16%"><span class="sr-only">Competition</span></th>
-        <th scope="col" style="width:21%;background:var(--m-train);color:#22301F"><span id="ch-laned">&mdash;</span><span class="cname">Model training</span></th>
-        <th scope="col" style="width:21%;background:var(--m-design);color:#E5DBC9"><span id="ch-laneb">&mdash;</span><span class="cname">Model design</span></th>
-        <th scope="col" style="width:21%;background:var(--m-market);color:#22301F"><span id="ch-lanec">&mdash;</span><span class="cname">Market fine&#8209;tuning</span></th>
-        <th scope="col" style="width:21%;background:var(--m-synth);color:#22301F"><span id="ch-main">&mdash;</span><span class="cname">Synthetic data</span></th>
+        <th scope="col" style="width:21%;background:var(--m-train);color:#22301F"><span id="ch-laned">&mdash;</span><span class="cname">Model<br>training</span></th>
+        <th scope="col" style="width:21%;background:var(--m-design);color:#E5DBC9"><span id="ch-laneb">&mdash;</span><span class="cname">Model<br>design</span></th>
+        <th scope="col" style="width:21%;background:var(--m-market);color:#22301F"><span id="ch-lanec">&mdash;</span><span class="cname">Market<br>fine&#8209;tuning</span></th>
+        <th scope="col" style="width:21%;background:var(--m-synth);color:#22301F"><span id="ch-main">&mdash;</span><span class="cname">Synthetic<br>data</span></th>
       </tr></thead>
       <tbody>
         <tr><th scope="row">goal</th><td>Train the best forecasting model you can, using any data and any method. The model design is fixed.</td><td>Design a better model. Miners submit their own model code and trained weights.</td><td>Fine-tune a small open model from Mistral AI to forecast financial markets.</td><td>Create the best artificial training data. Its winner set the first score to beat in model training.</td></tr>
@@ -3640,7 +3641,7 @@ function renderLdSettle(){
   var html="";
   if(rc){
     var ok=rc.status!=="absent";
-    html+='<div class="row"><span>Latest settlement</span><span>block '+esc(fmtCount(rc.boundary))+' &middot; <span class="heat-pill '+(ok?'adv':'wait')+'">'+esc(rc.status||"--")+'</span>'+(rc.reason?' <code>'+esc(rc.reason)+'</code>':'')+'</span></div>';
+    html+='<div class="row"><span>Latest settlement</span> <span>block '+esc(fmtCount(rc.boundary))+(rc.status?' &middot; <span class="heat-pill '+(ok?'adv':'wait')+'">'+esc(rc.status)+'</span>':'')+(rc.reason?' <code>'+esc(rc.reason)+'</code>':'')+'</span></div>';
   }
   var board=d&&d.board;
   if(board){
