@@ -15,10 +15,24 @@ the only lane B slot is `arch`, so do not fund one.
 Live values change through signed overlays: margin, public weight, caps,
 reward share and the current king. Do not copy them from docs. Read them fresh:
 
-- `cascade status --json`: `lanes.b`. [./status/v2.json](./status/v2.json), key `lane_b`: gate state, slots, holder.
-- Signed per-settlement receipts: [./receipts/index.json](./receipts/index.json),
-  `lane_b_verdicts` rows (`track: "arch"`, `target_lcb`, `live_lcb`,
-  `public_weight`, `passed`, `guard_reason`).
+- `cascade status --json`: `lanes.b` (the same object as key `lane_b` of
+  [./status/v2.json](./status/v2.json)): activation, slots (`targets`), payout and verdict terms.
+  It does not name the slot holder.
+- The slot holder: in [./receipts/index.json](./receipts/index.json), each
+  row's `lane_b_pay.wins` entry with `domain: "arch"` (`hotkey`, `uid`,
+  `merge_block`, `gain_lcb`). If there is no such entry, the slot pays nobody
+  (it is vacant, or the holder is deregistered) and its share burns.
+- Verdict summaries: the same index's `lane_b_verdicts` rows with
+  `domain: "arch"`: `hotkey`, `stage`, `passed`, `target_lcb`, and
+  `worst_guard_lcb` (the public half's LCB). For arch rows, `reason` and
+  `failed_guard` are null.
+- Full verdict rows: the signed per-validator receipt
+  `receipts/<validator_hotkey>/round-<id>.json` in
+  `https://s3.hippius.com/cascade-manifests/`, under key `lane_b`. Rows there
+  carry `track: "arch"`, `live_lcb`, `public_weight`, `guard_reason`,
+  `inconclusive`, `live_gain` / `public_gain`, window counts, and (when
+  paired against a sitting design king) `lcb_vs_arch` / `lcb_vs_lane_d`. A
+  `stale` row with `vacated` records a king that was removed.
 - The intake's public queue: `GET https://submissions.cascadesub.net/v1/lane-b-arch/queue` (hotkey, digest, state, ready/reveal block).
 - [./status/chain.json](./status/chain.json) for the block clock.
 - `cascade rules b` shows only the checked-in `chain.toml`. The judge's own settings (`[lane_b_arch]`) are validator config, and overlays override both.
@@ -66,9 +80,11 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
   `(1 − w)·live + w·public` must reach the margin, the combined point gain
   must be positive, and the public half's own LCB must stay above
   `-tau_public`.
-- A challenger must beat **both** the sitting design king and the current
-  Model training king on the same windows, and `target_lcb` is the smaller of
-  the two LCBs. At a settlement, the best passing LCB takes the title.
+- While a design king sits, a challenger must beat **both** that king and
+  the current Model training king on the same windows, and `target_lcb` is
+  the smaller of the two LCBs. While the slot is vacant (or a vacate is
+  pending), the only bar is the current Model training king. At a
+  settlement, the best passing LCB takes the title.
 - The sitting king is re-checked against the Model training king every
   settlement. A king that loses, or cannot run, is vacated, and the slot
   burns until the next crown.
@@ -80,18 +96,43 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
 ## Minimal command flow
 
 This release has **no `cascade` CLI command for Model design entries**.
-Entries go through the operator intake's signed HTTP routes at
-`https://submissions.cascadesub.net`: `POST /v1/lane-b-arch/submit` and
-`POST /v1/lane-b-arch/ready`. They use the
-same hotkey-signed headers as Model training (`X-Miner-Hotkey`,
-`X-Content-Digest`, `X-Context-Length`, `X-Timestamp`, `X-Signature`). Then
-comes an on-chain commitment of `cascade-laneb-arch:v1:<entry digest>`.
-The helpers `write_entry_manifest` and `check_entry` in
-`cascade/laneb_arch/artifact.py` (stdlib only, no torch) write and check
-`entry.json` locally. For data, the public Model training example round and
-spent pools (see [llms-model-training.txt](./llms-model-training.txt)) give
-real windows to evaluate your design offline. There is no official offline
-scorer for this competition.
+Entries go through the operator intake at `https://submissions.cascadesub.net`
+(`cascade/laneb_arch/intake.py`), in four steps. Every step is needed:
+
+1. **Signed submit**: `POST /v1/lane-b-arch/submit` with the body set to the
+   bytes of `entry.json`. The headers are `X-Miner-Hotkey`,
+   `X-Content-Digest` (sha256 of the canonical `entry.json`: sorted keys,
+   compact separators), `X-Context-Length` (equal to `entry.json` `context`),
+   `X-Timestamp` (unix seconds, within 300 s, increasing per hotkey) and
+   `X-Signature`, a hotkey signature over
+   `cascade-lane-b-arch-submit:v1:<hotkey>:<digest>:<context>:<timestamp>:<sha256(body)>`.
+   The hotkey must be registered. The reply is
+   `{"status": "granted", "digest", "grants"}`.
+2. **Upload**: upload every file listed in `entry.json` to the private vault,
+   using the upload grants from that reply. The grants are secret, so never
+   log or print them.
+3. **Signed ready**: `POST /v1/lane-b-arch/ready` with the body `{}`, signed
+   the same way with action `ready`. The intake finalises the upload and
+   checks the object list and sizes (`upload_incomplete`, `missing_object`,
+   `size_mismatch`, `stray_object`). It records the coldkey (cap:
+   `coldkey_cap_open`) and replies with `commit_payload`, `ready_block` and
+   `ready_expires_block` (by default `ready_block` + 7200 blocks, about 24 h).
+4. **Reveal commitment**: from the same hotkey, make a timelocked reveal
+   commitment (`set_reveal_commitment`, as `ChainClient.commit_submission`
+   does) of exactly `cascade-laneb-arch:v1:<digest>`, which is the
+   `commit_payload`. It must reveal on chain at or before
+   `ready_expires_block`. Otherwise the entry becomes `ready_expired` and is
+   never judged. The queue then shows it as `revealed`, and the reveal time
+   starts the judging clock.
+
+One open entry per hotkey (`hotkey_entry_open`), and a digest belongs to its
+first submitter (`digest_owned`). The helpers `write_entry_manifest` and
+`check_entry` in `cascade/laneb_arch/artifact.py` (stdlib only, no torch)
+write and check `entry.json` locally. For data, the public Model training
+example round and spent pools (see
+[llms-model-training.txt](./llms-model-training.txt)) give real windows to
+evaluate your design offline. There is no official offline scorer for this
+competition.
 
 Rules for agents: do not hand-roll request signing or chain commitments
 unless the human explicitly authorizes it in this session. Submissions,

@@ -93,16 +93,35 @@ cascade lane-d pull-king --out ./king            # current king from the Hippius
 cascade lane-d example-round --out ./example-round \
     --candidate ./my-ckpt --context 4096 --device cuda   # real retired windows with the king's score on each
 cascade lane-d test ./my-ckpt --king ./king --king-context 16384 --context 16384 \
-    --pool-dir ./pool_d --public-weight W --public-pool-dir ./public --device cuda --json
+    --series ./my_series.npz --series-freq H --device cuda --json
 cascade lane-d export ./my-ckpt --out ./entry
 cascade lane-d verify ./entry --json
 cascade lane-d status https://submissions.cascadesub.net --hotkey PUBLIC_SS58 --json
 ```
 
-`lane-d test` defaults to live-only (`--public-weight 0`). Pass the live
-weight (`W`) to match the deployment. `--tenure N` sets the bar for a king of
-that tenure. Local results are directional: the live pool is private and newer.
-These tools run torch on the human's GPU/CPU.
+Local testing has two parts:
+
+- `lane-d example-round` is the main offline check. It downloads a published
+  example round: a retired live pool plus the public windows that one
+  settlement judged, each window carrying the king's score. With
+  `--candidate` it scores your checkpoint by that settlement's rule (`--bar`
+  overrides the crown bar, `--max-windows N` gives a smoke run). Without
+  `--candidate` it only downloads.
+- `lane-d test` compares your checkpoint with a king checkpoint on series you
+  supply. **No pool_d snapshot is published for miners**, so `--pool-dir` and
+  `--public-pool-dir` only work if you already have `pool_d/1` directories.
+  Use `--series FILE.npz`, which holds 1-D `(L,)` or 2-D `(C, L)` arrays (the
+  key prefix before `/` is the source). Add `--windows-per-series N` and
+  `--series-freq` as needed.
+
+`lane-d test` defaults to live-only (`--public-weight 0`). A public weight
+above 0 needs a public half too, given as `--public-series FILE.npz` (or
+`--public-pool-dir`). `--tenure N` sets the bar for a king of that tenure.
+The spent pools and settlement eval sets under Evidence are `windows.npz`
+files (concatenated histories plus offsets). No `test` flag reads that
+format directly, so convert the rows to `--series` arrays first. Local
+results are directional, because the live pool is private and newer. These
+tools run torch on the human's GPU/CPU.
 
 Only after the human's explicit authorization in this session:
 
