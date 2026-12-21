@@ -598,6 +598,7 @@ h1{margin:0;font-weight:800;font-size:clamp(40px,4.8vw,68px);letter-spacing:-.04
 .bignum{display:flex;flex-direction:column;gap:10px}
 .bignum .n{font-weight:800;font-size:132px;line-height:.92;letter-spacing:-.05em}
 .bignum .s{font-weight:800;font-size:28px;letter-spacing:-.03em}
+.bignum .n.pair{font-size:clamp(56px,7vw,92px);white-space:nowrap}
 .body18{margin:0;font-size:18px;line-height:1.6;color:var(--ink-80);text-wrap:pretty}
 .caveat{margin:0;font-size:15px;line-height:1.55;color:var(--muted);text-wrap:pretty}
 .feed-note{margin:0;font-family:var(--font-mono);font-size:12px;letter-spacing:.08em;color:var(--muted)}
@@ -705,7 +706,7 @@ figure.chart figcaption span+span{color:var(--muted)}
     <span class="kicker">progress so far</span>
     <div class="bignum">
       <span class="n" id="gap-closed">&mdash;</span>
-      <span class="s" id="gap-closed-sub">of the gap closed so far.</span>
+      <span class="s" id="gap-closed-sub">behind the target so far.</span>
     </div>
     <p class="body18" id="progress-text">&mdash;</p>
     <p class="caveat">Scores come from GIFT-Eval, one public benchmark, so they show part of the picture.</p>
@@ -1224,11 +1225,12 @@ function renderNotes(){
 }
 function renderHero(){
   var p=progress(HERO_METRIC), t=target(), d=cascadeII();
-  setText("gap-closed", p.closed!=null?Math.round(p.closed*100)+"%":"—");
-  var words=spanWords(p.weeks);
-  // measured from the seasonal naive baseline at launch: "since launch", so it
-  // never reads against the weeks-since-launch tile
-  setText("gap-closed-sub", p.closed!=null&&p.first&&p.first.baseline?"of the gap closed since launch."
+  var words=spanWords(p.weeks), base=p.first&&p.first.baseline&&p.now!=null;
+  // From the seasonal naive baseline: the two distances to the target in one
+  // unit (52.1% → 6.3% behind), never a share of a share beside them.
+  var el=document.getElementById("gap-closed"); if(el) el.classList.toggle("pair", !!base);
+  setText("gap-closed", base?pct1(p.first.gap*100)+" → "+pct1(p.now*100):p.closed!=null?Math.round(p.closed*100)+"%":"—");
+  setText("gap-closed-sub", base?(p.now>=0?"behind ":"ahead of ")+REF_HEADLINE+", from launch to now."
     :p.closed!=null&&words?"of the gap closed in "+words+".":"of the gap closed so far.");
   var text="—";
   if(p.first&&p.now!=null&&t){
@@ -1247,14 +1249,8 @@ function renderHero(){
   }
   setHtml("progress-text", text);
   // tiles
-  // in the headline's unit (share of the starting gap), so 88% + 12% reads as 100%;
-  // the distance to the target itself is the tile's explanation
-  var left=p.closed!=null&&p.now!=null?Math.max(0, 100-Math.round(p.closed*100)):null;
-  var ref='<span class="ref-name">'+esc(REF_HEADLINE)+'</span>';
-  setText("t-togo", left!=null?left+"%":p.now!=null?pct1(p.now*100):"—");
-  setHtml("t-togo-q", left!=null&&p.now!=null
-    ?"Of the gap. Our best model is "+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate than "+ref
-    :"Less accurate than "+ref);
+  setText("t-togo", p.now!=null?pct1(p.now*100):"—");
+  setHtml("t-togo-q", (p.now!=null&&p.now<0?"More":"Less")+' accurate than <span class="ref-name">'+esc(REF_HEADLINE)+'</span>');
   var beaten=d&&posNum(d.mase)&&posNum(d.crps)&&_lb?rivalsBeaten(d, rivals()):null;
   setText("t-beaten", beaten?String(beaten.length):"—");
   setText("t-beaten-q", beaten?(beaten.length?listNames(beaten.map(possessive))+", on both measures":"None yet on both measures"):"—");
@@ -1340,9 +1336,10 @@ function renderChart(){
   for(var w=0; w<=sc.top; w+=sc.step) labels.push('<text x="50" y="'+(sc.y(w/100)+4).toFixed(1)+'">'+w+'%</text>');
   out.push('<g stroke="rgba(232,225,211,0.14)">'+grid.join("")+'</g>');
   out.push('<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C" text-anchor="end">'+labels.join("")+'</g>');
-  var headline=p.closed==null?null:p.first&&p.first.baseline?"since launch":spanWords(p.weeks)?"in "+spanWords(p.weeks):null;
+  var headline=p.closed==null?null:p.first&&p.first.baseline&&p.now!=null?pct1(p.first.gap*100)+" → "+pct1(p.now*100)+" since launch"
+    :spanWords(p.weeks)?"Gap down "+Math.round(p.closed*100)+"% in "+spanWords(p.weeks):null;
   if(headline)
-    out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">Gap down '+Math.round(p.closed*100)+'% '+esc(headline)+'</text>');
+    out.push('<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">'+esc(headline)+'</text>');
   out.push('<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>');
   out.push('<text x="975" y="270" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">AS ACCURATE AS '+esc(REF_HEADLINE.toUpperCase())+'</text>');
   var lm=launchMs();

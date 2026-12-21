@@ -243,11 +243,11 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
         return _visible(els.get(k, {}).get("html") or "") + _visible(str(els.get(k, {}).get("text") or ""))
 
     # progress is measured from a seasonal naive forecast (52.1% behind)
-    assert t("gap-closed") == "88%"
-    assert t("gap-closed-sub") == "of the gap closed since launch."
+    # from the seasonal naive baseline: two distances to the target, one unit
+    assert t("gap-closed") == "52.1% → 6.3%"
+    assert t("gap-closed-sub") == "behind Timestral-209M, from launch to now."
     assert "By " in t("progress-text") and " our best model was 6.3% less accurate." in t("progress-text")
-    assert t("t-togo") == "12%"                       # 88% closed + 12% left
-    assert "Of the gap. Our best model is 6.3% less accurate than Timestral-209M" in t("t-togo-q")
+    assert t("t-togo") == "6.3%" and "Less accurate than Timestral-209M" in t("t-togo-q")
     assert t("t-weeks") == "7 weeks" and "The competition opened on" in t("t-weeks-q")
     assert "A seasonal naive forecast, which repeats the last season, is 52.1% less accurate " \
         "than Timestral-209M" in t("progress-text")
@@ -257,7 +257,7 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
     # as_of was 3 min old when the fixture was built; the render may run later
     assert re.fullmatch(r"live · updated \d+ min ago", t("live-text")), t("live-text")
     chart = els["chart"]["html"]
-    assert "Gap down 88% since launch" in chart and "MODEL TRAINING COMPETITION" in chart
+    assert "52.1% → 6.3% since launch" in chart and "MODEL TRAINING COMPETITION" in chart
     assert "52.1% · SEASONAL NAIVE" in chart
     assert "Cascade II · current king" in chart and "NEW KING" in chart
     assert t("chart-rows").count("synthetic data") == 2 and "model training" in t("chart-rows")
@@ -290,7 +290,7 @@ def test_scoreboard_plots_earlier_model_training_kings(tmp_path):
     # kings days apart: the older label yields to the newer, its marker keeps a tooltip
     assert "<title>6.6% · NEW KING · " in chart
     assert ">6.6% · NEW KING</text>" not in chart and "Cascade II · current king · 6.3%" in chart
-    assert els["gap-closed"]["text"] == "88%"          # still measured from seasonal naive
+    assert els["gap-closed"]["text"] == "52.1% → 6.3%"  # still measured from seasonal naive
     assert "undefined" not in _all_text(els) and "NaN" not in _all_text(els)
 
 
@@ -314,7 +314,7 @@ def test_scoreboard_single_king_is_measured_from_seasonal_naive(tmp_path):
     els = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
     assert "SEASONAL NAIVE" in els["chart"]["html"]
     assert "the chart fills in" not in els["chart"]["html"]
-    assert els["gap-closed"]["text"] == "88%"
+    assert els["gap-closed"]["text"] == "52.1% → 6.3%"
 
 
 @needs_node

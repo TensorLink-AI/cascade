@@ -130,9 +130,8 @@ def test_still_to_go_measures_the_lane_d_king(tmp_path, metric, d_bench):
     # the tile reads the best-single-guess measure whatever the toggle shows
     gap = (d_bench["gifteval_mase"] / _ref("mase") - 1) * 100
     word = "less" if gap >= 0 else "more"
-    # the value is the share of the gap left; the explanation carries the distance
-    assert f"{abs(gap):.1f}% {word} accurate than" in st["t-togo-q"]
-    assert st["t-togo"].endswith("%")
+    assert st["t-togo"] == f"{abs(gap):.1f}%"
+    assert f"{word.capitalize()} accurate than" in st["t-togo-q"]
     assert f"{abs(gap):.1f}% {word} accurate than Timestral-209M" in st["c2-text"]
     # the ranking follows the toggle
     assert f"{d_bench[f'gifteval_{metric}']:.3f}" in st["ranking"]
@@ -144,7 +143,7 @@ def test_dash_only_when_the_lane_d_king_has_no_gift_pair(tmp_path):
     fx, _rid = _closed_lane_a(lane_a_bench=False, lane_d=_lane_d(LIVE_D))
     st = _stake(fx, tmp_path)
     gap = (LIVE_D["gifteval_mase"] / _ref("mase") - 1) * 100
-    assert f"{abs(gap):.1f}% less accurate than" in st["t-togo-q"] and st["c1-text"] == "\u2014"
+    assert st["t-togo"] == f"{abs(gap):.1f}%" and st["c1-text"] == "\u2014"
     # the model training king's bench has no GIFT pair: "—", never the
     # synthetic data king's numbers in its place, nothing invented
     fx, _rid = _closed_lane_a(lane_d=_lane_d({"boom_crps": 0.38, "boom_mase": 0.64}))
