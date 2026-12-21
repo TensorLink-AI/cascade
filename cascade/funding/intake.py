@@ -196,6 +196,10 @@ from .gpu_choice import GpuCatalog, GpuChoice, parse_gpu_headers, wall_warning
 from .queue import LIVE_LEG_PHASES, FundedQueue
 from .vault import PayerKeyVault
 
+# Lane B's model design slot (cascade.laneb_arch.SLOT; a literal so the intake
+# never imports the arch package, which older intake trees do not ship).
+ARCH_SLOT = "arch"
+
 __all__ = [
     "FRESHNESS_WINDOW_SECONDS",
     "FundingIntake",
@@ -1607,6 +1611,20 @@ class FundingIntake:
         if len(set(sent)) != len(sent) or any("|" in t for t in sent):
             return 400, {"code": "bad_targets",
                          "message": f"{LANE_B_TARGETS_HEADER} must list distinct targets"}
+        if action == "lane-b-fund":
+            # Model design (lane B's `arch` slot, live 2026-12-14 overlay seq 14)
+            # is entered through its own intake, never as a funded
+            # expert-generator leg: a leg on it would be paid for and never
+            # judged. With `arch` the only slot, this route funds nothing.
+            # (Withdrawals of older entries still pass.)
+            expert = None if self.lane_b_targets is None else tuple(
+                t for t in self.lane_b_targets if t != ARCH_SLOT)
+            if ARCH_SLOT in sent or expert == ():
+                return 409, {"code": "lane_b_expert_retired",
+                             "message": "lane-B expert-generator legs are not judged while "
+                                        f"lane B's only slot is '{ARCH_SLOT}' (model design); "
+                                        "enter model design through /v1/lane-b-arch/submit "
+                                        "(see llms-model-design.txt). Nothing was charged."}
         if self.lane_b_targets is not None:
             unknown = [t for t in sent if t not in self.lane_b_targets]
             if unknown:
