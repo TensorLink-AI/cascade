@@ -8,7 +8,11 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    disk and re-hashed (never a whole weights file in memory);
 2. fetches the CURRENT lane D king (``lane_d_state.json``) from the lane D
    vault the same way (the judge pod's wall reference and, while the arch
-   slot is vacant, the bar), and the sitting arch king when one sits;
+   slot is vacant, the bar), and the sitting arch king when one sits. With a
+   pinned reference (owner 2026-12-21, ``[lane_b_arch.reference]``) it
+   fetches the reference instead (:func:`fetch_reference`: a key in the lane
+   D vault or a Hub repo at a pinned revision, every file sha256-checked)
+   and never reads the lane D king;
 3. asks the lane D eval host for the windows (:mod:`.host_windows`): every
    candidate job's lane B live draw from the latest pinned ``pool_d``
    snapshot and lane D's public draw read from the host's mirror. The box
@@ -317,7 +321,9 @@ class _HashWriter:
         return self.f.write(b)
 
 
-def _get_file(storage, key: str, dest: Path, *, sha256: str, size: int) -> None:
+def _get_file(storage, key: str, dest: Path, *, sha256: str, size: int | None) -> None:
+    """Stream ``key`` to ``dest`` and re-hash it; ``size`` None = the sha256
+    alone is the pin (the pinned reference names no sizes)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     with open(dest, "wb") as f:
         w = _HashWriter(f)
@@ -325,7 +331,7 @@ def _get_file(storage, key: str, dest: Path, *, sha256: str, size: int) -> None:
             storage.get_to(key, w)
         else:
             w.write(bytes(storage.get(key)))
-    if w.n != int(size) or w.h.hexdigest() != str(sha256):
+    if (size is not None and w.n != int(size)) or w.h.hexdigest() != str(sha256):
         raise DispatchError(f"{key}: bytes do not match the manifest")
 
 
@@ -355,6 +361,65 @@ def fetch_lane_d_checkpoint(storage, *, vault_prefix: str, hotkey: str, digest: 
     shutil.rmtree(dest, ignore_errors=True)
     part.replace(dest)
     return dest
+
+
+def fetch_reference(storage, ref: Mapping, *, dest: Path, opener=None) -> Path:
+    """The pinned lane B reference's ``config.json`` + ``weights.safetensors``
+    (owner 2026-12-21, ``[lane_b_arch.reference]``) into ``dest``, the same
+    way as :func:`fetch_lane_d_checkpoint`: streamed, every file re-hashed
+    against its pinned sha256, staged in ``<dest>.part`` and moved into
+    place with a ``.complete`` marker. The source is an object ``key``
+    prefix in ``storage`` (the lane D vault), or a Hugging Face ``repo`` at
+    its pinned ``revision`` (:func:`.pod_job.ensure_pinned`, no credential).
+    The config must be a lane D checkpoint config (``base_arch`` +
+    ``moe``; :func:`cascade.lane_d.entry_config.check_entry_config`)."""
+    from ..lane_d.entry_config import check_entry_config
+    from ..lane_d.intake import IntakeError
+    from .config import reference_digest, reference_files
+
+    digest = reference_digest(ref)
+    dest = Path(dest)
+    if (dest / ".complete").is_file():
+        return dest
+    pins = reference_files(ref)
+    part = dest.with_name(dest.name + ".part")
+    shutil.rmtree(part, ignore_errors=True)
+    if ref.get("key"):
+        prefix = str(ref["key"]).rstrip("/") + "/"
+        for name, sha in sorted(pins.items()):
+            _get_file(storage, prefix + name, part / name, sha256=sha, size=None)
+    else:
+        from .pod_job import ensure_pinned
+
+        hub = dest.with_name(dest.name + ".hub")
+        shutil.rmtree(hub, ignore_errors=True)
+        try:
+            ensure_pinned(str(ref["repo"]), str(ref["revision"]), pins, hub, fetch=True,
+                          opener=opener)
+        except ValueError as e:
+            shutil.rmtree(hub, ignore_errors=True)
+            raise DispatchError(f"reference {digest[:12]}: {e}") from e
+        part.mkdir(parents=True)
+        src = hub / str(ref["repo"]).replace("/", "__")
+        for name in pins:
+            (src / name).replace(part / name)
+        shutil.rmtree(hub, ignore_errors=True)
+    try:
+        check_entry_config((part / "config.json").read_bytes())
+    except IntakeError as e:
+        shutil.rmtree(part, ignore_errors=True)
+        raise DispatchError(f"reference {digest[:12]}: config.json is not a lane D "
+                            f"checkpoint config ({e})") from e
+    (part / ".complete").write_text(digest)
+    shutil.rmtree(dest, ignore_errors=True)
+    part.replace(dest)
+    return dest
+
+
+def reference_context(ref_dir: Path) -> int:
+    """The reference's forecast context: its ``moe.context_length``."""
+    conf = json.loads((Path(ref_dir) / "config.json").read_text(encoding="utf-8"))
+    return int(conf["moe"]["context_length"])
 
 
 # ── shared lane B state (the validator's) ───────────────────────────────────
@@ -565,25 +630,42 @@ class Dispatcher:
         lane_d_cfg = view.lane_d
         terms = consensus_terms(view.lane_b)
         max_channels = int(getattr(getattr(view, "generator", None), "max_channels", 1) or 1)
-        st = json.loads((self.rt.state_dir / "lane_d_state.json").read_text(encoding="utf-8"))
-        king = st.get("king") or {}
-        kd, khk = str(king.get("digest") or ""), str(king.get("hotkey") or "")
-        if not kd or not khk:
-            raise DispatchError("lane D king unreadable")
+        pinned = self.rt.cfg.reference
+        if pinned:
+            # owner 2026-12-21: the pinned reference replaces the lane D king
+            # (lane_d_state.json is not read; the lane D king plays no role)
+            from .config import reference_digest
+
+            kd, khk, king = reference_digest(pinned), "", {}
+        else:
+            st = json.loads((self.rt.state_dir / "lane_d_state.json").read_text(
+                encoding="utf-8"))
+            king = st.get("king") or {}
+            kd, khk = str(king.get("digest") or ""), str(king.get("hotkey") or "")
+            if not kd or not khk:
+                raise DispatchError("lane D king unreadable")
         entries = self._arch_entries(chain)
         with self.access.lock:
             lb = self.access.state()
-            bar_digest, kind = sitting_bar(lb, kd, strikes=self.rt.cfg.bar_fault_strikes)
+            bar_digest, kind = sitting_bar(lb, kd, strikes=self.rt.cfg.bar_fault_strikes,
+                                           reference_digest=kd if pinned else "")
             win = lb.wins.get("arch")
         if not entries and kind != "arch":
             return None                       # nothing to judge: no pod, no host call
-        ref = fetch_lane_d_checkpoint(self.vault, vault_prefix=self.lane_d_vault_prefix,
-                                      hotkey=khk, digest=kd,
-                                      dest=self.cfg.work_dir / "lane_d" / kd)
-        lane_d_params, cap = lane_d_param_cap(self.rt.cfg, ref / "weights.safetensors")
-        bar = Bar(lane_d_digest=kd, lane_d_dir=ref,
-                  lane_d_context=int(king.get("context") or 4096),
-                  lane_d_reveal_ts=int(king["reveal_ts"]))
+        if pinned:
+            ref = fetch_reference(self.vault, pinned, dest=self.cfg.work_dir / "reference" / kd)
+            lane_d_params, cap = lane_d_param_cap(self.rt.cfg, ref / "weights.safetensors")
+            bar = Bar(lane_d_digest="", lane_d_dir=ref, lane_d_context=reference_context(ref),
+                      lane_d_reveal_ts=0, reference_digest=kd,
+                      reference_label=str(pinned.get("label") or ""))
+        else:
+            ref = fetch_lane_d_checkpoint(self.vault, vault_prefix=self.lane_d_vault_prefix,
+                                          hotkey=khk, digest=kd,
+                                          dest=self.cfg.work_dir / "lane_d" / kd)
+            lane_d_params, cap = lane_d_param_cap(self.rt.cfg, ref / "weights.safetensors")
+            bar = Bar(lane_d_digest=kd, lane_d_dir=ref,
+                      lane_d_context=int(king.get("context") or 4096),
+                      lane_d_reveal_ts=int(king["reveal_ts"]))
         king_hk, king_uid = "", 0
         if kind == "arch" and win is not None:
             from .intake import fetch_entry
@@ -627,10 +709,13 @@ class Dispatcher:
         kind, king = p.extra["kind"], p.extra["bar_digest"]
         t_king = p.bar.arch_reveal_ts if kind == "arch" else p.bar.lane_d_reveal_ts
         out = []
+        # a pinned reference (owner 2026-12-21) turns the defence off
+        recheck = not getattr(p.bar, "reference_digest", "")
         with self.access.lock:
             led = Ledger(self.access.state())
-            if kind == "arch" and judging_open(p.boundary_ts, p.bar.arch_reveal_ts,
-                                               p.bar.lane_d_reveal_ts, tm.eval_delay_hours):
+            if kind == "arch" and recheck and judging_open(
+                    p.boundary_ts, p.bar.arch_reveal_ts, p.bar.lane_d_reveal_ts,
+                    tm.eval_delay_hours):
                 dk = defence_key(p.boundary, king, p.bar.lane_d_digest)
                 out.append({"key": dk, "settlement": p.boundary, "entry_digest": king,
                             "king_digest": p.bar.lane_d_digest,
@@ -808,5 +893,5 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
 
 __all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
            "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "build_dispatcher",
-           "fetch_lane_d_checkpoint", "job_windows", "latest_pin", "load_dispatch_config",
-           "public_windows"]
+           "fetch_lane_d_checkpoint", "fetch_reference", "job_windows", "latest_pin",
+           "load_dispatch_config", "public_windows", "reference_context"]

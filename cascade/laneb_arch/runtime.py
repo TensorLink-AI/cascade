@@ -12,6 +12,7 @@ from .config import (
     consensus_terms,
     lane_d_param_cap,
     load_arch_config,
+    reference_digest,
     timing_in_force,
 )
 
@@ -25,6 +26,12 @@ class ArchRuntime:
 
     def terms(self, lane_b_cfg):
         return consensus_terms(lane_b_cfg)
+
+    def reference_digest(self) -> str:
+        """The pinned reference's digest (owner 2026-12-21,
+        :func:`.config.reference_digest`), "" when no reference is pinned
+        (the lane D king rule)."""
+        return reference_digest(self.cfg.reference) if self.cfg.reference else ""
 
     def lane_d_king_digest(self) -> str:
         """KING_D's digest from ``lane_d_state.json`` ("" when unreadable:

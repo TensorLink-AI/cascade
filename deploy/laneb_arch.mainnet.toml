@@ -22,3 +22,16 @@ params = { context = 4096, batch_size = 64 }
 [lane_b_arch.base_model.files]
 "config.json" = "5fab5218412fe4c3bc729e439eac351f3d587a855cd0f614411a0b990f59a818"
 "model.safetensors" = "a99ca9fd8fa07d3ad629a41cd4b462db98ba8142e3514820bb35621f3c1a580a"
+
+# Owner 2026-12-21 (NOT armed here): a pinned trained Cascade MoE Base - 69.02M
+# checkpoint (deploy/presets/cascade-moe-v2-7m.toml) replaces the lane D king as
+# lane B's geometry base, parameter-cap base, wall reference and vacant-slot bar;
+# no re-check against the lane D king (docs/LANE_B_V2.md "Pinned reference").
+# Uncomment and fill in to arm. ONE source: repo + revision, or key.
+# [lane_b_arch.reference]
+# label = "Cascade MoE Base - 69.02M"
+# repo = "<org>/<name>"
+# revision = "<40-hex commit>"
+# key = "lane-b-arch/reference/69.02m"
+# config_sha256 = "<64 hex>"
+# weights_sha256 = "<64 hex>"

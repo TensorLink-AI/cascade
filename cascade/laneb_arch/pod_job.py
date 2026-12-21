@@ -21,7 +21,9 @@ model's forecasts are written to ``forecasts.npz`` FLAT (``(sum C_i * h_i,
 The smoke (export / verifier) windows stay univariate at ONE horizon
 (``smoke_horizon``): the exported graph is traced at one shape.
     ref/            the lane D king checkpoint (wall reference; the bar
-                    while the arch slot is vacant)
+                    while the arch slot is vacant), or the pinned lane B
+                    reference (owner 2026-12-21; ``ref.sha256`` in the
+                    request, re-hashed here before it loads)
     king/           the sitting arch king's entry files (only when one sits)
     entry/          the entry's model/ package, weights.safetensors, config.json
 
@@ -170,6 +172,25 @@ def ensure_pinned(repo: str, revision: str, files: dict, cache: Path, *,
         tmp.replace(f)
         got.append(name)
     return got
+
+
+def ref_pin_problem(ref_dir: Path, pins) -> str | None:
+    """Owner 2026-12-21: with a pinned lane B reference the request's
+    ``ref.sha256`` names both files; the trusted parent re-hashes what the
+    box pushed into ``ref/`` before anything loads it. ``None`` when every
+    file matches (or no pins were sent: the lane D king rule, whose files
+    the box checked against the lane D manifest)."""
+    if not pins:
+        return None
+    if not isinstance(pins, dict):
+        return "ref.sha256 is not a table"
+    for name, sha in sorted(pins.items()):
+        f = Path(ref_dir) / str(name)
+        if "/" in str(name) or not f.is_file():
+            return f"reference {name} missing"
+        if _sha256_file(f) != str(sha):
+            return f"reference {name} is not the pinned sha256"
+    return None
 
 
 def _stage_base(base: dict, dest: Path, cache: Path) -> None:
@@ -501,6 +522,10 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     #    king forward"), and the bar while the arch slot is vacant. Repo code
     #    only (which = king): a fault here is ours.
     ref_spec = {**common, "which": "king", "context": spec["ref"]["context"]}
+    why = ref_pin_problem(req / "ref", spec["ref"].get("sha256"))
+    if why is not None:                       # ours (the box pushed it): infra, retried
+        reply["infra"] = f"ref: {why}"
+        return _write(out, reply, arrays)
     try:
         sess, rq = _run_model(work, code_root, req / "ref", ref_spec, hists, order, horizons,
                               limits=lim, gpu_mem_cap_mb=0)
