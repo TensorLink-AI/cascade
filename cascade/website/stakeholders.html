@@ -1153,6 +1153,18 @@ function priorKingPoints(metric, tv){
   });
   return out;
 }
+// The untrained architecture: the chart's starting point (placed at launch).
+// GIFT-Eval of the random-init cascade-moe-v2-120m checkpoint
+// (ckpt-14349492220266598742-cascade-moe-v2-120m-random-init-sb9396000,
+// sha256:77192e39…), the king check's random-init reference in the main
+// validator's signed bench report bench_v/round-13868933348537893417.json
+// (created block 9468008, GIFT-Eval revision 30841734). Fixed history: the
+// random-init model of the first v2 seed epoch never changes.
+var RANDOM_INIT = {mase:1.9596478858568185, crps:1.4140481129077027};
+function randomInitPoint(metric, tv){
+  var at=launchMs(), v=RANDOM_INIT[metric];
+  return at!=null&&posNum(v)?{at:at, gap:gapRatio(v, tv), comp:"random init", king:false, init:true}:null;
+}
 function crownings(metric){
   var t=target(), tv=t&&t[metric]; if(!posNum(tv)) return [];
   var pts=[], prev=null;
@@ -1162,6 +1174,9 @@ function crownings(metric){
     if(at!=null&&g!=null) pts.push({at:at, gap:g, comp:"synthetic data", king:false});
   });
   pts=pts.concat(priorKingPoints(metric, tv));
+  // the starting point only while a trained king follows it
+  var ri=pts.length?randomInitPoint(metric, tv):null;
+  if(ri) pts.push(ri);
   var d=cascadeII();
   if(d&&d.at!=null&&posNum(d[metric])) pts.push({at:d.at, gap:gapRatio(d[metric], tv), comp:"model training", king:true});
   pts.sort(function(a,b){ return a.at-b.at; });
@@ -1209,7 +1224,9 @@ function renderHero(){
   var text="—";
   if(p.first&&p.now!=null&&t){
     var refName=esc(t.name)+(t.org?", "+esc(maker(t.org))+"’s forecasting model and the target we’re chasing":"");
-    text="On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
+    text=p.first.init
+      ?"Our models start untrained. At random initialisation the architecture is "+pct1(p.first.gap*100)+" less accurate than "+refName+"."
+      :"On "+esc(dayMonth(p.first.at))+" our best model was "+pct1(p.first.gap*100)+(p.first.gap>=0?" less":" more")+" accurate than "+refName+".";
     if(p.pts.length>1&&p.nowAt!=null) text+=" By "+esc(dayMonth(p.nowAt))+" it was "+pct1(p.now*100)+(p.now>=0?" less":" more")+" accurate.";
     if(d&&posNum(d[HERO_METRIC])){
       var s=standing(d[HERO_METRIC], rivals().filter(function(r){ return r.name!==REF_HEADLINE; }).map(function(r){ return {name:possessive(r), score:r[HERO_METRIC]}; }));
@@ -1268,8 +1285,11 @@ function renderRanking(){
 }
 // The step chart: how far the king trails the target, one point per crowning.
 var CH = {W:1000, H:320, x0:106, x1:980, yTop:40, yBase:280};
+// The axis fits the trained kings: the random-init point (~200%) is drawn
+// off scale at the top edge with its true value, so the steps between kings
+// stay readable.
 function chartScale(pts){
-  var mx=0; pts.forEach(function(p){ if(p.gap*100>mx) mx=p.gap*100; });
+  var mx=0; pts.forEach(function(p){ if(!p.init&&p.gap*100>mx) mx=p.gap*100; });
   var top=Math.max(5, Math.ceil(mx/5)*5), step=top>30?10:5;
   if(top%step) top+=step-top%step;
   return {top:top, step:step, y:function(g){ return CH.yBase-Math.max(0,Math.min(top,g*100))/top*(CH.yBase-CH.yTop); }};
@@ -1320,9 +1340,16 @@ function renderChart(){
   var marks=[], vals=[], ticks=[], lastTick=-1e9, labs=[];
   pts.forEach(function(q,i){
     var x=X(q.at), y=sc.y(q.gap), drop=i>0&&q.gap<pts[i-1].gap;
-    var lab=pct1(q.gap*100)+(drop&&!q.king?" · NEW KING":"");
-    marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
-    labs.push({x:x+(drop&&!q.king?28:0), y:y+28, text:lab});
+    var lab=pct1(q.gap*100)+(q.init?" · RANDOM INIT":drop&&!q.king?" · NEW KING":"");
+    if(q.init){
+      // off scale: an up arrow on the top edge, the label starting at the point
+      lab="↑ "+lab+" (OFF SCALE)";
+      marks.push('<polygon points="'+(x-7).toFixed(1)+','+(y+6).toFixed(1)+' '+(x+7).toFixed(1)+','+(y+6).toFixed(1)+' '+x.toFixed(1)+','+(y-8).toFixed(1)+'"><title>'+esc(lab+" · "+tick(q.at))+'</title></polygon>');
+      labs.push({x:x-6+lab.length*7.9/2, y:y+28, text:lab});
+    }else{
+      marks.push('<rect x="'+(x-6).toFixed(1)+'" y="'+(y-6).toFixed(1)+'" width="12" height="12"><title>'+esc(lab+" · "+tick(q.at))+'</title></rect>');
+      labs.push({x:x+(drop&&!q.king?28:0), y:y+28, text:lab});
+    }
     if(q.king) out.push('<text x="'+Math.min(x+17,820).toFixed(1)+'" y="'+(y-10).toFixed(1)+'" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">Cascade II · current king</text>');
     if(x-lastTick>=60){ ticks.push('<text x="'+x.toFixed(1)+'" y="306" text-anchor="middle">'+esc(tick(q.at))+'</text>'); lastTick=x; }
   });

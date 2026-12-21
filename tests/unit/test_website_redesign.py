@@ -242,20 +242,24 @@ def test_scoreboard_renders_fixture_feeds(tmp_path):
     def t(k: str) -> str:
         return _visible(els.get(k, {}).get("html") or "") + _visible(str(els.get(k, {}).get("text") or ""))
 
-    assert t("gap-closed") == "67%"
+    # progress is measured from the untrained architecture (random init, 198% behind)
+    assert t("gap-closed") == "97%"
     assert "of the gap closed in" in t("gap-closed-sub")
     assert t("t-togo") == "6.3%"
     assert t("t-weeks") == "7 weeks" and "The competition opened on" in t("t-weeks-q")
-    assert "19.1% less accurate than Timestral-209M" in t("progress-text")
+    assert "At random initialisation the architecture is 198.0% less accurate than Timestral-209M" \
+        in t("progress-text")
     assert "Cascade II" in t("ranking") and "Cascade I" in t("ranking") and "current king" in t("ranking")
     assert "leaderboard of " in t("rank-date") and "—" not in t("rank-date")
     assert t("st-ahead") not in ("", "—")
     # as_of was 3 min old when the fixture was built; the render may run later
     assert re.fullmatch(r"live · updated \d+ min ago", t("live-text")), t("live-text")
     chart = els["chart"]["html"]
-    assert "Gap down 67% in" in chart and "MODEL TRAINING COMPETITION" in chart
+    assert "Gap down 97% in" in chart and "MODEL TRAINING COMPETITION" in chart
+    assert "198.0% · RANDOM INIT (OFF SCALE)" in chart and "<polygon" in chart
     assert "Cascade II · current king" in chart and "NEW KING" in chart
     assert t("chart-rows").count("synthetic data") == 2 and "model training" in t("chart-rows")
+    assert t("chart-rows").count("random init") == 1
     assert "13.8% less accurate" in t("c1-text") and "6.3% less accurate" in t("c2-text")
     assert els["c2-download"]["hidden"] is False and els["cta-overview"]["hidden"] is True
     text = _all_text(els)
@@ -284,7 +288,7 @@ def test_scoreboard_plots_earlier_model_training_kings(tmp_path):
     # kings days apart: the older label yields to the newer, its marker keeps a tooltip
     assert "<title>6.6% · NEW KING · " in chart
     assert ">6.6% · NEW KING</text>" not in chart and ">6.3%</text>" in chart
-    assert els["gap-closed"]["text"] == "67%"          # the first point is unchanged
+    assert els["gap-closed"]["text"] == "97%"          # still measured from random init
     assert "undefined" not in _all_text(els) and "NaN" not in _all_text(els)
 
 
@@ -302,9 +306,20 @@ def test_scoreboard_with_every_feed_missing(tmp_path):
 
 
 @needs_node
-def test_scoreboard_single_king_says_the_chart_fills_in(tmp_path):
+def test_scoreboard_single_king_is_measured_from_random_init(tmp_path):
     fx = _feeds()
     fx["receipts/index.json"]["rounds"] = []
+    els = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
+    assert "RANDOM INIT" in els["chart"]["html"]
+    assert "the chart fills in" not in els["chart"]["html"]
+    assert els["gap-closed"]["text"] == "97%"
+
+
+@needs_node
+def test_scoreboard_without_a_launch_date_waits_for_a_second_king(tmp_path):
+    fx = _feeds()
+    fx["receipts/index.json"]["rounds"] = []
+    fx["status/v2.json"]["golive"] = None          # no launch: no random-init point
     els = _render("stakeholders.html", fx, "dashboard.casdesub.net", ["renderAll()"], tmp_path)
     assert "the chart fills in when a second king is crowned" in els["chart"]["html"]
     assert els["gap-closed"]["text"] == "—"
