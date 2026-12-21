@@ -7,15 +7,14 @@ than the untouched model on market windows its training never saw.
 
 This page is the step-by-step path. The full rules (recipe schema, every gate,
 every number) are in [MINER.md §14](MINER.md#14-marketcast-lane-c-the-composite-mktmarket-target--dec-ca-0064);
-when they disagree, §14 and the live `chain.toml` win.
+when they disagree, §14 and the signed overlays in force win (they override
+`chain.toml`; `cascade rules` prints only the checked-in file).
 
-> **Status.** The checked-in `chain.toml` arms MarketCast at block
-> **9586800** (`[marketcast]` and `[lane_c] from_block`; about Wed 25 Nov 2026
-> 22:28 UTC; owner 2026-11-24 moved it from 9579600). Once validators and the trainer run this release you can commit
-> and fund `mkt:market`, but no leg rents (and nothing is charged) before the
-> first lane-C era starts at that block; queued entries go first. On a
-> release with `from_block = 0` every `mkt:` command is refused
-> (`marketcast_inactive`). Check the live network before spending anything.
+> **Status.** MarketCast is **live** on mainnet: it opened at block
+> **9586800** (`[marketcast]` and `[lane_c] from_block`; about 2026-11-25
+> 22:28 UTC). The only target is `mkt:market`. On a release with
+> `from_block = 0` every `mkt:` command is refused (`marketcast_inactive`).
+> Check the live network (`cascade status --json`) before spending anything.
 
 ## What you are trying to do
 
@@ -95,7 +94,8 @@ Directions, not a recipe — the field is open:
 ### What you control
 
 Everything below is yours to choose in `marketcast.json` or at funding.
-Bounds are the shipped `[marketcast]` values; the live `chain.toml` wins.
+Bounds are the shipped `[marketcast]` values; signed overlays override `chain.toml`
+(read `cascade status --json`).
 
 | Lever | Your options |
 |---|---|

@@ -1,9 +1,10 @@
 # Lane D miner guide: open weights
 
 Lane D's competition brief. The mechanics (file format, every refusal and
-skip code, the intake protocol) are in [LANE_D.md](LANE_D.md). Live values
-come from `cascade rules d`, which reads the same `chain.toml` the
-validators load.
+skip code, the intake protocol) are in [LANE_D.md](LANE_D.md). `cascade
+rules d` prints the checked-in `chain.toml`; signed overlays override it on
+mainnet, so read live values from `cascade status --json` and the signed
+reports (`params`).
 
 ```bash
 cascade rules d            # headline lane D rules
@@ -23,8 +24,8 @@ under MIT so everyone can build on it.
 those windows is data nobody had when you submitted, so memorising public
 data cannot win.
 
-**Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
-22:28 UTC), set by the signed launch overlay. It launched on live windows
+**Launch.** Lane D is live on mainnet, armed from block 9590400 by the signed
+overlays (the launch was block 9586800, about 2026-11-25). It launched on live windows
 only. **The public half is now on**: `public_weight` is 0.6 (signed
 overlay seq 11, from block 9651600; it was 0.5 from seq 7), so the score is
 40% live and 60% public. `params.public_weight` in every signed report shows
@@ -216,7 +217,8 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   `public_weight` = 0.6, and you must gain on each half separately.
 - **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
   about 10,000 per settlement. A verdict needs `min_windows` (300) from `min_clusters` (20)
-  sources, no source above `max_source_share` (25%).
+  sources, no source above `max_source_share` (10% live since seq 13; 25%
+  shipped).
 - **Timing.** Judging starts at least 24 h after your entry is ready
   (`eval_delay_hours`, 24 h since seq 13; it was 6 h). Settlements are about 3 h apart. Slow series (daily,
   weekly) add windows only as new data arrives.
@@ -251,17 +253,18 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   histories have their gaps interpolated when the pool_d snapshot is built,
   so they reach the model finite.
 - **The bar.** Your gain's LCB must clear the crown bar against the lane D
-  king (KING_D). The house (the current lane A king) exists only for lane
+  king (KING_D). The house (the final lane A king) exists only for lane
   D's genesis (owner 2026-11-24, DEC-CA-0076).
   - **Before the first miner crown,** the house holds KING_D, so the first
     crown must beat max(house, lane A king). The house is the lane A king,
     so this is the lane A king.
   - **After the first crown,** the house is gone. It is no second bar and it
     never retakes the crown, so you only need to beat KING_D.
-  - The bar is **3%** (`d_margin_start`) against a fresh king and falls
-    linearly to **1%** (`d_margin`) over 32 lane D settlements of the king's
-    tenure (`d_margin_warmup_settlements`, about 4 days). The signed report
-    records the bar used (`crown_bar`).
+  - The bar is **fixed at 3% live** (signed report params
+    `d_margin = d_margin_start = 0.03`, so it does not decay with tenure).
+    The `chain.toml` template's 3% falling to 1% over 32 settlements is not
+    what is live. The signed report records the bar used (`crown_bar`,
+    `params.d_margin`).
   - The crown is decided at the first verdict. There is no confirmation
     duel.
 - **The gate.** An entry that clears the bar must also pass a public
@@ -349,8 +352,8 @@ These are shares of the validators' weight vector, not TAO or dollars.
   `--lr`, `--context-length`, `--dry-run`) is a starting point.
 - **Distil only from teachers you may republish.** Restricted-licence
   outputs breach the MIT attestation and lead to a takedown.
-- **Time your entry.** The bar is 3% against a new king and 1% after about
-  4 days of tenure.
+- **Clear the bar with room.** The live bar is a flat 3% whatever the
+  king's tenure (read `crown_bar` / `params.d_margin` in the signed report).
 
 ## Costs
 
@@ -380,7 +383,7 @@ deleted after `loser_ttl_eras` (4).
 - **Caps:** `max_open_per_coldkey` (2) open entries (`coldkey_cap_open`; an
   entry the validator has judged final, lost or crowned, closes at the intake
   and no longer counts, so the same hotkey can submit again),
-  `max_judged_per_coldkey_per_settlement` (2) judged per settlement, and
+  `max_judged_per_coldkey_per_settlement` (1 live; 2 shipped) judged per settlement, and
   `max_entries_per_settlement` (8) overall. An entry pending longer than
   `max_reveal_delay_days` (14) closes.
 - **Timing:** committing after `ready_ttl_blocks` (`ready_expired`).
@@ -427,7 +430,7 @@ by 900 for earlier ones. Not every boundary has a report: deferred ones have
 none.
 
 **Am I competitive?** In the report, `crown_bar.margin` is the bar in force
-(3% against a fresh king, decaying to 1%). `king_before` / `king_after` name
+(fixed at 3% live; `params.d_margin`). `king_before` / `king_after` name
 the king (`house: true` = the lane A house model). Each `verdicts` row is one
 judged entry: `outcome` (`lost`, `cleared`, `crowned`), its `lcb` against
 the king, the `fresh` and `embargo` sub-scores, and `cells` (your point
@@ -468,9 +471,9 @@ combined lower bound at or above the bar.
 `cascade lane-d status`. Common ones: `pending_floor` (not enough unseen
 windows yet), `context_below_armed`, `coldkey_cap_settlement`, `bench_hold`.
 
-**What bar will I face?** 3% against a fresh king, down to 1% after 32
-settlements of its tenure. The signed report records the bar each verdict
-used.
+**What bar will I face?** Fixed at 3% live (signed report params
+`d_margin = d_margin_start = 0.03`); the template's decay to 1% is not live.
+The signed report records the bar each verdict used.
 
 **Several challengers submitted in the same 3 h period?** They are one
 cohort on their shared windows, with an LCB corrected for all of them, and

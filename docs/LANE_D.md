@@ -13,8 +13,10 @@ can have trained on them. Design record: [`docs/plans/LANE_D_PLAN.md`](plans/LAN
 The `chain.toml` template ships lane D **unarmed** (`[lane_d] from_block =
 0`). Networks arm it by a signed overlay at an era boundary, never by a
 `chain.toml` edit. On mainnet the launch overlay
-(`deploy/overlays/launch-20261125.mainnet.toml`) armed it at block 9586800
-(about Wed 2026-11-25 22:28 UTC) with a 50% share, live-only at first. **Now
+(`deploy/overlays/launch-20261125.mainnet.toml`) armed it with a 50% share
+(`from_block` 9590400 in the signed overlays; the launch block was 9586800,
+about 2026-11-25), live-only at first. The crown bar is **fixed at 3% live**
+(signed report params `d_margin = d_margin_start = 0.03`). **Now
 both halves are scored, 40% live and 60% public**: `public_weight` is 0.6
 (signed overlay seq 11, from block 9651600). Signed overlay seq 13 (block
 9676800) set `embargo_hours` to 0, `eval_delay_hours` to 24 and
@@ -339,11 +341,13 @@ must also gain on each half that is scored.
 (live clusters = source, public clusters = source and family) with lane A's
 quantile head scoring. The challenger clears if the LCB on the 1 − exp(−L)
 scale is `≥` the crown bar in force at the settlement (at `alpha = 0.05`),
-and the point gain on every scored half is strictly positive. The bar decays with the
-current KING_D's tenure (the lane D settlements it has held the crown, the
-house included): `d_margin_start` (0.03) at tenure 0, falling linearly to
-`d_margin` (0.01) over `d_margin_warmup_settlements` (32 settlements, about
-4 days at 3 h each), flat after. A new crown restarts it. The signed report
+and the point gain on every scored half is strictly positive. **Live, the bar
+is fixed at 3%**: the signed overlays set `d_margin = d_margin_start = 0.03`
+(read `crown_bar` / `params.d_margin` in the signed report). The code supports
+a bar that decays with the current KING_D's tenure (the `chain.toml` template:
+`d_margin_start` 0.03 at tenure 0, falling linearly to `d_margin` 0.01 over
+`d_margin_warmup_settlements`, 32 settlements), but that is not what is live.
+The signed report
 records the tenure and the bar applied (`crown_bar`) and your gain per half, per
 source (live, GiftEvalPretrain, RMISC) and per domain. Entries revealed in the same settlement
 period (reveal block in the same 3 h window, #1067) form one cohort judged with max-T on
@@ -359,10 +363,10 @@ is `bench_hold` and is decided when the sweep runs.
 
 ## The house, the gate, the sentinel
 
-**The house** is our own lane A king, and it is lane D's **genesis bar
-only** (owner 2026-11-24, DEC-CA-0076). It is refreshed whenever lane A's
-king digest changes, and its T is the block at which that digest was
-published. The rules:
+**The house** is our own lane A king (the final one, Cascade I, now that lane
+A is finished), and it is lane D's **genesis bar only** (owner 2026-11-24,
+DEC-CA-0076). It is refreshed whenever lane A's king digest changes, and its T
+is the block at which that digest was published. The rules:
 
 - **Genesis.** No miner has held KING_D yet, so the house holds it and the
   first crown must beat the house, which is the lane A king. Lane D pays
@@ -424,7 +428,7 @@ defaults; the deployed overlay can change them):
 - `max_open_per_coldkey = 2`: open (ready, not yet judged) entries per
   coldkey. Over the cap, `ready` refuses with `coldkey_cap_open`; this intake
   check is advisory.
-- `max_judged_per_coldkey_per_settlement = 2`: entries per coldkey judged in
+- `max_judged_per_coldkey_per_settlement = 2` (1 live, signed overlay seq 13): entries per coldkey judged in
   one settlement. The validator's queue selection is the authority: an entry
   over it is skipped with `coldkey_cap_settlement`, carried to the next
   settlement and not charged.

@@ -1,5 +1,12 @@
 # Lane A miner guide: synthetic-data generators
 
+> **Finished.** Synthetic data (lane A) closed to new challengers at block
+> 9,586,800 (about 2026-11-25); its final king (Cascade I) became the house
+> entry in Model training (lane D). This brief is kept as a record. Compete in
+> Model training ([MINER_LANE_D.md](MINER_LANE_D.md)), Model design
+> ([LANE_B_V2.md](LANE_B_V2.md)) or Market fine-tuning
+> ([MINER_LANE_C_MARKETCAST.md](MINER_LANE_C_MARKETCAST.md)).
+
 This is the competition brief for lane A. The full walkthrough (install,
 verify, submit, provider keys, troubleshooting) is [MINER.md](MINER.md), and
 the generator contract is [INTERFACE.md](INTERFACE.md). The live numbers are
@@ -20,9 +27,10 @@ cascade round              # the live bar, countdown and king
 > the reference model for lanes B and D. `cascade deploy` and `cascade submit`
 > refuse a lane A entry past the cutoff before uploading or committing
 > (`--allow-closed-lane-a` overrides; the entry still will not be seated).
-> In-flight legs, the king leg and king-only settlements continue. Compete in
-> [lane B](MINER_LANE_B.md), [C](MINER_LANE_C_MARKETCAST.md) or
-> [D](MINER_LANE_D.md). The rest of this brief describes lane A as it ran.
+> Compete in Model design ([LANE_B_V2.md](LANE_B_V2.md), lane B's `arch`
+> slot), [Market fine-tuning](MINER_LANE_C_MARKETCAST.md) or
+> [Model training](MINER_LANE_D.md). The rest of this brief describes lane A
+> as it ran.
 
 ## Intent
 
@@ -179,7 +187,8 @@ Examples (all verified readable on 2026-11-27):
 ## FAQ
 
 **Is lane A still open?** No. It takes no new challengers from block
-9,586,800; the intake answers `409 lane_ended`. Move to lane B, C or D.
+9,586,800; the intake answers `409 lane_ended`. Move to Model training
+(lane D), Model design (lane B `arch`) or Market fine-tuning (lane C).
 
 **Can I change the model or recipe?** No. That is lane D.
 
