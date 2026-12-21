@@ -1439,11 +1439,32 @@ function renderChrome(){
   renderLive(); renderNotes();
 }
 function renderAll(){ renderChrome(); renderHero(); renderToggle(); renderRanking(); renderChart(); renderCards(); renderCtas(); }
-function pickMetric(m){ if(!METRICS[m]) return; _metric=m; renderToggle(); renderRanking(); renderChart(); }
+// Deep links: /scoreboard#mase and /scoreboard#crps (or ?metric=crps) open the
+// ranking and chart on that measure; the toggle keeps the address in step so
+// the view on screen can be copied and shared.
+function metricFromUrl(){
+  if(typeof location==="undefined") return null;
+  var h=String(location.hash||"").replace(/^#/,"").toLowerCase();
+  if(METRICS[h]) return h;
+  var q=/[?&]metric=([a-z]+)/i.exec(String(location.search||""));
+  return q&&METRICS[q[1].toLowerCase()]?q[1].toLowerCase():null;
+}
+function pickMetric(m, fromUrl){
+  if(!METRICS[m]) return; _metric=m; renderToggle(); renderRanking(); renderChart();
+  if(!fromUrl) try{ history.replaceState(null, "", location.pathname+location.search+"#"+m); }catch(e){}
+}
 (function(){
   var a=document.getElementById("m-mase"), b=document.getElementById("m-crps");
   if(a) a.addEventListener("click", function(){ pickMetric("mase"); });
   if(b) b.addEventListener("click", function(){ pickMetric("crps"); });
+  var m0=metricFromUrl();
+  if(m0){
+    _metric=m0;
+    // a shared link lands on the comparison it names
+    var sec=document.getElementById("h-compare");
+    if(sec&&sec.scrollIntoView) setTimeout(function(){ try{ sec.scrollIntoView(); }catch(e){} }, 0);
+  }
+  try{ window.addEventListener("hashchange", function(){ var m=metricFromUrl(); if(m) pickMetric(m, true); }); }catch(e){}
 })();
 
 function poll(){
