@@ -1266,6 +1266,16 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
 .gate-row:has(> .gate-cell:nth-child(4)) { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .gate-cell { min-width:0; padding:14px; border-inline-end:var(--line-faint); }
 .gate-cell:last-child { border-inline-end:0; }
+/* inside a framed panel the grid draws no second frame */
+.panel > .gate-row { border:0; }
+/* secondary text in a value (a digest, a unit) stays small */
+.gate-cell .v .muted { font-size:13px; }
+/* six cells (the model training title): two full rows of three, divided */
+@media (min-width:861px) {
+  .gate-row:has(> .gate-cell:nth-child(6):last-child) { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .gate-row:has(> .gate-cell:nth-child(6):last-child) > .gate-cell:nth-child(3n) { border-inline-end:0; }
+  .gate-row:has(> .gate-cell:nth-child(6):last-child) > .gate-cell:nth-child(-n+3) { border-bottom:var(--line-faint); }
+}
 .dom-card { gap:0; }
 .dom-card .dh { padding-bottom:12px; border-bottom:var(--line-faint); }
 .dom-card .row { padding:8px 0; border-bottom:var(--line-faint); }
@@ -1284,6 +1294,7 @@ th, td, .stat .v, .tile .v, .gate-cell .v { font-variant-numeric:tabular-nums; }
   .gate-cell:last-child:nth-child(odd) { grid-column:span 2; }
   .gate-cell:last-child { border-bottom:0; }
   .gate-row:has(> .gate-cell:nth-child(4)) .gate-cell:nth-child(n+3) { border-bottom:0; }
+  .gate-row:has(> .gate-cell:nth-child(6):last-child) > .gate-cell:nth-child(-n+4) { border-bottom:var(--line-faint); }
 }
 @media (max-width:640px) {
   .tiles { grid-template-columns:repeat(2,minmax(0,1fr)); }
