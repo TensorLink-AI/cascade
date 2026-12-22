@@ -485,6 +485,17 @@ def _check_pins(ctx: JobContext, job: dict, live: list) -> None:
         raise JobFailed("draw_drift", f"{bad} differ from the plan-time pins")
 
 
+def _mark_bad(provider, pod: PodHandle) -> None:
+    """A pod unreachable or refused before any work ran: keep its executor out
+    of the retry's rental (providers without ``mark_bad`` skip this)."""
+    mark = getattr(provider, "mark_bad", None)
+    if callable(mark):
+        try:
+            mark(pod.pod_id)
+        except Exception as e:  # noqa: BLE001 — never masks the job's own failure
+            _log.warning("lane B arch: mark_bad %s failed: %s", pod.pod_id, e)
+
+
 def run_job(ctx: JobContext, key: str) -> str:
     """Drive ``key`` to a ledger outcome; returns the job's final status.
     Never raises for a job-level fault; the pod is always terminated."""
@@ -550,14 +561,18 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("rent", "ok", key, sku=getattr(pod, "sku", "") or ctx.cfg.pod_sku)
         tr = ctx.transport(pod)
         bundle, head = ctx.code_bundle()
-        tr.push_code(bundle, head)
         try:
+            tr.push_code(bundle, head)
             ident = check_hello(tr.hello(), expected_git_head=ctx.expected_git_head,
                                 expected_package_hash=ctx.expected_package_hash, cfg=ctx.cfg,
                                 expected_sku=getattr(pod, "sku", ""))
         except HandshakeRefused as e:
             emit("handshake", "fail", key, fields=",".join(e.fields))
+            _mark_bad(ctx.provider, pod)
             raise PodInfraError(str(e)) from e
+        except PodInfraError:
+            _mark_bad(ctx.provider, pod)
+            raise
         emit("handshake", "ok", key, code=ident["pod_code_hash"][:12])
         led.stage(key, "push")
         tr.push_dir(tmp / "req", "req")
