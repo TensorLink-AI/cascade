@@ -54,7 +54,7 @@ is `laneb-arch/1`, or `laneb-arch/2` to opt in to side inputs:
   Every float tensor uses the one declared dtype (`weights_dtype`: F32 or
   BF16). Stored elements must stay under a parameter cap tied to the pinned
   Cascade MoE Base - 69.02M reference: `param_cap_factor` (1.10) × its
-  stored elements (`param_cap`, `weights_too_large`).
+  69,020,896 stored elements = 75,922,985 (`param_cap`, `weights_too_large`).
 - `config.json`: any JSON object you like. It is passed to `build_model`.
 - `entry.json` fields: `format`, `context` (one of the Model training
   contexts, else `context_not_armed`), `weights_dtype`, `files`, and for `/2`
@@ -79,13 +79,16 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
   Multichannel panels are one `(C, L)` window.
 - Statistic: CRPS gain in units of a pinned base model's CRPS (Chronos-3
   large, run in its own pinned image). Verdict: the combined LCB
-  `(1 − w)·live + w·public` must reach the margin, the combined point gain
+  `(1 − w)·live + w·public` (`w = public_weight`, 0.8 since 2026-12-22) must
+  reach the margin, the combined point gain
   must be positive, and the public half's own LCB must stay above
   `-tau_public`.
 - The bar (live since 2026-12-22): a pinned, trained **Cascade MoE Base -
   69.02M** reference checkpoint (preset `cascade-moe-v2-7m`: 69,018,208 total
   and 7,029,344 active parameters, trained on the lane A king's generator
-  corpus). It sets the MoE geometry base, the parameter cap
+  corpus). Pull it with `cascade lane-b pull-reference --dest ./ref` (public,
+  anonymous, every file checked against the validator's pins): https://hub.hippius.com/cascade/laneb-reference-69m
+  at revision `b249ba97657d7086c35d39f3d142a87f81c52587`. It sets the MoE geometry base, the parameter cap
   (`param_cap_factor` × its stored elements), the wall-time reference, and the
   bar while the slot is vacant. Its identity is `reference_digest`
   `f9f797cb91f78f700c03c3611f3d682ec0870aa6ff24d94bdb95a890f868ae15`; verdict

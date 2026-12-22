@@ -32,8 +32,9 @@ seccomp, cgroup caps).
   (Chronos-3 large) runs in its own pinned runtime image, never in the judge
   environment.
 - **Verdict.** The LCB is the **combined** two-part cluster-bootstrap
-  statistic `(1 - w) · live + w · public`, `w = public_weight` (**0.75**,
-  owner 2026-12-12). An entry passes iff:
+  statistic `(1 - w) · live + w · public`, `w = public_weight` (**0.8**
+  since 2026-12-22 08:18 UTC, matching lane D's seq 18; 0.75 from
+  2026-12-12). An entry passes iff:
   - the combined LCB is at least `[lane_b] gain_margin` (0.03);
   - the combined point gain is positive;
   - the public half's own LCB is at least `-tau_public`.
@@ -68,6 +69,9 @@ king"; main validator release rel1222a = rel1220b + #1105):
 | `config_sha256` | `d7c3edc63e8cfbe41023c778f847cc095b90f3f1b79c389c60e62bbcccfa4d67` |
 | `weights_sha256` | `9443f53be7b95fb916a8cdba604e101ef9dce47de189278d0301b2f2d0542ad9` |
 | `reference_digest` | `f9f797cb91f78f700c03c3611f3d682ec0870aa6ff24d94bdb95a890f868ae15` |
+| Public copy | [https://hub.hippius.com/cascade/laneb-reference-69m](https://hub.hippius.com/cascade/laneb-reference-69m), revision `b249ba97657d7086c35d39f3d142a87f81c52587` (`config.json`, `weights.safetensors`, `model.py`, `forecast_wrapper.py`, `manifest.json`, `README.md`) |
+| Pull it | `cascade lane-b pull-reference [--dest DIR]`: anonymous, every file checked against `manifest.json` and the validator's pinned sha256s; prints the digest, the stored elements and the cap |
+| Parameter cap | `floor(1.10 x 69,020,896)` = **75,922,985** stored elements (the cap counts header elements: 69,018,208 parameters + 2,688 routing-bias buffers) |
 
 From that restart on, the MoE geometry base, the parameter cap, the wall
 reference and the vacant-slot bar come from this checkpoint, and nothing

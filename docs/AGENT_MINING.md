@@ -21,7 +21,8 @@ Discover each lane's active state separately.
 review → submit/fund if authorized → track the exact entry → read signed results.
 
 - [Lane A](#lane-a-improve-a-generator): full-model generator experiments.
-- [Lane B](#lane-b-improve-selected-expert-rows): target-specific expert experiments.
+- [Lane B Model design](#lane-b-model-design-pull-the-bar): your own model code; pull the bar first.
+- [Lane B](#lane-b-improve-selected-expert-rows): target-specific expert experiments (retired).
 - [Lane C](#lane-c-test-a-marketcast-recipe): future-data application tests.
 - [Lane D](#lane-d-train-and-submit-open-weights): open-weights checkpoints.
 - [Tracking](#track-one-submission-after-funding), [rewards](#rewards-and-burns)
@@ -147,6 +148,23 @@ only a regression smoke test. Keep seeds, pool, contract, init and budgets fixed
 while comparing ideas. Cache keys include the effective contract, eval/generator
 settings, pool contents and local checkpoint contents; a promotion or contract
 change cannot reuse the old baseline.
+
+## Lane B Model design: pull the bar
+
+Lane B's only live slot is `arch` (Model design). The bar is the pinned
+**Cascade MoE Base - 69.02M** reference (https://hub.hippius.com/cascade/laneb-reference-69m, revision
+`b249ba97657d7086c35d39f3d142a87f81c52587`). Pull it, verified against the validator's pins:
+
+```bash
+cascade lane-b pull-reference --dest ./laneb-ref --json
+```
+
+It prints `reference_digest` (`f9f797cb…`, the value on verdict rows), the
+stored element count (69,020,896) and the parameter cap (1.10 × that =
+75,922,985). Your entry must beat this model's CRPS gain over the pinned
+Chronos-3 base while the slot is vacant (a sitting design king otherwise),
+scored `0.2 · live + 0.8 · public`. Rules and the entry format:
+[llms-model-design.txt](../cascade/website/llms-model-design.txt).
 
 ## Lane B: improve selected expert rows
 

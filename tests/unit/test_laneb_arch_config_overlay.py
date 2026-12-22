@@ -210,7 +210,7 @@ def test_the_shipped_mainnet_config_is_off_pinned_and_armable():
 
     root = Path(__file__).resolve().parents[2]
     cfg = load_arch_config(root / "deploy" / "laneb_arch.mainnet.toml")
-    assert cfg.enabled is False and cfg.public_weight == 0.75
+    assert cfg.enabled is False and cfg.public_weight == 0.8
     armed = replace(cfg, enabled=True)
     assert config_problems(armed) == []
     assert base_pin_problems(armed.base_model) == []

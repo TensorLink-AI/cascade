@@ -95,7 +95,10 @@ Lane B is Model design: its only slot is `arch` (share 0.35, one holder paid
 indefinitely until replaced), judged against the pinned base
 `amazon/chronos-3-large`; its bar is the sitting design king, or the pinned
 Cascade MoE Base - 69.02M reference while the slot is vacant (live since
-2026-12-22, no Model training king check). Entries go through the
+2026-12-22, no Model training king check). The reference is public at
+https://hub.hippius.com/cascade/laneb-reference-69m (pull and verify it with `cascade lane-b pull-reference`); the
+parameter cap is 1.10 × its 69,020,896 stored elements = 75,922,985, and lane
+B's `public_weight` is 0.8 since 2026-12-22. Entries go through the
 signed intake (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`),
 not `cascade lane-b fund`; see [docs/LANE_B_V2.md](docs/LANE_B_V2.md) and
 [llms-model-design.txt](cascade/website/llms-model-design.txt). The older
@@ -105,7 +108,7 @@ expert-generator flow (rows A and B-experts below) is retired.
 |---|---|---|---|
 | A (finished; closed at 9586800) | Generator data that trains the full fixed model past the king | `cascade score DIR --pool-dir P`, `cascade iterate DIR --pool-dir P --seeds 0,1` | `cascade submit`, or `cascade deploy` + `cascade fund` |
 | B experts (retired, not judged) | Generator data for 1–4 declared targets on selected expert rows, no regression elsewhere | `cascade lane-b test DIR --targets energy --base live --pool-dir P` | Do not fund (was `cascade deploy DIR --expert-domain energy` + `cascade lane-b fund`) |
-| B Model design (`arch`) | Model code from `cascade_pyramid` MoE blocks plus your weights, scored as CRPS gain over the pinned base | No official offline scorer; check `entry.json` with `cascade/laneb_arch/artifact.py` | Signed intake submit, upload, ready, then a reveal commitment |
+| B Model design (`arch`) | Model code from `cascade_pyramid` MoE blocks plus your weights, scored as CRPS gain over the pinned base | No official offline scorer; pull the bar with `cascade lane-b pull-reference` and check `entry.json` with `cascade/laneb_arch/artifact.py` | Signed intake submit, upload, ready, then a reveal commitment |
 | C (MarketCast) | A fine-tuning recipe on the pinned Timestral base, judged on future market windows | `cascade lane-c fetch-base`, `cascade lane-c snapshot`, `cascade lane-c test DIR --target mkt:market --base-dir B --train-snapshot S --eval-snapshot E` | `cascade lane-c upload`, `cascade lane-c commit`, `cascade lane-c fund` |
 | D | BF16 `cascade_pyramid` weights trained anywhere, judged on forward-only live windows | `cascade lane-d test CKPT --king KING --context C --pool-dir P` | `cascade lane-d export`, `verify`, `submit`, `ready` (free, no compute key) |
 

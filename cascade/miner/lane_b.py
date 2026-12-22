@@ -32,6 +32,7 @@ The targets are validated locally against ``chain.toml [lane_b]`` (the rule
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
 
@@ -46,6 +47,7 @@ _RELEASE_ROOT = Path(__file__).resolve().parents[2]
 
 LANE_B_EPILOG = """\
 examples (commit first with `cascade deploy --expert-domain energy,h720`):
+  cascade lane-b pull-reference --dest ./laneb-reference
   cascade lane-b verify-repo ./my-generator
   cascade lane-b test ./my-generator --targets energy,h720 --base live --pool-dir ./pool
   cascade lane-b fund https://submissions.cascadesub.net --targets energy,h720 --ref REPO@DIGEST --declared-rows rows.json --gpu 8xH100 --wallet-name W --wallet-hotkey H --yes
@@ -55,11 +57,13 @@ GPU list, leg hours, pay tiers); guide: docs/MINER_LANE_B.md."""
 
 
 def add_lane_b(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("lane-b", help="Lane B (domain experts): fund and track a leg.",
+    p = sub.add_parser("lane-b", help="Lane B: pull the pinned Model design reference; fund and track a (retired) domain-expert leg.",
                        epilog=LANE_B_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     lsub = p.add_subparsers(dest="lane_b_cmd", required=True)
     from .lane_tests import add_lane_test
     add_lane_test(lsub, "b")
+    # `lane-b pull-reference`: lane B's pinned bar (Cascade MoE Base - 69.02M)
+    importlib.import_module("cascade.miner.lane_b_pull_reference").add_lane_b_pull_reference(lsub)
 
     f = lsub.add_parser("fund", help="Fund one domain-expert leg with YOUR provider key (paid).")
     f.add_argument("intake_url", help="Operator intake base URL (https://…).")
