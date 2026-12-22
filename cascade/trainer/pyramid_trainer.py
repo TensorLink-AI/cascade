@@ -34,6 +34,33 @@ from .toto2_trainer import (
 )
 
 
+def enable_fast_kernels(device) -> bool:
+    """On CUDA, undo the byte-reproducibility settings ``_enable_determinism``
+    forces (owner 2026-12-22: no live lane trains miner legs through this
+    trainer any more, so speed beats run-to-run bit-equality): the deterministic
+    (sort-based) index_put / scatter backward kernels and the math-only SDPA
+    path cost far more than the matmuls on the 69.02M preset. Seeds, data
+    order and the objective are unchanged; repeated runs now differ in the
+    last float bits. Returns True when it changed anything (CPU: False)."""
+    if not str(device).startswith("cuda"):
+        return False
+    torch.use_deterministic_algorithms(False)
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True       # fixed batch shapes: tuned once
+    for fn in ("enable_flash_sdp", "enable_mem_efficient_sdp", "enable_math_sdp"):
+        fn_ = getattr(torch.backends.cuda, fn, None)
+        if fn_ is not None:
+            fn_(True)
+    return True
+
+
+# Batch read-ahead (see train_pyramid): batches built ahead of the step, and
+# the wall-clock margin (plus four recent steps) inside which none is read
+# ahead of the loop's own request.
+PREFETCH_DEPTH = 2
+PREFETCH_MARGIN_S = 120.0
+
+
 def prediction(model, values, mask, *, groups=None):
     """Normalize visible inputs and return next-patch parameters and anchors."""
     b, c, length = values.shape
@@ -69,9 +96,18 @@ def losses(model, values, mask, *, generator=None, groups=None):
     # large jump puts it near 1e18 and beyond — past float32 for values near
     # the float32 ceiling, and its squared norm overflows float32 long before.
     truth64 = (values.reshape(b, c, p, ps)[:, :, 1:].double() - loc.double()) / scale.double()
-    q = quantiles(params)
+    if getattr(model, "fast_training", False):
+        # one split of the head (one SplitBackward), the quantiles once, the
+        # 20-wide prefix sum as a matmul — the same objective (pyramid_fast)
+        from .pyramid_fast import fast_copula_paths, fast_quantiles, head_parts
+
+        parts = head_parts(params)
+        q = fast_quantiles(parts)
+        paths = fast_copula_paths(parts, q, 4, generator=generator, groups=groups)
+    else:
+        q = quantiles(params)
+        paths = sample_copula_paths(params, 4, generator=generator, groups=groups)
     marginal = marginal_pinball_loss(q, truth64.float())    # asinh + clamp: safe in float32
-    paths = sample_copula_paths(params, 4, generator=generator, groups=groups)
     # Same objective in float64 (combine_gradients caps its pull).
     joint = 10 * energy_score(paths.double(), truth64).mean()
     return marginal, joint
@@ -79,26 +115,28 @@ def losses(model, values, mask, *, generator=None, groups=None):
 
 def combine_gradients(parameters, reference, cap=0.1):
     """Combine the two *global* gradients, then let the caller apply clipping."""
-    # Per-tensor float64 squared norms stay on the device and cross to the
-    # host in ONE transfer; the host then sums the same float64 values in the
-    # same order as the per-tensor float() loop it replaces (identical norms,
-    # one sync instead of one per tensor).
-    sq_m = [g.double().square().sum() for g in reference if g is not None]
-    sq_j = [p.grad.double().square().sum() for p in parameters if p.grad is not None]
-    host = torch.stack(sq_m + sq_j).tolist() if sq_m or sq_j else []
+    # Per-tensor float64 norms (one reduction kernel each, accumulated in
+    # float64: the joint gradient can exceed float32's square range) stay on
+    # the device and cross to the host in ONE transfer.
+    sq_m = [torch.linalg.vector_norm(g, dtype=torch.float64) for g in reference if g is not None]
+    sq_j = [torch.linalg.vector_norm(p.grad, dtype=torch.float64)
+            for p in parameters if p.grad is not None]
+    host = torch.stack(sq_m + sq_j).square().tolist() if sq_m or sq_j else []
     norm_m = math.sqrt(sum(host[:len(sq_m)]))
     norm_j = math.sqrt(sum(host[len(sq_m):]))
     if not math.isfinite(norm_m + norm_j):
         raise FloatingPointError("non-finite pyramid gradient")
     weight = min(0.1, cap * norm_m / norm_j) if norm_j > 0 else 0.0
+    joint = [p.grad for p in parameters if p.grad is not None]
+    if joint:
+        torch._foreach_mul_(joint, weight)
+    both = [(p.grad, grad) for p, grad in zip(parameters, reference, strict=True)
+            if grad is not None and p.grad is not None]
+    if both:
+        torch._foreach_add_([a for a, _ in both], [b for _, b in both])
     for p, grad in zip(parameters, reference, strict=True):
-        if p.grad is not None:
-            p.grad.mul_(weight)
-        if grad is not None:
-            if p.grad is None:
-                p.grad = grad
-            else:
-                p.grad.add_(grad)
+        if grad is not None and p.grad is None:
+            p.grad = grad
     return weight
 
 
@@ -348,6 +386,7 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
         raise ValueError("pyramid keeps fp32 master weights; CUDA forward uses bf16 autocast")
     torch.manual_seed(training_seed)
     trainer._enable_determinism(torch, training_seed)
+    fast_kernels = enable_fast_kernels(trainer.device)
     model = CascadeMoEModel(cfg).to(trainer.device)
     base = None
     if expert_selection is not None and warm_start_dir is None:
@@ -480,12 +519,42 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
     replay_verified = not restored
     started = deadline = None
     clean = False
+    # Batch read-ahead (cascade.trainer.prefetch): the next batches are built on
+    # one producer thread while this step runs. It never reads past the batch
+    # the loop stops after on its own (step count / token budget, replayed
+    # prefix included), and withholds read-ahead within PREFETCH_MARGIN_S (or
+    # a few recent steps) of the wall deadline — so the consumed corpus prefix
+    # (the receipt's corpus_digest) is the plain loop's.
+    plan = {"step": step, "tokens": tokens, "step_s": 0.0}
+    resumed_done = bool(restored) and (step >= steps or tokens >= token_budget
+                                       or active_elapsed >= contract.max_train_seconds)
+
+    def last_batch(i, batch):
+        if restored and i < plan["step"]:
+            return resumed_done and i + 1 == plan["step"]
+        plan["tokens"] += batch_points(batch["values"] if isinstance(batch, dict) else batch,
+                                       contract.budget_denomination)
+        return i + 1 >= steps or plan["tokens"] >= token_budget
+
+    def ahead_ok():
+        d = deadline
+        return d is None or time.time() + PREFETCH_MARGIN_S + 4 * plan["step_s"] < d
+
+    prefetch = None
     try:
         batches = iter_training_batches(batch_source(timed, contract, patch_size=cfg.patch_size,
             max_ctx_patches=ctx_patches, seed=training_seed), patch_size=cfg.patch_size,
             max_ctx_patches=ctx_patches, batch_size=contract.batch_size,
             batch_denomination=contract.batch_denomination)
-        for index, batch in enumerate(batches):
+        from .prefetch import BatchPrefetcher
+
+        prefetch = BatchPrefetcher(batches, depth=PREFETCH_DEPTH, last=last_batch,
+                                   ahead_ok=ahead_ok, name="pyramid-prefetch")
+        step_t0 = None
+        for index, batch in enumerate(prefetch):
+            if step_t0 is not None:
+                plan["step_s"] = time.perf_counter() - step_t0
+            step_t0 = time.perf_counter()
             groups = None
             if isinstance(batch, dict):
                 if set(batch) - {"values", "groups"} or "groups" not in contract.accepted_fields:
@@ -582,6 +651,7 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
                 deadline += overhead
             if step >= steps or tokens >= token_budget or time.time() >= deadline:
                 break
+        prefetch.close()                # idle here: nothing is read past the last batch
         if background is not None:
             background.close()          # every observed series is in the stats
         clean = True
@@ -593,6 +663,8 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
             gang.raise_follower_error(e)
         raise
     finally:
+        if prefetch is not None:
+            prefetch.close()
         if background is not None:
             background.close(raise_errors=False)
         if gang is not None:
@@ -639,7 +711,7 @@ def train_pyramid(trainer, stream, contract, *, training_seed, token_budget, out
         "channel_tokens": channel_tokens, "final_loss": last_loss, "copula_es": last_joint,
         "gpu_name": torch.cuda.get_device_name(trainer.device) if str(trainer.device).startswith("cuda") else "",
         "param_count": counts["total"], "active_param_count": counts["active"],
-        "deterministic": trainer.deterministic,
+        "deterministic": bool(trainer.deterministic) and not fast_kernels,
         "throughput_tokens_per_s": tokens / max(duration, 1e-6),
         "active_params": counts["active"], "train_seconds": duration,
         "deadline_hit": step < steps and duration >= contract.max_train_seconds,

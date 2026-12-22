@@ -595,6 +595,9 @@ def _follower(rank, world, port, cfg_dict, deterministic, seed, errors, *, cuda=
         torch.manual_seed(seed)
         Toto2Trainer._enable_determinism(types.SimpleNamespace(deterministic=deterministic),
                                          torch, seed)
+        from .pyramid_trainer import enable_fast_kernels
+
+        enable_fast_kernels(device)     # the same kernels as rank 0
         model = CascadeMoEModel(CascadeMoEConfig.from_dict(cfg_dict)).to(device)
         model.train()
         slices = None
