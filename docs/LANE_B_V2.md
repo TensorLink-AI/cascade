@@ -158,9 +158,9 @@ Face Hub. It fetches at the pin's 40-hex `revision` and checks the sha256 of
 every file (`pod_job.ensure_pinned`); a mismatch is an infra failure.
 `CASCADE_LANEB_FETCH_PINNED=0` turns fetching off (pre-staged files only).
 
-`deploy/laneb_arch.mainnet.toml` is the validator's config with these pins,
-including the live `[lane_b_arch.reference]`. It ships with
-`enabled = false`.
+`deploy/laneb_arch.mainnet.toml` is the validator's config with these pins.
+It ships with `enabled = false`, and the live `[lane_b_arch.reference]` values
+sit there as a commented block (the template stays unarmed).
 
 ## Deploying and arming (all owner decisions, in order)
 

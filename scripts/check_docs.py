@@ -84,7 +84,7 @@ LAUNCH_OVERLAYS = ("deploy/overlays/launch-20261125.pre.mainnet.toml",
 # block 9,741,600; seq 14 at 9,723,600 made `arch` lane B's only slot).
 # Overlays are full snapshots, so this one file gives the current values;
 # update it when a newer overlay is adopted.
-LIVE_OVERLAY = "deploy/overlays/live-seq17.mainnet.toml"
+LIVE_OVERLAY = "deploy/overlays/live-seq18.mainnet.toml"
 
 
 def launch_configs(root=ROOT):
@@ -239,7 +239,7 @@ def reward_reference(root=ROOT):
     b_launch = (f"At launch the {n_slots} expert slots each pay {percent(b_slot)} of total emissions to their holder every settlement, with no decay or expiry, until a newer leg's accepted merge takes the slot. Qualification is unpaid: pay starts only when a qualified expert is accepted into a shared era init, and the code opens a new init only at a lane A promotion. With lane A promotions off, **no lane B slot is paid under the launch config**; qualified experts wait as pending until the owner changes this. Every leg is tested on every slot: up to {live1.lane_b.max_domains_per_leg} declared targets clear at a {percent(live1.lane_b.gain_margin)} gain LCB, any other slot at {percent(live1.lane_b.undeclared_gain_margin)}; one miner may hold every slot.")
     if b_now == ("arch",):
         b_lines = [
-            f"- **B (Model design):** from block 9,723,600 (signed overlay seq 14) lane B's only slot is `arch`: it pays {percent(lb_now.share)} of total emissions to its holder every settlement, with no decay or expiry, until a challenger takes it; an empty slot burns. A challenger's combined live/public LCB over the pinned base model must reach {percent(lb_now.gain_margin)} against both the sitting design king and the Model training king. Entries go through the signed intake (`/v1/lane-b-arch/`), not `cascade lane-b fund`; the expert-generator legs are not judged while `arch` is the only slot.",
+            f"- **B (Model design):** from block 9,723,600 (signed overlay seq 14) lane B's only slot is `arch`: it pays {percent(lb_now.share)} of total emissions to its holder every settlement, with no decay or expiry, until a challenger takes it; an empty slot burns. A challenger's combined live/public LCB over the pinned base model must reach {percent(lb_now.gain_margin)} against the sitting design king (while the slot is vacant, against the pinned Cascade MoE Base - 69.02M reference; live since 2026-12-22, no Model training king check). Entries go through the signed intake (`/v1/lane-b-arch/`), not `cascade lane-b fund`; the expert-generator legs are not judged while `arch` is the only slot.",
             "- **B history (expert legs, retired):** " + b_launch,
         ]
     else:
