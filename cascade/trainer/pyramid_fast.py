@@ -52,6 +52,17 @@ def causal_conv(h: torch.Tensor, conv: torch.nn.Conv1d, dilation: int) -> torch.
     taps stacked (im2col) against the flattened ``(O, C*k)`` weight."""
     k, length = conv.kernel_size[0], h.shape[-1]
     padded = F.pad(h, ((k - 1) * dilation, 0))
+    if h.is_cuda and torch.backends.cudnn.benchmark and not torch.backends.cudnn.deterministic:
+        # fast-kernel training (pyramid_trainer.enable_fast_kernels): the tuned
+        # cuDNN conv, without the k-slice im2col copy (and its k full-size
+        # zero-filled slice backwards). The ~10x slower cuDNN pick was under
+        # cudnn.deterministic / benchmark=False.
+        weight, bias = conv.weight, conv.bias
+        if torch.is_autocast_enabled():
+            dtype = torch.get_autocast_gpu_dtype()
+            padded, weight = padded.to(dtype), weight.to(dtype)
+            bias = bias.to(dtype) if bias is not None else None
+        return F.conv1d(padded, weight, bias, dilation=dilation)
     cols = torch.stack([padded[..., j * dilation:j * dilation + length] for j in range(k)], 2)
     weight = conv.weight.reshape(conv.weight.shape[0], -1)
     if torch.is_autocast_enabled():
@@ -125,6 +136,102 @@ def binned_experts(self: MoEFFN, x, tok, starts, counts):
     return out.new_zeros(total, out.shape[1]).index_put((src_t,), out)
 
 
+# Tiled dispatch: rows per tile, and the cap on the per-tile gathered weight
+# copies (fp32 bytes per matmul) above which the binned dispatch is kept (the
+# large presets: there the matmuls, not the launches, dominate).
+EXPERT_TILE_ROWS = 256
+EXPERT_TILE_WEIGHT_BYTES = 512 * 2**20
+
+
+def tiled_eligible(self: MoEFFN, assignments: int, device) -> bool:
+    if not str(device).startswith("cuda"):
+        return False
+    tiles = assignments // EXPERT_TILE_ROWS + self.num_experts
+    d, h = self.w_in.shape[1], self.w_in.shape[2]
+    return tiles * d * h * 4 <= EXPERT_TILE_WEIGHT_BYTES
+
+
+class _UniqueGather(torch.autograd.Function):
+    """``src.index_select(0, index)`` for an INJECTIVE ``index``: the backward
+    is a plain scatter (``index_copy_``) into zeros, not the atomic
+    ``index_add`` the generic backward must use for repeated indices."""
+
+    @staticmethod
+    def forward(ctx, src, index):
+        ctx.save_for_backward(index)
+        ctx.rows = src.shape[0]
+        return src.index_select(0, index)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (index,) = ctx.saved_tensors
+        out = grad.new_zeros(ctx.rows, *grad.shape[1:])
+        out.index_copy_(0, index, grad)
+        return out, None
+
+
+class _TileWeights(torch.autograd.Function):
+    """``weight.index_select(0, tile_expert).to(dtype)``, gathered from ONE
+    low-precision copy of the (small) expert stack instead of casting the
+    (tiles x larger) fp32 gather; the backward still accumulates each expert's
+    tile gradients in fp32."""
+
+    @staticmethod
+    def forward(ctx, weight, tile_expert, dtype):
+        ctx.save_for_backward(tile_expert)
+        ctx.shape, ctx.wdtype = weight.shape, weight.dtype
+        return weight.to(dtype).index_select(0, tile_expert)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (tile_expert,) = ctx.saved_tensors
+        out = torch.zeros(ctx.shape, device=grad.device, dtype=ctx.wdtype)
+        out.index_add_(0, tile_expert, grad.to(ctx.wdtype))
+        return out, None, None
+
+
+def tiled_experts(self: MoEFFN, x, idx, w):
+    """The routed experts' gate-weighted sum per token, with NO host sync.
+
+    Each expert's assignments fill fixed ``EXPERT_TILE_ROWS``-row tiles (its
+    last tile zero-padded); every tile carries its expert's weights (one
+    gather) and each of the two expert matmuls is ONE ``bmm`` over a
+    statically bounded tile count (``A // T + E`` >= the tiles any routing can
+    need). Assignment ``n·K + k`` goes straight to its tile row ``dest`` and
+    back (injective both ways: scatter / gather backwards, no atomics). A
+    row's result depends only on its own expert's weights; padded / unused
+    tiles are zero rows."""
+    T = EXPERT_TILE_ROWS
+    E = self.num_experts
+    N, K = idx.shape
+    d = x.shape[1]
+    A = N * K
+    flat_e = idx.reshape(-1)
+    counts = torch.bincount(flat_e, minlength=E)
+    order = torch.argsort(flat_e, stable=True)
+    sorted_e = flat_e[order]
+    max_tiles = A // T + E
+    tiles_e = (counts + (T - 1)) // T
+    tile_end = torch.cumsum(tiles_e, 0)
+    tile_start = tile_end - tiles_e
+    starts = torch.cumsum(counts, 0) - counts
+    pos = torch.arange(A, device=x.device) - starts[sorted_e]
+    slot = (tile_start[sorted_e] + torch.div(pos, T, rounding_mode="floor")) * T + pos % T
+    dest = torch.empty_like(slot)
+    dest[order] = slot                               # assignment n·K+k -> its tile row
+    tile_expert = torch.searchsorted(tile_end, torch.arange(max_tiles, device=x.device),
+                                     right=True).clamp_max(E - 1)
+    x_rep = x.unsqueeze(1).expand(N, K, d).reshape(A, d)
+    buf = x.new_zeros(max_tiles * T, d)
+    buf.index_copy_(0, dest, x_rep)                  # in place: no full-size clone
+    w_in = _TileWeights.apply(self.w_in, tile_expert, buf.dtype)
+    w_out = _TileWeights.apply(self.w_out, tile_expert, buf.dtype)
+    hid = F.gelu(self.expert_mm(buf.view(max_tiles, T, d), w_in, "w_in"))
+    out = self.expert_mm(hid, w_out, "w_out")
+    y = _UniqueGather.apply(out.reshape(max_tiles * T, -1), dest).view(N, K, -1)
+    return (y * w.to(y.dtype).unsqueeze(-1)).sum(dim=1), counts
+
+
 def moe_forward(self: MoEFFN, x: torch.Tensor, seq_len: int) -> torch.Tensor:
     """``MoEFFN.forward`` with :func:`binned_experts`. With ``defer_balance``
     set, the balance term's differentiable inputs are kept for
@@ -132,16 +239,19 @@ def moe_forward(self: MoEFFN, x: torch.Tensor, seq_len: int) -> torch.Tensor:
     N, d = x.shape
     K = self.cfg.top_k
     idx, w, s, logits = self.route(x)
-    flat_e = idx.reshape(-1)                                  # (N·K,)
-    order = torch.argsort(flat_e, stable=True)
-    counts = torch.bincount(flat_e, minlength=self.num_experts)
-    starts = torch.cumsum(counts, 0) - counts
-    tok = order // K
-    y_sorted = binned_experts(self, x, tok, starts, counts)
-    inv = torch.empty_like(order)
-    inv[order] = torch.arange(order.numel(), device=x.device)
-    y = y_sorted[inv].view(N, K, d)
-    y = (y * w.to(y.dtype).unsqueeze(-1)).sum(dim=1)
+    if tiled_eligible(self, N * K, x.device):
+        y, counts = tiled_experts(self, x, idx, w)
+    else:
+        flat_e = idx.reshape(-1)                              # (N·K,)
+        order = torch.argsort(flat_e, stable=True)
+        counts = torch.bincount(flat_e, minlength=self.num_experts)
+        starts = torch.cumsum(counts, 0) - counts
+        tok = order // K
+        y_sorted = binned_experts(self, x, tok, starts, counts)
+        inv = torch.empty_like(order)
+        inv[order] = torch.arange(order.numel(), device=x.device)
+        y = y_sorted[inv].view(N, K, d)
+        y = (y * w.to(y.dtype).unsqueeze(-1)).sum(dim=1)
     y = y + self.shared(x)
 
     self.last_load = counts.detach()
@@ -156,6 +266,92 @@ def moe_forward(self: MoEFFN, x: torch.Tensor, seq_len: int) -> torch.Tensor:
     else:
         self.last_aux = None
     return y
+
+
+# ── head: quantiles + copula sampler (training losses) ───────────────────────
+
+_PREFIX: dict = {}
+
+
+def _prefix_matrix(n: int, device, dtype) -> torch.Tensor:
+    """``(n, n+1)`` with ``[i, j] = 1`` for ``i < j``: ``gaps @ it`` is the
+    exclusive-then-inclusive prefix sum ``cat([0], gaps.cumsum(-1))``."""
+    key = (n, str(device), dtype)
+    m = _PREFIX.get(key)
+    if m is None:
+        m = torch.ones(n, n + 1, device=device, dtype=dtype).triu(1)
+        _PREFIX[key] = m
+    return m
+
+
+def head_parts(params: torch.Tensor):
+    """The unified head's channels as ONE split ``(anchor, gaps, diag,
+    factor)`` (each ``[..., k]``): a single SplitBackward instead of one
+    full-size zero-filled SliceBackward per channel slice."""
+    from .pyramid_model import COPULA_RANK, HEAD_CHANNELS, NUM_QUANTILES
+
+    if params.shape[-1] != HEAD_CHANNELS or COPULA_RANK != 1:
+        raise ValueError(f"expected {HEAD_CHANNELS} unified-head channels (copula rank 1)")
+    return params.split([1, NUM_QUANTILES - 1, 1, 1], dim=-1)
+
+
+def fast_quantiles(parts) -> torch.Tensor:
+    """:func:`~.pyramid_model.quantiles` from :func:`head_parts`: the 20-wide
+    prefix sum as one small matmul instead of an innermost-dim scan (the
+    scan kernel ran ~16 ms per call on (rows x 20) tensors)."""
+    from .pyramid_model import MEDIAN_INDEX
+
+    anchor, raw_gaps = parts[0], parts[1]
+    gaps = F.softplus(raw_gaps) + 1e-4
+    prefix = gaps @ _prefix_matrix(gaps.shape[-1], gaps.device, gaps.dtype)
+    return anchor + prefix - prefix[..., MEDIAN_INDEX:MEDIAN_INDEX + 1]
+
+
+def fast_copula_paths(parts, q, n_samples, *, generator=None, groups=None):
+    """:func:`~.pyramid_model.sample_copula_paths` with the head given as
+    :func:`head_parts` and its quantiles ``q`` already computed — the same
+    operations and the same generator draws in the same order."""
+    from .pyramid_model import NUM_QUANTILES, QUANTILE_LEVELS, _dct_project
+
+    diag_raw, factor_raw = parts[2].squeeze(-1), parts[3].squeeze(-1)
+    diag = F.softplus(_dct_project(diag_raw)) + 1e-4
+    diag = diag.square().mean(-1, keepdim=True).sqrt().expand_as(diag)
+    factor = 0.1 * _dct_project(factor_raw)
+    budget = factor.square().mean(-1, keepdim=True)
+    direction = factor / factor.abs().clamp_min(1e-6)
+    tiny = torch.finfo(diag_raw.dtype).tiny
+    factor = direction * (budget / direction.square().mean(-1, keepdim=True).clamp_min(tiny)).clamp_min(tiny).sqrt()
+    t = torch.arange(diag_raw.shape[-1], device=diag_raw.device, dtype=diag_raw.dtype)
+    kernel = 0.99 * torch.exp(-0.5 * ((t[:, None] - t[None]) / 8).square())
+    kernel = kernel + 0.01 * torch.eye(t.numel(), device=t.device, dtype=t.dtype)
+    chol = torch.linalg.cholesky(kernel)
+    shape = (*diag.shape[:-1], n_samples, diag.shape[-1])
+    noise = torch.randn(shape, device=diag_raw.device, dtype=diag_raw.dtype, generator=generator) @ chol.T
+    latent_shape = list(shape[:-1]) + [1]
+    latent_shape[1] = 1
+    if groups is None or bool((groups == 0).all()):
+        latent = torch.randn(latent_shape, device=diag_raw.device, dtype=diag_raw.dtype, generator=generator)
+    else:
+        lead = diag_raw.shape[:2]
+        if groups.shape != lead or groups.dtype not in (torch.uint8, torch.int32, torch.int64):
+            raise ValueError("groups must be integer (B, C) labels")
+        groups = groups.to(device=diag_raw.device, dtype=torch.long)
+        if bool((groups < 0).any()) or int(groups.max()) >= lead[1]:
+            raise ValueError("group labels outside channel range")
+        latent_shape[1] = int(groups.max()) + 1
+        independent = torch.randn(latent_shape, device=diag_raw.device, dtype=diag_raw.dtype,
+                                  generator=generator)
+        index_shape = (*groups.shape, *((1,) * (independent.ndim - 2)))
+        channel_index = groups.reshape(index_shape).expand(lead[0], lead[1], *independent.shape[2:])
+        latent = independent.gather(1, channel_index)
+    z = (diag[..., None, :] * noise + factor[..., None, :] * latent)
+    z = z / (diag.square() + factor.square()).sqrt()[..., None, :]
+    knots = torch.special.ndtri(q.new_tensor(QUANTILE_LEVELS))
+    index = torch.bucketize(z.contiguous(), knots).sub(1).clamp(0, NUM_QUANTILES - 2)
+    expanded = q.unsqueeze(-3).expand(*z.shape, NUM_QUANTILES)
+    lo = expanded.gather(-1, index[..., None]).squeeze(-1)
+    hi = expanded.gather(-1, (index + 1)[..., None]).squeeze(-1)
+    return lo + (hi - lo) * ((z - knots[index]) / (knots[index + 1] - knots[index]))
 
 
 def finish_balance(layer: MoEFFN, pending, global_load: torch.Tensor) -> torch.Tensor:
