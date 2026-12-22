@@ -307,7 +307,7 @@ since block 9619200) 150 s and 4-minutely add long, 5- and 6-minutely add medium
 hourly short band). Later settlements add the rest as data arrives.
 
 **Live half and public half.** The score has a live half (the forward
-windows above) and a public half (on, weight 0.6): 5000 windows per settlement from
+windows above) and a public half (on, weight 0.8 from block 9777600, seq 18): 5000 windows per settlement from
 `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`, drawn by
 the settlement block hash from the whole dataset (multivariate sets are scored
 as `(C, L)` panels). The draw takes 5000 windows from each source; a window

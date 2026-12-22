@@ -61,8 +61,8 @@ Score your checkpoint offline first, with the validators' own lane D code
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
 against the bar and whether it would clear. The tool defaults to live-only
-(`--public-weight 0`). The live deployment scores at 0.6, so pass
-`--public-weight 0.6 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
+(`--public-weight 0`). The live deployment scores at 0.8 (seq 18), so pass
+`--public-weight 0.8 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
 tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
@@ -207,7 +207,7 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   frequency and target time) is one `(C, L)` window: the model forecasts its channels jointly and the
   window scores the mean over channels (`[lane_d] live_multichannel`, on
   since 2026-12-12). Channels that do not align stay separate windows.
-- **Public windows (on, weight 0.6).** Each settlement also judges 5000
+- **Public windows (on, weight 0.8 from block 9777600, seq 18).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source
   that falls short is filled from the other). Missing target points are
@@ -459,8 +459,8 @@ the [example round](#example-round). Examples:
 **Can I submit a different architecture?** No. Lane D is the
 `cascade_pyramid` code with your weights.
 
-**Is the public half scored?** Yes, at weight 0.6 (off at launch, 0.5
-from seq 7, 0.6 from seq 11).
+**Is the public half scored?** Yes, at weight 0.8 (off at launch, 0.5
+from seq 7, 0.6 from seq 11, 0.8 from seq 18 at block 9777600).
 You need a positive gain on the live half and on the public half, and the
 combined lower bound at or above the bar.
 

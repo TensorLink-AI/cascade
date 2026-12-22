@@ -159,7 +159,7 @@ agent's role is to prepare and check the entry locally. Read
   A king). `cascade lane-d pull-king --out DIR` downloads the current king
   from the Hippius registry (read-only, no credential, every file checked
   against the signed index); before the first crown it reports `no_king`. The tool defaults to live-only (`--public-weight 0`); the live
-  deployment scores at 0.6, so pass `--public-weight 0.6 --public-pool-dir DIR`
+  deployment scores at 0.8 (seq 18, from block 9777600), so pass `--public-weight 0.8 --public-pool-dir DIR`
   to match it. It runs torch on the human's
   GPU/CPU (`--device cuda`); the result is directional.
 - `cascade lane-d submit` (upload to the private vault) and
