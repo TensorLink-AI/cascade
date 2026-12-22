@@ -69,12 +69,12 @@ def test_lane_d_section_says_live_not_unarmed():
     sec = _lane_d_section(_page(INDEX))
     for stale in ("unarmed", "built,", "forward-only", "armed only by", "dormant"):
         assert stale not in sec, f"stale lane D wording: {stale!r}"
-    # the values in force: signed overlay seq 11 (public_weight 0.6) and seq 13
+    # the values in force: signed overlay seq 18 (public_weight 0.8) and seq 13
     # (embargo 0 h, judging 24 h after the entry)
     for fact in ("live", "9590400", "5,000 unseen live windows", "the embargo is 0 h",
                  "judging starts 24 h after the entry",
                  "short, medium and long horizon mix", "exactly 5,000 public windows",
-                 "GiftEvalPretrain", "RMISC", "40% live / 60% public",
+                 "GiftEvalPretrain", "RMISC", "20% live / 80% public",
                  "the house (the synthetic data king cast to BF16)",
                  "fixed at 3 % live", "gain on each half",
                  "public-benchmark gate", "status/lane_d.json"):

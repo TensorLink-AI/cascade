@@ -7,7 +7,7 @@ on your compute account. Local training experiments need suitable compute too.
 | Lane | You submit | You compete for | Instructions |
 |---|---|---|---|
 | A (finished) | A deterministic Python generator of synthetic time series | **Finished: closed to new challengers at block 9586800**; its final king (Cascade I) became the house entry in lane D | [Steps 1–7](#1-install) (record) |
-| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks plus weights (slot `arch`), through the signed intake | Beat the sitting design king and the Model training king on CRPS gain over the pinned base; the one slot holds lane B's 35%. The expert-generator flow below is retired (not judged) | [LANE_B_V2.md](LANE_B_V2.md), [retired experts](#13-cascade-v2-and-domain-experts-lane-b) |
+| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks plus weights (slot `arch`), through the signed intake | Beat the sitting design king (or the pinned Cascade MoE Base - 69.02M reference while the slot is vacant; live since 2026-12-22) on CRPS gain over the pinned base; the one slot holds lane B's 35%. The expert-generator flow below is retired (not judged) | [LANE_B_V2.md](LANE_B_V2.md), [retired experts](#13-cascade-v2-and-domain-experts-lane-b) |
 | C | An eligible MarketCast fine-tuning recipe (target `mkt:market`), optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
 | D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat the lane D king by the crown bar (fixed at 3% live; read `crown_bar` / `params.d_margin` in the signed report) on up to 5000 private live windows (all unseen data) and 5000 public windows; crowned at the first verdict. Before the first miner crown the house (the final lane A king) holds the throne | [Lane D](LANE_D.md) |
 
@@ -2347,8 +2347,8 @@ that hotkey's lane A pointer. Lane D's template ships unarmed
 (`[lane_d] from_block = 0`). On mainnet the signed overlays arm it from
 block 9590400 (the launch was block 9586800), live-only at first; the crown
 bar is fixed at 3% live (read `crown_bar` / `params.d_margin` in the signed
-report). Signed overlays now set `public_weight = 0.6`, so lane D scores a
-live half (40%) and a public half (60%). Every live window is unseen by the
+report). Signed overlays now set `public_weight = 0.8` (seq 18, from block 9777600),
+so lane D scores a live half (20%) and a public half (80%). Every live window is unseen by the
 entry; the embargo is 0 h and judging waits 24 h (seq 13). Check `cascade status --json` before you
 submit. The [lane D brief](MINER_LANE_D.md) covers scoring, pay and tips.
 

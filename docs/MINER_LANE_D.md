@@ -26,9 +26,9 @@ data cannot win.
 
 **Launch.** Lane D is live on mainnet, armed from block 9590400 by the signed
 overlays (the launch was block 9586800, about 2026-11-25). It launched on live windows
-only. **The public half is now on**: `public_weight` is 0.6 (signed
-overlay seq 11, from block 9651600; it was 0.5 from seq 7), so the score is
-40% live and 60% public. `params.public_weight` in every signed report shows
+only. **The public half is now on**: `public_weight` is 0.8 (signed
+overlay seq 18, from block 9777600; it was 0.6 from seq 11 and 0.5 from seq 7),
+so the score is 20% live and 80% public. `params.public_weight` in every signed report shows
 the value in force.
 
 **Try it first.** An [example round](#example-round) with real evaluation
@@ -214,7 +214,7 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   masked; a history of 32 clean points or more is used at its own length.
   The score is
   `L = (1 − public_weight) · L_live + public_weight · L_public` with
-  `public_weight` = 0.6, and you must gain on each half separately.
+  `public_weight` = 0.8, and you must gain on each half separately.
 - **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
   about 10,000 per settlement. A verdict needs `min_windows` (300) from `min_clusters` (20)
   sources, no source above `max_source_share` (10% live since seq 13; 25%

@@ -27,11 +27,12 @@ params = { context = 4096, batch_size = 64 }
 # checkpoint (deploy/presets/cascade-moe-v2-7m.toml) replaces the lane D king as
 # lane B's geometry base, parameter-cap base, wall reference and vacant-slot bar;
 # no re-check against the lane D king (docs/LANE_B_V2.md "Pinned reference").
-# Uncomment and fill in to arm. ONE source: repo + revision, or key.
-# [lane_b_arch.reference]
-# label = "Cascade MoE Base - 69.02M"
-# repo = "<org>/<name>"
-# revision = "<40-hex commit>"
-# key = "lane-b-arch/reference/69.02m"
-# config_sha256 = "<64 hex>"
-# weights_sha256 = "<64 hex>"
+# ONE source: repo + revision (public Hub), or key (lane D vault bucket prefix).
+# LIVE on the main validator since 2026-12-22 (rel1222a): the 69.02M reference
+# trained on u164's corpus (seed 824229856147703689, 23,842 steps, uncooled),
+# stored in the private lane D vault bucket. reference_digest f9f797cb91f7...
+[lane_b_arch.reference]
+label = "Cascade MoE Base - 69.02M"
+key = "lane-b-arch/reference/69.02m-u164-r824229856147703689-leg1-uncooled"
+config_sha256 = "d7c3edc63e8cfbe41023c778f847cc095b90f3f1b79c389c60e62bbcccfa4d67"
+weights_sha256 = "9443f53be7b95fb916a8cdba604e101ef9dce47de189278d0301b2f2d0542ad9"
