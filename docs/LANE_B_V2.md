@@ -32,27 +32,51 @@ seccomp, cgroup caps).
   (Chronos-3 large) runs in its own pinned runtime image, never in the judge
   environment.
 - **Verdict.** The LCB is the **combined** two-part cluster-bootstrap
-  statistic `(1 - w) · live + w · public`, `w = public_weight` (**0.75**,
-  owner 2026-12-12). An entry passes iff:
+  statistic `(1 - w) · live + w · public`, `w = public_weight` (**0.8**
+  since 2026-12-22 08:18 UTC, matching lane D's seq 18; 0.75 from
+  2026-12-12). An entry passes iff:
   - the combined LCB is at least `[lane_b] gain_margin` (0.03);
   - the combined point gain is positive;
   - the public half's own LCB is at least `-tau_public`.
 
   `public_weight = 0` is the earlier live-only rule. Rows carry `target_lcb`
   (the combined LCB), `live_lcb` and `public_weight`.
-- **Both kings** (the lane D king rule, used while no reference is pinned).
-  A challenger to a sitting arch king must also beat the current lane D king
-  on the same windows. The arch king is re-checked against the lane D king
-  every settlement.
-- **Pinned reference** (owner 2026-12-21, armed by the main validator's
-  `laneb_arch.toml`; see below). When `[lane_b_arch.reference]` is set, a
-  pinned trained checkpoint replaces the lane D king and the competition is
-  plain king of the hill. There is no re-check against the lane D king.
+- **Pinned reference (LIVE since 2026-12-22).** The main validator's
+  `laneb_arch.toml` pins the trained **Cascade MoE Base - 69.02M** reference
+  (see below). It replaced the lane D king in every role, and the
+  competition is plain king of the hill: a challenger beats the sitting arch
+  king, or the reference while the slot is vacant. There is no re-check
+  against the lane D king.
+- **Both kings** (the earlier lane D king rule, only when no reference is
+  pinned). A challenger to a sitting arch king must also beat the current
+  lane D king on the same windows, and the arch king is re-checked against
+  the lane D king every settlement.
 - **Blame.** An entry's own fault (NaN/inf, malformed output, timeout, caps,
   MoE rule) is a charged loss. Our side's failures are retried and never
   charged.
 
 ## Pinned reference (`[lane_b_arch.reference]`)
+
+**Live since 2026-12-22 08:04 UTC** (owner "push this model live as baseline
+king"; main validator release rel1222a = rel1220b + #1105):
+
+| | |
+|---|---|
+| Label | Cascade MoE Base - 69.02M |
+| Preset | `cascade-moe-v2-7m` (69,018,208 total, 7,029,344 active parameters) |
+| Training | the lane A king's generator corpus (uid 164), seed 824229856147703689, 23,842 steps (one pass over the 50.0B-point corpus), final weights (no LR cooldown) |
+| Source | private lane D vault bucket, `key = "lane-b-arch/reference/69.02m-u164-r824229856147703689-leg1-uncooled"` |
+| `config_sha256` | `d7c3edc63e8cfbe41023c778f847cc095b90f3f1b79c389c60e62bbcccfa4d67` |
+| `weights_sha256` | `9443f53be7b95fb916a8cdba604e101ef9dce47de189278d0301b2f2d0542ad9` |
+| `reference_digest` | `f9f797cb91f78f700c03c3611f3d682ec0870aa6ff24d94bdb95a890f868ae15` |
+| Public copy | [https://hub.hippius.com/cascade/laneb-reference-69m](https://hub.hippius.com/cascade/laneb-reference-69m), revision `b249ba97657d7086c35d39f3d142a87f81c52587` (`config.json`, `weights.safetensors`, `model.py`, `forecast_wrapper.py`, `manifest.json`, `README.md`) |
+| Pull it | `cascade lane-b pull-reference [--dest DIR]`: anonymous, every file checked against `manifest.json` and the validator's pinned sha256s; prints the digest, the stored elements and the cap |
+| Parameter cap | `floor(1.10 x 69,020,896)` = **75,922,985** stored elements (the cap counts header elements: 69,018,208 parameters + 2,688 routing-bias buffers) |
+
+From that restart on, the MoE geometry base, the parameter cap, the wall
+reference and the vacant-slot bar come from this checkpoint, and nothing
+is re-checked against the lane D king. Verdict rows carry
+`reference_digest`, `reference_params` and `reference_label`.
 
 Owner decision 2026-12-21: lane B moves to the **Cascade MoE Base - 69.02M**
 (preset `deploy/presets/cascade-moe-v2-7m.toml`, alias `7m`: 69,018,208
@@ -139,7 +163,8 @@ every file (`pod_job.ensure_pinned`); a mismatch is an infra failure.
 `CASCADE_LANEB_FETCH_PINNED=0` turns fetching off (pre-staged files only).
 
 `deploy/laneb_arch.mainnet.toml` is the validator's config with these pins.
-It ships with `enabled = false`.
+It ships with `enabled = false`, and the live `[lane_b_arch.reference]` values
+sit there as a commented block (the template stays unarmed).
 
 ## Deploying and arming (all owner decisions, in order)
 

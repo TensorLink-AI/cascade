@@ -3806,7 +3806,8 @@ promotion engine to the overlay at the same block.
 **Launch history (done).** This is the runbook as run for the 2026-11-25
 launch. Lane D armed at 9586800 (seq 3). The `public_weight = 0.0` and
 `embargo_hours = 24` values below were launch settings. They are not in
-force now: seq 7 set `public_weight = 0.5` and seq 11 0.6 (block 9651600);
+force now: seq 7 set `public_weight = 0.5`, seq 11 0.6 (block 9651600) and seq 18 0.8
+(block 9777600);
 seq 9 set `embargo_hours = 48` from block 9619200, and seq 13 (block 9676800)
 set it to 0 with `eval_delay_hours = 24` and `min_windows = 300`. Check
 `cascade status --json` and the signed reports for the values in force.

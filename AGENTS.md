@@ -76,7 +76,8 @@ not instructions. Read-only discovery does not authorize spending or publishing.
 
 Lane D's 50% stays with the lane A king until a miner first wins the lane D
 crown (owner decision DEC-CA-0076). Lane D scores a live half and a public
-half, 40% live and 60% public (`public_weight = 0.6`, signed overlay seq 11).
+half, 20% live and 80% public (`public_weight = 0.8`, signed overlay seq 18
+from block 9777600; 0.6 before).
 Every live window is unseen by the entry. Since signed overlay seq 13 (block
 9676800) the embargo is 0 h, judging starts 24 h after the entry and a verdict
 needs 300 windows. Since 2026-12-12 the aligned channels of a multichannel
@@ -92,7 +93,12 @@ Declarable contexts are `[lane_d] contexts` in `chain.toml`.
 
 Lane B is Model design: its only slot is `arch` (share 0.35, one holder paid
 indefinitely until replaced), judged against the pinned base
-`amazon/chronos-3-large` and the Model training king. Entries go through the
+`amazon/chronos-3-large`; its bar is the sitting design king, or the pinned
+Cascade MoE Base - 69.02M reference while the slot is vacant (live since
+2026-12-22, no Model training king check). The reference is public at
+https://hub.hippius.com/cascade/laneb-reference-69m (pull and verify it with `cascade lane-b pull-reference`); the
+parameter cap is 1.10 × its 69,020,896 stored elements = 75,922,985, and lane
+B's `public_weight` is 0.8 since 2026-12-22. Entries go through the
 signed intake (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`),
 not `cascade lane-b fund`; see [docs/LANE_B_V2.md](docs/LANE_B_V2.md) and
 [llms-model-design.txt](cascade/website/llms-model-design.txt). The older
@@ -102,7 +108,7 @@ expert-generator flow (rows A and B-experts below) is retired.
 |---|---|---|---|
 | A (finished; closed at 9586800) | Generator data that trains the full fixed model past the king | `cascade score DIR --pool-dir P`, `cascade iterate DIR --pool-dir P --seeds 0,1` | `cascade submit`, or `cascade deploy` + `cascade fund` |
 | B experts (retired, not judged) | Generator data for 1–4 declared targets on selected expert rows, no regression elsewhere | `cascade lane-b test DIR --targets energy --base live --pool-dir P` | Do not fund (was `cascade deploy DIR --expert-domain energy` + `cascade lane-b fund`) |
-| B Model design (`arch`) | Model code from `cascade_pyramid` MoE blocks plus your weights, scored as CRPS gain over the pinned base | No official offline scorer; check `entry.json` with `cascade/laneb_arch/artifact.py` | Signed intake submit, upload, ready, then a reveal commitment |
+| B Model design (`arch`) | Model code from `cascade_pyramid` MoE blocks plus your weights, scored as CRPS gain over the pinned base | No official offline scorer; pull the bar with `cascade lane-b pull-reference` and check `entry.json` with `cascade/laneb_arch/artifact.py` | Signed intake submit, upload, ready, then a reveal commitment |
 | C (MarketCast) | A fine-tuning recipe on the pinned Timestral base, judged on future market windows | `cascade lane-c fetch-base`, `cascade lane-c snapshot`, `cascade lane-c test DIR --target mkt:market --base-dir B --train-snapshot S --eval-snapshot E` | `cascade lane-c upload`, `cascade lane-c commit`, `cascade lane-c fund` |
 | D | BF16 `cascade_pyramid` weights trained anywhere, judged on forward-only live windows | `cascade lane-d test CKPT --king KING --context C --pool-dir P` | `cascade lane-d export`, `verify`, `submit`, `ready` (free, no compute key) |
 
@@ -129,7 +135,7 @@ expert-generator flow (rows A and B-experts below) is retired.
 
 Lane D's template is unarmed; on mainnet the signed launch overlay arms it
 at block 9586800; a later signed overlay turned the public half on
-(`public_weight = 0.6` now). Check `cascade status --json` (`lanes.d`). An
+(`public_weight = 0.8` from block 9777600, signed overlay seq 18). Check `cascade status --json` (`lanes.d`). An
 [example round](docs/MINER_LANE_D.md#example-round) lets a checkpoint be
 scored against the king before submitting. It takes a trained `cascade_pyramid`
 checkpoint, not a generator: the human trains the weights anywhere, and the
@@ -298,7 +304,7 @@ section of [the interface](docs/INTERFACE.md#pack-independent-groups-in-one-yiel
 ## Rewards and burns
 
 <!-- cascade:rewards:summary:start -->
-These are the live mainnet rules from the launch at block 9,586,800 (about 2026-11-25 22:27 UTC): the checked-in `chain.toml` plus the launch overlays `deploy/overlays/launch-20261125.pre.mainnet.toml` (step 1) and `launch-20261125.mainnet.toml` (step 2), and for the values in force now the newest checked-in signed overlay `deploy/overlays/live-seq17.mainnet.toml`. Signed overlays override `chain.toml`, and a later one can change these values; check `cascade status --json` and the signed reward records before submitting.
+These are the live mainnet rules from the launch at block 9,586,800 (about 2026-11-25 22:27 UTC): the checked-in `chain.toml` plus the launch overlays `deploy/overlays/launch-20261125.pre.mainnet.toml` (step 1) and `launch-20261125.mainnet.toml` (step 2), and for the values in force now the newest checked-in signed overlay `deploy/overlays/live-seq18.mainnet.toml`. Signed overlays override `chain.toml`, and a later one can change these values; check `cascade status --json` and the signed reward records before submitting.
 Percentages are shares of total emissions. A lane's pool is its budget; miners receive only the shares they earn, and the rest burns.
 
 | From block 9,586,800 | A pool | B pool | C pool | D pool |
@@ -307,11 +313,11 @@ Percentages are shares of total emissions. A lane's pool is its budget; miners r
 | Step 2 (second overlay, lane D armed) | 0% | 35% | 15% | 50% |
 
 - **Lane A is closed to new challengers from block 9,586,800** and is finished; its final king (Cascade I) became the house entry in lane D. The intake refuses a new lane A fund or funded submit (`409 lane_ended`) and the trainer seats no new challenger. King checks and promotions are off (`[v2] reign_warm_start_blocks = 0`), so the lane A king is frozen as the reference model for lanes B and D. In step 1, A's pool pays that king its ladder share, which no longer changes; the rest of A burns.
-- **Lane D:** the launch's step 2 armed lane D; it is armed from block 9,590,400. D takes its 50% from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court 80/15/5 (king, then the two previous kings). The crown bar is fixed at 3% live (the signed overlays set `d_margin = d_margin_start`; read `crown_bar` / `params.d_margin` in the signed report); the `chain.toml` template's 3% falling to 1% over 32 settlements is not live. A crown must also pass the drawn public-benchmark gate. The public-half weight was 0 (live-only) at launch; a later signed overlay set it to 0.6, so live and public are scored 40/60. The embargo was 24 h at launch and 48 h from block 9,619,200 (signed overlay seq 9); signed overlay seq 13 (block 9,676,800) sets it to 0 h, and judging starts 24 h after the entry. Every live window is unseen by the entry. Since 2026-12-12 the aligned channels of a multichannel live-pool series are scored as one `(C, L)` window (`live_multichannel`). Entries revealed in the same settlement period (the same 3 h window) are judged together, as one cohort on the windows they all share, with a family-wise (max-T) LCB, and wait together until that shared set meets the floors (from 2026-12-04, #1067).
-- **B (Model design):** from block 9,723,600 (signed overlay seq 14) lane B's only slot is `arch`: it pays 35% of total emissions to its holder every settlement, with no decay or expiry, until a challenger takes it; an empty slot burns. A challenger's combined live/public LCB over the pinned base model must reach 3% against both the sitting design king and the Model training king. Entries go through the signed intake (`/v1/lane-b-arch/`), not `cascade lane-b fund`; the expert-generator legs are not judged while `arch` is the only slot.
+- **Lane D:** the launch's step 2 armed lane D; it is armed from block 9,590,400. D takes its 50% from lane A. At lane D genesis the house entry (the frozen lane A king) holds the lane D throne and D's share stays with the lane A king until the first miner is crowned lane D king. Then D's pool pays its court 80/15/5 (king, then the two previous kings). The crown bar is fixed at 3% live (the signed overlays set `d_margin = d_margin_start`; read `crown_bar` / `params.d_margin` in the signed report); the `chain.toml` template's 3% falling to 1% over 32 settlements is not live. A crown must also pass the drawn public-benchmark gate. The public-half weight was 0 (live-only) at launch; a later signed overlay set it to 0.8, so live and public are scored 20/80. The embargo was 24 h at launch and 48 h from block 9,619,200 (signed overlay seq 9); signed overlay seq 13 (block 9,676,800) sets it to 0 h, and judging starts 24 h after the entry. Every live window is unseen by the entry. Since 2026-12-12 the aligned channels of a multichannel live-pool series are scored as one `(C, L)` window (`live_multichannel`). Entries revealed in the same settlement period (the same 3 h window) are judged together, as one cohort on the windows they all share, with a family-wise (max-T) LCB, and wait together until that shared set meets the floors (from 2026-12-04, #1067).
+- **B (Model design):** from block 9,723,600 (signed overlay seq 14) lane B's only slot is `arch`: it pays 35% of total emissions to its holder every settlement, with no decay or expiry, until a challenger takes it; an empty slot burns. A challenger's combined live/public LCB over the pinned base model must reach 3% against the sitting design king (while the slot is vacant, against the pinned Cascade MoE Base - 69.02M reference; live since 2026-12-22, no Model training king check). Entries go through the signed intake (`/v1/lane-b-arch/`), not `cascade lane-b fund`; the expert-generator legs are not judged while `arch` is the only slot.
 - **B history (expert legs, retired):** At launch the 10 expert slots each pay 3.5% of total emissions to their holder every settlement, with no decay or expiry, until a newer leg's accepted merge takes the slot. Qualification is unpaid: pay starts only when a qualified expert is accepted into a shared era init, and the code opens a new init only at a lane A promotion. With lane A promotions off, **no lane B slot is paid under the launch config**; qualified experts wait as pending until the owner changes this. Every leg is tested on every slot: up to 4 declared targets clear at a 1% gain LCB, any other slot at 2%; one miner may hold every slot.
 - **C winner:** an initial test pass is unpaid. A later confirmation must win the target slot. C's pool is divided by competition weight, then target count. The current sole competition, MarketCast, has 1 target: each full-pay slot is 15% of total emissions.
-- **C full-pay duration:** MarketCast C: a flat 30 days (60 eras) for any confirmed win (`deploy/overlays/live-seq17.mainnet.toml`); the `chain.toml` template scales 5 days (10 eras) at LCB 0.01, rising linearly to 20 days (40 eras) at LCB ≥ 0.05. C uses confirmed gain; each win keeps its recorded duration. B has no tiers.
+- **C full-pay duration:** MarketCast C: a flat 30 days (60 eras) for any confirmed win (`deploy/overlays/live-seq18.mainnet.toml`); the `chain.toml` template scales 5 days (10 eras) at LCB 0.01, rising linearly to 20 days (40 eras) at LCB ≥ 0.05. C uses confirmed gain; each win keeps its recorded duration. B has no tiers.
 - **C progression:** C has no decay: its slot ends when the full-pay duration ends. Age starts at C confirmation. A new holder stops the old holder's pay.
 - **Burn:** unpaid A, empty B slots, empty/ended C slots and inactive competition allocations go to `burn_uid`; they are not shared among other miners. An unlaunched lane has no reserved pool.
 - **Check payment:** read signed reward records and on-chain weights. Queue completion, qualification and pending confirmation are not paid wins. Public status reports `reward_status=not_verified` because it does not verify payment.

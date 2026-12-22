@@ -17,8 +17,8 @@ The `chain.toml` template ships lane D **unarmed** (`[lane_d] from_block =
 (`from_block` 9590400 in the signed overlays; the launch block was 9586800,
 about 2026-11-25), live-only at first. The crown bar is **fixed at 3% live**
 (signed report params `d_margin = d_margin_start = 0.03`). **Now
-both halves are scored, 40% live and 60% public**: `public_weight` is 0.6
-(signed overlay seq 11, from block 9651600). Signed overlay seq 13 (block
+both halves are scored, 20% live and 80% public**: `public_weight` is 0.8
+(signed overlay seq 18, from block 9777600; 0.6 from seq 11, block 9651600). Signed overlay seq 13 (block
 9676800) set `embargo_hours` to 0, `eval_delay_hours` to 24 and
 `min_windows` to 300 (see [How entries are judged](#how-entries-are-judged)). Check
 `cascade status --json` (`lanes.d`) and the public queue before you spend
@@ -325,8 +325,8 @@ other. The windows left out are listed as drops with reason
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
 
-- **Now:** `public_weight = 0.6` (40% live, 60% public), set by signed
-  overlay seq 11 from block 9651600. `params.public_weight` in every signed
+- **Now:** `public_weight = 0.8` (20% live, 80% public), set by signed
+  overlay seq 18 from block 9777600 (0.6 from seq 11, block 9651600). `params.public_weight` in every signed
   report and `cascade status --json` show the value in force.
 - **History:** the mainnet launch overlay set `public_weight = 0.0`, so the
   first verdicts were the live half alone; seq 7 set 0.5.
