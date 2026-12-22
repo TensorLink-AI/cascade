@@ -349,7 +349,7 @@ Score a checkpoint offline with the validators' own lane D code (window draw,
 `score_window`, `judge_cohort`, crown bar) before you submit. It prints
 per-window and aggregate CRPS/MASE, the LCB against the bar and whether it
 would clear. The tool defaults to live-only (`--public-weight 0`). The live
-deployment scores at 0.6, so pass `--public-weight 0.6 --public-pool-dir DIR`
+deployment scores at 0.8 (seq 18), so pass `--public-weight 0.8 --public-pool-dir DIR`
 to match it.
 
 ```bash
