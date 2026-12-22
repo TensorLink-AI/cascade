@@ -168,6 +168,49 @@ def test_provider_skips_a_host_below_the_handshake_ram_floor(tmp_path):
     assert not only_small.launched
 
 
+def test_provider_scales_the_ram_floor_by_the_lium_pod_cgroup(tmp_path):
+    """2026-12-22 dry run: a 34 GB-listed A100 gave the pod a 26 GiB cgroup,
+    under the 32,192 MB handshake floor; every cheap A100 was refused."""
+    floor = 24_000 + 8192
+    assert floor / D.LIUM_POD_RAM_FRACTION / 1024 > 34       # the dry run's host is out
+    lium = FakeLium([("A100", {"id": "a34", "vram_gb": 80, "ram_gb": 34, "price_per_hour": 0.8}),
+                     ("A100", {"id": "a64", "vram_gb": 80, "ram_gb": 64, "price_per_hour": 1.2})])
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    pod = prov.rent(sku="L40S", image="i", label="x")
+    assert lium.launched[0].exclude_ids == ("a34",) and pod.sku == "A100"
+
+
+def test_provider_launches_exactly_the_chosen_offer(tmp_path):
+    lium = FakeLium([("A6000", {"id": "c1", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.4}),
+                     ("A6000", {"id": "c2", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.5}),
+                     ("A6000", {"id": "c3", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.6})])
+    D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0).rent(
+        sku="L40S", image="i", label="x")
+    assert set(lium.launched[0].exclude_ids) == {"c2", "c3"}
+
+
+def test_a_failed_executor_is_not_rented_again(tmp_path):
+    """2026-12-22 dry run: a retry re-picked the cheap host the handshake had
+    just refused. A never-ready pod or a mark_bad pod's executor is skipped."""
+    lium = FakeLium([("A6000", {"id": "e1", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.4}),
+                     ("A6000", {"id": "e2", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.5}),
+                     ("A6000", {"id": "e3", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.6})],
+                    ready=False)
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    with pytest.raises(PodInfraError):
+        prov.rent(sku="L40S", image="i", label="x")
+    lium.ready = True
+    pod = prov.rent(sku="L40S", image="i", label="y")
+    assert "e1" in lium.launched[1].exclude_ids and "e2" not in lium.launched[1].exclude_ids
+    prov.mark_bad(pod.pod_id)                                # e.g. refused at the handshake
+    prov.rent(sku="L40S", image="i", label="z")
+    assert set(lium.launched[2].exclude_ids) == {"e1", "e2"}
+    prov.mark_bad("unknown-pod")                             # a re-attached pod: no-op
+    prov.mark_bad("z-0")
+    with pytest.raises(PodInfraError, match="excluded"):
+        prov.rent(sku="L40S", image="i", label="w")
+
+
 def test_provider_refuses_low_balance_and_no_fit(tmp_path):
     lium = FakeLium([("A6000", {"id": "b", "vram_gb": 48, "price_per_hour": 0.5})])
     with pytest.raises(PodInfraError, match="balance"):

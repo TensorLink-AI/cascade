@@ -90,9 +90,12 @@ class FakeTransport:
         pass
 
     def hello(self):
+        if self.mode == "unreachable":
+            raise PodInfraError("ssh rc=255")
         return {"schema": HELLO_SCHEMA, "git_head": GIT, "package_hash": PKG,
                 "torch_build": "2.4.1+cu124/cuda-12.4", "gpu_model": "NVIDIA L40S",
-                "n_gpus": 1, "credentials": [], "sandbox": "", "mem_limit_mb": 65536}
+                "n_gpus": 1, "credentials": [], "sandbox": "",
+                "mem_limit_mb": 26624 if self.mode == "lowmem" else 65536}
 
     def push_dir(self, local, name):
         self.req = Path(local)
@@ -229,6 +232,28 @@ def test_a_pod_failure_logs_its_full_reason(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="cascade.laneb_arch"):
         assert run_job(ctx, key) == "failed"
     assert any("TAIL" in r.getMessage() for r in caplog.records)
+
+
+class MarkingProvider(FakeProvider):
+    def __init__(self):
+        super().__init__()
+        self.bad = []
+
+    def mark_bad(self, pod_id):
+        self.bad.append(pod_id)
+
+
+def test_a_pod_refused_or_unreachable_before_work_marks_its_executor_bad(tmp_path):
+    """2026-12-22 dry run: host_memory refusals on cheap A100s; the retry must
+    not land on the same executor."""
+    for mode in ("lowmem", "unreachable"):
+        prov = MarkingProvider()
+        ctx, key, _ = _ctx(tmp_path / mode, mode=mode, provider=prov)
+        assert run_job(ctx, key) == "failed"
+        assert prov.bad == ["pod0"] and prov.terminated == ["pod0"]
+    prov = MarkingProvider()                                 # a job-level fault is not the host's
+    ctx, key, _ = _ctx(tmp_path / "ssh", mode="ssh", provider=prov)
+    assert run_job(ctx, key) == "failed" and prov.bad == []
 
 
 def test_a_rental_failure_rents_nothing_to_terminate(tmp_path):

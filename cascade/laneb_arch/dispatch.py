@@ -65,6 +65,11 @@ log = logging.getLogger("cascade.laneb_arch.dispatch")
 
 SKU_LADDER = ("L40S", "L40", "A6000", "A100")
 MIN_VRAM_GB = 44.0          # the entry's gpu_mem_cap_mb (40 GB) + the parent's headroom
+# Lium gives a pod a cgroup below the host's listed RAM (2026-12-22 dry run: a
+# 34 GB-listed A100 gave memory.max 26.0 GiB, ~76%, and every cheap A100 was
+# refused at the handshake). The rent filter scales the pod floor by this, so
+# a host that passes it also passes the handshake's host_memory check.
+LIUM_POD_RAM_FRACTION = 0.75
 HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (shared)
 REMOTE_KILL_GRACE_S = 30
 STATE_FILE = "laneb_arch_dispatch.json"
@@ -166,6 +171,17 @@ class LiumJudgeProvider:
 
                 return lium_balance()
         self._balance = balance
+        # executors whose pod never readied or failed the handshake: never
+        # re-rented by this process (2026-12-22 dry run: the retry re-picked
+        # the same cheap host that had just been refused)
+        self._bad: set[str] = set()
+        self._executor_of: dict[str, str] = {}
+
+    def mark_bad(self, pod_id: str) -> None:
+        ex = self._executor_of.get(str(pod_id))
+        if ex:
+            self._bad.add(ex)
+            log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
 
     def _fits(self, e: Mapping) -> bool:
         from ..provision.core import executor_price_per_hour
@@ -176,7 +192,8 @@ class LiumJudgeProvider:
             ram_mb = None if ram is None else float(ram) * 1024.0
         except (TypeError, ValueError):
             return False
-        if ram_mb is not None and ram_mb < float(self.cfg.min_host_ram_mb):
+        if ram_mb is not None and \
+                ram_mb * LIUM_POD_RAM_FRACTION < float(self.cfg.min_host_ram_mb):
             return False
         price = executor_price_per_hour(e)
         return vram >= self.cfg.min_vram_gb and price is not None \
@@ -194,18 +211,24 @@ class LiumJudgeProvider:
                                 f"${self.cfg.min_balance_usd:.2f} floor")
         ladder = [sku] + [s for s in self.cfg.sku_ladder if s != sku]
         offers = self.provider.list_offers(ladder, gpus=1)
-        fit = [(s, e) for s, e in offers if self._fits(e)]
+        fit = [(s, e) for s, e in offers
+               if self._fits(e) and str(e.get("id")) not in self._bad]
         if not fit:
             raise PodInfraError(f"no {'/'.join(ladder)} offer with >= {self.cfg.min_vram_gb:g} "
-                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h")
-        pick = fit[0][0]
-        unfit = tuple(str(e.get("id")) for s, e in offers if s == pick and not self._fits(e))
+                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h "
+                                f"({len(self._bad)} executor(s) excluded)")
+        pick, chosen = fit[0]
+        want = str(chosen.get("id"))
+        # launch exactly the chosen executor: every other offer of the type is
+        # excluded (the launch path's own listing order is not the offer sort)
+        others = tuple(str(e.get("id")) for s, e in offers if s == pick and str(e.get("id")) != want)
         pubkey = Path(self.cfg.ssh_pubkey_path).read_text().strip()
         spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
-                          name_prefix=label, gpus_per_pod=1, exclude_ids=unfit,
+                          name_prefix=label, gpus_per_pod=1, exclude_ids=others,
                           ttl_seconds=self.cfg.ttl_hours * 3600.0)
         names = self.provider.launch(spec)
         pod = names[0] if names else label
+        self._executor_of[str(pod)] = want
         try:
             if not self.provider.wait_ready(pod, timeout=self.cfg.ready_timeout_s):
                 raise PodInfraError("pod never became ready")
@@ -213,6 +236,7 @@ class LiumJudgeProvider:
             if addr is None:
                 raise PodInfraError("pod has no address")
         except Exception:
+            self.mark_bad(pod)
             self.terminate(pod)
             raise
         log.info("lane B arch: rented %s (%s) at %s:%s", pod, pick, addr.ip, addr.ssh_port)
