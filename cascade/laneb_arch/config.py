@@ -28,9 +28,10 @@ from . import SLOT
 DEFAULT_PATH = "laneb_arch.toml"
 # The judge pod's pinned torch build (the reproducibility contract).
 PINNED_TORCH = "2.4.1+cu124"
-# sm_80 / sm_89 only: Blackwell (sm_120) has no torch 2.4.1 kernels
-# (2026-11-28 01:27 "no kernel image is available").
-ALLOWED_SKUS = ("L40S", "L40", "A100", "A6000", "RTX4090")
+# sm_80 / sm_86 / sm_89 / sm_90 only: Blackwell (sm_120) has no torch 2.4.1
+# kernels (2026-11-28 01:27 "no kernel image is available"). RTX6000 = the Ada
+# card (the handshake's gpu_model match refuses "RTX PRO 6000 Blackwell").
+ALLOWED_SKUS = ("L40S", "L40", "RTX6000", "A100", "A6000", "A40", "H100", "RTX4090")
 WEIGHT_DTYPES = ("F32", "BF16")
 
 
@@ -128,7 +129,10 @@ class ArchConfig:
     pod_image: str = ""                 # repo@sha256:<64 hex>; required when enabled
     pod_torch: str = PINNED_TORCH
     job_timeout_seconds: int = 5400
-    max_attempts: int = 3               # infra failures before a job is abandoned (never paid)
+    # infra failures before a job is abandoned (never paid); 5 since 2026-12-23
+    # (a never-ready pod, an empty listing and a lost launch race each burned
+    # one of 3 in one morning's dry run)
+    max_attempts: int = 5
 
     def __post_init__(self):
         problems = config_problems(self)

@@ -15,7 +15,7 @@ import pytest
 
 from cascade.laneb_arch import dispatch as D
 from cascade.laneb_arch import host_windows as H
-from cascade.laneb_arch.config import ArchConfig, ConsensusTerms, Timing
+from cascade.laneb_arch.config import ALLOWED_SKUS, ArchConfig, ConsensusTerms, Timing
 from cascade.laneb_arch.jobs import Ledger, job_key
 from cascade.laneb_arch.pod import PodInfraError
 from cascade.laneb_arch.service import live_draw
@@ -130,6 +130,25 @@ class FakeLium:
         self.terminated.append(pod)
 
 
+class FakeClock:
+    """``sleep`` advances ``now``: the rent's bounded offer wait runs instantly."""
+
+    def __init__(self):
+        self.t, self.slept = 0.0, []
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t += s
+
+
+def _nowait(clock=None):
+    c = clock or FakeClock()
+    return {"sleep": c.sleep, "clock": c.now}
+
+
 def _dcfg(tmp_path, **kw):
     key = tmp_path / "id.pub"
     key.write_text("ssh-ed25519 AAAA test")
@@ -163,8 +182,8 @@ def test_provider_skips_a_host_below_the_handshake_ram_floor(tmp_path):
     only_small = FakeLium([("A6000", {"id": "small", "vram_gb": 45, "ram_gb": 31,
                                       "price_per_hour": 0.4})])
     with pytest.raises(PodInfraError, match="offer"):
-        D.LiumJudgeProvider(_dcfg(tmp_path), provider=only_small, balance=lambda: 50.0).rent(
-            sku="L40S", image="i", label="x")
+        D.LiumJudgeProvider(_dcfg(tmp_path), provider=only_small, balance=lambda: 50.0,
+                            **_nowait()).rent(sku="L40S", image="i", label="x")
     assert not only_small.launched
 
 
@@ -196,7 +215,8 @@ def test_a_failed_executor_is_not_rented_again(tmp_path):
                      ("A6000", {"id": "e2", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.5}),
                      ("A6000", {"id": "e3", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.6})],
                     ready=False)
-    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0,
+                               **_nowait())
     with pytest.raises(PodInfraError):
         prov.rent(sku="L40S", image="i", label="x")
     lium.ready = True
@@ -218,8 +238,8 @@ def test_provider_refuses_low_balance_and_no_fit(tmp_path):
             sku="L40S", image="i", label="x")
     assert not lium.launched
     with pytest.raises(PodInfraError, match="offer"):
-        D.LiumJudgeProvider(_dcfg(tmp_path), provider=FakeLium([]), balance=lambda: 50.0).rent(
-            sku="L40S", image="i", label="x")
+        D.LiumJudgeProvider(_dcfg(tmp_path), provider=FakeLium([]), balance=lambda: 50.0,
+                            **_nowait()).rent(sku="L40S", image="i", label="x")
 
 
 def test_provider_terminates_a_pod_that_never_readies(tmp_path):
@@ -228,6 +248,92 @@ def test_provider_terminates_a_pod_that_never_readies(tmp_path):
         D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0).rent(
             sku="L40S", image="i", label="x")
     assert lium.terminated == ["x-0"]
+
+
+def test_the_ladder_covers_every_fitting_non_blackwell_type(tmp_path):
+    """2026-12-23: L40/L40S had no 1-GPU rows and most A6000/A100 hosts sit
+    under the RAM floor (~1 rentable host). RTX 6000 Ada, A40 and H100 fit;
+    Lium's "RTX6000" listing also carries the Blackwell RTX PRO 6000."""
+    assert {"RTX6000", "A40", "H100"} <= set(D.SKU_LADDER) <= set(ALLOWED_SKUS)
+    assert not any("blackwell" in s.lower() or s.startswith(("B", "RTX50")) for s in D.SKU_LADDER)
+    lium = FakeLium([("RTX6000", {"id": "pro", "vram_gb": 84, "ram_gb": 63, "price_per_hour": 0.3}),
+                     ("RTX6000", {"id": "bw", "vram_gb": 48, "ram_gb": 63, "price_per_hour": 0.31,
+                                  "gpu_type": "RTX PRO 6000 Blackwell"}),
+                     ("RTX6000", {"id": "ada", "vram_gb": 48, "ram_gb": 125, "price_per_hour": 0.6}),
+                     ("H100", {"id": "h", "vram_gb": 80, "ram_gb": 200, "price_per_hour": 1.9})])
+    pod = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0).rent(
+        sku="L40S", image="i", label="x")
+    assert pod.sku == "RTX6000" and set(lium.launched[0].exclude_ids) == {"pro", "bw"}
+    assert "H100" in lium.asked and "A40" in lium.asked
+
+
+def test_rentals_go_cheapest_per_hour_across_types(tmp_path):
+    """The provider orders types by ladder when no leg wall is known; the
+    judge pod takes the cheapest fitting $/h whatever its type."""
+    lium = FakeLium([("L40", {"id": "l", "vram_gb": 45, "ram_gb": 71, "price_per_hour": 0.9}),
+                     ("RTX6000", {"id": "r", "vram_gb": 48, "ram_gb": 125, "price_per_hour": 0.6}),
+                     ("A100", {"id": "a", "vram_gb": 80, "ram_gb": 47, "price_per_hour": 0.55})])
+    pod = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0).rent(
+        sku="L40S", image="i", label="x")
+    assert pod.sku == "A100" and lium.launched[0].exclude_ids == ()
+
+
+def test_no_fitting_offer_waits_and_re_lists_before_failing(tmp_path):
+    """2026-12-23 dry run: one listing came back empty for every type and the
+    attempt was burned at once; capacity returns within minutes."""
+    clock = FakeClock()
+    offer = ("A6000", {"id": "late", "vram_gb": 48, "ram_gb": 64, "price_per_hour": 0.5})
+
+    class Late(FakeLium):
+        calls = 0
+
+        def list_offers(self, skus, gpus=1):
+            Late.calls += 1
+            if Late.calls == 2:
+                raise RuntimeError("lium ls timed out")          # a failed listing = empty
+            return super().list_offers(skus, gpus) if Late.calls >= 4 else []
+
+    lium = Late([offer])
+    pod = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0,
+                              **_nowait(clock)).rent(sku="L40S", image="i", label="x")
+    assert pod.sku == "A6000" and clock.slept == [D.OFFER_POLL_S] * 3
+    clock2 = FakeClock()
+    with pytest.raises(PodInfraError, match="after"):
+        D.LiumJudgeProvider(_dcfg(tmp_path), provider=FakeLium([]), balance=lambda: 50.0,
+                            **_nowait(clock2)).rent(sku="L40S", image="i", label="x")
+    assert sum(clock2.slept) >= D.OFFER_WAIT_S and len(clock2.slept) <= D.OFFER_WAIT_S / D.OFFER_POLL_S + 1
+
+
+def test_a_launch_that_loses_its_executor_takes_the_next_offer(tmp_path):
+    """2026-12-23 dry run: "only 0 x 1xA100 available after exclusions" — the
+    chosen executor went between the listing and the launch; the attempt
+    was burned while three other A100s fitted."""
+    from cascade.provision.core import ProvisionError
+
+    class Racy(FakeLium):
+        def launch(self, spec):
+            self.launched.append(spec)
+            if len(self.launched) == 1:
+                raise ProvisionError("lium: only 0 × 1xA100 available after exclusions, need 1")
+            return [f"{spec.name_prefix}-0"]
+
+    lium = Racy([("A100", {"id": "a1", "vram_gb": 80, "ram_gb": 47, "price_per_hour": 0.5}),
+                 ("A100", {"id": "a2", "vram_gb": 80, "ram_gb": 49, "price_per_hour": 0.6}),
+                 ("A100", {"id": "a3", "vram_gb": 80, "ram_gb": 20, "price_per_hour": 0.4})])
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    pod = prov.rent(sku="L40S", image="i", label="x")
+    assert set(lium.launched[0].exclude_ids) == {"a2", "a3"}     # a3 (unfit) excluded too
+    assert set(lium.launched[1].exclude_ids) == {"a1", "a3"} and pod.sku == "A100"
+
+    class Gone(FakeLium):
+        def launch(self, spec):
+            self.launched.append(spec)
+            raise ProvisionError("lium: only 0 × 1xA100 available after exclusions, need 1")
+
+    gone = Gone([("A100", {"id": "g", "vram_gb": 80, "ram_gb": 47, "price_per_hour": 0.5})])
+    with pytest.raises(PodInfraError, match="lost at launch"):
+        D.LiumJudgeProvider(_dcfg(tmp_path), provider=gone, balance=lambda: 50.0).rent(
+            sku="L40S", image="i", label="x")
 
 
 # ── the shared ledger ───────────────────────────────────────────────────────

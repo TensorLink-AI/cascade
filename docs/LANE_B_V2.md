@@ -182,9 +182,15 @@ sit there as a commented block (the template stays unarmed).
      newest pinned `pool_d` snapshot, and lane D's public draw read from the
      host's mirror. The box never loads a snapshot;
    - `service.plan_jobs` plans the jobs and `service.run_job` runs each on an
-     on-demand Lium judge pod (`pod_sku` first, then L40 / A6000 / A100;
-     at least 44 GB VRAM; a price cap; the balance checked before every rent;
-     a Lium TTL as backstop). The pod is terminated after its job.
+     on-demand Lium judge pod (any type on the ladder L40S / L40 / RTX 6000
+     Ada / A6000 / A40 / A100 / H100, never Blackwell, cheapest $/h first;
+     at least 44 GB VRAM and a host RAM floor scaled by Lium's pod cgroup;
+     a price cap; the balance checked before every rent; a Lium TTL as
+     backstop). An empty listing is re-polled for up to 15 minutes, a launch
+     that loses its executor moves to the next offer, and an executor whose
+     pod never readied or failed the handshake is not rented again. The
+     entry and its bar run on the same pod, so the type never biases a
+     verdict. The pod is terminated after its job.
    Our-side failures retry up to `max_attempts`, then the job is abandoned
    (never paid, never charged). Jobs of a passed settlement are abandoned at
    the next boundary. At startup, pods the ledger still records are

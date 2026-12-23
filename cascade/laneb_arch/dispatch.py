@@ -63,8 +63,25 @@ from .pod import PodHandle, PodInfraError
 
 log = logging.getLogger("cascade.laneb_arch.dispatch")
 
-SKU_LADDER = ("L40S", "L40", "A6000", "A100")
+# Every single-GPU, >= 44 GB, non-Blackwell type Lium lists (torch 2.4.1+cu124
+# kernels: sm_80 A100, sm_86 A6000/A40, sm_89 L40S/L40/RTX6000 Ada, sm_90 H100).
+# 2026-12-23: the four-type ladder left ~1 rentable host (L40/L40S had no
+# 1-GPU rows, most A6000/A100 hosts are under the RAM floor). Lane B scores an
+# entry and its bar on the SAME pod (live/public LCBs and the wall ratio), so
+# the type never biases a verdict. Rentals go cheapest $/h first.
+SKU_LADDER = ("L40S", "L40", "RTX6000", "A6000", "A40", "A100", "H100")
 MIN_VRAM_GB = 44.0          # the entry's gpu_mem_cap_mb (40 GB) + the parent's headroom
+# Lium lists the RTX PRO 6000 (Blackwell, sm_120: no torch 2.4.1 kernels) under
+# "RTX6000" too (84-96 GB); the Ada card is 48 GB. Anything above this for that
+# type is never rented (the handshake would refuse it anyway, after a paid boot).
+RTX6000_ADA_MAX_VRAM_GB = 50.0
+# no fitting offer: Lium capacity swings 0 <-> a few within minutes, so the
+# rent re-lists for up to OFFER_WAIT_S before it burns an attempt
+OFFER_WAIT_S = 900.0
+OFFER_POLL_S = 60.0
+# a launch that loses the race for its executor (another renter took it between
+# the listing and `lium up`) moves to the next fitting offer, up to this many
+LAUNCH_CANDIDATES = 4
 # Lium gives a pod a cgroup below the host's listed RAM (2026-12-22 dry run: a
 # 34 GB-listed A100 gave memory.max 26.0 GiB, ~76%, and every cheap A100 was
 # refused at the handshake). The rent filter scales the pod floor by this, so
@@ -158,8 +175,12 @@ class LiumJudgeProvider:
     job; the ladder is tried cheapest-first among offers that fit."""
 
     def __init__(self, cfg: DispatchConfig, *, provider=None,
-                 balance: Callable[[], float | None] | None = None) -> None:
+                 balance: Callable[[], float | None] | None = None,
+                 sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
         self.cfg = cfg
+        self._sleep = sleep
+        self._clock = clock
         if provider is None:
             from ..provision.core import LiumProvider
 
@@ -183,7 +204,7 @@ class LiumJudgeProvider:
             self._bad.add(ex)
             log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
 
-    def _fits(self, e: Mapping) -> bool:
+    def _fits(self, e: Mapping, sku: str = "") -> bool:
         from ..provision.core import executor_price_per_hour
 
         try:
@@ -192,6 +213,10 @@ class LiumJudgeProvider:
             ram_mb = None if ram is None else float(ram) * 1024.0
         except (TypeError, ValueError):
             return False
+        if "blackwell" in str(e.get("gpu_type") or e.get("machine_name") or "").lower():
+            return False
+        if sku == "RTX6000" and vram > RTX6000_ADA_MAX_VRAM_GB:
+            return False
         if ram_mb is not None and \
                 ram_mb * LIUM_POD_RAM_FRACTION < float(self.cfg.min_host_ram_mb):
             return False
@@ -199,8 +224,27 @@ class LiumJudgeProvider:
         return vram >= self.cfg.min_vram_gb and price is not None \
             and price <= self.cfg.max_price_per_hour
 
+    def _fitting(self, ladder: list[str]) -> tuple[list[tuple[str, dict]],
+                                                   list[tuple[str, dict]]]:
+        """``(every listed offer, the fitting not-excluded ones)``; the fitting
+        ones cheapest $/h first (ties in ladder order). The provider's own
+        cross-type order is ladder order whenever no leg wall is known, which
+        is always the case here."""
+        from ..provision.core import executor_price_per_hour
+
+        try:
+            offers = list(self.provider.list_offers(ladder, gpus=1))
+        except Exception as e:  # noqa: BLE001 — a failed listing is "nothing yet"
+            log.warning("lane B arch: offer listing failed (%s: %s)", type(e).__name__, e)
+            return [], []
+        fit = [(s, e) for s, e in offers
+               if self._fits(e, s) and str(e.get("id")) not in self._bad]
+        rank = {s: i for i, s in enumerate(ladder)}
+        fit.sort(key=lambda se: (executor_price_per_hour(se[1]) or 0.0, rank.get(se[0], 99)))
+        return offers, fit
+
     def rent(self, *, sku: str, image: str, label: str) -> PodHandle:
-        from ..provision.core import LaunchSpec
+        from ..provision.core import LaunchSpec, ProvisionError
 
         try:
             bal = self._balance()
@@ -210,24 +254,44 @@ class LiumJudgeProvider:
             raise PodInfraError(f"lium balance ${float(bal):.2f} < "
                                 f"${self.cfg.min_balance_usd:.2f} floor")
         ladder = [sku] + [s for s in self.cfg.sku_ladder if s != sku]
-        offers = self.provider.list_offers(ladder, gpus=1)
-        fit = [(s, e) for s, e in offers
-               if self._fits(e) and str(e.get("id")) not in self._bad]
+        deadline = self._clock() + OFFER_WAIT_S
+        while True:
+            offers, fit = self._fitting(ladder)
+            if fit or self._clock() >= deadline:
+                break
+            log.info("lane B arch: no fitting %s offer yet; re-listing in %gs",
+                     "/".join(ladder), OFFER_POLL_S)
+            self._sleep(OFFER_POLL_S)
         if not fit:
             raise PodInfraError(f"no {'/'.join(ladder)} offer with >= {self.cfg.min_vram_gb:g} "
-                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h "
-                                f"({len(self._bad)} executor(s) excluded)")
-        pick, chosen = fit[0]
-        want = str(chosen.get("id"))
-        # launch exactly the chosen executor: every other offer of the type is
-        # excluded (the launch path's own listing order is not the offer sort)
-        others = tuple(str(e.get("id")) for s, e in offers if s == pick and str(e.get("id")) != want)
+                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h after "
+                                f"{OFFER_WAIT_S:g}s ({len(self._bad)} executor(s) excluded)")
         pubkey = Path(self.cfg.ssh_pubkey_path).read_text().strip()
-        spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
-                          name_prefix=label, gpus_per_pod=1, exclude_ids=others,
-                          ttl_seconds=self.cfg.ttl_hours * 3600.0)
-        names = self.provider.launch(spec)
-        pod = names[0] if names else label
+        names: list[str] = []
+        lost: list[str] = []
+        for pick, chosen in fit[:LAUNCH_CANDIDATES]:
+            want = str(chosen.get("id"))
+            # launch exactly the chosen executor: every other LISTED executor of
+            # the type (fitting or not) is excluded, because the launch path
+            # re-lists the type in its own order and takes the first
+            others = tuple(str(e.get("id")) for s, e in offers
+                           if s == pick and str(e.get("id")) != want)
+            spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
+                              name_prefix=label, gpus_per_pod=1, exclude_ids=others,
+                              ttl_seconds=self.cfg.ttl_hours * 3600.0)
+            try:
+                names = self.provider.launch(spec)
+            except ProvisionError as e:
+                # lost the race for this executor (gone between listing and
+                # launch): the next fitting offer, never a burned attempt
+                lost.append(f"{pick}:{want[:8]}")
+                log.warning("lane B arch: launch of %s %s failed (%s); next offer",
+                            pick, want[:8], e)
+                continue
+            break
+        if not names:
+            raise PodInfraError(f"every fitting offer was lost at launch ({', '.join(lost)})")
+        pod = names[0]
         self._executor_of[str(pod)] = want
         try:
             if not self.provider.wait_ready(pod, timeout=self.cfg.ready_timeout_s):
