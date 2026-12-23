@@ -29,6 +29,7 @@ cascade-ops event per stage, and ALWAYS terminates the pod it rented
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -152,6 +153,15 @@ class JobContext:
     pool_sha256: str = ""                   # the pool_d snapshot the live candidates came from
     timing: Timing | None = None            # timing_in_force at this settlement (None = knobs)
     lane_d_params: int = 0                  # the CURRENT lane D king's element count
+    # the box-side heavy steps (request build; pull + score) of a boundary's
+    # PARALLEL jobs take this lock one job at a time, so N judge pods never
+    # multiply the 4-core / 7 GB box's RSS (None = no sibling jobs)
+    box_lock: object = None
+
+
+def _box(ctx) -> contextlib.AbstractContextManager:
+    lock = getattr(ctx, "box_lock", None)
+    return lock if lock is not None else contextlib.nullcontext()
 
 
 # ── planning ────────────────────────────────────────────────────────────────
@@ -548,8 +558,9 @@ def run_job(ctx: JobContext, key: str) -> str:
         if not live or (not public and not defence):
             raise JobFailed("no_windows", f"live {len(live)} public {len(public)}")
         emit("windows", "ok", key, live=len(live), public=len(public))
-        ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
-                                                     tmp / "req", king_art=king_art)
+        with _box(ctx):
+            ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
+                                                         tmp / "req", king_art=king_art)
         if pod is None:
             try:
                 pod = ctx.provider.rent(sku=ctx.cfg.pod_sku, image=ctx.cfg.pod_image,
@@ -581,13 +592,15 @@ def run_job(ctx: JobContext, key: str) -> str:
         ctx.persist()
         tr.run_job(timeout=ctx.cfg.job_timeout_seconds)
         emit("run", "ok", key)
-        tr.pull(tmp / "out")
-        emit("pull", "ok", key)
-        if defence:
-            return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx)
-        status = _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
-                         pub_idx, facts)
-        return status
+        # the pull holds the tar in memory and the scoring loads every
+        # forecast array: one parallel job at a time on the box
+        with _box(ctx):
+            tr.pull(tmp / "out")
+            emit("pull", "ok", key)
+            if defence:
+                return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx)
+            return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
+                           pub_idx, facts)
     except (PodInfraError, JobFailed) as e:
         code = getattr(e, "code", None) or "infra"
         st = led.fail(key, f"{code}: {e}"[:200], max_attempts=ctx.cfg.max_attempts)

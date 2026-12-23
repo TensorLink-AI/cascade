@@ -191,6 +191,18 @@ sit there as a commented block (the template stays unarmed).
      pod never readied or failed the handshake is not rented again. The
      entry and its bar run on the same pod, so the type never biases a
      verdict. The pod is terminated after its job.
+   - A boundary's jobs run in parallel, each on its own pod, up to
+     `max_parallel_pods` (default 4, at most 8) at once, so they finish
+     together and the next fold sees every verdict. On 2026-12-23 at 9785700
+     three jobs ran one after another, only the first finished before the
+     fold, and the other two folded stale. Two sibling rents never take the
+     same executor: an executor is claimed under the provider's lock when it
+     is launched and released when its pod is terminated. The box-side
+     heavy steps (building the request; pulling and scoring the forecasts)
+     run one job at a time under a box lock, so N pods do not multiply the
+     box's memory. A job that raises does not stop its siblings. When every
+     job has ended, any pod still recorded alive is terminated, then the
+     boundary is retried as before.
    Our-side failures retry up to `max_attempts`, then the job is abandoned
    (never paid, never charged). Jobs of a passed settlement are abandoned at
    the next boundary. At startup, pods the ledger still records are

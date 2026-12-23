@@ -18,9 +18,13 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    snapshot and lane D's public draw read from the host's mirror. The box
    never loads a snapshot (W-OFFBOX);
 4. plans the jobs (:func:`.service.plan_jobs`: eval delay, one open job per
-   hotkey / coldkey, floors, the arch king's defence) and runs each
-   (:func:`.service.run_job`): an on-demand Lium judge pod rented from the
-   pinned image only when an entry is due, ALWAYS terminated after its job.
+   hotkey / coldkey, floors, the arch king's defence) and runs them IN
+   PARALLEL (``max_parallel_pods`` at once), each on its OWN on-demand Lium
+   judge pod (:func:`.service.run_job`) rented from the pinned image only
+   when an entry is due, ALWAYS terminated after its job. Owner 2026-12-23:
+   at 9785700 three jobs ran one after another; only the first finished
+   before the fold, the other two folded stale and had to be re-judged.
+   Parallel jobs finish together, so the fold sees every verdict.
 
 Verdicts land in the job ledger inside lane B's state file; the validator
 folds them at the next settlement commit (``LaneBMixin._laneb_arch_fold``).
@@ -36,6 +40,13 @@ Pods: Lium only, the operator's account, the SKU ladder
 (:data:`SKU_LADDER`, ``pod_sku`` first) with a VRAM floor and a price cap,
 the balance checked before every rent, a Lium TTL as the backstop, and
 :func:`.service.terminate_leftovers` at startup (no orphan pods).
+
+Parallel jobs: an executor is CLAIMED under the provider's lock before its
+launch (one launch at a time) and released when its pod is terminated, so two
+sibling rents never pick the same executor; every ledger merge holds the lane
+B lock; the box-heavy steps (request build, pull + score) hold one box lock,
+one job at a time; after every job of the boundary has returned (or raised)
+any pod still recorded alive is terminated (:meth:`Dispatcher._sweep_pods`).
 """
 
 from __future__ import annotations
@@ -52,6 +63,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -197,12 +209,26 @@ class LiumJudgeProvider:
         # the same cheap host that had just been refused)
         self._bad: set[str] = set()
         self._executor_of: dict[str, str] = {}
+        # executors held by an in-flight launch or a live pod of THIS process
+        # (parallel jobs of one boundary): never offered to a sibling rent.
+        # Taken under ``_lock`` right before the launch, released when the pod
+        # is terminated or the launch is lost.
+        self._claimed: set[str] = set()
+        # one listing pick + ``lium up`` at a time (the claim and the launch
+        # are one step; the provider's template / launch records are shared)
+        self._lock = threading.Lock()
 
     def mark_bad(self, pod_id: str) -> None:
-        ex = self._executor_of.get(str(pod_id))
+        with self._lock:
+            ex = self._executor_of.get(str(pod_id))
+            if ex:
+                self._bad.add(ex)
         if ex:
-            self._bad.add(ex)
             log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
+
+    def claimed(self) -> set[str]:
+        with self._lock:
+            return set(self._claimed)
 
     def _fits(self, e: Mapping, sku: str = "") -> bool:
         from ..provision.core import executor_price_per_hour
@@ -237,39 +263,26 @@ class LiumJudgeProvider:
         except Exception as e:  # noqa: BLE001 — a failed listing is "nothing yet"
             log.warning("lane B arch: offer listing failed (%s: %s)", type(e).__name__, e)
             return [], []
+        with self._lock:
+            skip = self._bad | self._claimed
         fit = [(s, e) for s, e in offers
-               if self._fits(e, s) and str(e.get("id")) not in self._bad]
+               if self._fits(e, s) and str(e.get("id")) not in skip]
         rank = {s: i for i, s in enumerate(ladder)}
         fit.sort(key=lambda se: (executor_price_per_hour(se[1]) or 0.0, rank.get(se[0], 99)))
         return offers, fit
 
-    def rent(self, *, sku: str, image: str, label: str) -> PodHandle:
+    def _launch_first(self, fit, offers, *, image: str, label: str, pubkey: str):
+        """Claim + launch the first fitting offer no sibling job holds, up to
+        :data:`LAUNCH_CANDIDATES` launches. ``(names, sku, lost, tried)``;
+        ``names`` empty when nothing launched (``tried`` 0 = every offer was
+        claimed by a sibling since the listing)."""
         from ..provision.core import LaunchSpec, ProvisionError
 
-        try:
-            bal = self._balance()
-        except Exception:  # noqa: BLE001 — unknown is not zero; Lium refuses itself
-            bal = None
-        if bal is not None and float(bal) < self.cfg.min_balance_usd:
-            raise PodInfraError(f"lium balance ${float(bal):.2f} < "
-                                f"${self.cfg.min_balance_usd:.2f} floor")
-        ladder = [sku] + [s for s in self.cfg.sku_ladder if s != sku]
-        deadline = self._clock() + OFFER_WAIT_S
-        while True:
-            offers, fit = self._fitting(ladder)
-            if fit or self._clock() >= deadline:
-                break
-            log.info("lane B arch: no fitting %s offer yet; re-listing in %gs",
-                     "/".join(ladder), OFFER_POLL_S)
-            self._sleep(OFFER_POLL_S)
-        if not fit:
-            raise PodInfraError(f"no {'/'.join(ladder)} offer with >= {self.cfg.min_vram_gb:g} "
-                                f"GB at <= ${self.cfg.max_price_per_hour:.2f}/h after "
-                                f"{OFFER_WAIT_S:g}s ({len(self._bad)} executor(s) excluded)")
-        pubkey = Path(self.cfg.ssh_pubkey_path).read_text().strip()
-        names: list[str] = []
         lost: list[str] = []
-        for pick, chosen in fit[:LAUNCH_CANDIDATES]:
+        tried = 0
+        for pick, chosen in fit:
+            if tried >= LAUNCH_CANDIDATES:
+                break
             want = str(chosen.get("id"))
             # launch exactly the chosen executor: every other LISTED executor of
             # the type (fitting or not) is excluded, because the launch path
@@ -279,20 +292,69 @@ class LiumJudgeProvider:
             spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
                               name_prefix=label, gpus_per_pod=1, exclude_ids=others,
                               ttl_seconds=self.cfg.ttl_hours * 3600.0)
-            try:
-                names = self.provider.launch(spec)
-            except ProvisionError as e:
-                # lost the race for this executor (gone between listing and
-                # launch): the next fitting offer, never a burned attempt
-                lost.append(f"{pick}:{want[:8]}")
-                log.warning("lane B arch: launch of %s %s failed (%s); next offer",
-                            pick, want[:8], e)
-                continue
-            break
-        if not names:
-            raise PodInfraError(f"every fitting offer was lost at launch ({', '.join(lost)})")
+            # the claim and the launch are one step under the lock: a sibling
+            # rent never launches the same executor
+            with self._lock:
+                if want in self._claimed or want in self._bad:
+                    continue
+                self._claimed.add(want)
+                tried += 1
+                try:
+                    names = list(self.provider.launch(spec) or [])
+                except ProvisionError as e:
+                    # lost the race for this executor (gone between listing and
+                    # launch): the next fitting offer, never a burned attempt
+                    self._claimed.discard(want)
+                    lost.append(f"{pick}:{want[:8]}")
+                    log.warning("lane B arch: launch of %s %s failed (%s); next offer",
+                                pick, want[:8], e)
+                    continue
+                except BaseException:
+                    self._claimed.discard(want)
+                    raise
+                if not names:
+                    self._claimed.discard(want)
+                    lost.append(f"{pick}:{want[:8]}")
+                    continue
+                self._executor_of[str(names[0])] = want
+                return names, pick, lost, tried
+        return [], "", lost, tried
+
+    def rent(self, *, sku: str, image: str, label: str) -> PodHandle:
+        try:
+            bal = self._balance()
+        except Exception:  # noqa: BLE001 — unknown is not zero; Lium refuses itself
+            bal = None
+        if bal is not None and float(bal) < self.cfg.min_balance_usd:
+            raise PodInfraError(f"lium balance ${float(bal):.2f} < "
+                                f"${self.cfg.min_balance_usd:.2f} floor")
+        ladder = [sku] + [s for s in self.cfg.sku_ladder if s != sku]
+        deadline = self._clock() + OFFER_WAIT_S
+        pubkey = Path(self.cfg.ssh_pubkey_path).read_text().strip()
+        while True:
+            offers, fit = self._fitting(ladder)
+            if fit:
+                names, pick, lost, tried = self._launch_first(fit, offers, image=image,
+                                                              label=label, pubkey=pubkey)
+                if names:
+                    break
+                if tried:
+                    raise PodInfraError(f"every fitting offer was lost at launch "
+                                        f"({', '.join(lost)})")
+                # every fitting offer was claimed by a sibling job after the
+                # listing: re-list (not a burned attempt)
+            if self._clock() >= deadline:
+                with self._lock:
+                    nb, nc = len(self._bad), len(self._claimed)
+                raise PodInfraError(f"no {'/'.join(ladder)} offer with >= "
+                                    f"{self.cfg.min_vram_gb:g} GB at <= "
+                                    f"${self.cfg.max_price_per_hour:.2f}/h after "
+                                    f"{OFFER_WAIT_S:g}s ({nb} executor(s) excluded, "
+                                    f"{nc} claimed by sibling jobs)")
+            log.info("lane B arch: no fitting %s offer yet; re-listing in %gs",
+                     "/".join(ladder), OFFER_POLL_S)
+            self._sleep(OFFER_POLL_S)
         pod = names[0]
-        self._executor_of[str(pod)] = want
         try:
             if not self.provider.wait_ready(pod, timeout=self.cfg.ready_timeout_s):
                 raise PodInfraError("pod never became ready")
@@ -308,6 +370,10 @@ class LiumJudgeProvider:
 
     def terminate(self, pod_id: str) -> None:
         self.provider.terminate(pod_id)
+        with self._lock:
+            ex = self._executor_of.get(str(pod_id))
+            if ex:
+                self._claimed.discard(ex)          # free for a later rent
         log.info("lane B arch: terminated %s", pod_id)
 
 
@@ -586,6 +652,11 @@ class Dispatcher:
             run_job = _rj
         self._run_job = run_job
         self.access = LaneBStateAccess(validator)
+        # the box-heavy steps of parallel jobs, one job at a time
+        # (service.JobContext.box_lock)
+        self._box_lock = threading.Lock()
+        self._bundle_cache: dict = {}
+        self._bundle_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._failures: dict[int, int] = {}
         self._done_path = Path(validator.cfg.validator.state_db_path).parent / STATE_FILE
@@ -877,18 +948,93 @@ class Dispatcher:
                 king_hotkey=p.king_hotkey, king_uid=p.king_uid)
             self.v._persist_lane_b()
         entries = {e.entry_digest: e for e in p.entries}
-        statuses = []
-        for key in keys:
-            statuses.append(self._run_one(p, key, live.get(key, []), public, entries))
-        return statuses
+        return self._run_parallel(p, keys, live, public, entries)
+
+    def _width(self, n: int) -> int:
+        cap = getattr(self.rt.cfg, "max_parallel_pods", 1)
+        try:
+            cap = int(cap)
+        except (TypeError, ValueError):
+            cap = 1
+        return max(1, min(int(n), cap))
+
+    def _run_parallel(self, p: Prepared, keys: Sequence[str], live, public,
+                      entries) -> list[str]:
+        """Every planned job of the boundary at once (``max_parallel_pods``
+        workers), each on its own pod; statuses in plan order. A job that
+        raises never stops its siblings: every job runs to its end, every pod
+        still recorded alive is then terminated, and only then is the first
+        error raised (the boundary is retried, as before)."""
+        keys = list(keys)
+        if not keys:
+            return []
+        width = self._width(len(keys))
+        emit("dispatch", "info", "", boundary=p.boundary, jobs=len(keys), parallel=width)
+        results: dict[str, str] = {}
+        errors: list[tuple[str, BaseException]] = []
+        shadows: dict[str, object] = {}
+        try:
+            with ThreadPoolExecutor(max_workers=width,
+                                    thread_name_prefix=f"laneb-arch-{p.boundary}") as pool:
+                futs = {pool.submit(self._run_one, p, k, live.get(k, []), public, entries,
+                                    shadows=shadows): k for k in keys}
+                for f in as_completed(futs):
+                    k = futs[f]
+                    try:
+                        results[k] = f.result()
+                    except Exception as e:  # noqa: BLE001 — raised after the siblings end
+                        errors.append((k, e))
+                        results[k] = "error"
+                        log.error("lane B arch: job %s raised (%s: %s)", k,
+                                  type(e).__name__, e)
+        finally:
+            self._sweep_pods(keys, shadows)
+            with self._bundle_lock:
+                self._bundle_cache.clear()
+        if errors:
+            k, e = errors[0]
+            raise DispatchError(f"job {k} raised ({type(e).__name__}: {e})") from e
+        return [results[k] for k in keys]
+
+    def _sweep_pods(self, keys: Sequence[str], shadows: Mapping) -> list[str]:
+        """Backstop once every job of the boundary has returned or raised: a
+        pod the ledger (or a job's shadow) still records alive is terminated
+        (``run_job``'s own ``finally`` normally already did). ``terminate`` is
+        idempotent, so a pod both records name is never a problem."""
+        alive: dict[str, str] = {}
+        with self.access.lock:
+            jobs = self.access.state().arch_jobs
+            for k in keys:
+                for rec in ((jobs.get(k) or {}).get("pod"),
+                            ((getattr(shadows.get(k), "arch_jobs", None) or {})
+                             .get(k) or {}).get("pod")):
+                    rec = rec or {}
+                    if rec.get("pod_id") and not rec.get("terminated"):
+                        alive.setdefault(k, str(rec["pod_id"]))
+        done = []
+        for k, pod_id in alive.items():
+            try:
+                self.provider.terminate(pod_id)
+            except Exception as e:  # noqa: BLE001 — the restart path retries it
+                emit("terminate", "fail", k, err=type(e).__name__, reason="sweep")
+                continue
+            with self.access.lock:
+                j = self.access.state().arch_jobs.get(k)
+                if j is not None and (j.get("pod") or {}).get("pod_id") == pod_id:
+                    j["pod"]["terminated"] = True
+                    self.v._persist_lane_b()
+            emit("terminate", "ok", k, reason="sweep")
+            done.append(k)
+        return done
 
     def job_context(self, p: Prepared, state, live, public, entry_dir):
         from .moe_rule import pyramid_sha256
-        from .pod import Transport, release_bundle
+        from .pod import Transport
         from .service import JobContext
 
         root = Path(self.release_root())
         hello = self.release_identity()
+        bundle = self._bundle_once(root)
         moe = json.loads((Path(p.bar.lane_d_dir) / "config.json").read_text())["moe"]
         return JobContext(
             state=state, persist=lambda: None, cfg=self.rt.cfg, terms=p.terms, bar=p.bar,
@@ -900,10 +1046,25 @@ class Dispatcher:
             expected_git_head=hello["git_head"],
             expected_package_hash=hello["package_hash"], provider=self.provider,
             transport=lambda pod: Transport(pod),
-            code_bundle=lambda: release_bundle(root), live=live, public=public,
+            code_bundle=bundle, live=live, public=public,
             block_hash=p.block_hash, work=self.cfg.work_dir,
             extra={"entry_dir": entry_dir}, pool_sha256=str(p.pin["sha256"]),
-            timing=p.timing, lane_d_params=p.lane_d_params)
+            timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
+
+    def _bundle_once(self, root: Path) -> Callable[[], tuple[bytes, str]]:
+        """The release git bundle, built once per boundary and shared by its
+        parallel jobs (one copy in box memory, not one per job); dropped when
+        the boundary's jobs end (``_run_parallel``)."""
+        from .pod import release_bundle
+
+        def get() -> tuple[bytes, str]:
+            with self._bundle_lock:
+                got = self._bundle_cache.get(str(root))
+                if got is None:
+                    got = self._bundle_cache[str(root)] = release_bundle(root)
+                return got
+
+        return get
 
     def release_root(self) -> str:
         import cascade
@@ -916,9 +1077,12 @@ class Dispatcher:
         i = local_identity(self.release_root())
         return {"git_head": i.git_head, "package_hash": i.package_hash}
 
-    def _run_one(self, p: Prepared, key: str, live, public, entries) -> str:
+    def _run_one(self, p: Prepared, key: str, live, public, entries, *,
+                 shadows: dict | None = None) -> str:
         """Run ``key`` on a SHADOW of its ledger record (merged back at every
-        transition) until it is judged or terminal (``max_attempts``)."""
+        transition) until it is judged or terminal (``max_attempts``). Runs
+        on a pool worker beside its sibling jobs; ``shadows`` lets the
+        boundary's pod sweep see a pod the real ledger never got."""
         from ..shared.lane_b import LaneBState
         from .jobs import TERMINAL
 
@@ -929,6 +1093,8 @@ class Dispatcher:
         entry = entries.get(job.get("entry_digest"))
         shadow = LaneBState()
         shadow.arch_jobs[key] = job
+        if shadows is not None:
+            shadows[key] = shadow
         ctx = self.job_context(p, shadow, live, public,
                                None if entry is None else entry.entry_dir)
         ctx.persist = lambda: self.access.merge_job(key, shadow.arch_jobs[key])
