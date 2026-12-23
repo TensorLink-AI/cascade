@@ -119,8 +119,8 @@ def check_hello(hello: object, *, expected_git_head: str, expected_package_hash:
     # the GPU type the dispatcher rented (its SKU ladder may fall back from
     # ``pod_sku``), never outside the allowed types (torch 2.4.1 kernels)
     sku = str(expected_sku or cfg.pod_sku)
-    if sku not in ALLOWED_SKUS or \
-            sku.lower() not in str(hello.get("gpu_model") or "").lower().replace(" ", ""):
+    model = str(hello.get("gpu_model") or "").lower().replace(" ", "")
+    if sku not in ALLOWED_SKUS or sku.lower() not in model or "blackwell" in model:
         bad.append("gpu_model")
     if hello.get("credentials"):
         bad.append("credentials_present")

@@ -337,8 +337,20 @@ def test_the_handshake_expects_the_rented_gpu_type():
         check_hello(hello, expected_git_head="g", expected_package_hash="p", cfg=cfg,
                     expected_sku="L40")
     with pytest.raises(HandshakeRefused):          # never a type outside ALLOWED_SKUS
-        check_hello({**hello, "gpu_model": "NVIDIA H100"}, expected_git_head="g",
-                    expected_package_hash="p", cfg=cfg, expected_sku="H100")
+        check_hello({**hello, "gpu_model": "NVIDIA B200"}, expected_git_head="g",
+                    expected_package_hash="p", cfg=cfg, expected_sku="B200")
+    # 2026-12-23 ladder: Ada RTX 6000 and H100 pass; the Blackwell RTX PRO 6000
+    # (Lium lists it as "RTX6000") never does
+    for model, sku in (("NVIDIA RTX 6000 Ada Generation", "RTX6000"),
+                       ("NVIDIA H100 80GB HBM3", "H100"), ("NVIDIA A40", "A40")):
+        assert check_hello({**hello, "gpu_model": model}, expected_git_head="g",
+                           expected_package_hash="p", cfg=cfg, expected_sku=sku)
+    for model in ("NVIDIA RTX PRO 6000 Blackwell Server Edition",
+                  "NVIDIA RTX 6000 Blackwell"):
+        with pytest.raises(HandshakeRefused) as e:
+            check_hello({**hello, "gpu_model": model}, expected_git_head="g",
+                        expected_package_hash="p", cfg=cfg, expected_sku="RTX6000")
+        assert e.value.fields == ["gpu_model"]
 
 
 # ── owner 2026-12-11: both halves built like lane D's (bands, channels) ──────
