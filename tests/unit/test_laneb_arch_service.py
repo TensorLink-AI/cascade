@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -605,3 +606,64 @@ def test_h_batches_and_smoke_windows():
     assert (sm, h) == ([3, 5], 64)                            # most windows at one h
     assert smoke_windows(ordered[:3], [32, 32, 32], context=8, k=4) == ([0], 32)
     assert smoke_windows([("live", {"history": uni})], [32], context=8, k=4) == ([], None)
+
+
+class _TrackingLock:
+    """The box lock: records how many jobs hold it at once."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.holders = self.peak = self.entered = 0
+
+    def __enter__(self):
+        self._lock.acquire()
+        self.holders += 1
+        self.entered += 1
+        self.peak = max(self.peak, self.holders)
+        return self
+
+    def __exit__(self, *exc):
+        self.holders -= 1
+        self._lock.release()
+        return False
+
+
+def test_parallel_jobs_run_pods_together_but_score_one_at_a_time(tmp_path):
+    """2026-12-23: a boundary's jobs run in parallel on their own pods; the
+    box-side request build and pull + score hold one box lock (4 cores /
+    7 GB), so N pods never multiply the box's RSS."""
+    box = _TrackingLock()
+    on_pod = threading.Barrier(3, timeout=20)
+    seen_locked = []
+
+    class PodSide(FakeTransport):
+        def run_job(self, *, timeout):
+            on_pod.wait()                      # all three pods run at the same time
+            super().run_job(timeout=timeout)
+
+        def pull(self, local):
+            seen_locked.append(box.holders == 1)
+            super().pull(local)
+
+    runs = []
+    for i in range(3):
+        ctx, key, prov = _ctx(tmp_path / f"j{i}")
+        targets = ctx.transport(None).targets
+        ctx.transport = lambda pod, t=targets: PodSide(pod, t, "ok")
+        ctx.box_lock = box
+        runs.append((ctx, key, prov))
+    out = [None] * 3
+
+    def go(i):
+        ctx, key, _p = runs[i]
+        out[i] = run_job(ctx, key)
+
+    ts = [threading.Thread(target=go, args=(i,)) for i in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    assert out == ["judged"] * 3
+    assert box.peak == 1 and box.entered == 6           # request + pull/score, per job
+    assert seen_locked == [True] * 3
+    assert all(p.terminated == ["pod0"] for _c, _k, p in runs)

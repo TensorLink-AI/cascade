@@ -33,6 +33,9 @@ PINNED_TORCH = "2.4.1+cu124"
 # card (the handshake's gpu_model match refuses "RTX PRO 6000 Blackwell").
 ALLOWED_SKUS = ("L40S", "L40", "RTX6000", "A100", "A6000", "A40", "H100", "RTX4090")
 WEIGHT_DTYPES = ("F32", "BF16")
+# hard ceiling on concurrent judge pods per boundary: each job streams its
+# pushes and holds ssh / tar children on the 4-core / 7 GB box
+MAX_PARALLEL_PODS = 8
 
 
 # Owner 2026-12-10: the base model is Chronos-3 large (1.5B, Apache-2.0).
@@ -133,6 +136,10 @@ class ArchConfig:
     # (a never-ready pod, an empty listing and a lost launch race each burned
     # one of 3 in one morning's dry run)
     max_attempts: int = 5
+    # a boundary's jobs run IN PARALLEL, each on its own judge pod, at most
+    # this many at once (2026-12-23 @9785700: three jobs ran one after another,
+    # only the first finished before the fold, the other two folded stale)
+    max_parallel_pods: int = 4
 
     def __post_init__(self):
         problems = config_problems(self)
@@ -152,7 +159,7 @@ def config_problems(c: ArchConfig) -> list[str]:
               "code_file_max_bytes", "config_max_bytes", "live_windows", "public_windows",
               "smoke_windows", "batch_windows", "min_batch_timeout", "job_timeout_seconds",
               "max_attempts", "bar_fault_strikes", "max_open_jobs_per_hotkey",
-              "max_open_jobs_per_coldkey"):
+              "max_open_jobs_per_coldkey", "max_parallel_pods"):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, int) or v < 1:
             out.append(f"{k} must be a positive integer")
@@ -173,6 +180,8 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("consistency_tol must be in (0, 0.05]")
     if not 0.0 < c.ablate_layer_min <= c.ablate_all_min <= 1.0:
         out.append("need 0 < ablate_layer_min <= ablate_all_min <= 1")
+    if isinstance(c.max_parallel_pods, int) and c.max_parallel_pods > MAX_PARALLEL_PODS:
+        out.append(f"max_parallel_pods must be <= {MAX_PARALLEL_PODS} (the 7 GB box)")
     if c.smoke_windows > c.batch_windows:
         out.append("smoke_windows must be <= batch_windows (one export batch)")
     if c.precommit_forecasts:

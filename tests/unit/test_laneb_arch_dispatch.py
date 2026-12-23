@@ -336,6 +336,87 @@ def test_a_launch_that_loses_its_executor_takes_the_next_offer(tmp_path):
             sku="L40S", image="i", label="x")
 
 
+def test_parallel_rents_claim_distinct_executors(tmp_path):
+    """2026-12-23: a boundary's jobs rent at the same time. All three list the
+    same offers before any launches; each launches a DIFFERENT executor (the
+    cheapest one no sibling claimed), and a terminated pod frees its claim."""
+    offers = [("A100", {"id": i, "vram_gb": 80, "ram_gb": 64, "price_per_hour": p})
+              for i, p in (("x1", 0.5), ("x2", 0.6), ("x3", 0.7), ("x4", 0.8))]
+    listed = threading.Barrier(3, timeout=10)
+
+    class Together(FakeLium):
+        def list_offers(self, skus, gpus=1):
+            got = super().list_offers(skus, gpus)
+            listed.wait()                      # every sibling has listed before any launch
+            return got
+
+        def launch(self, spec):
+            self.launched.append(spec)
+            return [f"{spec.name_prefix}-0"]
+
+    lium = Together(offers)
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0)
+    pods, errs = {}, []
+
+    def go(i):
+        try:
+            pods[i] = prov.rent(sku="L40S", image="i", label=f"job{i}")
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+
+    ts = [threading.Thread(target=go, args=(i,)) for i in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(20)
+    assert not errs and len(pods) == 3
+    ids = {"x1", "x2", "x3", "x4"}
+    wanted = [(ids - set(sp.exclude_ids)).pop() for sp in lium.launched]
+    assert sorted(wanted) == ["x1", "x2", "x3"] and len(lium.launched) == 3
+    assert prov.claimed() == {"x1", "x2", "x3"}
+    for pod in pods.values():
+        prov.terminate(pod.pod_id)
+    assert prov.claimed() == set()
+
+
+def test_a_claimed_executor_is_never_rented_twice(tmp_path):
+    """One fitting executor and two jobs: the second waits (re-lists) rather
+    than launching the executor its sibling holds; once the sibling's pod is
+    terminated the executor is rentable again."""
+    lium = FakeLium([("L40S", {"id": "only", "vram_gb": 48, "ram_gb": 64,
+                               "price_per_hour": 0.4})])
+    clock = FakeClock()
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=lium, balance=lambda: 50.0,
+                               **_nowait(clock))
+    first = prov.rent(sku="L40S", image="i", label="a")
+    with pytest.raises(PodInfraError, match="1 claimed by sibling jobs"):
+        prov.rent(sku="L40S", image="i", label="b")
+    assert len(lium.launched) == 1 and clock.slept           # waited, never launched
+    prov.terminate(first.pod_id)
+    assert prov.rent(sku="L40S", image="i", label="c").pod_id == "c-0"
+    assert len(lium.launched) == 2
+
+
+def test_a_lost_launch_and_a_never_ready_pod_release_their_claims(tmp_path):
+    from cascade.provision.core import ProvisionError
+
+    class Lost(FakeLium):
+        def launch(self, spec):
+            self.launched.append(spec)
+            raise ProvisionError("gone")
+
+    o = [("A100", {"id": "g", "vram_gb": 80, "ram_gb": 64, "price_per_hour": 0.5})]
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=Lost(o), balance=lambda: 50.0)
+    with pytest.raises(PodInfraError, match="lost at launch"):
+        prov.rent(sku="L40S", image="i", label="x")
+    assert prov.claimed() == set()
+    prov = D.LiumJudgeProvider(_dcfg(tmp_path), provider=FakeLium(o, ready=False),
+                               balance=lambda: 50.0, **_nowait())
+    with pytest.raises(PodInfraError, match="never became ready"):
+        prov.rent(sku="L40S", image="i", label="x")
+    assert prov.claimed() == set() and prov._bad == {"g"}      # bad keeps it out instead
+
+
 # ── the shared ledger ───────────────────────────────────────────────────────
 
 
@@ -454,6 +535,110 @@ def test_run_boundary_plans_runs_and_merges(tmp_path):
     assert d.run_boundary(900) == ["judged", "judged"]
     assert {v.state.arch_jobs[k]["status"] for k in seen} == {"judged"}
     assert v.persisted >= 3
+
+
+def test_a_boundarys_jobs_run_in_parallel(tmp_path):
+    """2026-12-23 @9785700: three jobs ran one after another; only the first
+    finished before the fold. Now every job of the boundary runs at once
+    (each would block forever on the barrier if run sequentially)."""
+    together = threading.Barrier(3, timeout=10)
+    threads = set()
+
+    def run_job(ctx, key):
+        led = Ledger(ctx.state)
+        assert led.start(key, max_attempts=2)
+        ctx.persist()
+        threads.add(threading.current_thread().name)
+        together.wait()
+        led.judged(key, {"verdict": key})
+        return "judged"
+
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, c) for c in "abc"], run_job=run_job)
+    assert d.run_boundary(900) == ["judged"] * 3
+    assert len(threads) == 3
+    assert sorted(j["status"] for j in v.state.arch_jobs.values()) == ["judged"] * 3
+    assert all(j["row"] == {"verdict": k} for k, j in v.state.arch_jobs.items())
+    json.loads(v.state.to_json())                                # state stays serialisable
+
+
+def test_parallel_width_is_capped_by_max_parallel_pods(tmp_path):
+    lock, active, peak = threading.Lock(), [0], [0]
+
+    def run_job(ctx, key):
+        led = Ledger(ctx.state)
+        led.start(key, max_attempts=2)
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        import time
+
+        time.sleep(0.2)
+        with lock:
+            active[0] -= 1
+        led.judged(key, {"verdict": "x"})
+        return "judged"
+
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, c) for c in "abc"], run_job=run_job)
+    d.rt = SimpleNamespace(cfg=ArchConfig(live_windows=60, max_attempts=2,
+                                          max_parallel_pods=2), state_dir=tmp_path)
+    assert d.run_boundary(900) == ["judged"] * 3
+    assert peak[0] == 2
+
+
+def test_a_job_that_raises_never_strands_its_siblings_pods(tmp_path):
+    """One job crashes with its pod recorded alive (in the ledger, or only in
+    its shadow); its siblings still finish and terminate their own pods, the
+    sweep terminates the stranded ones, and only then does the boundary
+    raise (retried as before)."""
+    killed = []
+    started = threading.Barrier(3, timeout=10)
+
+    def run_job(ctx, key):
+        led = Ledger(ctx.state)
+        led.start(key, max_attempts=2)
+        ent = key.split(":")[1][0]
+        led.stage(key, "rent", pod_id=f"pod-{ent}", host="h", port=22)
+        if ent != "c":
+            ctx.persist()                      # "c" crashes before its pod is merged
+        started.wait()
+        if ent in "ac":
+            raise RuntimeError("box-side bug")
+        killed.append(f"pod-{ent}")            # run_job's own finally
+        led.get(key)["pod"]["terminated"] = True
+        led.judged(key, {"verdict": "x"})
+        ctx.persist()
+        return "judged"
+
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, c) for c in "abc"], run_job=run_job)
+    d.provider = SimpleNamespace(terminate=killed.append)
+    with pytest.raises(D.DispatchError, match="raised"):
+        d.run_boundary(900)
+    assert sorted(killed) == ["pod-a", "pod-b", "pod-c"]
+    by = {k.split(":")[1][0]: j for k, j in v.state.arch_jobs.items()}
+    assert by["b"]["status"] == "judged" and by["b"]["pod"]["terminated"] is True
+    assert by["a"]["pod"]["terminated"] is True              # swept, recorded
+
+
+def test_the_release_bundle_is_built_once_per_boundary(tmp_path, monkeypatch):
+    from cascade.laneb_arch import pod as P
+
+    built = []
+    monkeypatch.setattr(P, "release_bundle", lambda root: built.append(root) or (b"b", "h"))
+    def run_job(ctx, key):
+        Ledger(ctx.state).start(key, max_attempts=2)
+        return "failed"
+
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, "a")], run_job=run_job)
+    get = d._bundle_once(tmp_path)
+    ts = [threading.Thread(target=get) for _ in range(4)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert get() == (b"b", "h") and len(built) == 1          # one copy for every job
+    d.run_boundary(900)
+    assert d._bundle_cache == {}                             # dropped with the boundary
+    assert get() == (b"b", "h") and len(built) == 2
 
 
 def test_entries_inside_their_eval_delay_rent_nothing(tmp_path):
