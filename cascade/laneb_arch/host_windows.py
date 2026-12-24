@@ -15,10 +15,14 @@ mirror for lane D's public half, so the dispatcher
   box re-draws exactly the same windows from the same list
   (:func:`.service.run_job` re-derives the draw and checks its plan-time
   pins) without ever holding the pool.
-* **public**: lane D's public draw (the box sends ``public_draws`` built from
-  its own indexes and the boundary block hash, as lane D's ``public`` request
-  does) read from this host's mirror, cut to lane B's ``public_windows`` by
-  lane D's keep rank (:func:`.windows.public_candidates`'s rule).
+* **public**: with ``[lane_b_arch] public_suites`` (owner 2026-12-23) the
+  benchmark suites' rotating draw at the boundary block hash, read from this
+  host's pinned copy under ``public_bench_root`` (:mod:`.bench_public`; the
+  reply names the suites' revisions in ``public_revisions``); otherwise lane
+  D's public draw (the box sends ``public_draws`` built from its own indexes
+  and the boundary block hash, as lane D's ``public`` request does) read
+  from this host's mirror, cut to lane B's ``public_windows`` by lane D's
+  keep rank (:func:`.windows.public_candidates`'s rule).
 
 Request (JSON on stdin)::
 
@@ -27,7 +31,9 @@ Request (JSON on stdin)::
      "block_hash": "0x...", "live_windows": int,
      "jobs": [{"key", "settlement", "entry_digest", "king_digest", "t_entry",
                "t_king" (int|null), "forward_margin_hours", "per_source_cap"}],
-     "public": null | {"draws": [...], "series": {...}, "n_keep": int}}
+     "public": null | {"draws": [...], "series": {...}, "n_keep": int}
+               | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
+                  "n_keep": int}}
 
 Reply: one JSON line on stdout (``REPLY_SCHEMA``: the records without their
 arrays, each array named by its key in the npz) and the arrays in the npz at
@@ -152,8 +158,19 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
                     lane_d_cfg=lane_d_cfg, live_windows=int(req["live_windows"]),
                     block_hash=str(req["block_hash"]), arrays=arrays)
     public = []
+    revisions = None
     pub = req.get("public")
-    if pub:
+    if pub and pub.get("suites"):
+        # owner 2026-12-23: the benchmark suites (bench_public), read from
+        # this host's pinned copy under the request's root
+        from .bench_public import public_windows_from_suites
+
+        ws, revisions = public_windows_from_suites(
+            Path(str(pub["root"])), list(pub["suites"]), block_hash=str(req["block_hash"]),
+            lane_d_cfg=lane_d_cfg, max_channels=int(req["max_channels"]),
+            n_keep=int(pub["n_keep"]))
+        public = [split_record(w, f"p.{i}", arrays) for i, w in enumerate(ws)]
+    elif pub:
         from ..eval.lane_d_forecasts import _cut_public_windows
 
         draws = list(pub["draws"])
@@ -168,8 +185,11 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     tmp = out.with_name(out.name + ".part.npz")
     np.savez(tmp, **arrays)
     tmp.replace(out)
-    return {"schema": REPLY_SCHEMA, "ok": True, "pool_sha256": str(pool.get("sha256")),
-            "jobs": jobs, "public": public, "arrays": len(arrays)}
+    reply = {"schema": REPLY_SCHEMA, "ok": True, "pool_sha256": str(pool.get("sha256")),
+             "jobs": jobs, "public": public, "arrays": len(arrays)}
+    if revisions is not None:
+        reply["public_revisions"] = dict(revisions)
+    return reply
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -183,9 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     raw = sys.stdin.buffer.read()
     try:
-        need_public = bool((json.loads(raw.decode("utf-8")) or {}).get("public"))
+        pub = (json.loads(raw.decode("utf-8")) or {}).get("public")
+        need_mirror = bool(pub) and not (isinstance(pub, dict) and pub.get("suites"))
         mirror = None
-        if need_public and args.public_root is None:
+        if need_mirror and args.public_root is None:
             from ..eval.lane_d_forecasts import public_mirror
 
             mirror = public_mirror(mirror_config=args.mirror_config,

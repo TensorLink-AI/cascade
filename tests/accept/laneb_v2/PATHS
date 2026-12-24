@@ -47,3 +47,6 @@ deploy/cascade-laneb-arch-intake.service
 # geometry / param-cap / wall base and vacant-slot bar; no re-check vs the lane D king.
 tests/unit/test_laneb_arch_reference.py
 cascade/website/llms-model-design.txt
+# Benchmark-suite public half (owner 2026-12-23): [lane_b_arch] public_suites draws the public
+# half from GIFT-Eval / BOOM / TIME / fev on the lane D eval host (cascade/laneb_arch/bench_public.py).
+tests/unit/test_laneb_arch_bench_public.py

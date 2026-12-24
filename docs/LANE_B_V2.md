@@ -24,9 +24,30 @@ seccomp, cgroup caps).
 
 - **Windows like lane D.** Lane B draws its own fresh live windows from the
   lane D live pool (one window per series per job), each at its own GIFT band
-  horizon, plus a public half from lane D's public draw. A multichannel
+  horizon, plus a public half (below). A multichannel
   live-pool panel is one `(C, L)` window: one joint forecast over the channels,
   scored per channel, then averaged (`cascade.shared.lane_d_panels`).
+- **Public half from the benchmark suites (owner 2026-12-23).** With
+  `public_suites = ["gift", "boom", "time", "fev"]` in `laneb_arch.toml`,
+  the public half is a rotating draw from the benchmark suites themselves
+  (GIFT-Eval, BOOM, TIME, fev-bench at the bench gate's pinned revisions)
+  instead of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC),
+  where an entry that shipped its own weights scored near-perfect
+  (memorisation). Each settlement's boundary block hash seeds the draw
+  (`cascade.laneb_arch.bench_public`): `public_windows` split equally between
+  the suites, each suite's share spread evenly over its datasets (lane D's
+  even split), one window per series with a GIFT band `h` and a uniform cut
+  after 128 history points. Each suite draws twice its share, so windows
+  dropped by the data rules are replaced from the same suite's next windows
+  in the keep rank, and only then from the other suites. Windows are built
+  by lane D's public window rule (history before the cut, NaN masked, channel
+  pick at `max_channels`) and clustered by `<suite>|<dataset>`. The public
+  guard, the combined statistic, the band rules and the signed row / report
+  format are unchanged. The eval host reads its pinned copy under
+  `public_bench_root` (default `/data/bench`) with pyarrow. A suite that is
+  missing, incomplete or not at a pinned revision makes the host request fail
+  as infra (retried, never charged). Without `public_suites`, the public half
+  is lane D's public draw, as before.
 - **Base-model score.** The per-window gain is the CRPS gain in units of a
   pinned base model's CRPS (`statistic = "base_skill"`). The base model
   (Chronos-3 large) runs in its own pinned runtime image, never in the judge
@@ -179,8 +200,10 @@ sit there as a commented block (the template stays unarmed).
      the current lane D king (and a sitting arch king) the same way;
    - the lane D eval host cuts the windows (`cascade.laneb_arch.host_windows`,
      under the host's request lock): each job's lane B live draw from the
-     newest pinned `pool_d` snapshot, and lane D's public draw read from the
-     host's mirror. The box never loads a snapshot;
+     newest pinned `pool_d` snapshot, and the public half: the benchmark
+     suites' draw from the host's copy under `public_bench_root` when
+     `public_suites` is set, else lane D's public draw read from the host's
+     mirror. The box never loads a snapshot or a suite;
    - `service.plan_jobs` plans the jobs and `service.run_job` runs each on an
      on-demand Lium judge pod (any type on the ladder L40S / L40 / RTX 6000
      Ada / A6000 / A40 / A100 / H100, never Blackwell, cheapest $/h first;
@@ -218,7 +241,12 @@ sit there as a commented block (the template stays unarmed).
    state db as `laneb_arch.toml`, then set `enabled = true`. To arm the
    pinned reference, fill in `[lane_b_arch.reference]` (commented out in the
    template) with the trained 69.02M checkpoint's source and sha256s, then
-   restart the main validator outside a scoring window.
+   restart the main validator outside a scoring window. To draw the public
+   half from the benchmark suites, stage them on the lane D eval host
+   (`gift-eval`, `boom`, `time` and `fev`, with their revision markers and the
+   fev `manifest.json` / `tasks.yaml`, under `public_bench_root`), then add
+   `public_suites = ["gift", "boom", "time", "fev"]`. The eval host's release
+   must include `cascade.laneb_arch.bench_public`.
 5. **Go-live overlay.** Sign `deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml`
    (one `arch` slot, `gain_margin` 0.03, the split). Before anyone signs it,
    check it against the live overlay with

@@ -15,8 +15,10 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    and never reads the lane D king;
 3. asks the lane D eval host for the windows (:mod:`.host_windows`): every
    candidate job's lane B live draw from the latest pinned ``pool_d``
-   snapshot and lane D's public draw read from the host's mirror. The box
-   never loads a snapshot (W-OFFBOX);
+   snapshot and the public half: with ``[lane_b_arch] public_suites`` the
+   benchmark suites' rotating draw (:mod:`.bench_public`, owner 2026-12-23),
+   else lane D's public draw read from the host's mirror. The box never
+   loads a snapshot (W-OFFBOX);
 4. plans the jobs (:func:`.service.plan_jobs`: eval delay, one open job per
    hotkey / coldkey, floors, the arch king's defence) and runs them IN
    PARALLEL (``max_parallel_pods`` at once), each on its OWN on-demand Lium
@@ -899,8 +901,14 @@ class Dispatcher:
         from ..validator.lane_d import lane_d_config_record
 
         pub = None
-        if self.cfg.public_indexes and self.rt.cfg.public_windows > 0 \
-                and any(not j.get("defence") for j in jobs):
+        suites = tuple(getattr(self.rt.cfg, "public_suites", ()) or ())
+        want_public = self.rt.cfg.public_windows > 0 and any(not j.get("defence") for j in jobs)
+        if suites and want_public:
+            # owner 2026-12-23: the benchmark suites (bench_public), drawn by
+            # the eval host from its pinned copy at the settlement block hash
+            pub = {"suites": sorted(suites), "root": str(self.rt.cfg.public_bench_root),
+                   "n_keep": int(self.rt.cfg.public_windows)}
+        elif self.cfg.public_indexes and want_public:
             from ..validator.lane_d import public_draws
             from ..validator.lane_d_public import draw_series
 
@@ -933,6 +941,11 @@ class Dispatcher:
         if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
             raise DispatchError("eval host answered another pool snapshot")
         public = public_windows(reply, arrays)
+        if reply.get("public_revisions"):
+            emit("dispatch", "info", "", boundary=boundary, public="bench",
+                 revisions="+".join(f"{k}:{str(v)[:8]}" for k, v in
+                                    sorted(dict(reply["public_revisions"]).items())),
+                 windows=len(public))
         live = {j["key"]: job_windows(reply, arrays, j["key"]) for j in jobs}
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
