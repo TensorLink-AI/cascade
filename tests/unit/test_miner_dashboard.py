@@ -603,3 +603,37 @@ def test_duel_registered_in_parser():
     with pytest.raises(SystemExit) as e:
         cli.main(["duel", "--help"])
     assert e.value.code == 0
+
+
+def test_lane_b_arch_lines_say_why_each_entry_failed():
+    # owner 2026-12-24 "is the miner cli clear why ppl fail"
+    from types import SimpleNamespace
+
+    from cascade.miner.dashboard import lane_b_arch_lines, lane_lines
+
+    base = {"domain": "arch", "track": "arch", "stage": "verdict", "passed": False}
+    rows = [
+        {**base, "hotkey": "5Gbelowbar0000000000", "target_lcb": -0.0695, "live_gain": -0.003,
+         "public_gain": 0.012, "n_public": 2722},
+        {**base, "hotkey": "5Gguard00000000000000", "target_lcb": 0.04, "live_gain": 0.05,
+         "public_gain": -0.01, "public_lcb": -0.021, "guard_reason": "public LCB -0.0210 < -0.01"},
+        {**base, "hotkey": "5Gfloors0000000000000", "target_lcb": None,
+         "inconclusive": "floors: 90 windows / 3 sources < 150 / 5"},
+        {**base, "hotkey": "5Gwinner0000000000000", "passed": True, "target_lcb": 0.05,
+         "live_gain": 0.04, "public_gain": 0.06},
+        {"hotkey": "x", "domain": "energy", "passed": False},   # a domain row: no arch line
+    ]
+    lines = lane_b_arch_lines(rows, bar=0.03, tau_public=0.01)
+    assert len(lines) == 4
+    assert "failed" in lines[0] and "score -6.95% (bar +3.00%)" in lines[0]
+    assert "benchmark +1.20% (2722 windows)" in lines[0]
+    assert "why: score below the bar, no gain on live data" in lines[0]
+    assert "why: benchmark guard" in lines[1] and "low end -2.10%, limit -1.00%" in lines[1]
+    assert "why: not scored (floors: 90 windows" in lines[2]
+    assert "PASSED" in lines[3] and "why: passed" in lines[3]
+    # lane_lines threads the bar from the chain config's [lane_b]
+    cfg = SimpleNamespace(lane_b=SimpleNamespace(gain_margin=0.03, tau_public=0.01))
+    out = lane_lines({"lane_b_verdicts": rows[:1], "lane_b_pay": None}, cfg)
+    assert any("lane B entry" in ln and "(bar +3.00%)" in ln for ln in out)
+    # no chain config: still a line, just no bar
+    assert any("score -6.95% ·" in ln for ln in lane_lines({"lane_b_verdicts": rows[:1]}))
