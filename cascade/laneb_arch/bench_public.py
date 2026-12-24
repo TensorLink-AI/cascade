@@ -27,10 +27,16 @@ hash; :func:`draw_bench`):
    frequency that fit after ``PUBLIC_MIN_HISTORY`` points
    (:func:`~cascade.validator.lane_d_public.series_band`), with seed
    ``"<block hash>:laneb-arch-bench/1:<suite>"``.
-2. **Balance across suites.** ``n_keep`` (lane B's ``public_windows``) is
-   split equally between the configured suites (largest remainder, suites in
-   name order); each suite draws twice its share so data drops do not
-   shrink the half.
+2. **One suite per settlement** (owner 2026-12-24 "rotate between the 4",
+   like lane D's bench gate drawing its suite from the boundary block hash):
+   :func:`drawn_suite` picks ONE of the configured suites from
+   ``sha256("laneb-arch-bench/1:suite:<block hash>")``; the whole ``n_keep``
+   (lane B's ``public_windows``) comes from it, drawn at twice that so data
+   drops do not shrink the half. Every configured suite's data is still
+   checked (:func:`suite_revisions`) so a missing suite fails closed on every
+   settlement, not only on its own. (:func:`bench_windows` /
+   :func:`suite_shares` still split ``n_keep`` across several suites when
+   given more than one.)
 3. **Balance inside a suite.** Cells are the suite's datasets; lane D's even
    split (:func:`~cascade.validator.lane_d_draw.split_quota`) spreads the
    suite's draw over them; inside a cell the series are ranked by
@@ -68,6 +74,17 @@ FEV_TASKS = "tasks.yaml"
 
 def suite_seed(block_hash: str, suite: str) -> str:
     return f"{block_hash}:{SEED_TAG}:{suite}"
+
+
+def drawn_suite(block_hash: str, suites: Sequence[str]) -> str:
+    """The settlement's one benchmark suite (owner 2026-12-24 "rotate between
+    the 4"): uniform over the configured suites in name order, by
+    ``sha256("laneb-arch-bench/1:suite:<block hash>")``."""
+    names = sorted(set(str(s) for s in suites))
+    if not names:
+        raise ValueError("drawn_suite: no suites configured")
+    h = hashlib.sha256(f"{SEED_TAG}:suite:{block_hash}".encode()).hexdigest()
+    return names[int(h, 16) % len(names)]
 
 
 def suite_shares(suites: Sequence[str], total: int) -> dict[str, int]:
@@ -464,18 +481,22 @@ def read_rows(root, suite: str, dataset: str, rows: Sequence[int],
 def public_windows_from_suites(root, suites: Sequence[str], *, block_hash: str, lane_d_cfg,
                                max_channels: int, n_keep: int) -> tuple[list[dict], dict]:
     """The eval host's entry point: ``(candidates, revisions)`` of the
-    benchmark-suite public half at ``root`` (:func:`bench_windows` over
-    :func:`scan_suite` / :func:`read_rows`)."""
+    benchmark-suite public half at ``root`` -- the settlement's ONE drawn
+    suite (:func:`drawn_suite`) through :func:`bench_windows` over
+    :func:`scan_suite` / :func:`read_rows`. ``revisions`` names only the
+    drawn suite (so the dispatcher's log line says which suite was judged);
+    every configured suite's data is checked first."""
     names = sorted(set(str(s) for s in suites))
-    revs = suite_revisions(root, names)
-    units = {s: suite_units(root, s) for s in names}
-    index = {s: scan_suite(root, s, units[s]) for s in names}
+    revs = suite_revisions(root, names)          # every configured suite: fail closed
+    pick = drawn_suite(str(block_hash), names)
+    units = {pick: suite_units(root, pick)}
+    index = {pick: scan_suite(root, pick, units[pick])}
     ws = bench_windows(index, lambda s, d, r: read_rows(root, s, d, r, units[s]),
-                       block_hash=str(block_hash), suites=names, n_keep=int(n_keep),
+                       block_hash=str(block_hash), suites=[pick], n_keep=int(n_keep),
                        lane_d_cfg=lane_d_cfg, max_channels=int(max_channels))
-    return ws, revs
+    return ws, {pick: revs[pick]}
 
 
-__all__ = ["DEFAULT_BENCH_ROOT", "SEED_TAG", "SUITES", "bench_windows", "draw_bench",
+__all__ = ["DEFAULT_BENCH_ROOT", "SEED_TAG", "SUITES", "bench_windows", "draw_bench", "drawn_suite",
            "keep_bench", "public_windows_from_suites", "read_rows", "scan_suite",
            "suite_revisions", "suite_shares", "suite_units"]

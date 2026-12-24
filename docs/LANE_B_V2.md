@@ -34,12 +34,15 @@ seccomp, cgroup caps).
   instead of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC),
   where an entry that shipped its own weights scored near-perfect
   (memorisation). Each settlement's boundary block hash seeds the draw
-  (`cascade.laneb_arch.bench_public`): `public_windows` split equally between
-  the suites, each suite's share spread evenly over its datasets (lane D's
-  even split), one window per series with a GIFT band `h` and a uniform cut
-  after 128 history points. Each suite draws twice its share, so windows
-  dropped by the data rules are replaced from the same suite's next windows
-  in the keep rank, and only then from the other suites. Windows are built
+  (`cascade.laneb_arch.bench_public`): ONE suite per settlement (owner
+  2026-12-24 "rotate between the 4", like lane D's bench gate), picked
+  uniformly from `sha256("laneb-arch-bench/1:suite:<block hash>")`, supplies
+  all `public_windows`, spread evenly over its datasets (lane D's even
+  split), one window per series with a GIFT band `h` and a uniform cut after
+  128 history points. It draws twice that, so windows dropped by the data
+  rules are replaced from its next windows in the keep rank. Every configured
+  suite's data is checked every settlement (fail closed); the dispatcher's
+  `public=bench` log line names the drawn suite. Windows are built
   by lane D's public window rule (history before the cut, NaN masked, channel
   pick at `max_channels`) and clustered by `<suite>|<dataset>`. The public
   guard, the combined statistic, the band rules and the signed row / report
