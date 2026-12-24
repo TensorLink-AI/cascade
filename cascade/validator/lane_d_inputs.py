@@ -1051,10 +1051,14 @@ class LaneDInputsSource:
         # it is not in ``live``; the eval host still scores it on the guard
         # set (``guard_need``), else its guard result is None and every
         # re-gate holds (it could never crown).
+        # The guard compares each candidate with KING_D, so KING_D needs its
+        # context too: a settlement that duels nothing has an empty ``live``
+        # and the king was left out (settlement 9794700, guard still None).
         from .lane_d import held_gate_digests
 
-        guard_need = {dg: int(need[dg]) for dg in held_gate_digests(state, self.cfg.lane_d, b)
-                      if dg in need and dg not in live}
+        held = held_gate_digests(state, self.cfg.lane_d, b)
+        gate_dgs = [*held, str(state["king"]["digest"])] if held else []
+        guard_need = {dg: int(need[dg]) for dg in gate_dgs if dg in need and dg not in live}
         judge = HostJudge(self._eval_host, boundary=b, pins=[
             {"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])} for p in pins],
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,

@@ -641,6 +641,15 @@ def test_a_held_candidate_is_guard_scored_on_its_re_gate(tmp_path):
     # an old box (no guard_need) still gets the None it got before: the hold
     old = {k: v for k, v in j.request.items() if k != "guard_need"}
     assert host_guard(fc, judged, phase, old)["results"] == {GOOD: None}
+    # settlement 9794700: nothing duels, so ``need`` (live) is empty and
+    # KING_D must ride in ``guard_need`` too, else the result is still None
+    j1 = HostJudge(object(), boundary=1, pins=[], need={}, bars=frozenset(), cap=1,
+                   bound_lo=None, block_hash="0x1", pinned={}, armed=[4096], score_ns=None,
+                   guard=req, guard_need={GOOD: 4096, K: 4096})
+    g1 = host_guard(fc, judged, phase, j1.request)
+    assert g1["results"][GOOD] is not None and g1["results"][GOOD]["lcb_ok"]
+    no_king = {**j1.request, "guard_need": {GOOD: 4096}}
+    assert host_guard(fc, judged, phase, no_king)["results"] == {GOOD: None}
     # no held digest: no key, the request is unchanged
     j0 = HostJudge(object(), boundary=1, pins=[], need={K: 4096}, bars=frozenset(), cap=1,
                    bound_lo=None, block_hash="0x1", pinned={}, armed=[4096], score_ns=None,
