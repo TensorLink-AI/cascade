@@ -610,3 +610,39 @@ def test_each_model_is_forecast_at_its_own_declared_context(tmp_path):
                  {K: 4096, GOOD: 8192, BAD: 16384}, wins, 64)
     assert {d: c for d, (c, _) in seen.items()} == {K: 4096, GOOD: 8192, BAD: 16384}
     assert len({tuple(h) for _, h in seen.values()}) == 1, "models got different windows"
+
+
+def test_a_held_candidate_is_guard_scored_on_its_re_gate(tmp_path):
+    """2026-12-24 incident (settlements 9792000..9793800): two held clears
+    passed the bench on re-gate but their guard result was None every time
+    (a held digest is never live-forecast, so it was not in ``need``), so
+    every re-gate held and they could never crown. The box now names held
+    contexts in ``guard_need`` and the eval host guard-scores them."""
+    from cascade.eval.lane_d_settle import _guard as host_guard
+    from cascade.validator.lane_d_guard import GUARD_SUBDIR, prepare_guard, store_bundle
+    from cascade.validator.lane_d_inputs import HostJudge
+
+    root = _eval_pool(tmp_path / "pool", OLD)
+    cache = tmp_path / "cache"
+    req = prepare_guard(pack=lambda: _pack(root, tmp_path / "vm"),
+                        relay=lambda m: store_bundle(cache / GUARD_SUBDIR,
+                                                     Path(m["path"]).read_bytes(),
+                                                     m["sha256"]))
+    j = HostJudge(object(), boundary=1, pins=[], need={K: 4096}, bars=frozenset(), cap=1,
+                  bound_lo=None, block_hash="0x1", pinned={}, armed=[4096], score_ns=None,
+                  guard=req, guard_need={GOOD: 4096})
+    assert j.request["need"] == {K: 4096} and j.request["guard_need"] == {GOOD: 4096}
+    judged = {"state": {"king": {"digest": K}, "house": {"digest": H}},
+              "candidates": [], "held": [GOOD], "house_held": False}
+    phase = {"cfg": _cfg(), "boundary": 1}
+    fc = _Forecaster({K: 0.6, GOOD: 0.0}, cache_dir=cache)
+    g = host_guard(fc, judged, phase, j.request)
+    assert g["results"][GOOD] is not None and g["results"][GOOD]["lcb_ok"]
+    # an old box (no guard_need) still gets the None it got before: the hold
+    old = {k: v for k, v in j.request.items() if k != "guard_need"}
+    assert host_guard(fc, judged, phase, old)["results"] == {GOOD: None}
+    # no held digest: no key, the request is unchanged
+    j0 = HostJudge(object(), boundary=1, pins=[], need={K: 4096}, bars=frozenset(), cap=1,
+                   bound_lo=None, block_hash="0x1", pinned={}, armed=[4096], score_ns=None,
+                   guard=req, guard_need={})
+    assert "guard_need" not in j0.request

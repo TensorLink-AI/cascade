@@ -181,12 +181,17 @@ def _guard(forecaster, judged: dict, phase: dict, req: Mapping) -> dict | None:
     cands += [str(d) for d in judged.get("held") or []]
     if judged.get("house_held"):
         cands.append(house)
+    # held candidates are not in ``need`` (never live-forecast); the box
+    # names their contexts in ``guard_need`` (2026-12-24 incident)
+    extra = req.get("guard_need")
+    need = {str(k): int(v) for k, v in extra.items()} if isinstance(extra, Mapping) else {}
+    need.update(req["need"])
     root = getattr(forecaster, "cache_dir", None)
     return compute_guard(forecaster, guard_dir=None if root is None else Path(root) / GUARD_SUBDIR,
                          guard=req.get("guard"), cfg=phase["cfg"],
                          seed=guard_seed(int(phase["boundary"]), str(req["block_hash"])),
                          candidates=cands, king_d=str(st["king"]["digest"]),
-                         need=dict(req["need"]))
+                         need=need)
 
 
 def serve_settle(raw: bytes, *, pool_root, forecaster, score_cache=None) -> dict:
