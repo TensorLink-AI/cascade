@@ -276,8 +276,10 @@ def test_public_windows_from_suites_end_to_end(tmp_path):
     ws, revs = BP.public_windows_from_suites(root, ["gift", "boom", "time", "fev"],
                                              block_hash=BH, lane_d_cfg=_cfg(), max_channels=32,
                                              n_keep=24)
-    assert len(ws) == 24 and {w["source"] for w in ws} == {"gift", "boom", "time", "fev"}
-    assert revs["gift"] == "a" * 40 and len(revs["fev"]) == 64
+    pick = BP.drawn_suite(BH, ["gift", "boom", "time", "fev"])
+    assert len(ws) == 24 and {w["source"] for w in ws} == {pick}
+    assert set(revs) == {pick}
+    assert (revs[pick] == "a" * 40) if pick != "fev" else (len(revs[pick]) == 64)
     for w in ws:
         assert np.shape(w["target"])[-1] == w["h"]
     from cascade.laneb_arch.windows import public_candidates
@@ -302,3 +304,26 @@ def test_missing_or_tampered_bench_data_refuses(tmp_path):
         BP.suite_revisions(root, ["fev"])
     with pytest.raises(ValueError, match="'boom'"):
         BP.suite_revisions(tmp_path / "nowhere", ["boom"])
+
+
+def test_one_suite_per_settlement_rotates_over_all_four():
+    suites = ["gift", "boom", "time", "fev"]
+    picks = [BP.drawn_suite("0x%064x" % i, suites) for i in range(400)]
+    assert set(picks) == set(suites)                       # every suite gets its turns
+    assert all(picks.count(s) > 60 for s in suites)        # roughly uniform
+    assert BP.drawn_suite(BH, suites) == BP.drawn_suite(BH, list(reversed(suites)))
+    assert BP.drawn_suite(BH, ["time"]) == "time"
+    with pytest.raises(ValueError):
+        BP.drawn_suite(BH, [])
+
+
+def test_every_configured_suite_is_checked_even_when_not_drawn(tmp_path):
+    root = _bench_root(tmp_path)
+    suites = ["gift", "boom", "time", "fev"]
+    pick = BP.drawn_suite(BH, suites)
+    other = next(s for s in sorted(suites) if s != pick)
+    import shutil
+    shutil.rmtree(Path(root) / BP.SUITES[other])
+    with pytest.raises(Exception):
+        BP.public_windows_from_suites(root, suites, block_hash=BH, lane_d_cfg=_cfg(),
+                                      max_channels=32, n_keep=24)
