@@ -1603,6 +1603,30 @@ human output, `*` marks an undeclared slot. The tags are records only. They are
 not signed and are left out of every digest. They never affect weights,
 verdicts, merge acceptance or pay. Older feeds do not carry them.
 
+### Why a lane B architecture entry passed or failed
+
+`cascade round` prints one `lane B entry` row for each judged architecture
+entry of the settlement on show:
+
+```
+  lane B entry    5G741o…4x2a failed  score -6.95% (bar +3.00%) · live -0.30% · benchmark +1.20% (2722 windows) · why: score below the bar, no gain on live data
+```
+
+- **score** is the combined lower bound (live data plus the benchmark half). It
+  must reach the **bar** (`[lane_b] gain_margin`), and the average gain must be
+  above zero.
+- **live** and **benchmark** are the entry's average gains over the bar on each
+  half. The benchmark half is one drawn suite, judged whole.
+- **why** names the failed rule in plain words: `score below the bar`,
+  `no gain on live data`, `no gain on the benchmark`, `benchmark guard` (its
+  benchmark low end is more than `[lane_b] tau_public` worse than the bar), or
+  `not scored (...)` (too few live windows or sources).
+
+The same fields are in the `lane_b_verdicts` column of `receipts/index.json`
+(`live_gain`, `public_gain`, `public_lcb`, `guard_reason`, `inconclusive`,
+`n_live`, `n_public`). They are copied from the signed verdict row for display
+only. Older feeds do not carry them.
+
 ### Lane B track settings
 
 These `[lane_b]` keys control suite targets, declared expert rows, the
