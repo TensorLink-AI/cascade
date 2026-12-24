@@ -5,6 +5,13 @@
 enabled = false
 # owner 2026-12-12: verdict LCB = (1 - w) live + w public; the public guard still applies
 public_weight = 0.8   # live since 2026-12-22 08:18 UTC (was 0.75)
+# owner 2026-12-23: the public half from the benchmark suites (a block-hash-seeded rotation
+# balanced across them; cascade.laneb_arch.bench_public) instead of lane D's pretraining-
+# corpus draw. Needs the suites on the lane D eval host under public_bench_root
+# (default /data/bench: gift-eval, boom, time, fev as cascade-benchmark-download lays
+# them out). Absent = lane D's public draw (GiftEvalPretrain + RMISC).
+# public_suites = ["gift", "boom", "time", "fev"]
+# public_bench_root = "/data/bench"
 pod_sku = "L40S"
 # judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
 # tag + digest: Lium's launch API takes the tag (it 400-rejects a digest ref), the

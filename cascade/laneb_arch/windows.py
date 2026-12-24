@@ -49,7 +49,11 @@ for a lane D ``pool_d/1`` snapshot loaded by :func:`load_live_pool`, i.e.
   finite point leaves with the empty channels first (lane D's public rule,
   ``lane_d_public.build_window``): missing target POINTS are masked by the
   scorer, never a reason to drop.
-* **Public half** (:func:`public_candidates`): lane D's
+* **Public half** (:func:`public_candidates`): with ``[lane_b_arch]
+  public_suites`` (owner 2026-12-23) a rotating draw from the benchmark
+  suites themselves (GIFT-Eval, BOOM, TIME, fev-bench; :mod:`.bench_public`:
+  the settlement block-hash seed, balanced across suites and their
+  datasets, lane D's bands + channels + window rule); without it lane D's
   ``draw_public`` / ``read_public_windows`` (GiftEvalPretrain + RMISC, the
   settlement block-hash seed, cell-balanced, bands + channels), cut to
   lane B's ``public_windows`` by lane D's own keep rank (``keep_public``).
@@ -268,7 +272,8 @@ def live_candidates_from_pool(pool: Mapping, meta: Mapping | None = None,
 
 def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
                       max_channels: int, n_keep: int, data_root=None, reader=None,
-                      workers: int = 1) -> list[dict]:
+                      workers: int = 1, suites: Sequence[str] = (),
+                      bench_root=None) -> list[dict]:
     """Adapter (the ``JobContext.public`` wiring point; owner 2026-12-11):
     lane B's public candidates drawn exactly as lane D's public half --
     ``lane_d.public_draws`` (every pinned source, GiftEvalPretrain + RMISC,
@@ -280,6 +285,11 @@ def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
     its ``h`` / ``band`` from the draw and a ``pool_series_id`` of
     ``<source>:<series_id>`` (the job's one-window-per-series key).
 
+    With ``suites`` (``[lane_b_arch] public_suites``, owner 2026-12-23) the
+    candidates are the benchmark suites' rotating draw instead
+    (:func:`.bench_public.public_windows_from_suites` at ``bench_root``):
+    the same record fields, the same window rule, other series.
+
     Reads series data (pyarrow / the public mirror: ``data_root`` or
     ``reader``): the eval host or builder, never the box."""
     from ..validator.lane_d import public_draws
@@ -287,6 +297,13 @@ def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
 
     if int(n_keep) <= 0:
         return []
+    if suites:
+        from .bench_public import DEFAULT_BENCH_ROOT, public_windows_from_suites
+
+        return public_windows_from_suites(bench_root or DEFAULT_BENCH_ROOT, list(suites),
+                                          block_hash=str(block_hash), lane_d_cfg=lane_d_cfg,
+                                          max_channels=int(max_channels),
+                                          n_keep=int(n_keep))[0]
     draws = public_draws(lane_d_cfg, public_indexes, str(block_hash))
     series = draw_series(draws)
     if series is None:

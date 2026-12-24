@@ -79,6 +79,14 @@ class ArchConfig:
     # rule); the public half's own LCB guard (>= -tau_public) still applies.
     # 0 = live only (the pre-2026-12-12 rule).
     public_weight: float = 0.75
+    # owner 2026-12-23: the public half drawn from the real benchmark suites
+    # (bench_public: a block-hash-seeded rotation balanced across them) instead
+    # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
+    # entry shipping its own weights scored near-perfect. Names from
+    # bench_public.SUITES ("gift", "boom", "time", "fev"); () = lane D's draw.
+    # The data lives on the lane D eval host under public_bench_root.
+    public_suites: tuple = ()
+    public_bench_root: str = "/data/bench"
     forward_margin_hours: float = 1.0   # every target point after reveal + margin
     eval_delay_hours: float = 24.0      # first judged >= this after the entry's reveal
     window_ratio_floor: float = 0.5     # lane D's per-window clamp (clamped_log_ratios)
@@ -192,6 +200,7 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("singleton_audit_fraction must be in (0, 1]")
     if not 0.0 < c.singleton_tol <= 1e-2:
         out.append("singleton_tol must be in (0, 0.01]")
+    out += public_suite_problems(c)
     out += side_config_problems(c)
     out += base_config_problems(c)
     if not isinstance(c.reference, dict):
@@ -204,6 +213,24 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append(f"pod_torch must be the pinned {PINNED_TORCH}")
     if c.enabled and not _digest_ref(c.pod_image):
         out.append("pod_image must be pinned as <repo>@sha256:<64 hex> when enabled")
+    return out
+
+
+def public_suite_problems(c: ArchConfig) -> list[str]:
+    from .bench_public import SUITES
+
+    out = []
+    suites = c.public_suites
+    if not isinstance(suites, (tuple, list)) or any(not isinstance(x, str) for x in suites):
+        return ["public_suites must be a list of suite names"]
+    bad = sorted(set(suites) - set(SUITES))
+    if bad:
+        out.append(f"public_suites: unknown suites {bad} (known {sorted(SUITES)})")
+    if len(set(suites)) != len(suites):
+        out.append("public_suites: a suite is named twice")
+    root = c.public_bench_root
+    if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/"):
+        out.append("public_bench_root must be an absolute path without '..'")
     return out
 
 
@@ -370,6 +397,9 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
         raise ValueError(f"laneb_arch.toml: unknown keys {unknown}")
     if "side_inputs_allowed" in table:
         table = {**table, "side_inputs_allowed": tuple(table["side_inputs_allowed"])}
+    if "public_suites" in table and isinstance(table["public_suites"], list):
+        # owner 2026-12-23: the benchmark-suite public half (a TOML array)
+        table = {**table, "public_suites": tuple(table["public_suites"])}
     if "reference" in table:
         # [lane_b_arch.reference] (owner 2026-12-21): a sub-table; anything
         # else is refused by config_problems ("reference must be a table")
