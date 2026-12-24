@@ -308,7 +308,7 @@ def test_missing_or_tampered_bench_data_refuses(tmp_path):
 
 def test_one_suite_per_settlement_rotates_over_all_four():
     suites = ["gift", "boom", "time", "fev"]
-    picks = [BP.drawn_suite("0x%064x" % i, suites) for i in range(400)]
+    picks = [BP.drawn_suite(f"0x{i:064x}", suites) for i in range(400)]
     assert set(picks) == set(suites)                       # every suite gets its turns
     assert all(picks.count(s) > 60 for s in suites)        # roughly uniform
     assert BP.drawn_suite(BH, suites) == BP.drawn_suite(BH, list(reversed(suites)))
@@ -324,6 +324,6 @@ def test_every_configured_suite_is_checked_even_when_not_drawn(tmp_path):
     other = next(s for s in sorted(suites) if s != pick)
     import shutil
     shutil.rmtree(Path(root) / BP.SUITES[other])
-    with pytest.raises(Exception):
+    with pytest.raises((ValueError, OSError)):
         BP.public_windows_from_suites(root, suites, block_hash=BH, lane_d_cfg=_cfg(),
                                       max_channels=32, n_keep=24)
