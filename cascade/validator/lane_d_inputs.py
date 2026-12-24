@@ -377,7 +377,8 @@ class HostJudge:
 
     def __init__(self, eval_host: Any, *, boundary: int, pins: list[dict], need: dict,
                  bars: frozenset, cap: int, bound_lo, block_hash: str, pinned: dict,
-                 armed: list[int], score_ns, guard: dict | None = None):
+                 armed: list[int], score_ns, guard: dict | None = None,
+                 guard_need: Mapping[str, int] | None = None):
         self._eval_host = eval_host
         self.boundary = int(boundary)
         self.request = {"schema": SETTLE_REQUEST_SCHEMA, "pins": list(pins),
@@ -390,6 +391,10 @@ class HostJudge:
             # owner 2026-12-07: the eval pool guard bundle the box put on the
             # host (cascade/validator/lane_d_guard.py)
             self.request["guard"] = dict(guard)
+            if guard_need:
+                # held candidates: guard-scored only, never live-forecast
+                self.request["guard_need"] = {str(k): int(v)
+                                              for k, v in sorted(guard_need.items())}
         # the guard record the last settle reply carried; None until one does
         self.guard: dict | None = None
 
@@ -1042,12 +1047,20 @@ class LaneDInputsSource:
 
             host_ns = namespace(host["identity"], ident.package_hash)
         cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
+        # 2026-12-24 incident: a held candidate is re-gated without a duel, so
+        # it is not in ``live``; the eval host still scores it on the guard
+        # set (``guard_need``), else its guard result is None and every
+        # re-gate holds (it could never crown).
+        from .lane_d import held_gate_digests
+
+        guard_need = {dg: int(need[dg]) for dg in held_gate_digests(state, self.cfg.lane_d, b)
+                      if dg in need and dg not in live}
         judge = HostJudge(self._eval_host, boundary=b, pins=[
             {"snapshot": Path(p["dir"]).name, "sha256": str(p["sha256"])} for p in pins],
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
             armed=[int(c) for c in ctxs], score_ns=host_ns,
-            guard=self._guard_request(b, block_hash, ctxs))
+            guard=self._guard_request(b, block_hash, ctxs), guard_need=guard_need)
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1500,7 +1513,7 @@ class SSHEvalHost:
         if not self.pool_root:
             raise RuntimeError("lane D eval host: settle needs eval_pool_root")
         grants = {}
-        for dg in sorted(request.get("need") or {}):
+        for dg in sorted({**(request.get("guard_need") or {}), **(request.get("need") or {})}):
             grant = None
             if self._grants is not None:
                 try:
