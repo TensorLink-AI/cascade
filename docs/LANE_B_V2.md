@@ -288,7 +288,11 @@ sit there as a commented block (the template stays unarmed).
      that loses its executor moves to the next offer, and an executor whose
      pod never readied or failed the handshake is not rented again. The
      entry and its bar run on the same pod, so the type never biases a
-     verdict. The pod is terminated after its job.
+     verdict. The pod is terminated after its job. Before the terminate
+     (success or failure), the box deletes the entry, any private king
+     files and the job request from the pod (`Transport.scrub`, owner
+     2026-12-26; event `stage=scrub`), so a failed terminate never leaves
+     a miner's weights on a third-party host.
    - A boundary's jobs run in parallel, each on its own pod, up to
      `max_parallel_pods` (default 4, at most 8) at once, so they finish
      together and the next fold sees every verdict. On 2026-12-23 at 9785700

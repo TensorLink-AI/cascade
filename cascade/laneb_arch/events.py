@@ -14,7 +14,7 @@ stage=handshake, which are our infrastructure faults).
 
 Stages, in order: ``lineage`` (the entry-lineage rule, before planning;
 :mod:`.lineage`), ``plan``, ``artifact``, ``windows``, ``rent``,
-``handshake``, ``push``, ``run``, ``pull``, ``terminate``, ``score``,
+``handshake``, ``push``, ``run``, ``pull``, ``scrub``, ``terminate``, ``score``,
 ``verdict``, ``fold``. Values never carry secrets, hosts or miner text.
 """
 
@@ -27,7 +27,7 @@ log = logging.getLogger("cascade.laneb_arch")
 
 STAGES = ("plan", "artifact", "windows", "rent", "handshake", "push", "run", "pull",
           "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot", "dispatch",
-          "lineage")
+          "lineage", "scrub")
 STATUSES = ("ok", "fail", "info")
 _SAFE = re.compile(r"[^A-Za-z0-9_.:+\-/]")
 PATTERN = re.compile(r"laneb_arch_event stage=(\S+) status=(\S+) key=(\S*)")

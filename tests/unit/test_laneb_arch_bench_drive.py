@@ -397,3 +397,26 @@ def test_timestamps_needs_an_entry_that_declares_calendar(box):
     box.args.side_calendar = "timestamps"
     with pytest.raises(D.BenchRefused, match="calendar/1"):
         _drive(box)
+
+
+@pytest.mark.parametrize("step", [None, "start"])
+def test_the_bench_pod_is_scrubbed_before_it_is_terminated(box, step):
+    """Owner 2026-12-26: the entry leaves the pod before the terminate, on
+    success and on failure."""
+    order = []
+
+    class Scrubbing(FakeTransport):
+        def scrub(self):
+            order.append("scrub")
+
+    class Provider(FakeProvider):
+        def terminate(self, pod_id):
+            order.append("terminate")
+            super().terminate(pod_id)
+
+    prov = Provider()
+    got = D.drive(box.args, provider=prov,
+                  transport=lambda pod: Scrubbing(pod, fail_at=step), root=ROOT,
+                  run=_git_clean, sleep=lambda s: None)
+    assert order == ["scrub", "terminate"]
+    assert got["outcome"]["scrubbed"] and got["outcome"]["terminated"]

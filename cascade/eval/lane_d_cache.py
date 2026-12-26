@@ -44,11 +44,20 @@ through presigned GETs, into a local cache keyed by the entry digest:
 runs before an entry is admitted. :func:`open_prefetch_cache` returns ``None``
 and creates nothing while lane D is not active (§3.2 invariant 1).
 
+* **Private checkpoints never outlive their settlement** (owner 2026-12-26:
+  a third-party Lium host can copy what it holds). :meth:`PrefetchCache.purge`
+  deletes every entry that is not public (KING_D, the house, published
+  kings) and not leased; the box runs it (``python -m
+  cascade.eval.lane_d_cache purge``) at the start and the end of every lane D
+  settlement (:meth:`cascade.validator.lane_d_inputs.LaneDInputsSource.
+  purge_private`). A purged challenger is refetched from the vault next time.
+
 This module is torch-free; the only torch use on the prefetch path is W4's
 finite check inside ``ingest_presigned``.
 
 Log tags (logger ``cascade.eval.lane_d_cache``): INFO ``lane_d_cache_evict``,
-WARNING ``lane_d_cache_corrupt``, WARNING ``lane_d_cache_refused <code>``.
+INFO ``lane_d_cache_purge``, WARNING ``lane_d_cache_corrupt``, WARNING
+``lane_d_cache_refused <code>``.
 """
 
 from __future__ import annotations
@@ -83,6 +92,10 @@ INDEX_VERSION = 1
 STAGING_MARK = ".staging-"
 INGEST_SUBDIR = ".ingest"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+# a bench host's materialised copy (lane_d_bench_sweep.materialise) or house
+# build dir under its work dir
+_WORK_COPY = re.compile(r"(?:\.house-)?([0-9a-f]{64})(?:-c[0-9]+)?")
+PURGE_SCHEMA = "lane-d-cache-purge/1"
 _CHUNK = 1 << 20
 
 
@@ -377,6 +390,43 @@ class PrefetchCache:
                 return hit
             return self.put(digest, fill)
 
+    def purge(self, keep, *, work_dir: str | os.PathLike | None = None) -> dict:
+        """Owner 2026-12-26 (a third-party Lium host can copy what it holds):
+        delete every cached checkpoint that is not public. ``keep`` names the
+        public digests (KING_D, the house, published kings); the instance's
+        and the root's pins and every live lease (an entry being fetched or
+        scored right now) are kept too. Every other ``root/<digest>``
+        directory goes, indexed or not, and, with ``work_dir`` (the bench
+        host's materialised copies), every ``<digest>-c<context>`` /
+        ``.house-<digest>`` there whose digest is not kept. Returns
+        ``{"removed", "kept", "work_removed"}`` (sorted digests / names)."""
+        keep_set = frozenset(_check_digest(d) for d in keep)
+        with self._locked():
+            protected = keep_set | self._pinned | self._shared_pins() | self._live_leases()
+            removed: set[str] = set()
+            for d in list(self._entries):
+                if d not in protected:
+                    _rmtree(self.root / d)
+                    del self._entries[d]
+                    removed.add(d)
+            for p in self.root.iterdir():
+                if _HEX64.fullmatch(p.name) and p.name not in protected:
+                    _rmtree(p)              # a directory the index never knew
+                    removed.add(p.name)
+            self._save()
+            work_removed: list[str] = []
+            wd = Path(work_dir) if work_dir else None
+            if wd is not None and wd.is_dir():
+                for p in sorted(wd.iterdir()):
+                    m = _WORK_COPY.fullmatch(p.name)
+                    if m and m.group(1) not in protected:
+                        _rmtree(p)
+                        work_removed.append(p.name)
+            kept = sorted(d for d in self._entries if d in protected)
+        log.info("lane_d_cache_purge removed=%d kept=%d work_removed=%d", len(removed),
+                 len(kept), len(work_removed))
+        return {"removed": sorted(removed), "kept": kept, "work_removed": work_removed}
+
     # ── internals ───────────────────────────────────────────────────────────
 
     def _touch(self, digest: str) -> None:
@@ -589,7 +639,39 @@ def open_prefetch_cache(lane_d_cfg, boundary, root: str | os.PathLike, *,
     return PrefetchCache(root, budget_bytes=budget_bytes, king_d=king_d, house=house)
 
 
+def main(argv: list[str] | None = None) -> int:
+    """``python -m cascade.eval.lane_d_cache purge --cache-dir D --budget-bytes N
+    --keep DIGEST [--keep ...] [--work-dir W]``: the host's end of the box's
+    private-checkpoint purge (:meth:`PrefetchCache.purge`). Prints one
+    :data:`PURGE_SCHEMA` JSON line; exits 2 on a malformed request."""
+    import argparse
+    import sys
+
+    p = argparse.ArgumentParser(prog="python -m cascade.eval.lane_d_cache")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    g = sub.add_parser("purge", help="delete every cached checkpoint not named by --keep")
+    g.add_argument("--cache-dir", type=Path, required=True)
+    g.add_argument("--budget-bytes", type=int, required=True)
+    g.add_argument("--keep", action="append", required=True, metavar="DIGEST")
+    g.add_argument("--work-dir", type=Path, default=None)
+    args = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        cache = PrefetchCache(args.cache_dir, budget_bytes=int(args.budget_bytes))
+        got = cache.purge(args.keep, work_dir=args.work_dir)
+    except (CacheError, ValueError, TypeError) as e:
+        print(f"lane D cache purge refused: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps({"schema": PURGE_SCHEMA, **got}, sort_keys=True))
+    return 0
+
+
 __all__ = [
-    "CACHE_CODES", "CacheError", "PrefetchCache", "open_prefetch_cache", "prefetch_grant",
-    "tree_digest",
+    "CACHE_CODES", "PURGE_SCHEMA", "CacheError", "PrefetchCache", "open_prefetch_cache",
+    "prefetch_grant", "tree_digest",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
