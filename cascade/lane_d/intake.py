@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 
+from ..shared.entry_crypt import sealed_size
 from .storage import LaneDStorage
 
 VAULT_PREFIX = "lane-d"
@@ -129,7 +130,9 @@ def check_object_list(storage: LaneDStorage, hotkey: str, digest: str, manifest:
             size = storage.size(prefix + name)
         except KeyError as e:
             raise IntakeError("missing_object", prefix + name) from e
-        if size != int(meta["size"]):
+        # a sealed file (cascade.shared.entry_crypt) is stored at its sealed
+        # size; its plaintext is re-hashed against the manifest on read
+        if size not in (int(meta["size"]), sealed_size(int(meta["size"]))):
             raise IntakeError("size_mismatch", f"{name}: {size} != {meta['size']}")
 
 

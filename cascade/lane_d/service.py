@@ -39,6 +39,20 @@ submit again; a resubmit keeps the replaced closed row under ``retired``.
 Grants (presigned URLs) appear only in the submit response: never in a log
 record, a file under the state dir, or the queue view.
 
+Sealed uploads (owner 2026-12-26, :mod:`cascade.shared.entry_crypt`): with a
+``policy`` (production: :meth:`UploadPolicy.from_ops` of ``[lane_d_ops]``) a
+submit must declare ``X-Entry-Encryption: cascade-entry/1:<key id>`` of the
+pinned ``entry_pubkey`` (else ``encryption_required``, telling the miner to
+update the CLI; ``allow_plaintext_uploads`` is the emergency override). The
+manifest and digest stay over the plaintext; the grants cover each file's
+SEALED size, recorded as the row's ``sealed`` field. At ready every uploaded
+object's header must be sealed to that key (``not_encrypted`` /
+``entry_key_mismatch``; the headers are recorded so the validator can derive
+each file's key for the eval pod) and ``config.json`` is decrypted with the
+box's entry key for its check (``decrypt_failed``; no key here is
+``entry_key_unavailable``). A row without ``sealed`` (submitted before the
+cutover) stays plaintext end to end.
+
 Torch-free and validator-free: stdlib, the lane D intake helpers and the
 shared sr25519 verifier.
 """
@@ -60,6 +74,17 @@ from http import HTTPStatus
 from pathlib import Path
 
 from ..shared import sr25519
+from ..shared.entry_crypt import (
+    POLICY_CODES,
+    UPLOAD_HEADER,
+    EntryCryptError,
+    PolicyRefusal,
+    UploadPolicy,
+    check_sealed_header,
+    read_head,
+    sealed_record,
+    sealed_size,
+)
 from .entry_config import (
     ENTRY_CONFIG_CODES,
     ENTRY_CONFIG_FILE,
@@ -156,6 +181,8 @@ REFUSAL_CODES = (
     # fail closed
     "storage_unavailable", "chain_unavailable", "grants_unavailable", "dedup_unavailable",
     "state_unavailable", "internal_error",
+    # owner 2026-12-26: sealed uploads (cascade.shared.entry_crypt)
+    *POLICY_CODES,
 )
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -369,7 +396,7 @@ class LaneDIntake:
                  per_ip_rpm: int = DEFAULT_PER_IP_RPM,
                  per_hotkey_rpm: int = DEFAULT_PER_HOTKEY_RPM,
                  cfg_at: Callable[[int], object] | None = None,
-                 verdict_state_path=None):
+                 verdict_state_path=None, policy: UploadPolicy | None = None):
         if not isinstance(minter, GrantMinter):
             raise TypeError(f"minter must be a GrantMinter; got {type(minter).__name__}")
         if getattr(minter, "upload_path", None) != UPLOAD_PATH:
@@ -405,6 +432,9 @@ class LaneDIntake:
         self.verdict_state_path = (Path(verdict_state_path)
                                    if verdict_state_path is not None else None)
         self._verdicts_seen: tuple | None = None
+        # None = the pre-2026-12-26 plaintext intake (tests); production passes
+        # UploadPolicy.from_ops(ops), which fails closed without a key.
+        self.policy = policy
 
     # ── persistence ──────────────────────────────────────────────────────────
 
@@ -701,7 +731,8 @@ class LaneDIntake:
             raise _Refusal(429, "rate_limited", "too many requests for this hotkey",
                            headers=[("Retry-After", str(retry))])
         if action == "submit":
-            return self._submit(hotkey, digest, context, body)
+            return self._submit(hotkey, digest, context, body,
+                                sealed_to=_header(environ, UPLOAD_HEADER))
         return self._ready(hotkey, digest, context, body)
 
     def _prune_timestamps(self, now: float) -> None:
@@ -733,7 +764,18 @@ class LaneDIntake:
 
     # ── submit ───────────────────────────────────────────────────────────────
 
-    def _submit(self, hotkey: str, digest: str, context: int, body: bytes) -> tuple[int, dict]:
+    def _sealed_key_id(self, declared: str) -> str | None:
+        """The key id this submit is sealed to, or None (plaintext accepted)."""
+        if self.policy is None:
+            return None
+        try:
+            return self.policy.declared(declared)
+        except PolicyRefusal as r:
+            raise _Refusal(r.status, r.code, r.message) from None
+
+    def _submit(self, hotkey: str, digest: str, context: int, body: bytes,
+                sealed_to: str = "") -> tuple[int, dict]:
+        kid = self._sealed_key_id(sealed_to)
         manifest = _parse_manifest(body)
         canonical = canonical_manifest(manifest)
         if hashlib.sha256(canonical).hexdigest() != digest:
@@ -768,7 +810,8 @@ class LaneDIntake:
             log.warning("lane_d_intake_unavailable vault put failed (%s)", type(e).__name__)
             raise _Refusal(503, "storage_unavailable", "the vault is unavailable; retry") from None
         sizes = {n: int(manifest["files"][n]["size"]) for n in sorted(names)}
-        grants = self._mint(prefix, sizes)
+        sealed = sealed_record(kid, sizes) if kid is not None else None
+        grants = self._mint(prefix, dict(sealed["files"]) if sealed else sizes)
         before = self._snapshot()
         if own is not None and own["state"] == CLOSED:
             self._retired.append(own)
@@ -776,12 +819,16 @@ class LaneDIntake:
             "hotkey": hotkey, "digest": digest, "context": int(context), "state": SUBMITTED,
             "files": sizes, "weights": weights, "reveal_block": None, "closed_reason": None,
             **{k: None for k in _READY_FIELDS},
+            **({"sealed": sealed} if sealed else {}),
         }
         self._commit(before)
-        log.info("lane_d_intake_submit hotkey=%s digest=%s context=%d", hotkey, digest, context)
+        log.info("lane_d_intake_submit hotkey=%s digest=%s context=%d sealed=%s", hotkey,
+                 digest, context, "yes" if sealed else "no")
         return 201, {"status": "granted", "upload_path": UPLOAD_PATH, "hotkey": hotkey,
                      "digest": digest, "context": int(context), "prefix": prefix,
-                     "grants": grants}
+                     "grants": grants,
+                     **({"sealed": {"scheme": sealed["scheme"], "key_id": sealed["key_id"],
+                                    "files": sealed["files"]}} if sealed else {})}
 
     def _mint(self, prefix: str, sizes: dict[str, int]) -> dict:
         try:
@@ -832,8 +879,10 @@ class LaneDIntake:
             raise _Refusal(409, "duplicate_weights",
                            "these weights are a published checkpoint or an open entry")
         prefix = entry_prefix(self.ops.vault_prefix, hotkey, digest)
-        files = {n: int(s) for n, s in rec["files"].items()}
+        sealed = rec.get("sealed")
+        files = {n: int(s) for n, s in (sealed["files"] if sealed else rec["files"]).items()}
         self._finalize(prefix, files)
+        headers = self._check_sealed(prefix, sealed) if sealed else None
         weights = self._check_objects(prefix, digest, files)
         coldkey = self._chain(self.reads.coldkey_of, hotkey)
         if coldkey is None:
@@ -851,6 +900,8 @@ class LaneDIntake:
             raise _Refusal(503, "queue_full", "the lane D queue is full; retry later")
         before = self._snapshot()
         rec = self._entries[hotkey]
+        if headers is not None:
+            rec["sealed"] = {**rec["sealed"], "headers": headers}
         rec.update({
             "state": READY, "coldkey_at_ready": str(coldkey), "ready_block": int(block),
             "ready_expires_block": int(block) + int(self.cfg.ready_ttl_blocks),
@@ -875,6 +926,30 @@ class LaneDIntake:
                         type(e).__name__)
             raise _Refusal(503, "grants_unavailable", "the upload could not be finalised; "
                            "retry") from None
+
+    def _check_sealed(self, prefix: str, sealed: dict) -> dict[str, str]:
+        """Every uploaded object's header, refused unless it is sealed to the
+        row's key id; returns ``{name: header hex}`` (public: key id and the
+        file's ephemeral public key)."""
+        out = {}
+        for name in sorted(sealed["files"]):
+            try:
+                raw = read_head(self.storage, prefix + name)
+            except KeyError:
+                raise _Refusal(409, "missing_object", name) from None
+            except Exception as e:  # noqa: BLE001 — a transient error is never "absent"
+                log.warning("lane_d_intake_unavailable vault read failed (%s)", type(e).__name__)
+                raise _Refusal(503, "storage_unavailable", "the vault is unavailable; retry") \
+                    from None
+            try:
+                h = check_sealed_header(raw, key_id_hex=str(sealed["key_id"]))
+            except EntryCryptError as e:
+                code = "entry_key_mismatch" if e.code == "wrong_entry_key" else "not_encrypted"
+                raise _Refusal(409, code, f"{name}: the uploaded object is not sealed to the "
+                                          f"entry key ({e.code}); upload it with the current "
+                                          "cascade CLI") from None
+            out[name] = h.to_bytes().hex()
+        return out
 
     def _check_objects(self, prefix: str, digest: str, files: dict[str, int]) -> str:
         """The object list and sizes against the stored manifest, then the
@@ -908,13 +983,24 @@ class LaneDIntake:
                     raise _Refusal(409, "missing_object", name) from None
                 if size != int(files[name]):
                     raise _Refusal(409, "size_mismatch", f"{name}: {size} != {files[name]}")
-            if int(files.get(ENTRY_CONFIG_FILE, 0)) > MAX_ENTRY_CONFIG_BYTES:
+            if int(files.get(ENTRY_CONFIG_FILE, 0)) > sealed_size(MAX_ENTRY_CONFIG_BYTES):
                 raise _Refusal(409, "config_unreadable",
                                f"{ENTRY_CONFIG_FILE} is larger than {MAX_ENTRY_CONFIG_BYTES} bytes")
             try:
                 raw_config = self.storage.get(prefix + ENTRY_CONFIG_FILE)
             except KeyError:
                 raise _Refusal(409, "missing_object", ENTRY_CONFIG_FILE) from None
+            except EntryCryptError as e:
+                # a sealed config.json: decrypted with the box's entry key
+                if e.code in ("entry_key_unavailable", "bad_entry_key", "crypto_unavailable"):
+                    log.error("lane_d_intake_unavailable entry key: %s", e.code)
+                    raise _Refusal(503, "entry_key_unavailable",
+                                   "the intake cannot decrypt the entry; retry later") from None
+                raise _Refusal(409, "decrypt_failed",
+                               f"{ENTRY_CONFIG_FILE} does not decrypt ({e.code})") from None
+            if len(raw_config) > MAX_ENTRY_CONFIG_BYTES:
+                raise _Refusal(409, "config_unreadable",
+                               f"{ENTRY_CONFIG_FILE} is larger than {MAX_ENTRY_CONFIG_BYTES} bytes")
             if hashlib.sha256(bytes(raw_config)).hexdigest() \
                     != str(manifest["files"][ENTRY_CONFIG_FILE]["sha256"]):
                 raise _Refusal(409, "digest_mismatch",

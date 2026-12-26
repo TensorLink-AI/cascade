@@ -35,6 +35,20 @@ timestamp: lane B's ``T_E``) -> :meth:`ArchIntake.revealed_entries` fetches
 it from the vault (every byte re-hashed) into the box cache as an
 :class:`~cascade.laneb_arch.service.ArchEntry` -> judged ->
 :meth:`ArchIntake.sync_from_ledger` closes it.
+
+Sealed uploads (owner 2026-12-26: an entry was copied out of the vault before
+it was judged; :mod:`cascade.shared.entry_crypt`): with a ``policy``
+(production: ``[lane_d_ops] entry_pubkey``) a submit must declare
+``X-Entry-Encryption: cascade-entry/1:<key id>`` (else
+``encryption_required``: update the CLI) and the miner uploads every file
+sealed to the validator's entry key. ``entry.json`` (written by this intake,
+hashes and sizes only) and the digest stay plaintext; the grants and the
+ready size check use the SEALED sizes (the row's ``sealed`` field), and ready
+reads each object's header (``not_encrypted`` / ``entry_key_mismatch``). This
+intake reads no uploaded file and holds no private key: the validator
+decrypts on fetch (:func:`fetch_entry`, the vault adapter) and re-hashes the
+plaintext. A row without ``sealed`` (submitted before the cutover) stays
+plaintext.
 """
 
 from __future__ import annotations
@@ -53,6 +67,16 @@ from pathlib import Path, PurePosixPath
 from ..lane_d.intake import IntakeError
 from ..lane_d.service import GrantMinter
 from ..lane_d.storage import LaneDStorage
+from ..shared.entry_crypt import (
+    MINER_FAULT_CODES,
+    UPLOAD_HEADER,
+    EntryCryptError,
+    PolicyRefusal,
+    UploadPolicy,
+    check_sealed_header,
+    read_head,
+    sealed_record,
+)
 from .artifact import CONFIG_FILE, ENTRY_FILE, FORMATS, MODEL_DIR, WEIGHTS_FILE, canonical
 from .config import ArchConfig
 
@@ -176,7 +200,8 @@ class ArchIntake:
     def __init__(self, *, storage: LaneDStorage, reads: ArchReads, minter: GrantMinter,
                  cfg: ArchConfig, contexts, state_dir, now: Callable[[], float],
                  verify_sig: Callable[[str, bytes, str], bool] | None = None,
-                 ready_ttl_blocks: int = DEFAULT_READY_TTL_BLOCKS):
+                 ready_ttl_blocks: int = DEFAULT_READY_TTL_BLOCKS,
+                 policy: UploadPolicy | None = None):
         if not isinstance(storage, LaneDStorage):
             raise TypeError("storage must be a LaneDStorage (the private vault)")
         if not isinstance(minter, GrantMinter):
@@ -192,6 +217,9 @@ class ArchIntake:
             verify_sig = sr25519.verify_hotkey
         self._verify = verify_sig
         self.ready_ttl_blocks = int(ready_ttl_blocks)
+        # None = the pre-2026-12-26 plaintext intake (tests); intake_main passes
+        # UploadPolicy.from_ops(ops), which fails closed without a key.
+        self.policy = policy
         self._lock = threading.RLock()
         self._last_ts: dict[tuple[str, str], int] = {}
         self._entries: dict[str, dict] = self._load()
@@ -267,9 +295,15 @@ class ArchIntake:
         self._last_ts[(action, hotkey)] = ts
 
     def submit(self, *, hotkey: str, digest: str, context: int, timestamp: int, signature: str,
-               body: bytes) -> dict:
+               body: bytes, sealed_to: str = "") -> dict:
         with self._lock:
             self._auth("submit", hotkey, digest, context, timestamp, signature, body)
+            kid = None
+            if self.policy is not None:
+                try:
+                    kid = self.policy.declared(sealed_to)
+                except PolicyRefusal as r:
+                    raise Refusal(r.status, r.code, r.message) from None
             manifest, d = parse_entry_manifest(body, self.cfg, self.contexts)
             if d != digest:
                 raise Refusal(400, "digest_mismatch", "entry.json does not hash to the digest")
@@ -296,8 +330,9 @@ class ArchIntake:
                 log.warning("laneb_arch_intake_unavailable vault put (%s)", type(e).__name__)
                 raise Refusal(503, "storage_unavailable", "retry") from None
             sizes = {n: int(r["bytes"]) for n, r in sorted(manifest["files"].items())}
+            sealed = sealed_record(kid, sizes) if kid is not None else None
             try:
-                grants = self.minter.mint(prefix, dict(sizes))
+                grants = self.minter.mint(prefix, dict(sealed["files"]) if sealed else dict(sizes))
             except Exception as e:  # noqa: BLE001
                 log.warning("laneb_arch_intake_unavailable grants (%s)", type(e).__name__)
                 raise Refusal(503, "grants_unavailable", "retry") from None
@@ -307,10 +342,16 @@ class ArchIntake:
                                      "weights": weights, "coldkey_at_ready": None,
                                      "ready_block": None, "ready_expires_block": None,
                                      "reveal_block": None, "reveal_ts": None,
-                                     "closed_reason": None}
+                                     "closed_reason": None,
+                                     **({"sealed": sealed} if sealed else {})}
             self._commit(before)
-            log.info("laneb_arch_intake_submit hotkey=%s digest=%s", hotkey, digest)
-            return {"status": "granted", "digest": digest, "grants": grants}
+            log.info("laneb_arch_intake_submit hotkey=%s digest=%s sealed=%s", hotkey, digest,
+                     "yes" if sealed else "no")
+            out = {"status": "granted", "digest": digest, "grants": grants}
+            if sealed:
+                out["sealed"] = {"scheme": sealed["scheme"], "key_id": sealed["key_id"],
+                                 "files": sealed["files"]}
+            return out
 
     def ready(self, *, hotkey: str, digest: str, context: int, timestamp: int, signature: str,
               body: bytes = b"{}") -> dict:
@@ -324,13 +365,16 @@ class ArchIntake:
             if rec["state"] != SUBMITTED:
                 raise Refusal(409, f"entry_{rec['state']}", "")
             prefix = entry_prefix(hotkey, digest)
+            sealed = rec.get("sealed")
+            files = dict(sealed["files"]) if sealed else dict(rec["files"])
             try:
-                self.minter.finalize(prefix, dict(rec["files"]))
+                self.minter.finalize(prefix, dict(files))
             except IntakeError as e:
                 raise Refusal(409, "upload_incomplete", e.code) from None
             except Exception:  # noqa: BLE001
                 raise Refusal(503, "grants_unavailable", "retry") from None
-            self._check_objects(prefix, digest, rec["files"])
+            self._check_objects(prefix, digest, files)
+            headers = self._check_sealed(prefix, sealed) if sealed else None
             coldkey = self._chain(self.reads.coldkey_of, hotkey)
             if coldkey is None:
                 raise Refusal(403, "not_registered", "hotkey not registered")
@@ -340,6 +384,8 @@ class ArchIntake:
                 raise Refusal(409, "coldkey_cap_open", "this coldkey already has an open entry")
             block = int(self._chain(self.reads.current_block))
             before = copy.deepcopy(self._entries)
+            if headers is not None:
+                rec["sealed"] = {**sealed, "headers": headers}
             rec.update(state=READY, coldkey_at_ready=str(coldkey), ready_block=block,
                        ready_expires_block=block + self.ready_ttl_blocks)
             self._commit(before)
@@ -351,6 +397,28 @@ class ArchIntake:
                 "commit_payload": commit_payload(rec["digest"]),
                 "ready_block": rec["ready_block"],
                 "ready_expires_block": rec["ready_expires_block"]}
+
+    def _check_sealed(self, prefix: str, sealed: Mapping) -> dict[str, str]:
+        """Each uploaded object's header (a ranged read), refused unless it is
+        sealed to the row's key id; ``{name: header hex}``."""
+        out = {}
+        for name in sorted(sealed["files"]):
+            try:
+                raw = read_head(self.storage, prefix + name)
+            except KeyError:
+                raise Refusal(409, "missing_object", name) from None
+            except Exception as e:  # noqa: BLE001 — never read as absent
+                log.warning("laneb_arch_intake_unavailable vault read (%s)", type(e).__name__)
+                raise Refusal(503, "storage_unavailable", "retry") from None
+            try:
+                h = check_sealed_header(raw, key_id_hex=str(sealed["key_id"]))
+            except EntryCryptError as e:
+                code = "entry_key_mismatch" if e.code == "wrong_entry_key" else "not_encrypted"
+                raise Refusal(409, code, f"{name}: the uploaded object is not sealed to the "
+                                         f"entry key ({e.code}); upload it with the current "
+                                         "cascade CLI") from None
+            out[name] = h.to_bytes().hex()
+        return out
 
     def _check_objects(self, prefix: str, digest: str, files: Mapping[str, int]) -> None:
         """The object list and sizes against the stored entry.json (nothing
@@ -543,7 +611,8 @@ class IntakeApp:
                       "context": int(raw_ctx), "timestamp": int(raw_ts),
                       "signature": _header(environ, "X-Signature"), "body": body}
                 if path == SUBMIT_PATH:
-                    status, doc = 201, self.intake.submit(**kw)
+                    status, doc = 201, self.intake.submit(
+                        **kw, sealed_to=_header(environ, UPLOAD_HEADER))
                 else:
                     status, doc = 200, self.intake.ready(**kw)
             else:
@@ -574,13 +643,49 @@ class _HashSink:
         return self.f.write(b)
 
 
+REFUSED_SUFFIX = ".refused.json"
+
+
 def fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest) -> Path:
     """Download one entry from the private vault into ``dest`` (written
     atomically: a ``.part`` dir renamed on success). Every file is checked
-    against entry.json's sha256 + size and entry.json against the digest."""
+    against entry.json's sha256 + size and entry.json against the digest.
+
+    A sealed file (owner 2026-12-26) is decrypted on the way by the vault
+    adapter with the box's entry key and its PLAINTEXT is hashed. A file
+    that does not decrypt (bad tag, truncation, another key) raises
+    ``IntakeError("decrypt_failed" | "wrong_entry_key")`` and leaves
+    ``<dest>.refused.json`` so later settlements refuse it without
+    downloading it again; a missing box key is ``entry_key_unavailable``
+    (the operator's side: nothing is recorded, it is retried)."""
     dest = Path(dest)
     if (dest / ENTRY_FILE).is_file():
         return dest
+    refused = dest.with_name(dest.name + REFUSED_SUFFIX)
+    if refused.is_file():
+        try:
+            code = str(json.loads(refused.read_text(encoding="utf-8")).get("code"))
+        except (OSError, ValueError, AttributeError):
+            code = "decrypt_failed"
+        raise IntakeError(code if code in MINER_FAULT_CODES else "decrypt_failed",
+                          f"{digest[:12]} was refused at fetch")
+    try:
+        return _fetch_entry(storage, hotkey, digest, dest)
+    except EntryCryptError as e:
+        import shutil
+
+        shutil.rmtree(dest.with_name(dest.name + ".part"), ignore_errors=True)
+        if e.code in MINER_FAULT_CODES:
+            refused.parent.mkdir(parents=True, exist_ok=True)
+            refused.write_text(json.dumps({"code": e.code, "digest": digest}), encoding="utf-8")
+            log.warning("laneb_arch_entry_refused %s hotkey=%s digest=%s", e.code, hotkey,
+                        digest[:12])
+        else:
+            log.error("laneb_arch_entry_key_unavailable %s digest=%s", e.code, digest[:12])
+        raise IntakeError(e.code, f"{digest[:12]}: {e.detail}") from None
+
+
+def _fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest: Path) -> Path:
     prefix = entry_prefix(hotkey, digest)
     raw = bytes(storage.get(prefix + ENTRY_FILE))
     m = json.loads(raw.decode("utf-8"))
@@ -601,7 +706,7 @@ def fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest) -> Path:
         with open(out, "wb") as f:
             sink = _HashSink(f)
             if hasattr(storage, "get_to"):
-                storage.get_to(prefix + rel, sink)
+                storage.get_to(prefix + rel, sink)       # decrypts a sealed file
             else:
                 sink.write(bytes(storage.get(prefix + rel)))
         if sink.n != int(rec["bytes"]) or sink.h.hexdigest() != rec["sha256"]:
@@ -612,5 +717,5 @@ def fetch_entry(storage: LaneDStorage, hotkey: str, digest: str, dest) -> Path:
 
 
 __all__ = ["ArchIntake", "ArchReads", "IntakeApp", "COMMIT_PREFIX", "Refusal", "VAULT_PREFIX",
-           "canonical_message", "commit_payload", "entry_prefix", "fetch_entry",
+           "REFUSED_SUFFIX", "canonical_message", "commit_payload", "entry_prefix", "fetch_entry",
            "parse_commit_payload", "parse_entry_manifest"]

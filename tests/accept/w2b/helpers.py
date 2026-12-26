@@ -47,6 +47,10 @@ OPS_DEFAULTS: dict[str, object] = {
     "queue_max_inflight": None,                # positive int
     "queue_max_pending": None,                 # positive int
     "queue_poll_seconds": None,                # positive int
+    # owner 2026-12-26: the entry public key uploads are sealed to ("" = none)
+    # and the main-only plaintext emergency knob (cascade.shared.entry_crypt)
+    "entry_pubkey": "",
+    "allow_plaintext_uploads": False,
 }
 OPS_KEYS = tuple(OPS_DEFAULTS)
 STR_KEYS = ("vault_bucket", "vault_prefix", "pool_d_bucket", "pool_d_prefix", "eval_host")
@@ -63,6 +67,8 @@ MUTATIONS: dict[str, tuple[object, object]] = {
     "queue_max_inflight": (2, 5),
     "queue_max_pending": (32, 128),
     "queue_poll_seconds": (30, 90),
+    "entry_pubkey": ("1" * 64, "ab" * 32),
+    "allow_plaintext_uploads": (False, True),
 }
 TABLE_A = {k: a for k, (a, _b) in MUTATIONS.items()}
 TABLE_B = {k: b for k, (_a, b) in MUTATIONS.items()}
@@ -81,6 +87,8 @@ REFUSED: dict[str, list[object]] = {
     "queue_max_inflight": _BAD_INTS,
     "queue_max_pending": _BAD_INTS,
     "queue_poll_seconds": _BAD_INTS,
+    "entry_pubkey": ["zz", "A" * 64, "1" * 63, 5, True],
+    "allow_plaintext_uploads": ["true", 1, 0],
 }
 ACCEPTED: dict[str, list[object]] = {
     "vault_bucket": ["cascade-lane-d-vault", "abc", "lane.d-vault-2"],

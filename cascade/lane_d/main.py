@@ -129,10 +129,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     verify_release_code_path("cascade-laned-intake")
 
+    from ..shared import entry_crypt
     from ..shared.atomic import acquire_state_lock
     from ..shared.chain import ChainClient
     from ..shared.config import load_chain_config
     from ..shared.config.lane_d_ops import lane_d_ops_config
+    from ..shared.entry_crypt import UploadPolicy
     from .chain_reads import PUBLISHED_WEIGHTS_FILENAME, ChainLaneDReads, PublishedWeightsFile
     from .hippius_vault import HippiusMultipartMinter, S3VaultStorage, VaultClient, VaultEndpoint
     from .service import UPLOAD_PATH, LaneDIntake
@@ -159,7 +161,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                       minter=HippiusMultipartMinter(vault), cfg=cfg.lane_d, ops=ops,
                       state_dir=state_dir, now=time.time, per_ip_rpm=args.per_ip_rpm,
                       per_hotkey_rpm=args.per_hotkey_rpm, cfg_at=cfg_at,
-                      verdict_state_path=args.validator_lane_d_state)
+                      verdict_state_path=args.validator_lane_d_state,
+                      policy=UploadPolicy.from_ops(ops))
+    # owner 2026-12-26: new uploads are sealed to [lane_d_ops] entry_pubkey;
+    # the box key decrypts config.json at ready
+    entry_crypt.startup_check(log)
+    if app.policy.public is None and not app.policy.allow_plaintext:
+        log.error("lane_d_intake_no_entry_key [lane_d_ops] entry_pubkey is not set: every new "
+                  "submit is refused (entry_key_unconfigured)")
     # #842: refresh once at startup, then every queue_poll_seconds, so
     # reveals and TTL expiries reach the queue file without traffic.
     app.tick()

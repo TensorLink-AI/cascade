@@ -1279,9 +1279,42 @@ class VaultGetGrants:
         if row is None or not isinstance(row.get("files"), dict):
             return None
         prefix = entry_prefix(self.vault_prefix, str(row["hotkey"]), digest)
-        return {"hotkey": str(row["hotkey"]), "digest": digest,
-                "manifest_url": self._url(prefix + MANIFEST_OBJECT),
-                "files": {name: self._url(prefix + name) for name in sorted(row["files"])}}
+        grant = {"hotkey": str(row["hotkey"]), "digest": digest,
+                 "manifest_url": self._url(prefix + MANIFEST_OBJECT),
+                 "files": {name: self._url(prefix + name) for name in sorted(row["files"])}}
+        if row.get("sealed"):
+            grant = sealed_grant(grant, row["sealed"], sorted(row["files"]))
+        return grant
+
+
+# The ``manifest_url`` of a sealed entry's grant: not a URL, so a pod still
+# running pre-2026-12-26 code fails its manifest fetch as ``fetch_failed``
+# (checkpoint_unavailable: never charged to the miner) instead of reading
+# ciphertext as a bad checkpoint.
+SEALED_MANIFEST_MARKER = "sealed:cascade-entry/1"
+
+
+def sealed_grant(grant: dict, sealed: Mapping, names, *, entry_key=None) -> dict:
+    """``grant`` for a sealed entry (owner 2026-12-26): the box derives each
+    file's AES key from the header the intake recorded at ready, with its
+    private entry key (``$CASCADE_ENTRY_KEY_FILE``; ``entry_key`` in tests),
+    and the grant carries ONLY those per-file keys (``sealed.keys``) with
+    the real manifest URL; the private key never leaves the box. The grant
+    travels to the eval pod on the request's stdin, like the presigned URLs:
+    never logged, never written to a file. Raises when the box holds no key
+    or the row has no headers (no grant: the pod scores only from its
+    cache, ``checkpoint_unavailable``)."""
+    from ..shared.entry_crypt import SCHEME, EntryCryptError, Header, box_entry_key
+
+    headers = sealed.get("headers") if isinstance(sealed, Mapping) else None
+    if sealed.get("scheme") != SCHEME or not isinstance(headers, Mapping) \
+            or set(headers) != set(names):
+        raise EntryCryptError("decrypt_failed", "the intake row has no sealed headers")
+    key = entry_key if entry_key is not None else box_entry_key()
+    keys = {n: key.file_key(Header.parse(bytes.fromhex(str(headers[n])))).hex()
+            for n in sorted(names)}
+    return {**grant, "manifest_url": SEALED_MANIFEST_MARKER,
+            "sealed": {"scheme": SCHEME, "manifest_url": grant["manifest_url"], "keys": keys}}
 
 
 # The eval host bounds its own request (``timeout -k`` grace, seconds) and

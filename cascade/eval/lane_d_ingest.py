@@ -99,6 +99,8 @@ class IngestCode(enum.StrEnum):
     TENSOR_SET_MISMATCH = "tensor_set_mismatch"
     NON_FINITE = "non_finite"
     FETCH_FAILED = "fetch_failed"
+    # owner 2026-12-26: a sealed file whose tag fails (tampered / truncated)
+    DECRYPT_FAILED = "decrypt_failed"
 
 
 INGEST_CODES = tuple(c.value for c in IngestCode)
@@ -445,14 +447,37 @@ def ingest_presigned(grant: dict, dest_dir: str | os.PathLike, *, contract,
     """Ingest an entry through presigned GETs only: ``grant = {"hotkey",
     "digest", "manifest_url", "files": {name: url}}``. No credential is read
     or sent. Returns ``dest_dir/<digest>``; with ``expect`` given,
-    ``contract`` is unused."""
+    ``contract`` is unused.
+
+    A sealed entry (owner 2026-12-26) adds ``"sealed": {"scheme",
+    "manifest_url", "keys": {name: file key hex}}``: each file is decrypted
+    while it streams with its own key (derived on the box; the box's private
+    key never reaches a pod) and the PLAINTEXT is checked as before. The keys
+    live only in this call's memory: never logged, never written. A file that
+    does not decrypt is ``decrypt_failed`` (the bytes' fault); a sealed grant
+    missing a file's key is ``fetch_failed`` (the box's)."""
     hotkey = grant.get("hotkey") if isinstance(grant, dict) else None
     digest = grant.get("digest") if isinstance(grant, dict) else None
+    keys: dict[str, bytes] = {}
+    sealed = None
     try:
         hk, dg = _identity(hotkey, digest)
         want = _resolve(contract, expect)
         urls = grant.get("files")
         manifest_url = grant.get("manifest_url")
+        sealed = grant.get("sealed")
+        if sealed is not None:
+            raw_keys = sealed.get("keys") if isinstance(sealed, dict) else None
+            manifest_url = sealed.get("manifest_url") if isinstance(sealed, dict) else None
+            if not isinstance(raw_keys, dict):
+                raise IngestError(IngestCode.FETCH_FAILED, "sealed grant has no file keys")
+            try:
+                keys.update({str(n): bytes.fromhex(str(k)) for n, k in raw_keys.items()})
+            except ValueError:
+                raise IngestError(IngestCode.FETCH_FAILED, "sealed grant keys are not hex") \
+                    from None
+            if any(len(k) != 32 for k in keys.values()):
+                raise IngestError(IngestCode.FETCH_FAILED, "sealed grant keys are not 32 bytes")
         if not isinstance(urls, dict) or not isinstance(manifest_url, str):
             raise IngestError(IngestCode.BAD_IDENTITY, "grant lacks manifest_url or files")
         try:
@@ -466,6 +491,9 @@ def ingest_presigned(grant: dict, dest_dir: str | os.PathLike, *, contract,
         missing = sorted(n for n in files if not isinstance(urls.get(n), str))
         if missing:
             raise IngestError(IngestCode.MISSING_OBJECT, f"no presigned URL for {missing}")
+        if sealed is not None and set(keys) != set(files):
+            raise IngestError(IngestCode.FETCH_FAILED, "sealed grant keys do not name exactly "
+                                                       "the manifest's files")
         _budget(files, want)
 
         def fill(staging: Path) -> None:
@@ -473,7 +501,7 @@ def ingest_presigned(grant: dict, dest_dir: str | os.PathLike, *, contract,
                 meta = files[name]
                 try:
                     fetch_presigned(urls[name], staging / name, sha256=meta["sha256"],
-                                    size=meta["size"])
+                                    size=meta["size"], file_key=keys.get(name))
                 except FetchError as e:
                     raise IngestError(e.code, f"{name}: {e.detail}") from e
             _check_checkpoint(staging, want)
@@ -482,7 +510,10 @@ def ingest_presigned(grant: dict, dest_dir: str | os.PathLike, *, contract,
     except IngestError as e:
         _refused(e, hotkey, digest)
         raise
-    log.info("lane_d_ingest_ok hotkey=%s digest=%s transport=presigned", hk, dg)
+    finally:
+        keys.clear()            # the per-file keys never outlive the ingest
+    log.info("lane_d_ingest_ok hotkey=%s digest=%s transport=presigned%s", hk, dg,
+             " sealed" if sealed is not None else "")
     return final
 
 

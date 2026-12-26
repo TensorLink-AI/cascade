@@ -15,6 +15,51 @@ validator's `laneb_arch.toml` sets `enabled = true`, and the fold refuses while
 `[lane_b]` is not the one-slot layout the frozen satellite checker pays
 (`arch_slot_problems`).
 
+## Encrypted uploads (owner 2026-12-26)
+
+A lane B entry (6c976064) was copied out of the vault bucket
+`cascade-lane-d-vault` (`lane-b-arch/<hotkey>/<digest>/`) before it was
+judged. The bucket had only Hippius server-side encryption, so anyone with
+the vault's S3 key, or Hippius itself, could read the plaintext. Every file a
+miner uploads is now sealed to the validator's X25519 entry key
+(`cascade/shared/entry_crypt.py`, scheme `cascade-entry/1`, the same scheme
+as lane D: [LANE_D.md](LANE_D.md#uploads-are-encrypted-to-the-validator-owner-2026-12-26)).
+
+- **Miner side.** `cascade lane-b arch-submit <intake> <entry_dir>` checks
+  every file against `entry.json` and encrypts each one (`model/*.py`,
+  `config.json`, `weights.safetensors`) to `[lane_d_ops] entry_pubkey` from
+  `chain.toml` (`cascade entry-key` prints it). It signs the submit with
+  `X-Entry-Encryption: cascade-entry/1:<key id>` and uploads the sealed
+  copies through the grants. Ready and the reveal commitment are unchanged.
+- **Unchanged:** `entry.json` (the intake writes it from the signed submit
+  body; it holds only hashes, sizes, the format, the context and the side
+  inputs), the digest and the commitment. All of them are over the plaintext.
+- **Intake.** A new submit without the header is refused with
+  `encryption_required`, which tells the miner to update the CLI. A submit
+  sealed to another key is refused with `entry_key_mismatch`. The grants and
+  the ready size check use the sealed sizes. At ready the intake reads each
+  object's 76-byte header (`not_encrypted`). The lane B intake holds no
+  private key and reads no uploaded file.
+- **Validator.** The vault adapter decrypts on fetch into the box cache with
+  `$CASCADE_ENTRY_KEY_FILE` and re-hashes the plaintext exactly as before, so
+  judge pods get the same plaintext entry as before. A file that does not
+  decrypt (`decrypt_failed` / `wrong_entry_key`) leaves
+  `<work-dir>/entries/<digest>.refused.json` and is never downloaded again.
+  A missing box key is `entry_key_unavailable` and is retried.
+- **Publication.** The king is published decrypted (king_publish reads the
+  vault through the same adapter, so the publish job needs
+  `CASCADE_ENTRY_KEY_FILE`).
+- **Cutover.** Entries submitted before the deploy carry no `sealed` field in
+  the intake queue. They stay plaintext and keep working, and objects
+  without the envelope magic pass through. `[lane_d_ops]
+  allow_plaintext_uploads = true` (main-only, default false) is the
+  emergency override. With no `entry_pubkey` configured the intake refuses
+  every new submit (`entry_key_unconfigured`).
+- **Operator commands.** `python -P -m cascade.shared.entry_crypt keygen
+  --out PATH` writes a key file with mode 0600 and prints only the public
+  key and key id. The same module has `public-key`, `inspect FILE`,
+  `encrypt` and `decrypt --key PATH SRC DST`.
+
 ## How an entry is judged
 
 Each job runs on an on-demand GPU judge pod: rented bare, credential-free, its

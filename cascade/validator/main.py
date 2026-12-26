@@ -413,6 +413,18 @@ def main(argv: list[str] | None = None) -> int:
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         return _run_direct(args)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # owner 2026-12-26: lane B / lane D uploads are sealed to the entry key;
+    # the main validator decrypts them on fetch (never fatal: weights go on)
+    import os as _os
+
+    from ..shared import entry_crypt
+
+    if _os.environ.get(entry_crypt.KEY_FILE_ENV):
+        entry_crypt.startup_check(logging.getLogger("cascade.validator"))
+    else:
+        logging.getLogger("cascade.validator").info(
+            "entry_crypt_no_key $%s unset: this validator cannot decrypt sealed lane B / "
+            "lane D entries", entry_crypt.KEY_FILE_ENV)
 
     eval_host_fn = None
     private_eval_host_fn = None

@@ -1666,6 +1666,12 @@ eval_host          = ""                       # set on the deployment at the S4 
 queue_max_inflight = 1                        # forecast jobs in flight on the eval host
 queue_max_pending  = 64                       # intake backpressure (advisory; caps live in [lane_d])
 queue_poll_seconds = 60                       # ready-queue poll interval
+# Owner 2026-12-26: every lane B / lane D file a miner uploads is sealed to this
+# X25519 PUBLIC key (cascade/shared/entry_crypt.py; the CLI reads it from here and
+# `cascade entry-key` prints it). The private half is $CASCADE_ENTRY_KEY_FILE on
+# the box only. "" = not configured: the intakes then take no new upload.
+entry_pubkey            = ""
+allow_plaintext_uploads = false               # main-only emergency knob: also take unsealed new uploads
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
 # from_block = 0: never active, no digest/receipt/weight moves (invariant 1).
