@@ -243,6 +243,53 @@ def test_g2_frozen_passes_both_kings_rows_and_a_recheck_vacate(tmp_path):
     assert by["recheck_lost"]["paid_wins"] == []
 
 
+def test_g2_frozen_passes_a_lineage_vacate_and_the_victims_crown(tmp_path):
+    """Owner 2026-12-26 (lineage rule B, retrospective): under the pinned
+    reference, king K is crowned, beats its victim P, is then vacated as
+    ``derived_from_private`` (P's verdict against K voided, P reopened) and
+    P is crowned against the reference. The frozen checker reads no vacate
+    reason: every receipt PASSes, the vacated settlement pays no lane B win
+    (the slot burns) and the voided job emits nothing."""
+    from cascade.laneb_arch.crown import VOIDED
+
+    ref = "9" * 64
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e_k, e_p = "1" * 64, "2" * 64
+    kw = {"reference_digest": ref}
+    _judge(st, B1, e_k, ref, _row("hk_win", True, 0.26, **kw), "reference")
+    recs = [_receipt("lineage_crown_k", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+                          reference_digest=ref), "r1")]
+    kp = _judge(st, B2, e_p, e_k, _row("hk_lose", False, 0.01, **kw), "arch")
+    recs.append(_receipt("lineage_victim_loses", st, cfg, B2,
+                         fold(st, boundary=B2, round_id="r2", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref), "r2"))
+    Ledger(st).record_lineage_vacate(e_k, settlement=B2 + 900, hotkey="hk_win",
+                                     coldkey="ckK", uid=UIDS["hk_win"], reveal_ts=1,
+                                     record={"code": "derived_from_private", "parent": e_p})
+    rows = fold(st, boundary=B3, round_id="r3", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref)
+    assert [r.get("vacated") for r in rows] == ["derived_from_private"]
+    assert st.arch_jobs[kp]["voided"] == VOIDED
+    recs.append(_receipt("lineage_vacated", st, cfg, B3, rows, "r3"))
+    _judge(st, B3 + 900, e_p, ref, _row("hk_lose", True, 0.36, **kw), "reference")
+    rows = fold(st, boundary=B3 + 900, round_id="r4", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref)
+    assert [r.get("job_key", "").split(":")[1] for r in rows] == [e_p]   # nothing voided folds
+    recs.append(_receipt("lineage_victim_crowned", st, cfg, B3 + 900, rows, "r4"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["lineage_crown_k"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["lineage_victim_loses"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["lineage_vacated"]["paid_wins"] == []
+    assert by["lineage_victim_crowned"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+
+
 def test_g2_negative_control_an_unpaid_passing_row_fails(tmp_path):
     ov = read_overrides(DRAFT)
     cfg = _current_cfg(ov)

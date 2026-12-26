@@ -736,6 +736,10 @@ class LaneDStep:
                 return None
         if not self.cfg.lane_d.active(b):
             return None
+        # owner 2026-12-26: no private checkpoint on a rented host outlives
+        # the settlement that used it (start: a crash's leftovers; finally:
+        # this settlement's, success or failure)
+        self._purge_private(b, "start")
         try:
             return self._produce(b)
         except LaneDWiringError as e:
@@ -754,6 +758,21 @@ class LaneDStep:
                             "A/B/C unchanged). A lost state is restored from a backup "
                             "bound to the last published posterior (restore_state).", b, e)
             raise
+        finally:
+            self._purge_private(b, "end")
+
+    def _purge_private(self, boundary: int, phase: str) -> None:
+        """The inputs source's :meth:`~cascade.validator.lane_d_inputs.
+        LaneDInputsSource.purge_private` (no source or none: nothing). Never
+        raises."""
+        purge = getattr(self._inputs, "purge_private", None)
+        if not callable(purge):
+            return
+        try:
+            purge(int(boundary), phase=phase)
+        except Exception as e:  # noqa: BLE001 — a purge never fails the settlement
+            log.warning("lane_d_private_purge_failed settlement %d phase=%s: %s: %s",
+                        boundary, phase, type(e).__name__, e)
 
     def load_published(self, boundary: int) -> bool:
         """The weight fold's catch-up read (2026-11-28): when this process
@@ -860,17 +879,20 @@ class LaneDStep:
                                    f"settlement {b}: the inputs picked channels by block hash "
                                    f"{str(picked_with)[:18]}, not the boundary's")
         state = self._local_state(inp.house)
-        settled = int(state["boundary"])
+        settled, has_report = int(state["boundary"]), "last_report" in state
+        # 2026-12-26 (memory): settle_lane_d loads the state itself; this
+        # check's copy (~265 MB parsed at 177 MB of JSON) is not held beside it.
+        del state
         latest_b = None if latest is None else int(latest["boundary"])
         if latest_b is not None and latest_b > b:
             cause = LaneDStateError("stale_boundary", f"lane D is published through "
                                     f"{latest_b}; got {b}")
             raise LaneDWiringError("settle_refused", str(cause)) from cause
-        if (0 < settled < b and "last_report" in state
+        if (0 < settled < b and has_report
                 and (latest_b is None or settled > latest_b)):
             latest = self._catch_up(settled, inp, latest)
             latest_b = settled
-        if settled == b and "last_report" in state:
+        if settled == b and has_report:
             # A re-call at a settled boundary: nothing re-scored, no bench.
             published = latest_b == b
             s = self._settle(b, inp,

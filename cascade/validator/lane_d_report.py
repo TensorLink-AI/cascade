@@ -795,6 +795,23 @@ def canonical_json(obj) -> bytes:
                       allow_nan=False).encode("utf-8")
 
 
+def iter_canonical_text(obj):
+    """:func:`canonical_json`'s (ASCII) text in pieces: their concatenation,
+    encoded, is its result byte for byte
+    (:func:`cascade.shared.json_stream.iter_json`). The lane D state is
+    written, hashed and checked one piece at a time."""
+    from ..shared.json_stream import iter_json
+
+    return iter_json(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                     allow_nan=False)
+
+
+def iter_canonical_json(obj):
+    """:func:`canonical_json` in pieces (bytes)."""
+    for piece in iter_canonical_text(obj):
+        yield piece.encode("utf-8")
+
+
 def rows_sha256(rows: list) -> str:
     """sha256 hex of the canonical serialisation of ``rows`` (in order)."""
     return hashlib.sha256(canonical_json(list(rows))).hexdigest()
@@ -886,5 +903,6 @@ __all__ = ["BURN_REASONS", "CONFIRMATION_STAGES", "ENTRY_REASONS",
            "ENTRY_STATUSES", "GATE_OUTCOMES", "GATE_REFS", "REPORT_SCHEMA", "SCHEMA_ERROR_CODES",
            "SCHEMA_PATH", "SIGNATURE_PATTERN", "SIGNATURE_SCHEME", "SKIP_REASONS",
            "VERDICT_OUTCOMES", "WINDOW_REFUSAL_REASONS", "ReportSchemaError", "canonical_body",
-           "canonical_json", "load_schema", "pinned_report_signer", "rows_sha256",
+           "canonical_json", "iter_canonical_json", "iter_canonical_text",
+           "load_schema", "pinned_report_signer", "rows_sha256",
            "sign_report", "validate_report", "verify_report"]

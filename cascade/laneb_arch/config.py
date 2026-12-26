@@ -86,6 +86,40 @@ class ArchConfig:
     # tau_public mirrored on live). Main-only (stricter than the frozen rule,
     # so a satellite never burns on it); < 0 = off.
     live_guard_tau: float = 0.01
+    # owner 2026-12-26 ("immediately add"; king 3ef32578 is a 0.135 rel-L2
+    # fine-tune of 6c976064, another coldkey's PRIVATE entry): an entry is
+    # refused before any rental when d(E, P) <= lineage_max_rel_l2 AND
+    # d(E, P) <= lineage_ratio x d(E, nearest public model) for an earlier,
+    # other-coldkey entry P that was not public at E's reveal (.lineage).
+    # Main-only: a refusal has no verdict row, so it never reaches a satellite.
+    # owner 2026-12-26 ("let's shadow it a few days", then option B):
+    # lineage_mode = "off" | "shadow" (log every verdict, refuse nothing) |
+    # "enforce" (rule B refuses: flagged AND carrying the parent's PRIVATE
+    # config.json / model/__init__.py; every other verdict is only logged).
+    # lineage_check = false is the old switch, an alias for "off"
+    # (lineage_mode_in_force).
+    lineage_mode: str = "enforce"
+    # rule B's design match (owner 2026-12-26): "all" = refused only when
+    # BOTH config.json and model/__init__.py are the parent's private files
+    # (3ef32578 / 2da2442f); "any" = one is enough (it also refuses the
+    # clusters sharing one private model/__init__.py, see docs/LANE_B_V2.md)
+    lineage_design_match: str = "all"
+    # apply rule B RETROSPECTIVELY to the sitting arch king (owner 2026-12-26;
+    # held: "I need to coordinate with the true winner"). True + enforce: a
+    # king rule B refuses at its own reveal is vacated at the next fold
+    # (crown.vacate_reason "derived_from_private"); False: logged would_vacate.
+    lineage_vacate_king: bool = False
+    # owner 2026-12-26 "the rightful king is dueled first and by themselves":
+    # after a lineage vacate voids the victim's verdict, ONLY the victim is
+    # planned until it has a conclusive verdict, for at most this many blocks
+    # after the void (2700 = 3 settlements); 0 = no hold.
+    lineage_victim_hold_blocks: int = 2700
+    lineage_check: bool = True
+    lineage_max_rel_l2: float = 0.30
+    lineage_ratio: float = 0.5
+    # the overall time cap of one entry's lineage pass; past it the entry is
+    # logged and judged as normal (never refused on a partial pass)
+    lineage_entry_timeout_seconds: float = 300.0
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -190,6 +224,23 @@ def config_problems(c: ArchConfig) -> list[str]:
     if isinstance(c.live_guard_tau, bool) or not isinstance(c.live_guard_tau, (int, float)) \
             or not float(c.live_guard_tau) < 1.0:
         out.append("live_guard_tau must be a number < 1 (< 0 = off)")
+    if not isinstance(c.lineage_check, bool):
+        out.append("lineage_check must be true or false")
+    if c.lineage_mode not in ("off", "shadow", "enforce"):
+        out.append('lineage_mode must be "off", "shadow" or "enforce"')
+    if c.lineage_design_match not in ("all", "any"):
+        out.append('lineage_design_match must be "all" or "any"')
+    if not isinstance(c.lineage_vacate_king, bool):
+        out.append("lineage_vacate_king must be true or false")
+    v = c.lineage_entry_timeout_seconds
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+            or not 0.0 < float(v) <= 3600.0:
+        out.append("lineage_entry_timeout_seconds must be a number in (0, 3600]")
+    for k, hi in (("lineage_max_rel_l2", 2.0), ("lineage_ratio", 1.0)):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or not 0.0 < float(v) <= hi:
+            out.append(f"{k} must be a number in (0, {hi:g}]")
     if not 0.0 < c.window_ratio_floor < 1.0:
         out.append("window_ratio_floor must be in (0, 1)")
     if not 1.0 <= c.batch_slack <= 4.0:
@@ -224,6 +275,16 @@ def config_problems(c: ArchConfig) -> list[str]:
     if c.enabled and not _digest_ref(c.pod_image):
         out.append("pod_image must be pinned as <repo>@sha256:<64 hex> when enabled")
     return out
+
+
+def lineage_mode_in_force(c) -> str:
+    """The lineage rule's mode: ``lineage_mode``, or ``"off"`` when the old
+    ``lineage_check = false`` switch is set (back-compat alias). A config
+    object without the fields (a test double) is ``"off"``."""
+    if getattr(c, "lineage_check", True) is False:
+        return "off"
+    mode = getattr(c, "lineage_mode", "off")
+    return mode if mode in ("off", "shadow", "enforce") else "off"
 
 
 def public_suite_problems(c: ArchConfig) -> list[str]:

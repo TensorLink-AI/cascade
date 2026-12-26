@@ -71,11 +71,14 @@ production collaborators: :class:`PinFilePool`, :class:`SSHEvalHost`,
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
@@ -537,6 +540,59 @@ class LaneDInputsSource:
             log.info("lane_d_gate_prefetch settlement %d: no plan (%s: %s)", b,
                      type(e).__name__, e)
             return None
+
+    # ── owner 2026-12-26: no private checkpoint outlives its settlement ─────
+
+    def public_digests(self) -> frozenset:
+        """The checkpoints that are already public: the house (the signed
+        pointer's and the state's), the sitting KING_D and every prior king
+        (each was crowned, and a crown is published to the Hub / R2 / HF
+        mirrors and ``champions/lane_d/index.json``, W13). Raises when the
+        house or the state cannot be read (no purge on a guessed set)."""
+        house = self._house()
+        state = self._state(house)
+        out = {str(house["digest"]), str(state["house"]["digest"]),
+               str(state["king"]["digest"])}
+        out |= {str(k["digest"]) for k in state.get("prior_kings") or ()}
+        return frozenset(out)
+
+    def purge_private(self, boundary: int, *, phase: str) -> dict:
+        """Delete every non-public checkpoint (:meth:`public_digests`) from
+        the eval host's cache and the bench host's cache and work dir: a
+        third-party Lium host can copy what it holds, and a private
+        challenger is refetched from the vault by the settlement that next
+        needs it. The box calls it at the start of every lane D settlement
+        (after a crash) and in its ``finally`` (success or failure,
+        :meth:`~cascade.validator.lane_d_wiring.LaneDStep.__call__`).
+        Returns ``{host role: host reply | None}``; never raises (a failed
+        purge is a WARNING ``lane_d_private_purge_failed``, never a
+        settlement fault)."""
+        b = int(boundary)
+        try:
+            keep = self.public_digests()
+        except Exception as e:  # noqa: BLE001 — no keep set: nothing is deleted
+            log.warning("lane_d_private_purge_failed settlement %d phase=%s: no public set "
+                        "(%s: %s); nothing purged", b, phase, type(e).__name__, e)
+            return {}
+        out: dict[str, dict | None] = {}
+        for role, host in (("eval", self._eval_host), ("bench", self._bench_host)):
+            purge = getattr(host, "purge", None)
+            if not callable(purge):
+                continue
+            try:
+                got = purge(keep)
+            except Exception as e:  # noqa: BLE001 — never the settlement's fault
+                log.warning("lane_d_private_purge_failed settlement %d phase=%s host=%s: "
+                            "%s: %s", b, phase, role, type(e).__name__, e)
+                out[role] = None
+                continue
+            out[role] = got
+            log.info("lane_d_private_purge settlement %d phase=%s host=%s removed=%s "
+                     "work_removed=%d kept=%s", b, phase, role,
+                     [str(d)[:16] for d in got.get("removed") or ()],
+                     len(got.get("work_removed") or ()),
+                     [str(d)[:16] for d in got.get("kept") or ()])
+        return out
 
     # ── the reads, in order ─────────────────────────────────────────────────
 
@@ -1322,7 +1378,30 @@ def sealed_grant(grant: dict, sealed: Mapping, names, *, entry_key=None) -> dict
 # :meth:`SSHEvalHost.remote_command`).
 REMOTE_KILL_GRACE_S = 30
 REMOTE_LOCK_NAME = ".lane_d_eval.lock"
+# Owner 2026-12-26: the private-checkpoint purge's bound (seconds; it waits on
+# the eval lock behind an orphaned request at most this long).
+PURGE_TIMEOUT_S = 300.0
 
+
+
+# str.splitlines' line boundaries (\r\n is \r then \n: an empty piece between).
+_LINE_BREAKS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028",
+                "\u2029")
+_NON_SPACE = re.compile(r"\S")
+
+
+def last_output_line(text: str) -> str | None:
+    """``[ln for ln in text.splitlines() if ln.strip()][-1]`` (``None`` when
+    no line is blank-free) without splitting a 177 MB reply into a list of
+    copies (2026-12-26): line ends are found from the end; ``\\S`` is
+    ``str.strip``'s whitespace rule (both are ``Py_UNICODE_ISSPACE``)."""
+    end = len(text)
+    while end > 0:
+        start = max(text.rfind(c, 0, end) for c in _LINE_BREAKS) + 1
+        if _NON_SPACE.search(text, start, end):
+            return text[start:end]
+        end = start - 1
+    return None
 
 
 STDERR_TAIL_CHARS = 600
@@ -1399,7 +1478,8 @@ class SSHEvalHost:
                                f"{self.host_name or '(any/final stage)'}")
         return hosts[0]
 
-    def remote_command(self, host, args: list[str], timeout_s: float | None = None) -> str:
+    def remote_command(self, host, args: list[str], timeout_s: float | None = None, *,
+                       module: str = "cascade.eval.lane_d_forecasts") -> str:
         """The remote shell command of one eval-host request.
 
         A local ``subprocess.run(timeout=)`` kills only the local ``ssh``; the
@@ -1422,16 +1502,17 @@ class SSHEvalHost:
             lock = f"{self.cache_dir.rstrip('/') or '/'}/{REMOTE_LOCK_NAME}"
             prep = f"mkdir -p {shlex.quote(self.cache_dir)} && "
             argv += ["flock", lock]
-        argv += [host.remote_python, "-m", "cascade.eval.lane_d_forecasts", *args]
+        argv += [host.remote_python, "-m", module, *args]
         return (f"cd {shlex.quote(host.workdir)} && {prep}{env}"
                 + " ".join(shlex.quote(a) for a in argv))
 
     def _ssh(self, host, args: list[str], payload: bytes,
-             timeout_s: float | None = None) -> str:
+             timeout_s: float | None = None, *,
+             module: str = "cascade.eval.lane_d_forecasts") -> str:
         from ..trainer.remote import build_ssh_argv
 
         limit = self.timeout_s if timeout_s is None else float(timeout_s)
-        cmd = self.remote_command(host, args, timeout_s=limit)
+        cmd = self.remote_command(host, args, timeout_s=limit, module=module)
         proc = self._run(build_ssh_argv(host, cmd), input=payload, capture_output=True,
                          timeout=limit, check=False)
         if proc.returncode == 124:
@@ -1459,6 +1540,26 @@ class SSHEvalHost:
         doc = json.loads(self._ssh(host, ["hello"], b""))
         self._host = host
         return doc
+
+    def purge(self, keep) -> dict:
+        """Owner 2026-12-26: delete every checkpoint in the host's cache that
+        is not in ``keep`` (the public digests; live leases are kept by the
+        host). Runs under the eval lock (never beside a forecast) and needs
+        no hello first (the settlement-start purge runs before one). Returns
+        the host's :data:`~cascade.eval.lane_d_cache.PURGE_SCHEMA` reply;
+        raises when the host does not confirm it."""
+        from ..eval.lane_d_cache import PURGE_SCHEMA
+
+        host = self._host or self._resolve()
+        args = ["purge", "--cache-dir", self.cache_dir, "--budget-bytes",
+                str(self.budget_bytes)]
+        for dg in sorted(set(keep)):
+            args += ["--keep", str(dg)]
+        reply = json.loads(self._ssh(host, args, b"", timeout_s=PURGE_TIMEOUT_S,
+                                     module="cascade.eval.lane_d_cache"))
+        if not isinstance(reply, dict) or reply.get("schema") != PURGE_SCHEMA:
+            raise RuntimeError(f"{host.name}: not a {PURGE_SCHEMA} reply")
+        return reply
 
     def set_pinned(self, *, king_d: str, house: str) -> None:
         """KING_D and the house: the eval host's cache never evicts them."""
@@ -1565,9 +1666,83 @@ class SSHEvalHost:
             args += ["--score-cache-dir", self.score_cache_dir]
         if host.chain_toml:
             args += ["--chain-toml", host.chain_toml]
-        payload = json.dumps({**request, "grants": grants}, sort_keys=True).encode("utf-8")
+        body = {**request, "grants": grants}
         limit = self.timeout_s * max(1, len(request.get("need") or {}))
-        return json.loads(self._ssh(host, args, payload, timeout_s=limit))
+
+        def write(fp) -> None:
+            # json.dumps(body, sort_keys=True).encode("utf-8"), byte for byte,
+            # one piece at a time (cascade.shared.json_stream)
+            from ..shared.json_stream import iter_json_bytes
+
+            for piece in iter_json_bytes(body, sort_keys=True):
+                fp.write(piece)
+
+        def release() -> None:
+            # 2026-12-26 (memory): the judge request's prior state is on the
+            # wire; nothing on the box reads it again (lane_d.remote_judge).
+            judge = request.get("judge")
+            if isinstance(judge, dict):
+                judge.pop("state", None)
+
+        line = self._ssh_spooled(host, args, write, timeout_s=limit, release=release)
+        return json.loads(line)
+
+    def _ssh_spooled(self, host, args: list[str], write: Callable[[Any], None], *,
+                     timeout_s: float, release: Callable[[], None] | None = None) -> str:
+        """:meth:`_ssh` for a request and a reply each the size of the lane D
+        state (``settle``: 177 MB of JSON each way, 2026-12-26). With the real
+        ``subprocess.run`` the request is written by ``write(fp)`` into a temp
+        file that is the ssh's stdin and the reply goes to a temp file, so
+        neither the payload bytes, nor the captured stdout, its decoded copy
+        and its split lines sit in this process; ``release()`` runs once the
+        request is spooled, before the host is called. An injected ``run``
+        (tests) gets the same bytes as ``input=``. The answer is the same:
+        the last non-blank stdout line (:func:`last_output_line`), the same
+        errors."""
+        from ..trainer.remote import build_ssh_argv
+
+        cmd = self.remote_command(host, args, timeout_s=float(timeout_s))
+        argv = build_ssh_argv(host, cmd)
+        if self._run is not subprocess.run:
+            buf = io.BytesIO()
+            write(buf)
+            payload = buf.getvalue()
+            del buf
+            if release is not None:
+                release()
+            proc = self._run(argv, input=payload, capture_output=True, timeout=timeout_s,
+                             check=False)
+            del payload
+            text = self._checked_stdout(host, proc, proc.stdout, timeout_s)
+        else:
+            with tempfile.TemporaryFile(prefix="lane_d_settle_req.") as req, \
+                    tempfile.TemporaryFile(prefix="lane_d_settle_out.") as out:
+                write(req)
+                req.flush()
+                req.seek(0)
+                if release is not None:
+                    release()
+                proc = subprocess.run(argv, stdin=req, stdout=out, stderr=subprocess.PIPE,
+                                      timeout=timeout_s, check=False)
+                out.seek(0)
+                text = self._checked_stdout(host, proc, out.read(), timeout_s)
+        line = last_output_line(text)
+        del text
+        if line is None:
+            raise RuntimeError(f"{host.name}: lane D eval host answered nothing: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        return line
+
+    @staticmethod
+    def _checked_stdout(host, proc, raw: bytes | None, timeout_s: float) -> str:
+        """:meth:`_ssh`'s exit checks; then the stdout ``raw`` as text."""
+        if proc.returncode == 124:
+            raise RuntimeError(f"{host.name}: lane D eval host request timed out on the host "
+                               f"(timeout {max(1, int(timeout_s) - REMOTE_KILL_GRACE_S)}s)")
+        if proc.returncode != 0:
+            raise RuntimeError(f"{host.name}: lane D eval host exited {proc.returncode}: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        return (raw or b"").decode("utf-8")
 
     def public_scores(self, digest: str, *, context: int, horizon: int, draws,
                       block_hash: str, max_channels: int, keep: dict | None = None) -> dict:

@@ -73,6 +73,27 @@ def write_text_atomic(path: str | os.PathLike, text: str, *, backup: bool = Fals
     _fsync_dir(p.parent)
 
 
+def write_chunks_atomic(path: str | os.PathLike, chunks) -> None:
+    """:func:`write_text_atomic` of the concatenation of ``chunks`` (bytes),
+    written as they come: a 100+ MB file is never one string in memory (the
+    lane D state, 2026-12-26)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        with open(tmp, "wb") as f:
+            for c in chunks:
+                f.write(c)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    os.replace(tmp, p)
+    _fsync_dir(p.parent)
+
+
 def read_text_with_backup(path: str | os.PathLike, parse: Callable[[str], T]) -> tuple[T | None, str]:
     """``(parse(main), "main")``, else ``(parse(bak), "backup")``, else
     ``(None, "absent")`` when neither file exists, else ``(None, "unreadable")``."""

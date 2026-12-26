@@ -395,6 +395,15 @@ judged once; a loser is never re-judged on new windows.
 that clears the bar and the gate is crowned at that settlement's verdict. A clear held only by a bench outage
 is `bench_hold` and is decided when the sweep runs.
 
+**Private checkpoints never stay on a rented pod** (owner 2026-12-26). The
+eval and bench hosts are third-party Lium pods. At the start of every lane D
+settlement and again when it ends (success or failure), the box deletes from
+both hosts' caches (and the bench host's sweep copies) every checkpoint that
+is not public: only KING_D, the house and the prior (published) kings stay.
+A challenger is fetched from the vault for the settlement that judges it and
+refetched if a later one needs it again (`python -m cascade.eval.lane_d_cache
+purge`; log tags `lane_d_private_purge`, `lane_d_private_purge_failed`).
+
 ## The house, the gate, the sentinel
 
 **The house** is our own lane A king (the final one, Cascade I, now that lane

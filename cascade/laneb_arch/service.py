@@ -506,6 +506,22 @@ def _mark_bad(provider, pod: PodHandle) -> None:
             _log.warning("lane B arch: mark_bad %s failed: %s", pod.pod_id, e)
 
 
+def _scrub(ctx: JobContext, pod: PodHandle, key: str) -> None:
+    """Owner 2026-12-26 (a third-party Lium host can copy what it holds):
+    delete the entry and any private king files from the judge pod before
+    it is terminated (:meth:`~.pod.Transport.scrub`), whatever the job's
+    outcome. Belt and braces: the pod is terminated next anyway, so a failed
+    scrub is logged and never delays or blocks the terminate."""
+    try:
+        scrub = getattr(ctx.transport(pod), "scrub", None)
+        if not callable(scrub):
+            return
+        scrub()
+        emit("scrub", "ok", key)
+    except Exception as e:  # noqa: BLE001 — the terminate still runs
+        emit("scrub", "fail", key, err=type(e).__name__)
+
+
 def run_job(ctx: JobContext, key: str) -> str:
     """Drive ``key`` to a ledger outcome; returns the job's final status.
     Never raises for a job-level fault; the pod is always terminated."""
@@ -618,6 +634,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         return st
     finally:
         if pod is not None:
+            _scrub(ctx, pod, key)
             try:
                 ctx.provider.terminate(pod.pod_id)
                 j = led.get(key)

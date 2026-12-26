@@ -501,16 +501,32 @@ class ArchIntake:
         bf5eee40 were. ``crowned`` = every arch king's entry digest (the lane
         B state's ``wins`` + ``history``). An entry this rule closed before it
         existed (closed ``judged``, no loss / refusal / crown in the ledger,
-        at least one such pass) is reopened (``revealed``)."""
+        at least one such pass) is reopened (``revealed``).
+
+        Owner 2026-12-26: an entry with a VOIDED verdict (``job["voided"]``:
+        the king it lost to was vacated as derived from its private entry,
+        :func:`.crown.void_victim`) is reopened as well, unless a verdict
+        folded after the void (``folded_at > voided_at``) closes it again."""
         crowned = {str(d) for d in crowned}
         final: dict[str, str] = {}
         pending: set[str] = set()
+        # owner 2026-12-26: an entry whose verdict against a king was voided
+        # (the king was vacated as derived from it, crown.void_victim) is
+        # reopened, unless a verdict folded after the void closes it again
+        voided: dict[str, int] = {}
         for j in arch_jobs.values():
-            if j.get("role"):
+            if not j.get("role") and j.get("voided"):
+                d = str(j["entry_digest"])
+                voided[d] = max(voided.get(d, 0), int(j.get("voided_at") or 0))
+        for j in arch_jobs.values():
+            if j.get("role") or j.get("voided"):
                 continue
             d, row = str(j["entry_digest"]), j.get("row") or {}
             if j["status"] == "refused":
                 final[d] = "refused"
+            elif j["status"] == "folded" and not row.get("inconclusive") and d in voided \
+                    and int(j.get("folded_at") or 0) <= voided[d] and d not in crowned:
+                pending.add(d)                # superseded by the void
             elif j["status"] == "folded" and not row.get("inconclusive"):
                 if d in crowned:
                     final[d] = "crowned"
@@ -518,6 +534,7 @@ class ArchIntake:
                     pending.add(d)            # not a verdict against the sitting king
                 else:
                     final.setdefault(d, "judged")
+        pending |= set(voided) - crowned
         out = []
         for d, why in sorted(final.items()):
             rec = self._entries.get(d)
