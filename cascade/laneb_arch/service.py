@@ -748,7 +748,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
              bar_faults=lh.bar_faults + ph.bar_faults)
         return judge(lh, ph, ctx.terms, seed=f"laneb-arch|{key}" + ("" if tag == "bar" else
                                                                     f"|{tag}"),
-                     public_expected=len(pub_w), public_weight=ctx.cfg.public_weight)
+                     public_expected=len(pub_w), public_weight=ctx.cfg.public_weight,
+                     live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None))
 
     v = verdict_vs(bar_q, "bar")
     extra = {}

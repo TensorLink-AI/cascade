@@ -367,7 +367,8 @@ class Verdict:
 
 
 def judge(live: HalfScores, public: HalfScores, terms: ConsensusTerms, *,
-          seed: str, public_expected: int, public_weight: float = 0.0) -> Verdict:
+          seed: str, public_expected: int, public_weight: float = 0.0,
+          live_guard_tau: float | None = None) -> Verdict:
     """The arch verdict (module docstring). Raises :class:`JobFailed` on
     ``n = 0`` live windows or an empty / partial public suite."""
     if live.x.size == 0:
@@ -390,6 +391,13 @@ def judge(live: HalfScores, public: HalfScores, terms: ConsensusTerms, *,
                        f"{terms.min_target_clusters}", "", faults)
     guard_ok = plcb >= -terms.tau_public
     guard_reason = "" if guard_ok else f"public LCB {plcb:.4f} < -{terms.tau_public}"
+    if live_guard_tau is not None and float(live_guard_tau) >= 0.0 \
+            and not lcb >= -float(live_guard_tau):
+        # main-only live guard (ArchConfig.live_guard_tau): never a pass on a
+        # live loss, whatever the public half says
+        guard_ok = False
+        live_reason = f"live LCB {lcb:.4f} < -{float(live_guard_tau)}"
+        guard_reason = f"{guard_reason}; {live_reason}" if guard_reason else live_reason
     w = float(public_weight)
     if w > 0.0:
         clcb, cgain = combined_stat(live, public, w, alpha=terms.alpha, B=terms.bootstrap_B,
