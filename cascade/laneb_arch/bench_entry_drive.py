@@ -54,6 +54,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .bench_entry import (
+    BENCH_SIDE_CHANNELS,
     DEFAULT_SETTINGS,
     OVERRIDE_RE,
     OVERRIDE_SUITES,
@@ -471,9 +472,10 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
             raise BenchRefused(f"entry refused: {e}") from e
     if art.entry_digest != digest:
         raise BenchRefused(f"{entry_dir} is entry {art.entry_digest[:16]}, not {digest[:16]}")
-    if art.side_inputs:
-        raise BenchRefused(f"entry declares side inputs {list(art.side_inputs)}: the public "
-                           "suites carry none")
+    bad_side = [c for c in art.side_inputs if c not in BENCH_SIDE_CHANNELS]
+    if bad_side:
+        raise BenchRefused(f"entry declares side inputs {bad_side}: the public suites carry "
+                           f"only {list(BENCH_SIDE_CHANNELS)} (the judge's public-half rule)")
     pinned = pinned_revisions(root)
     override = args.data_revision_override
     if override is not None:

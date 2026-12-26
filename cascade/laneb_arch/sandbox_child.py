@@ -363,7 +363,8 @@ def main(argv: list[str]) -> int:  # pragma: no cover — runs inside the pod sa
                 q, info = bench_quantiles(pm, cfg, model, hists, context=int(spec["context"]),
                                           horizon=int(header["horizon"]),
                                           device=spec["device"],
-                                          contexts=tuple(spec["contexts"]))
+                                          contexts=tuple(spec["contexts"]),
+                                          side_inputs=side_inputs, side=side)
                 if counter is not None:
                     counter.check()
                     moe_rule.verify_snapshot(pm, snap)

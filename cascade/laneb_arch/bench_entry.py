@@ -102,6 +102,38 @@ OVERRIDE_SUITES = ("gift", "boom", "time")
 # the release's pyramid through lane_d_scorer._load_model). Default: an entry.
 MODELS = ("entry", "reference")
 REFERENCE_FORMAT = "lane-b-reference"
+# Side inputs on the public suites (owner 2026-12-26: "adapt the benchmark to
+# an entry's declared side inputs if it stays within the rules and adds no
+# leakage"): supplied EXACTLY as the lane B judge supplies them to its PUBLIC
+# half (side.side_request: a public window has no known origin or step, so
+# anchor_ts = step_s = 0 and every window is its own graph cohort):
+# calendar/1 = all zeros ("unknown", side.calendar_features at anchor 0) and
+# graph/1 = [X, X, X] of the window's own history (side.graph_features, a
+# singleton cohort). Both are functions of the HISTORY the sidecar sends and
+# nothing else: the bench server never receives a target, a timestamp or a
+# series id. text/1 / vision/1 need the judge's pinned encoders: refused.
+BENCH_SIDE_CHANNELS = ("calendar/1", "graph/1")
+SIDE_RULE = {"calendar/1": "judge public-half rule: unknown origin and step -> all-zero "
+                           "features (side.calendar_features, anchor_ts = step_s = 0)",
+             "graph/1": "judge public-half rule: singleton cohort -> [X, X, X] of the "
+                        "window's own history (side.graph_features)"}
+
+
+def public_side(histories, channels) -> dict:
+    """The side arrays (``sandbox_child.SIDE_KEYS`` names) of one bench batch
+    under the judge's public-half rule (:data:`SIDE_RULE`). Reads the
+    histories only; ``{}`` for an entry without side inputs."""
+    from .side import GRAPH, graph_features
+
+    chans = tuple(channels or ())
+    if not chans:
+        return {}
+    n = len(histories)
+    zeros = [0] * n
+    out = {"anchor_ts": np.zeros(n, dtype=np.int64), "step_s": np.zeros(n, dtype=np.int64)}
+    if GRAPH in chans:
+        out["graph"] = graph_features(list(histories), [-1] * n, zeros, zeros)
+    return out
 
 
 # ── the request ─────────────────────────────────────────────────────────────
@@ -131,9 +163,12 @@ def checked_request(doc) -> dict:
     ent = doc.get("entry")
     if not isinstance(ent, Mapping) or type(ent.get("context")) is not int:
         raise ValueError("request entry.context must be an int")
-    if ent.get("side_inputs"):
-        raise ValueError("an entry with side inputs cannot be benched (the public suites "
-                         "carry no side information)")
+    side_in = ent.get("side_inputs") or []
+    if not isinstance(side_in, list) or len(set(side_in)) != len(side_in) \
+            or any(c not in BENCH_SIDE_CHANNELS for c in side_in):
+        raise ValueError(f"entry side_inputs must be unique channels from "
+                         f"{list(BENCH_SIDE_CHANNELS)} (text / vision need the judge's "
+                         "pinned encoders)")
     ctxs = doc.get("contexts")
     if not isinstance(ctxs, list) or not ctxs or not all(type(c) is int for c in ctxs) \
             or ent["context"] not in ctxs:
@@ -158,12 +193,13 @@ def checked_request(doc) -> dict:
 
 def sandbox_spec(req: Mapping) -> dict:
     """The entry's sandbox spec: ``pod_job.run_job``'s ``common`` + the
-    entry fields (``which = entry``), no side inputs."""
+    entry fields (``which = entry``) and its declared side inputs."""
     return {"pyramid_sha256": req["pyramid_sha256"], "base_moe": dict(req["base_moe"]),
             "contexts": [int(c) for c in req["contexts"]], "device": "cuda",
             "param_cap": int(req["param_cap"]),
             "which": "king" if req.get("model") == "reference" else "entry",
-            "context": int(req["entry"]["context"]), "side_inputs": []}
+            "context": int(req["entry"]["context"]),
+            "side_inputs": list(req["entry"].get("side_inputs") or [])}
 
 
 def pinned_revisions(code_root: Path) -> dict[str, str]:
@@ -194,8 +230,10 @@ class ForecastServer:
     entry fails (``EntryFault``: its own error, NaN, timeout) is answered
     ``ok = false`` and counted; the sidecar then drops that dataset."""
 
-    def __init__(self, session, path, *, timeout: float | None = None) -> None:
+    def __init__(self, session, path, *, timeout: float | None = None,
+                 side_inputs=()) -> None:
         self.session = session
+        self.side_inputs = tuple(side_inputs or ())
         self.path = str(path)
         self.timeout = timeout
         self._lock = threading.Lock()
@@ -251,7 +289,11 @@ class ForecastServer:
         t0 = time.perf_counter()
         with self._lock:
             try:
-                q, info = self.session.bench(hists, h, timeout=self.timeout)
+                if self.side_inputs:
+                    q, info = self.session.bench(hists, h, timeout=self.timeout,
+                                                 side=public_side(hists, self.side_inputs))
+                else:
+                    q, info = self.session.bench(hists, h, timeout=self.timeout)
                 err = None
             except EntryFault as e:
                 err = (e.code, e.detail)
@@ -517,7 +559,9 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
             return status
         sock_dir = Path(tempfile.mkdtemp(prefix="laneb-bench-"))
         os.chmod(sock_dir, 0o700)
-        server = ForecastServer(sess, sock_dir / "sock", timeout=CALL_SECONDS).start()
+        side_in = tuple(req["entry"].get("side_inputs") or ())
+        server = ForecastServer(sess, sock_dir / "sock", timeout=CALL_SECONDS,
+                                side_inputs=side_in).start()
         report_path = out / "sidecar-report.json"
         rc = None
         try:
@@ -548,7 +592,8 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
                 report = None
         doc = summarise(report, req, pinned=expected, server=server.stats(),
                         extra={"sidecar": {"rc": rc, "seconds": round(sweep_s, 1)},
-                               "wall_s": round(time.time() - t_start, 1), **disguise})
+                               "wall_s": round(time.time() - t_start, 1), **disguise,
+                               "side_inputs": {c: SIDE_RULE[c] for c in side_in}})
         _write_json(out / RESULT_FILE, doc)
         if report is None:
             stage("error", error=f"the sidecar wrote no report (rc={rc}); see {SIDECAR_LOG}")
@@ -580,8 +625,8 @@ if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
 
 
-__all__ = ["DEFAULT_SETTINGS", "ForecastServer", "MODELS", "OVERRIDE_RE", "OVERRIDE_SUITES",
+__all__ = ["DEFAULT_SETTINGS", "BENCH_SIDE_CHANNELS", "ForecastServer", "MODELS", "SIDE_RULE", "OVERRIDE_RE", "OVERRIDE_SUITES",
            "REFERENCE_FORMAT",
            "REQUEST_SCHEMA", "RESULT_SCHEMA",
-           "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "run",
+           "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "public_side", "run",
            "sandbox_spec", "sidecar_argv", "sidecar_env", "summarise", "write_checkpoint_dir"]
