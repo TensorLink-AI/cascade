@@ -226,13 +226,19 @@ class Ledger:
                 if is_defence(j) and j["status"] == "judged"
                 and int(j["settlement"]) <= int(boundary)]
 
-    def folded(self, key: str, boundary: int) -> None:
+    def folded(self, key: str, boundary: int, *, stale: str | None = None) -> None:
+        """``judged`` -> ``folded``. ``stale`` (the fold's ``stale_reason``)
+        is kept on the job: a stale row is not a verdict against the sitting
+        king, so the entry stays open (:meth:`entry_done`, intake
+        ``sync_from_ledger``)."""
         job = self._job(key)
         if job["status"] == "folded":
             raise LedgerError(f"{key}: already folded (never pay twice)")
         if job["status"] != "judged":
             raise LedgerError(f"{key}: fold on a {job['status']} job")
         job.update(status="folded", folded_at=int(boundary))
+        if stale:
+            job["stale"] = str(stale)
 
     def entry_done(self, entry_digest: str, king_digest: str) -> bool:
         """True when ``entry`` has a conclusive verdict against ``king`` or
@@ -243,6 +249,8 @@ class Ledger:
                 continue
             if j["status"] == "refused":
                 return True
+            if j.get("stale"):
+                continue                      # folded stale: never a verdict
             if j["king_digest"] == king_digest and j["status"] in ("judged", "folded") \
                     and not (j.get("row") or {}).get("inconclusive"):
                 return True

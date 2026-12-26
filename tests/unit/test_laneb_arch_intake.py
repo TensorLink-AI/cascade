@@ -215,3 +215,62 @@ def test_wsgi_queue_route(tmp_path):
                         "REMOTE_ADDR": "127.0.0.1"}, start))
     assert got["status"].startswith("200") and json.loads(out) == {"entries": []}
     np.testing.assert_equal(got["status"][:3], "200")
+
+
+def _revealed(tmp_path, name="e"):
+    """A fresh intake with one revealed entry (the flow above, short)."""
+    reads = Reads()
+    it = _intake(tmp_path, reads)
+    body, d = _entry(tmp_path / name)
+    _sub(it, HK, d, body)
+    _upload(it.storage, HK, d, tmp_path / name)
+    _ready(it, HK, d)
+    reads.reveals[(HK, d)] = (1010, NOW + 600)
+    it.refresh()
+    assert len(it.revealed_entries(tmp_path / "cache")) == 1
+    return it, d
+
+
+def _job(d, *, passed, stale=None, king="k" * 64):
+    j = {"entry_digest": d, "king_digest": king, "status": "folded",
+         "row": {"inconclusive": "", "passed": passed}}
+    if stale:
+        j["stale"] = stale
+    return j
+
+
+def test_stale_pass_keeps_entry_open(tmp_path):
+    """2026-12-26 (6c976064): a pass folded stale because the king changed
+    while it was judged is not a verdict; the entry stays open."""
+    it, d = _revealed(tmp_path)
+    closed = it.sync_from_ledger({"a": _job(d, passed=True, stale="king changed since judged")})
+    assert closed == [] and len(it.revealed_entries(tmp_path / "cache")) == 1
+
+
+def test_uncrowned_pass_keeps_entry_open_crowned_closes(tmp_path):
+    it, d = _revealed(tmp_path)
+    assert it.sync_from_ledger({"a": _job(d, passed=True)}) == []          # out-ranked / stale
+    assert len(it.revealed_entries(tmp_path / "cache")) == 1
+    assert it.sync_from_ledger({"a": _job(d, passed=True)}, crowned=[d]) == [d]
+    assert it.revealed_entries(tmp_path / "cache") == []
+
+
+def test_loss_closes_even_with_an_earlier_uncrowned_pass(tmp_path):
+    it, d = _revealed(tmp_path)
+    jobs = {"a": _job(d, passed=True, stale="king changed since judged"),
+            "b": _job(d, passed=False, king="m" * 64)}
+    assert it.sync_from_ledger(jobs) == [d]
+    assert it.revealed_entries(tmp_path / "cache") == []
+
+
+def test_wrongly_closed_entry_is_reopened(tmp_path):
+    """An entry the old rule closed on an uncrowned pass is reopened."""
+    it, d = _revealed(tmp_path)
+    it.close(d, "judged")                                    # what the old rule did
+    assert it.revealed_entries(tmp_path / "cache") == []
+    assert it.sync_from_ledger({"a": _job(d, passed=True)}) == []
+    assert len(it.revealed_entries(tmp_path / "cache")) == 1
+    # a refusal or a crown is never reopened
+    it.close(d, "refused")
+    assert it.sync_from_ledger({"a": _job(d, passed=True)}) == []
+    assert it.revealed_entries(tmp_path / "cache") == []

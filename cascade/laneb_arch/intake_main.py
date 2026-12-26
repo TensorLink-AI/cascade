@@ -98,7 +98,11 @@ def sync_once(intake, lane_b_state: Path | None) -> list[str]:
     if lane_b_state is not None and lane_b_state.is_file():
         try:
             doc = json.loads(lane_b_state.read_text(encoding="utf-8"))
-            closed = intake.sync_from_ledger(doc.get("arch_jobs") or {})
+            crowned = [w.get("rebased_pointer") for w in
+                       [*(doc.get("wins") or {}).values(), *(doc.get("history") or [])]
+                       if isinstance(w, dict) and w.get("domain") == "arch"
+                       and w.get("rebased_pointer")]
+            closed = intake.sync_from_ledger(doc.get("arch_jobs") or {}, crowned)
         except Exception as e:  # noqa: BLE001
             log.warning("laneb_arch_intake ledger sync failed (%s)", type(e).__name__)
     for d in closed:

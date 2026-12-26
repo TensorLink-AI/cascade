@@ -47,7 +47,7 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path, PurePosixPath
 
 from ..lane_d.intake import IntakeError
@@ -421,26 +421,60 @@ class ArchIntake:
             rec.update(state=CLOSED, closed_reason=str(reason))
             self._commit(before)
 
-    def sync_from_ledger(self, arch_jobs: Mapping[str, Mapping]) -> list[str]:
-        """Close every open entry the arch ledger finished: refused, or a
-        folded conclusive verdict. Abandoned (our fault) / inconclusive stay
-        open."""
-        done = {}
+    def sync_from_ledger(self, arch_jobs: Mapping[str, Mapping],
+                         crowned: Iterable[str] = ()) -> list[str]:
+        """Close every open entry the arch ledger finished: refused, a folded
+        LOSS, or a crown. Abandoned (our fault) / inconclusive stay open.
+
+        A PASS that did not crown is never final (2026-12-26, miner report on
+        6c976064): the row was folded stale (the king changed while it was
+        judged) or out-ranked by a better pass in the same fold, so the entry
+        stays open and is judged against the sitting king, as 1243358e and
+        bf5eee40 were. ``crowned`` = every arch king's entry digest (the lane
+        B state's ``wins`` + ``history``). An entry this rule closed before it
+        existed (closed ``judged``, no loss / refusal / crown in the ledger,
+        at least one such pass) is reopened (``revealed``)."""
+        crowned = {str(d) for d in crowned}
+        final: dict[str, str] = {}
+        pending: set[str] = set()
         for j in arch_jobs.values():
             if j.get("role"):
                 continue
-            row = j.get("row") or {}
+            d, row = str(j["entry_digest"]), j.get("row") or {}
             if j["status"] == "refused":
-                done[j["entry_digest"]] = "refused"
+                final[d] = "refused"
             elif j["status"] == "folded" and not row.get("inconclusive"):
-                done[j["entry_digest"]] = "crowned" if row.get("crowned") else "judged"
+                if d in crowned:
+                    final[d] = "crowned"
+                elif j.get("stale") or row.get("passed"):
+                    pending.add(d)            # not a verdict against the sitting king
+                else:
+                    final.setdefault(d, "judged")
         out = []
-        for d, why in sorted(done.items()):
+        for d, why in sorted(final.items()):
             rec = self._entries.get(d)
             if rec is not None and rec["state"] in OPEN_STATES:
                 self.close(d, why)
                 out.append(d)
+        for d in sorted(pending - set(final)):
+            self.reopen(d)
         return out
+
+    def reopen(self, digest: str) -> bool:
+        """``closed`` (reason ``judged``) -> ``revealed`` for an entry whose
+        only folded verdicts are uncrowned passes (:meth:`sync_from_ledger`).
+        Anything else is left as it is. Returns whether it reopened."""
+        with self._lock:
+            rec = self._entries.get(digest)
+            if (rec is None or rec["state"] != CLOSED or rec.get("closed_reason") != "judged"
+                    or not rec.get("reveal_ts")):
+                return False
+            before = copy.deepcopy(self._entries)
+            rec.update(state=REVEALED, closed_reason=None)
+            self._commit(before)
+        log.warning("laneb_arch_intake reopened %s (an uncrowned pass is not a final verdict)",
+                    digest[:12])
+        return True
 
     def revealed_entries(self, cache_dir) -> list:
         """The revealed, open entries as :class:`.service.ArchEntry`, fetched
