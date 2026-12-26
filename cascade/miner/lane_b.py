@@ -54,6 +54,7 @@ examples (commit first with `cascade deploy --expert-domain energy,h720`):
   cascade lane-b pull-reference --dest ./laneb-reference
   cascade lane-b kings
   cascade lane-b pull-king --out ./laneb-king
+  cascade lane-b arch-submit https://submissions.cascadesub.net ./my-entry --wallet-name W --wallet-hotkey H
   cascade lane-b verify-repo ./my-generator
   cascade lane-b test ./my-generator --targets energy,h720 --base live --pool-dir ./pool
   cascade lane-b fund https://submissions.cascadesub.net --targets energy,h720 --ref REPO@DIGEST --declared-rows rows.json --gpu 8xH100 --wallet-name W --wallet-hotkey H --yes
@@ -72,6 +73,8 @@ def add_lane_b(sub: argparse._SubParsersAction) -> None:
     importlib.import_module("cascade.miner.lane_b_pull_reference").add_lane_b_pull_reference(lsub)
     # `lane-b kings` / `lane-b pull-king`: the crowned kings, published on the Hub
     importlib.import_module("cascade.miner.lane_b_kings").add_lane_b_kings(lsub)
+    # `lane-b arch-submit`: a Model design entry, encrypted to the entry key
+    importlib.import_module("cascade.miner.lane_b_arch").add_lane_b_arch(lsub)
 
     f = lsub.add_parser("fund", help="Fund one domain-expert leg with YOUR provider key (paid).")
     f.add_argument("intake_url", help="Operator intake base URL (https://…).")

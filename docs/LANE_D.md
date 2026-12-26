@@ -187,6 +187,40 @@ delays the reveal only delays their own forward-data clock.
 You must commit within `[lane_d] ready_ttl_blocks` of `ready_block`, or the
 entry expires as `ready_expired` and its slot is freed.
 
+### Uploads are encrypted to the validator (owner 2026-12-26)
+
+The vault bucket's own server-side encryption does not keep an entry private
+from anyone who holds the vault's S3 key, or from the storage provider: on
+2026-12-26 a lane B entry was copied out of the vault before it was judged.
+So `cascade lane-d submit` now encrypts every file before it leaves your
+machine, to the validator's X25519 entry public key pinned in `chain.toml`
+`[lane_d_ops] entry_pubkey` (`cascade entry-key` prints it and its key id).
+Only the validator box holds the private key. Nothing changes for you except
+updating the CLI.
+
+- Scheme `cascade-entry/1` (`cascade/shared/entry_crypt.py`): per file an
+  ephemeral X25519 key, HKDF-SHA256 to a per-file key, AES-256-GCM over 1 MiB
+  chunks, with the chunk index and a final flag in the associated data, so a
+  chunk cannot be dropped, reordered or truncated. A 76-byte header carries
+  the magic, the version, the key id (sha256 of the public key) and the
+  ephemeral public key. A file of `n` bytes uploads as
+  `76 + n + 16 * max(1, ceil(n / 1 MiB))` bytes.
+- The manifest, the digest and the commitment stay over your PLAINTEXT files,
+  exactly as before. The CLI sends `X-Entry-Encryption: cascade-entry/1:<key
+  id>` with the submit; the grants cover the encrypted sizes.
+- The intake refuses an unencrypted new submit (`encryption_required`: update
+  the CLI) and an upload sealed to another key (`entry_key_mismatch`). At
+  ready it reads each object's header (`not_encrypted`) and decrypts
+  `config.json` for its check (`decrypt_failed`).
+- The validator decrypts on the box. The eval pod never sees the private
+  key: each grant carries one derived key per file of that entry, and the pod
+  decrypts while it ingests and then re-hashes the plaintext. A file that
+  does not decrypt is `decrypt_failed`, a checkpoint fault.
+- A crowned king is published decrypted, as before.
+- Entries uploaded before the cutover stay plaintext and keep working. The
+  main-only `[lane_d_ops] allow_plaintext_uploads` (default false) is an
+  emergency override.
+
 There is no Object Lock on the vault (Hippius offers none). Integrity comes
 from content addressing: the object path carries the manifest digest
 (`lane-d/<hotkey>/<digest>/`), every read re-hashes, and an overwrite fails

@@ -119,9 +119,19 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
 
 ## Minimal command flow
 
-This release has **no `cascade` CLI command for Model design entries**.
 Entries go through the operator intake at `https://submissions.cascadesub.net`
-(`cascade/laneb_arch/intake.py`), in four steps. Every step is needed:
+(`cascade/laneb_arch/intake.py`), in four steps. Every step is needed.
+`cascade lane-b arch-submit https://submissions.cascadesub.net ./entry
+--wallet-name W --wallet-hotkey H` does steps 1 and 2 for you.
+
+**Uploads are encrypted (since 2026-12-26).** Every file must be uploaded
+sealed to the validator's entry key (`[lane_d_ops] entry_pubkey` in
+`chain.toml`; `cascade entry-key` prints it). The scheme is `cascade-entry/1`
+(X25519 + HKDF-SHA256 + AES-256-GCM in 1 MiB chunks), implemented in
+`cascade/shared/entry_crypt.py`. Only the validator can decrypt the files.
+`arch-submit` does the encryption. A submit without encryption is refused
+with `encryption_required`: update the CLI (`git pull`). `entry.json`, the
+digest and the commitment stay over your plaintext files.
 
 1. **Signed submit**: `POST /v1/lane-b-arch/submit` with the body set to the
    bytes of `entry.json`. The headers are `X-Miner-Hotkey`,
@@ -132,9 +142,12 @@ Entries go through the operator intake at `https://submissions.cascadesub.net`
    `cascade-lane-b-arch-submit:v1:<hotkey>:<digest>:<context>:<timestamp>:<sha256(body)>`.
    The hotkey must be registered. The reply is
    `{"status": "granted", "digest", "grants"}`.
-2. **Upload**: upload every file listed in `entry.json` to the private vault,
-   using the upload grants from that reply. The grants are secret, so never
-   log or print them.
+   Add the header `X-Entry-Encryption: cascade-entry/1:<key id>`. The
+   reply's `sealed.files` gives each file's encrypted size.
+2. **Upload**: upload every file listed in `entry.json`, each one sealed to
+   the entry key (`cascade.shared.entry_crypt.seal_file`), to the private
+   vault using the upload grants from that reply. The grants are secret, so
+   never log or print them.
 3. **Signed ready**: `POST /v1/lane-b-arch/ready` with the body `{}`, signed
    the same way with action `ready`. The intake finalises the upload and
    checks the object list and sizes (`upload_incomplete`, `missing_object`,

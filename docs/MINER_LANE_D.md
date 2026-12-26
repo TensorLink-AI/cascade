@@ -183,6 +183,17 @@ cascade lane-d status https://submissions.cascadesub.net --hotkey <ss58>
 on chain with an immediate reveal. Run it within `ready_ttl_blocks` (7200
 blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
 
+**Your upload is encrypted (since 2026-12-26).** `submit` encrypts every
+file to the validator's entry key before it leaves your machine (X25519 +
+AES-256-GCM; `cascade entry-key` prints the key and its id). Only the
+validator can decrypt it, so neither the vault's S3 key nor the storage
+provider can read your weights. You have nothing to do except update the CLI
+(`git pull`, then `pip install -e '.[hippius,chain]'`). The digest and the
+commitment are over your plaintext files, as before. An older CLI is refused
+with `encryption_required`. The encrypted copies are staged next to your
+entry directory during the upload, so leave room for one more copy of it on
+that disk. Details: [LANE_D.md](LANE_D.md#uploads-are-encrypted-to-the-validator-owner-2026-12-26).
+
 ## How it is scored
 
 - **Metric.** The geometric mean of the CRPS and MASE ratios against the

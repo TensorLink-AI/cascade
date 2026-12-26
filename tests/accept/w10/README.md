@@ -144,11 +144,14 @@ It runs W4's ingest guards locally, and the error codes are W4's
    and `X-Signature`: the hex sr25519 signature over
    `cascade-lane-d-submit:v1:<hotkey>:<digest>:<context>:<timestamp>:<sha256(body)>`.
    The body is the canonical manifest (`intake.canonical_manifest`).
-3. **The upload** through the grants (above). The bytes the vault receives
-   reassemble every file exactly.
-4. **The result** `data` has `digest`, `hotkey`, `context`, `upload_path` and
-   `uploaded_bytes` (the sum of the four sizes), and never `grants`. `submit`
-   commits nothing.
+3. **The upload** through the grants (above). Since 2026-12-26 every file is
+   sealed to `[lane_d_ops] entry_pubkey` first (`cascade.shared.entry_crypt`;
+   the submit carries `X-Entry-Encryption: cascade-entry/1:<key id>` and the
+   grants cover the sealed sizes): the vault receives only ciphertext, and it
+   decrypts with the entry key to every file exactly.
+4. **The result** `data` has `digest`, `hotkey`, `context`, `upload_path`,
+   `uploaded_bytes` (the sum of the four SEALED sizes) and `encrypted_to` (the
+   key id), and never `grants`. `submit` commits nothing.
 
 Errors:
 
