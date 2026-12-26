@@ -187,6 +187,7 @@ from ..eval.lane_d_scorer import (
     score_window,
 )
 from ..shared.lane_d_horizons import bands_on, cell_class
+from .lane_d_aug import aug_mode
 from .lane_d_bench import paired_gate, sweep_record_text
 from .lane_d_draw import draw_band_windows, draw_windows, freq_class
 from .lane_d_forward import eligible_windows, seen_on, seen_pick_ids, window_horizon
@@ -851,8 +852,8 @@ def _save_bench_rows(state_path, texts: dict[str, str]) -> None:
 
 def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
               block_hash: str | None, sentinel: str | None, bench,
-              texts: dict[str, str] | None = None, guard: dict | None = None
-              ) -> tuple[dict | None, dict[str, str]]:
+              texts: dict[str, str] | None = None, guard: dict | None = None,
+              aug: dict | None = None) -> tuple[dict | None, dict[str, str]]:
     """``(gate record, {digest: outcome})`` for this settlement's crowning
     candidates. No candidate: ``(None, {})`` and no host call. No ``bench``
     or no ``block_hash``: the §1.3b gate cannot run, so every candidate is
@@ -870,7 +871,13 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     record the eval host returned, ``None`` where none was computed (the
     in-process path). Given, each decided result's LCBs fold in the guard's
     (:func:`~.lane_d_guard.merge_into_gate`); a candidate the guard could
-    not judge is ``bench_hold`` (infrastructure: held, never crowned)."""
+    not judge is ``bench_hold`` (infrastructure: held, never crowned).
+
+    ``aug`` (owner 2026-12-26, only under ``aug_guard_mode = "enforce"``;
+    :func:`~.lane_d_aug_guard.enforce_folds`): per fresh clear, ``{}`` (the
+    augmentation guard passes it), ``{"folded": ...}`` (folded in as the
+    eval pool guard's) or ``None`` (``bench_hold``). ``None`` (off, shadow)
+    changes nothing."""
     if not cands:
         return None, {}
     if bench is None or block_hash is None:
@@ -916,6 +923,12 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
                 result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
             else:
                 result = merge_into_gate(result, g, float(cfg.tau_public))
+        if aug is not None and dg in aug and result["outcome"] in ("pass", "gate_regression"):
+            a = aug[dg]
+            if a is None:
+                result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            elif a:
+                result = merge_into_gate(result, a, float(cfg.tau_public))
         outcomes[dg] = str(result["outcome"])
         if bound is not None:
             result["rows"] = bound
@@ -2239,7 +2252,11 @@ def plain_json(obj, where: str = "$"):
 
 # Weight-side ``[lane_d]`` knobs the judge never reads: left out of the judge
 # request, so an eval host on a release without them still parses it.
-_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite_estimate_s"})
+_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite_estimate_s",
+                                # owner 2026-12-26: the box-side augmentation guard
+                                # (lane_d_aug_guard); the judge never reads it
+                                "aug_guard_mode", "aug_windows", "aug_families",
+                                "aug_credit_div", "aug_min_windows"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -2581,9 +2598,22 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                                          "lcb": float(hold["lcb"]),
                                          "king_d": str(hold["king_d"])}})
     bench_texts: dict[str, str] = {}
+    # owner 2026-12-26: the augmentation guard (lane_d_aug_guard). Off: not
+    # called. Shadow: logged and written beside the state, nothing else.
+    # Enforce: its folds join the gate (below).
+    aug_folds = None
+    if persisted is None and aug_mode(cfg) != "off":
+        from .lane_d_aug_guard import settlement_folds
+
+        aug_folds = settlement_folds(cfg=cfg, boundary=boundary,
+                                     block_hash=boundary_block_hash, judged=judged, pub=pub,
+                                     pub_of=pub_of, public_scores=public_scores,
+                                     crown_bar=crown_bar, king_d=str(king_before["digest"]),
+                                     house=hd, candidates=candidates, state_path=state_path)
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
-                                        sentinel, bench, bench_texts, guard=guard)
+                                        sentinel, bench, bench_texts, guard=guard,
+                                        aug=aug_folds)
     else:
         # Recovery: the outcomes the persisted, verified report recorded.
         gate, gate_outcomes = _adopted_gate(candidates, persisted, rp)

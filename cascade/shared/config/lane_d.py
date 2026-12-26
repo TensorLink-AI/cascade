@@ -165,6 +165,21 @@ class LaneDConfig:
     guard_windows: int = 0
     guard_pool_max_block: int = 9_587_260
     guard_per_feed: int = 12
+    # Owner 2026-12-26 ("add the augment test to lane D as well";
+    # cascade/validator/lane_d_aug.py, lane_d_aug_guard.py): the augmentation
+    # (anti-memorisation) guard. "off" (the default) asks nothing; "shadow"
+    # scores aug_windows seeded, unmemorisable copies of the public half on
+    # the eval host for every public-scored model and LOGS what the guard
+    # would have held (never a verdict, never a signed number); "enforce"
+    # folds a failing guard into the gate's KING_D LCBs (as the eval pool
+    # guard). Public credit = min(mean x_public, mean x_aug / aug_credit_div).
+    # Thresholds are PROVISIONAL. Main validator only: not signed
+    # parameters, not overlay keys, left out of the judge request.
+    aug_guard_mode: str = "off"
+    aug_windows: int = 1000
+    aug_families: tuple[str, ...] = ("mix_live", "tirex", "spikes")
+    aug_credit_div: float = 0.85
+    aug_min_windows: int = 300
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -349,6 +364,38 @@ def _court_weights(raw: object, reward_prior_kings: int) -> tuple[float, ...]:
     return tuple(out)
 
 
+LANE_D_AUG_MODES = ("off", "shadow", "enforce")
+LANE_D_AUG_FAMILIES = ("mix_live", "tirex", "spikes")
+
+
+def _aug_guard(ld: dict) -> dict:
+    """The augmentation guard's ``aug_*`` keys (owner 2026-12-26), parsed
+    and range-checked; absent keys take the field defaults."""
+    mode = ld.get("aug_guard_mode", "off")
+    if mode not in LANE_D_AUG_MODES:
+        raise ValueError(f"[lane_d] aug_guard_mode must be one of {LANE_D_AUG_MODES}; "
+                         f"got {mode!r}")
+    fams = ld.get("aug_families", list(LANE_D_AUG_FAMILIES))
+    if not isinstance(fams, (list, tuple)) or not fams \
+            or any(not isinstance(f, str) for f in fams):
+        raise ValueError(f"[lane_d] aug_families must be a non-empty list of names; got "
+                         f"{fams!r}")
+    bad = sorted(set(fams) - set(LANE_D_AUG_FAMILIES))
+    if bad or len(set(fams)) != len(fams):
+        raise ValueError(f"[lane_d] aug_families: unknown or repeated {bad or list(fams)} "
+                         f"(known {list(LANE_D_AUG_FAMILIES)})")
+    div = _float(ld.get("aug_credit_div", 0.85), "aug_credit_div")
+    if not 0.0 < div <= 1.0:
+        raise ValueError(f"[lane_d] aug_credit_div must be in (0, 1]; got {div!r}")
+    n = _int(ld.get("aug_windows", 1000), "aug_windows", lo=1, hi=5000)
+    floor = _int(ld.get("aug_min_windows", 300), "aug_min_windows", lo=1)
+    if floor > n:
+        raise ValueError(f"[lane_d] aug_min_windows={floor} must be <= aug_windows={n}")
+    return {"aug_guard_mode": str(mode), "aug_windows": n,
+            "aug_families": tuple(str(f) for f in fams), "aug_credit_div": div,
+            "aug_min_windows": floor}
+
+
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None
                  ) -> LaneDConfig:
     """Parse + guard ``[lane_d]`` (absent table ⇒ the defaults, never active).
@@ -475,6 +522,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         guard_pool_max_block=_int(ld.get("guard_pool_max_block", 9_587_260),
                                   "guard_pool_max_block", lo=0),
         guard_per_feed=_int(ld.get("guard_per_feed", 12), "guard_per_feed", lo=1),
+        **_aug_guard(ld),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

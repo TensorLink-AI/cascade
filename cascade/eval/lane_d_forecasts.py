@@ -98,6 +98,9 @@ HOST_MODULES = {
     # W-OFFBOX: the settlement's pool phase forecasts like `forecast`
     "settle": ("torch", "safetensors"),
     "public": ("torch", "safetensors", "pyarrow"),
+    # owner 2026-12-26: the augmentation guard's copies of the public half
+    # (built from the public half's cached cut windows: no parquet read)
+    "aug": ("torch", "safetensors"),
     # the warm sweep moves bytes only (no decode, no model)
     "warm-public": ("boto3",),
 }
@@ -113,7 +116,7 @@ def missing_host_modules(cmd: str, *, hippius_mirror: bool = False) -> list[str]
     """The modules ``cmd`` needs that this interpreter cannot find (sorted).
     Looked up with :func:`importlib.util.find_spec`: nothing is imported."""
     names = list(HOST_MODULES.get(cmd, ()))
-    if cmd == "public" and hippius_mirror:
+    if cmd in ("public", "aug") and hippius_mirror:
         names += MIRROR_MODULES
     missing = []
     for name in names:
@@ -625,23 +628,106 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
     return {"schema": PUBLIC_REPLY_SCHEMA, "ok": True, **got}
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m cascade.eval.lane_d_forecasts",
-                                description="lane D eval host: handshake and forecasts")
-    sub = p.add_subparsers(dest="cmd", required=True)
-    h = sub.add_parser("hello", help="print the W4 worker hello as JSON")
-    h.add_argument("--root", type=Path, default=None,
-                   help="release root (default: the imported cascade package's)")
-    h.add_argument("--env", default=None,
-                   help="this host's scoring environment (deploy/laned/scoring_envs.toml; "
-                        "default $CASCADE_LANE_D_SCORING_ENV, else the one entry that fits)")
-    f = sub.add_parser("forecast", help="answer one forecast request read from stdin")
-    f.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
-    f.add_argument("--budget-bytes", type=int, required=True, help="the cache byte budget")
-    f.add_argument("--device", default="cuda")
-    f.add_argument("--chain-toml", type=Path, default=None,
-                   help="this host's chain.toml (the contract a cache miss ingests against)")
-    q = sub.add_parser("public", help="answer one public-half scoring request read from stdin")
+def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_toml=None,
+              cut_cache=None, pool_root=None, forecast: Callable | None = None) -> dict:
+    """Answer one ``aug`` request (owner 2026-12-26, the augmentation guard;
+    :mod:`cascade.validator.lane_d_aug`): a public request's fields (the
+    same digest, draws, context and keep rule the public half was scored on)
+    under :data:`~cascade.validator.lane_d_aug.AUG_COMMAND_SCHEMA` plus the
+    box's ``aug`` spec. The settlement's aug windows are built once from the
+    kept public windows (ONLY from ``cut_cache``, as the public half cut them:
+    a miss is a refusal, never a second cut) and
+    the fresh live partners of the pinned snapshot under ``pool_root``, then
+    forecast and scored for this digest. The reply is
+    :data:`~cascade.validator.lane_d_aug.AUG_REPLY_SCHEMA`: the per-window
+    rows, or ``ok: false`` with the reason. Nothing here reads or writes the
+    public half's reply. ``ValueError`` on a malformed request."""
+    from ..validator.lane_d_aug import (
+        AUG_COMMAND_SCHEMA,
+        AUG_REPLY_SCHEMA,
+        aug_key,
+        aug_scores_entry,
+        check_aug_request,
+    )
+
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"malformed lane D aug request ({e})") from e
+    if not isinstance(meta, dict) or meta.get("schema") != AUG_COMMAND_SCHEMA:
+        raise ValueError(f"not a {AUG_COMMAND_SCHEMA} request")
+    digest = meta.get("digest")
+    if not isinstance(digest, str):
+        raise ValueError(f"request digest must be a str; got {digest!r}")
+    context, horizon = _int_field(meta, "context"), _int_field(meta, "horizon")
+    max_channels = _int_field(meta, "max_channels")
+    contexts = meta.get("contexts")
+    if not isinstance(contexts, list) or not all(type(c) is int for c in contexts):
+        raise ValueError(f"request contexts must be a list of int; got {contexts!r}")
+    draws = meta.get("draws")
+    if not isinstance(draws, list) or not all(isinstance(d, dict) for d in draws):
+        raise ValueError("request draws must be a list of objects")
+    pinned = meta.get("pinned") or {}
+    grant = meta.get("grant")
+    if not isinstance(pinned, dict) or (grant is not None and not isinstance(grant, dict)):
+        raise ValueError("request pinned / grant must be objects")
+    block_hash = meta.get("block_hash")
+    if not isinstance(block_hash, str):
+        raise ValueError("an aug request needs the boundary block hash")
+    keep = _keep_field(meta, draws)
+    spec = check_aug_request(meta.get("aug"))
+    cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
+                          king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
+    key = aug_key(draws=draws, block_hash=block_hash, max_channels=max_channels,
+                  contexts=contexts, keep=keep, spec=spec)
+    try:
+        contract = None
+        if grant is not None and digest not in cache.entries():
+            try:
+                contract = _lane_d_contract(chain_toml)
+            except Exception as e:  # noqa: BLE001 — this host's config, not the miner's bytes
+                raise LaneDForecastError("checkpoint_unavailable",
+                                         f"no lane D contract to ingest against ({e})") from e
+
+        def parents_of() -> list[dict]:
+            # Only the public half's own cut (bounded time): re-cutting the
+            # draws here would add ~12 min of CPU to a settlement for a
+            # shadow check, so a missing cut is this digest's refusal.
+            got = None
+            if cut_cache is not None:
+                from .lane_d_public_cut import cut_key
+
+                ck = cut_key(draws, block_hash=block_hash, max_channels=max_channels,
+                             context=context, horizon=horizon, contexts=contexts, keep=keep)
+                got = cut_cache.load(ck)
+            if got is None:
+                raise RuntimeError("aug_no_cut: the public half's cut windows are not in the "
+                                   "cut cache (no aug copies without them)")
+            return got[0]
+
+        def fc(cut, hz):
+            return forecast_entry(cache, digest, cut, context=context, horizon=hz,
+                                  contexts=tuple(contexts), grant=grant, contract=contract,
+                                  device=device, forecast=forecast)
+
+        body = aug_scores_entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
+                                key=key, context=context, cut_cache=cut_cache,
+                                pool_root=pool_root)
+    except LaneDForecastError as e:
+        log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
+        return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}
+    except Exception as e:  # noqa: BLE001 — shadow: any failure is reported, never raised
+        log.warning("lane_d_aug_failed digest=%s %s: %s", digest, type(e).__name__, e)
+        return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": "aug_failed",
+                "detail": f"{type(e).__name__}: {e}"[:300]}
+    log.info("lane_d_aug_ok digest=%s context=%d windows=%d build_s=%.1f forecast_s=%.1f",
+             digest, context, body["windows"], body["seconds"]["build"],
+             body["seconds"]["forecast"])
+    return body
+
+
+def _public_args(q) -> None:
+    """The ``public`` command's options (the ``aug`` command takes the same)."""
     q.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
     q.add_argument("--budget-bytes", type=int, required=True, help="the cache byte budget")
     q.add_argument("--device", default="cuda")
@@ -665,6 +751,32 @@ def _build_parser() -> argparse.ArgumentParser:
                         "digest (default: <public cache dir>/cut; none with --public-root)")
     q.add_argument("--cut-cache-budget-bytes", type=int, default=None,
                    help="the cut-window cache byte budget (default 16 GiB; 0 disables it)")
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="python -m cascade.eval.lane_d_forecasts",
+                                description="lane D eval host: handshake and forecasts")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    h = sub.add_parser("hello", help="print the W4 worker hello as JSON")
+    h.add_argument("--root", type=Path, default=None,
+                   help="release root (default: the imported cascade package's)")
+    h.add_argument("--env", default=None,
+                   help="this host's scoring environment (deploy/laned/scoring_envs.toml; "
+                        "default $CASCADE_LANE_D_SCORING_ENV, else the one entry that fits)")
+    f = sub.add_parser("forecast", help="answer one forecast request read from stdin")
+    f.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
+    f.add_argument("--budget-bytes", type=int, required=True, help="the cache byte budget")
+    f.add_argument("--device", default="cuda")
+    f.add_argument("--chain-toml", type=Path, default=None,
+                   help="this host's chain.toml (the contract a cache miss ingests against)")
+    q = sub.add_parser("public", help="answer one public-half scoring request read from stdin")
+    _public_args(q)
+    a = sub.add_parser("aug", help="owner 2026-12-26: score one digest on the augmentation "
+                       "guard's copies of the public half (request read from stdin)")
+    _public_args(a)
+    a.add_argument("--pool-root", type=Path, default=None,
+                   help="this host's copy of the pinned pool_d snapshots (the fresh "
+                        "live mix partners); without it no copy is mixed")
     s = sub.add_parser("settle", help="W-OFFBOX: one settlement's pool phase (pins, windows, "
                        "forecasts, scores) read as JSON from stdin")
     s.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
@@ -777,7 +889,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(hello, sort_keys=True))
         return 0
     refusal = check_host_modules(args.cmd, hippius_mirror=(
-        args.cmd == "public" and args.public_root is None))
+        args.cmd in ("public", "aug") and args.public_root is None))
     if refusal:
         print(refusal, file=sys.stderr)
         return EXIT_MISSING_MODULES
@@ -795,6 +907,23 @@ def main(argv: list[str] | None = None) -> int:
                                      cache_dir=args.cache_dir, budget_bytes=args.budget_bytes,
                                      device=args.device, chain_toml=args.chain_toml),
                                  score_cache=score_cache)
+        elif args.cmd == "aug":
+            mirror = None
+            if args.public_root is None:
+                try:
+                    mirror = public_mirror(mirror_config=args.mirror_config,
+                                           cache_dir=args.public_cache_dir,
+                                           budget_bytes=args.public_cache_budget_bytes,
+                                           workers=args.public_workers)
+                except (OSError, ValueError, KeyError) as e:
+                    print(f"lane D public mirror config refused: {e}", file=sys.stderr)
+                    return 2
+            # the mirror only locates the cut cache (the copies' parents are
+            # the public half's own cut windows, never re-read)
+            reply = serve_aug(sys.stdin.buffer.read(), cache_dir=args.cache_dir,
+                              budget_bytes=args.budget_bytes, device=args.device,
+                              chain_toml=args.chain_toml, cut_cache=_cut_cache(args, mirror),
+                              pool_root=args.pool_root)
         elif args.cmd == "public":
             mirror = None
             if args.public_root is None:
@@ -826,8 +955,8 @@ __all__ = ["EXIT_MISSING_MODULES", "FORECAST_ERROR_CODES", "HOST_MODULES",
            "MINER_FAULT_CODES", "PUBLIC_REPLY_SCHEMA", "PUBLIC_REQUEST_SCHEMA",
            "REPLY_SCHEMA", "REQUEST_SCHEMA", "LaneDForecastError", "check_host_modules",
            "decode_request", "encode_request", "forecast_entry", "forecast_on_host", "main",
-           "missing_host_modules", "public_scores_entry", "serve_forecast", "serve_public",
-           "warm_public"]
+           "missing_host_modules", "public_scores_entry", "serve_aug", "serve_forecast",
+           "serve_public", "warm_public"]
 
 
 if __name__ == "__main__":
