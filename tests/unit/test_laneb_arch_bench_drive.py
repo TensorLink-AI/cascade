@@ -323,3 +323,38 @@ def test_every_run_gets_its_own_pod_name(box):
         names.add(prov.labels[0])
     assert len(names) == 3 and all(n.startswith(f"laneb-bench-{box.digest[:10]}-") for n in names)
     assert D.pod_label("ab" * 32, token="x1") == "laneb-bench-ababababab-x1"
+
+
+def test_the_pinned_reference_is_benched_as_the_judge_opens_it(box):
+    import hashlib
+
+    from cascade.laneb_arch.config import reference_digest
+
+    base = box.tmp / "base"
+    pins = {k: hashlib.sha256((base / f).read_bytes()).hexdigest()
+            for k, f in (("config_sha256", "config.json"),
+                         ("weights_sha256", "weights.safetensors"))}
+    ref = {"label": "ref", "key": "lane-b-arch/reference/x", **pins}
+    rd = reference_digest(ref)
+    (box.work / "reference").mkdir()
+    base.rename(box.work / "reference" / rd)
+    arch = box.tmp / "laneb_arch.toml"
+    arch.write_text(arch.read_text() + "\n[lane_b_arch.reference]\n" + "".join(
+        f'{k} = "{v}"\n' for k, v in ref.items()))
+    args = D.build_parser().parse_args([
+        "--digest", rd, "--hotkey", "reference", "--suites", "gift", "--reference",
+        "--arch-config", str(arch), "--work-dir", str(box.work), "--data-src", str(box.data),
+        "--out", str(box.tmp / "ref.json")])
+    box.args = args
+    got, prov, made = _drive(box)
+    assert "error" not in got["outcome"] and prov.terminated == ["pod0"]
+    req = made[0].request
+    assert req["model"] == "reference" and req["entry"]["context"] == 4096
+    assert req["entry"]["format"] == "lane-b-reference"
+    assert got["plan"]["entry_dir"] == str(box.work / "reference" / rd)
+    # refused: an entry digest, or an explicit base / entry dir
+    with pytest.raises(D.BenchRefused, match="not the pinned reference"):
+        D.drive(D.build_parser().parse_args([
+            "--digest", box.digest, "--hotkey", "x", "--reference", "--arch-config", str(arch),
+            "--work-dir", str(box.work), "--data-src", str(box.data)]),
+            provider=FakeProvider(), transport=FakeTransport, root=ROOT, run=_git_clean)

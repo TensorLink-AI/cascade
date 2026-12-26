@@ -21,7 +21,9 @@ cap and ``min_balance_usd``; the pinned judge image ``pod_image``), and on it:
    pod's ``/data/bench``, which also holds FEV): ``ssh src tar | ssh pod``,
    nothing staged on the box disk. ``--data-revision-override LABEL`` benches a
    DISGUISED copy instead (gift / boom / time whose markers carry LABEL; the
-   result is marked ``disguised``: a diagnostic, never the benchmark);
+   result is marked ``disguised``: a diagnostic, never the benchmark).
+   ``--reference`` benches the pinned ``[lane_b_arch.reference]`` instead
+   of an entry, opened as the judge opens it (``which = king``);
 4. starts :mod:`.bench_entry` detached on the pod (it installs the sidecar's
    own venv, opens the entry in the lane B sandbox and runs the official
    harness), polls it, pulls ``bench.json`` + the raw report, and
@@ -55,6 +57,7 @@ from .bench_entry import (
     DEFAULT_SETTINGS,
     OVERRIDE_RE,
     OVERRIDE_SUITES,
+    REFERENCE_FORMAT,
     REQUEST_SCHEMA,
     RESULT_FILE,
     SUITE_NAMES,
@@ -171,7 +174,8 @@ def check_local_data(src: Path, suites: Sequence[str], pinned: Mapping[str, str]
 def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], settings: Mapping,
                   base_moe: Mapping, param_cap: int, contexts: Sequence[int], root: Path,
                   host_mem_cap_mb: int, timeout_s: int,
-                  data_revision_override: str | None = None) -> dict:
+                  data_revision_override: str | None = None,
+                  model: str | None = None) -> dict:
     from .moe_rule import pyramid_sha256
 
     req = {"schema": REQUEST_SCHEMA, "digest": digest, "hotkey": hotkey,
@@ -186,6 +190,8 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
            "host_mem_cap_mb": int(host_mem_cap_mb), "timeout_s": int(timeout_s)}
     if data_revision_override is not None:
         req["data_revision_override"] = str(data_revision_override)
+    if model is not None:
+        req["model"] = str(model)
     return checked_request(req)
 
 
@@ -379,6 +385,12 @@ def build_parser() -> argparse.ArgumentParser:
                         "markers carry LABEL (e.g. disguised-mix-<manifest sha256>) instead "
                         "of the pinned revision; the result is marked disguised (a "
                         "diagnostic, never the benchmark)")
+    p.add_argument("--reference", action="store_true",
+                   help="bench the pinned [lane_b_arch.reference] (--digest = its digest) "
+                        "the way the judge opens it (repo pyramid, no miner code)")
+    p.add_argument("--context", type=int, default=4096,
+                   help="the reference's context with --reference (the judge gives it the "
+                        "lane D context; default 4096)")
     p.add_argument("--num-samples", type=int, default=DEFAULT_SETTINGS["num_samples"])
     p.add_argument("--batch-size", type=int, default=DEFAULT_SETTINGS["batch_size"])
     p.add_argument("--max-series", type=int, default=DEFAULT_SETTINGS["max_series"],
@@ -435,11 +447,28 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
     if args.chain_toml is not None:
         vault, contexts = _vault(args.chain_toml)
     base_dir, base_moe, cap = resolve_base(cfg, args.work_dir, args.base_dir)
-    entry_dir = resolve_entry(digest, hotkey, args.work_dir, args.entry_dir, vault)
-    try:
-        art = check_entry(entry_dir, cfg, param_cap=cap, contexts=tuple(SCORER_CONTEXTS))
-    except ArtifactRefused as e:
-        raise BenchRefused(f"entry refused: {e}") from e
+    if args.reference:
+        # the pinned reference, exactly as the judge opens it (which = king:
+        # the release's pyramid from config.json + weights, no miner code)
+        from .config import reference_digest
+
+        if args.base_dir is not None or args.entry_dir is not None:
+            raise BenchRefused("--reference benches the pinned [lane_b_arch.reference]: "
+                               "no --base-dir / --entry-dir")
+        if digest != reference_digest(cfg.reference):
+            raise BenchRefused(f"--digest {digest[:16]} is not the pinned reference "
+                               f"{reference_digest(cfg.reference)[:16]}")
+        if int(args.context) not in SCORER_CONTEXTS:
+            raise BenchRefused(f"--context must be one of {sorted(SCORER_CONTEXTS)}")
+        entry_dir = base_dir
+        art = SimpleNamespace(context=int(args.context), format_id=REFERENCE_FORMAT,
+                              side_inputs=(), entry_digest=digest)
+    else:
+        entry_dir = resolve_entry(digest, hotkey, args.work_dir, args.entry_dir, vault)
+        try:
+            art = check_entry(entry_dir, cfg, param_cap=cap, contexts=tuple(SCORER_CONTEXTS))
+        except ArtifactRefused as e:
+            raise BenchRefused(f"entry refused: {e}") from e
     if art.entry_digest != digest:
         raise BenchRefused(f"{entry_dir} is entry {art.entry_digest[:16]}, not {digest[:16]}")
     if art.side_inputs:
@@ -465,7 +494,8 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
     request = build_request(art=art, digest=digest, hotkey=hotkey, suites=suites,
                             settings=settings, base_moe=base_moe, param_cap=cap,
                             contexts=contexts, root=root, host_mem_cap_mb=cfg.host_mem_cap_mb,
-                            timeout_s=timeout_s, data_revision_override=override)
+                            timeout_s=timeout_s, data_revision_override=override,
+                            model="reference" if args.reference else None)
     if args.data_ssh:
         src = _ssh_host(args.data_ssh, args.data_key)
         sources = {s: data_source_argv(s, src=src, src_root=args.data_root) for s in suites}
