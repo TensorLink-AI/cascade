@@ -966,9 +966,16 @@ class LaneDInputsSource:
                                 int(self.cfg.lane_d.horizon), ns, cache), host
 
     def _public(self, reader: Any, boundary: int, need: dict[str, int],
-                bars: frozenset[str], armed: Sequence[int]) -> tuple[dict | None, dict | None]:
+                bars: frozenset[str], armed: Sequence[int], aug: dict | None = None
+                ) -> tuple[dict | None, dict | None]:
         """rev6.18 A3 (F4): ``(public_indexes, public_scores)`` (module
-        docstring, item 7); ``(None, None)`` at ``public_weight = 0``."""
+        docstring, item 7); ``(None, None)`` at ``public_weight = 0``.
+
+        ``aug`` (owner 2026-12-26, :func:`~.lane_d_aug.aug_request`): the
+        augmentation guard's spec. Given, every scored digest is also asked
+        for its aug scores AFTER the public half (:meth:`_aug_half`) and
+        ``public_scores`` carries them under ``"aug"``; nothing of the public
+        half changes, and an aug failure is only recorded."""
         if float(getattr(self.cfg.lane_d, "public_weight", 0.0) or 0.0) <= 0.0:
             return None, None
         if not self._public_indexes:
@@ -1058,7 +1065,44 @@ class LaneDInputsSource:
                  "mase": float("nan")} for w in d["windows"]
                 if w["window_id"] not in {x["window_id"] for x in dropped.get(d["source"], [])}]
                 for d in draws}
-        return idx, {"scores": scores, "dropped": dropped}
+        if aug is None:
+            return idx, {"scores": scores, "dropped": dropped}
+        rec = self._aug_half(aug, [dg for dg in sorted(need) if dg not in faulted], need,
+                             horizon=horizon, draws=draws, block_hash=block_hash, cap=cap,
+                             keep=keep)
+        return idx, {"scores": scores, "dropped": dropped, "aug": rec}
+
+    def _aug_half(self, spec: dict, digests: Sequence[str], need: Mapping[str, int], *,
+                  horizon: int, draws, block_hash: str, cap: int, keep: dict) -> dict:
+        """Owner 2026-12-26: every digest's aug reply (``{"spec", "replies":
+        {digest: reply}, "errors": {digest: reason}}``). Shadow-safe: a host
+        failure is that digest's ``errors`` entry, never an exception."""
+        ask = getattr(self._eval_host, "aug_scores", None)
+        replies: dict[str, dict] = {}
+        errors: dict[str, str] = {}
+        for dg in digests:
+            if not callable(ask):
+                errors[dg] = "the eval host cannot score aug windows"
+                continue
+            try:
+                got = ask(dg, context=int(need[dg]), horizon=horizon, draws=draws,
+                          block_hash=block_hash, max_channels=cap, keep=keep, aug=spec)
+            except Exception as e:  # noqa: BLE001 — shadow: recorded, never raised
+                errors[dg] = f"{type(e).__name__}: {e}"[:300]
+                continue
+            if not isinstance(got, dict) or not got.get("ok") \
+                    or not isinstance(got.get("rows"), list):
+                errors[dg] = str((got or {}).get("code") or "malformed") + ": " + \
+                    str((got or {}).get("detail") or "")[:240]
+                continue
+            replies[dg] = got
+            sec = got.get("seconds") or {}
+            log.info("lane_d_aug_scored digest=%s windows=%s build_s=%s forecast_s=%s "
+                     "partners=%s", dg[:16], got.get("windows"), sec.get("build"),
+                     sec.get("forecast"), (got.get("info") or {}).get("partners"))
+        for dg, why in sorted(errors.items()):
+            log.warning("lane_d_aug_unscored digest=%s %s", dg[:16], why)
+        return {"spec": dict(spec), "replies": replies, "errors": errors}
 
     # ── W-OFFBOX: the settlement's pool phase on the eval host ──────────────
 
@@ -1086,7 +1130,13 @@ class LaneDInputsSource:
                                    "settle_on_host: the eval host cannot settle")
         live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
                                       armed)
-        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
+        # owner 2026-12-26: the augmentation guard's spec (None when off)
+        from .lane_d_aug import aug_request
+
+        aug = aug_request(self.cfg.lane_d, pin={"snapshot": Path(pins[-1]["dir"]).name,
+                                                "sha256": str(pins[-1]["sha256"])},
+                          boundary_ts=boundary_ts, contexts=ctxs) if pins else None
+        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs, aug=aug)
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
@@ -1784,6 +1834,48 @@ class SSHEvalHost:
         if not reply.get("ok"):
             raise LaneDForecastError(str(reply.get("code")), str(reply.get("detail") or ""))
         return {"scores": reply.get("scores"), "dropped": reply.get("dropped")}
+
+    def aug_scores(self, digest: str, *, context: int, horizon: int, draws, block_hash: str,
+                   max_channels: int, keep: dict | None, aug: dict) -> dict:
+        """Owner 2026-12-26 (the augmentation guard, :mod:`.lane_d_aug`):
+        ``digest``'s scores on the settlement's aug copies of the public half,
+        one ``aug`` request after its ``public`` one (the same draws, context
+        and keep rule; the host builds the copies once per settlement from
+        its cut public windows and the pinned snapshot under
+        ``eval_pool_root``). Returns the host's ``lane-d-aug-reply/1``
+        record, ``ok`` or not; raises only on a transport failure."""
+        from .lane_d_aug import AUG_COMMAND_SCHEMA, AUG_REPLY_SCHEMA
+
+        host = self._host
+        if host is None:
+            raise RuntimeError("lane D eval host: aug scores before a matching hello")
+        grant = None
+        if self._grants is not None:
+            try:
+                grant = self._grants(digest)
+            except Exception as e:  # noqa: BLE001 — a cache hit still scores
+                log.warning("lane D entry %s: no presigned grant (%s)", digest[:16], e)
+        meta = {"schema": AUG_COMMAND_SCHEMA, "digest": digest, "context": int(context),
+                "horizon": int(horizon), "contexts": list(self.contexts),
+                "max_channels": int(max_channels), "block_hash": block_hash,
+                "draws": list(draws), "pinned": dict(self._pinned), "grant": grant,
+                **({"keep": dict(keep)} if keep is not None else {}), "aug": dict(aug)}
+        args = ["aug", "--cache-dir", self.cache_dir, "--budget-bytes",
+                str(self.budget_bytes), "--device", self.device]
+        if self.public_root:
+            args += ["--public-root", self.public_root]
+        if self.public_cache_dir:
+            args += ["--public-cache-dir", self.public_cache_dir]
+        if self.public_cache_budget_bytes > 0:
+            args += ["--public-cache-budget-bytes", str(self.public_cache_budget_bytes)]
+        if self.pool_root:
+            args += ["--pool-root", self.pool_root]
+        if host.chain_toml:
+            args += ["--chain-toml", host.chain_toml]
+        reply = json.loads(self._ssh(host, args, json.dumps(meta, sort_keys=True).encode()))
+        if not isinstance(reply, dict) or reply.get("schema") != AUG_REPLY_SCHEMA:
+            raise RuntimeError(f"{host.name}: not a {AUG_REPLY_SCHEMA} reply")
+        return reply
 
 
 INPUTS_FILE_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_signer_ss58",

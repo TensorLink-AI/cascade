@@ -438,6 +438,53 @@ panels (PR #1034). There is no separate low-frequency check: the public half
 covers slow-cadence series. Public
 bench suites never pay and are never targets.
 
+**The augmentation guard** (owner 2026-12-26; `[lane_d] aug_guard_mode`, code
+default `off`, main validator only; `cascade/validator/lane_d_aug.py`,
+`lane_d_aug_guard.py`) checks whether a public-half edge survives disguise. A
+model that memorised published series of GiftEvalPretrain or RMISC has an edge
+on those exact series that collapses once they are changed, while an honest
+model keeps most of it. On GIFT-Eval the memorising lane B king 3ef32578 went
+from CRPS .285 to .516 under TiRex augmentations, while lane D king d71f went
+from .484 to .486.
+
+- **Copies.** After the public half, the eval host makes `aug_windows` (1000)
+  copies of kept public windows. The parents are taken in a block-hash order.
+  Each copy gets a random affine map, then a stack of 1 to 3 transforms, every
+  parameter continuous and seeded by the boundary block hash and the parent:
+  - `mix_live`: TSMixup with 1 or 2 fresh live-pool partners holding at least
+    50% of the weight, aligned at the cut. A partner is a series of the newest
+    pinned `pool_d` snapshot whose every target point has both clocks after
+    boundary − `eval_delay_hours` + `forward_margin_hours`, so no model judged
+    this settlement could have trained on it.
+  - `tirex`: amplitude modulation with at least 3 knots inside the target,
+    plus censoring with p = 0.5.
+  - `spikes`.
+
+  Every level comes from the history, and the multivariatizer is not used.
+  Copies are built once per settlement from the public half's cached cut
+  windows (a missing cut is a refusal, never a second cut). They are forecast
+  by every public-scored model (challengers, KING_D, the house) in a separate
+  `aug` call. Targets stay on the eval host; the box gets per-window scores.
+  Lane D runs fixed weights in our scorer, so twins are not withheld: each
+  copy is compared with its own parent.
+- **Statistic.** The verdict's own per-window statistic, against the verdict's
+  bar. The public credit is `min(mean x_public, mean x_aug / aug_credit_div)`
+  (0.85), inside the combined score. One joint cluster bootstrap is used: the
+  verdict's own draw, with each copy resampled with its parent's cluster. A
+  member *would clear* when that LCB is at or above the crown bar and the live
+  gain and the credit gain are positive. Fewer than `aug_min_windows` (300)
+  copies is `aug_short`.
+- **Shadow** (`aug_guard_mode = "shadow"`) only logs: `lane_d_aug_guard` per
+  judged member (`would_clear`, `would_hold`, `lcb_check` = the verdict's LCB
+  re-derived, `lcb_aug`) and `lane_d_aug_retention` per model and family
+  (`retention_crps`, `edge_retention`). It also writes
+  `<state stem>_aug_guard/<boundary>.json` beside the state. `cleared`, every
+  signed number, the order and the report and receipt formats are unchanged.
+- **Enforce** folds a would-hold fresh clear into the gate's `king_d` LCBs,
+  the same way the eval pool guard does. A fresh clear the guard cannot judge
+  is `bench_hold`. Held clears are not folded yet. The thresholds are
+  provisional, so do not arm enforce until the SOTA retention numbers are in.
+
 **The sentinel** is the cross-lane rotating held-out suite: each era one suite
 is held out for every lane and never gates. It is swept for each new KING_D
 and only published, so the board shows whether lane D generalises.
