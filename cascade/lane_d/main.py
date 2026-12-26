@@ -167,7 +167,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # the box key decrypts config.json at ready
     entry_crypt.startup_check(log)
     if app.policy.public is None and not app.policy.allow_plaintext:
-        log.error("lane_d_intake_no_entry_key [lane_d_ops] entry_pubkey is not set: every new "
+        log.error("lane_d_intake_unavailable [lane_d_ops] entry_pubkey is not set: every new "
                   "submit is refused (entry_key_unconfigured)")
     # #842: refresh once at startup, then every queue_poll_seconds, so
     # reveals and TTL expiries reach the queue file without traffic.

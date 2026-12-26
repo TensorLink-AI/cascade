@@ -12,6 +12,7 @@ import pytest
 from .helpers import (
     ALLOWED_FILES,
     CONTEXT,
+    ENTRY_HEADER,
     PATH_IDS,
     SUBMIT,
     FakeChain,
@@ -20,6 +21,7 @@ from .helpers import (
     canonical,
     cli_env,
     digest_of,
+    entry_key,
     fixture_key,
     install_chain,
     intake,
@@ -52,10 +54,13 @@ def test_submit_uploads_every_file_through_the_chosen_paths_grants(env, capsys, 
         res = _submit(capsys, caplog, fake, ckpt)
         assert res.rc == 0, res
         for name in ALLOWED_FILES:
-            assert fake.assembled(name) == (ckpt / name).read_bytes(), \
+            assert fake.plain(name) == (ckpt / name).read_bytes(), \
                 f"{name}: the uploaded bytes differ from the file"
+            # owner 2026-12-26: only ciphertext leaves the machine
+            assert fake.assembled(name)[:6] == b"CSCENT", f"{name} was uploaded unencrypted"
         (req,) = fake.routes(SUBMIT)
     assert req["headers"].get("X-Upload-Path") == path
+    assert req["headers"].get(ENTRY_HEADER) == f"cascade-entry/1:{entry_key().key_id}"
     assert env["blocked"] == [], f"a non-loopback connect was attempted: {env['blocked']}"
 
 
@@ -86,7 +91,11 @@ def test_submit_result_names_the_entry_and_never_a_grant(env, capsys, caplog):
     assert d["hotkey"] == env["key"].ss58_address
     assert d["context"] == CONTEXT
     assert d["upload_path"] == path
-    assert d["uploaded_bytes"] == sum((ckpt / n).stat().st_size for n in ALLOWED_FILES)
+    from cascade.shared.entry_crypt import sealed_size
+
+    assert d["uploaded_bytes"] == sum(sealed_size((ckpt / n).stat().st_size)
+                                      for n in ALLOWED_FILES)
+    assert d["encrypted_to"] == entry_key().key_id
     assert "grants" not in d
     assert_no_secrets(res, key=env["key"], extra=tuple(sigs))
     assert not env["chain"].coldkey_touched

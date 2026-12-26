@@ -62,6 +62,36 @@ FRESHNESS_SECONDS = 300
 GRANT_SECRET = "w10GrantSigR4Tq8Lm"
 RELAY_TICKET = "w10RelayTktX7pN2Vb"
 PART_SIZE = 1024
+# Owner 2026-12-26: the CLI seals every upload to the validator's entry key
+# ([lane_d_ops] entry_pubkey). A deterministic TEST key (never a real one).
+_ENTRY_SEED = hashlib.sha256(b"w10 test entry key (never a real key)").digest()
+ENTRY_HEADER = "X-Entry-Encryption"
+
+
+def entry_key():
+    """The test entry key (cascade.shared.entry_crypt.EntryKey)."""
+    from cascade.shared.entry_crypt import EntryKey
+
+    return EntryKey(_ENTRY_SEED)
+
+
+_SEALED_TOML: list[Path] = []
+
+
+def sealed_chain_toml() -> Path:
+    """The repo chain.toml with ``[lane_d_ops] entry_pubkey`` set to the test
+    key (written once per process to a private temp dir)."""
+    if not _SEALED_TOML:
+        import tempfile
+
+        src = CHAIN_TOML.read_text(encoding="utf-8")
+        assert src.count('entry_pubkey            = ""') == 1, "chain.toml entry_pubkey line"
+        out = Path(tempfile.mkdtemp(prefix="w10-chain-")) / "chain.toml"
+        out.write_text(src.replace('entry_pubkey            = ""',
+                                   f'entry_pubkey            = "{entry_key().public.hex()}"'),
+                       encoding="utf-8")
+        _SEALED_TOML.append(out)
+    return _SEALED_TOML[0]
 
 
 # ── the decision record ─────────────────────────────────────────────────────
@@ -353,10 +383,12 @@ class FakeIntake:
         self.server.server_close()
 
     # the grants for each path id: a list of byte-range PUTs per file
-    def grants_for(self, manifest: dict) -> dict:
+    def grants_for(self, manifest: dict, sealed: bool = False) -> dict:
+        from cascade.shared.entry_crypt import sealed_size
+
         files = {}
         for name, meta in sorted(manifest["files"].items()):
-            size = int(meta["size"])
+            size = sealed_size(int(meta["size"])) if sealed else int(meta["size"])
             if self.upload_path == "presigned_multipart":
                 reqs = [{"method": "PUT",
                          "url": f"{self.base}/vault/{name}/{i // PART_SIZE + 1}"
@@ -375,8 +407,16 @@ class FakeIntake:
         return {"files": files}
 
     def assembled(self, name: str) -> bytes:
+        """The uploaded bytes as stored (sealed when the CLI sealed them)."""
         parts = sorted((off, b) for (n, off), b in self.puts.items() if n == name)
         return b"".join(b for _, b in parts)
+
+    def plain(self, name: str) -> bytes:
+        """The uploaded file decrypted with the test entry key (what the
+        validator reads); a plaintext upload passes through."""
+        from cascade.shared.entry_crypt import unseal_bytes
+
+        return unseal_bytes(self.assembled(name), entry_key())
 
     def routes(self, path: str) -> list[dict]:
         return [r for r in self.requests if r["path"] == path]
@@ -479,7 +519,11 @@ class FakeIntake:
                     return self._send(400, {"code": "digest_mismatch", "message": "digest"})
                 if set(manifest.get("files", {})) != set(ALLOWED_FILES):
                     return self._send(400, {"code": "file_not_allowed", "message": "files"})
-                grants = fake.grants_for(manifest)
+                from cascade.shared.entry_crypt import SCHEME, header_value, sealed_size
+
+                key = entry_key()
+                sealed = self.headers.get(ENTRY_HEADER) == header_value(key.public)
+                grants = fake.grants_for(manifest, sealed=sealed)
                 if fake.grants_edit is not None:
                     grants = fake.grants_edit(grants)
                 fake.entries[dg] = {"hotkey": hk, "digest": dg, "state": "submitted",
@@ -488,9 +532,14 @@ class FakeIntake:
                                     "ready_expires_block": None,
                                     "weights_sha256": None, "licence": None,
                                     "licence_attestation_sha256": None}
+                extra = {"sealed": {"scheme": SCHEME, "key_id": key.key_id,
+                                    "files": {n: sealed_size(int(m["size"]))
+                                              for n, m in sorted(manifest["files"].items())}}} \
+                    if sealed else {}
                 return self._send(201, {"status": "granted", "upload_path": fake.upload_path,
                                         "hotkey": hk, "digest": dg, "context": int(ctx),
-                                        "prefix": f"lane-d/{hk}/{dg}/", "grants": grants})
+                                        "prefix": f"lane-d/{hk}/{dg}/", "grants": grants,
+                                        **extra})
 
             def _ready(self, hk, dg, ctx, body):
                 e = fake.entries.get(dg)
@@ -503,7 +552,7 @@ class FakeIntake:
                 if doc.get("licence") not in LICENCES:
                     return self._send(400, {"code": "licence_not_open", "message": "licence"})
                 for name, meta in e["manifest"]["files"].items():
-                    blob = fake.assembled(name)
+                    blob = fake.plain(name)
                     if hashlib.sha256(blob).hexdigest() != meta["sha256"]:
                         return self._send(409, {"code": "missing_object", "message": name})
                 payload = f"metro-v1:weights:c{ctx}:hippius:lane-d/{hk}/{dg}"
@@ -573,7 +622,8 @@ def run_cli(capsys, caplog, *argv: str) -> Result:
 
 
 def wallet_args(name: str = "w10") -> list[str]:
-    return ["--wallet-name", name, "--wallet-hotkey", "lane-d", "--chain-toml", str(CHAIN_TOML)]
+    return ["--wallet-name", name, "--wallet-hotkey", "lane-d", "--chain-toml",
+            str(sealed_chain_toml())]
 
 
 def assert_no_secrets(res: Result, *, key=None, extra: tuple[str, ...] = ()) -> None:
