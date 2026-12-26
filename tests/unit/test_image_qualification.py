@@ -301,13 +301,37 @@ def test_operator_alert_carries_the_condition(armed):
     cond = image_qualification_condition(armed)
     report = inspect_health(now=1, current_block=1, chain_timestamp=1, era=None,
                             last_settled_boundary=0, settlement_boundary=0, queues={},
-                            balances={}, cfg=RoundConfig(), image_qualification=cond)
+                            balances={}, cfg=RoundConfig(), image_qualification=[cond])
     assert any(c["code"] == "image_after_unqualified" and c["scope"] == "image"
                for c in report["conditions"])
     plain = inspect_health(now=1, current_block=1, chain_timestamp=1, era=None,
                            last_settled_boundary=0, settlement_boundary=0, queues={},
                            balances={}, cfg=RoundConfig())
     assert not any(c["scope"] == "image" for c in plain["conditions"])
+
+
+def test_an_unqualified_after_release_does_not_hide_the_marketcast_image(armed, monkeypatch):
+    """Both gates can be closed at once: each image has its own alert and its
+    own ERROR line."""
+    import cascade.trainer.leg_pins as lp
+    from cascade.shared.config import RoundConfig
+    from cascade.trainer.operator_health import _image_qualification_conditions, inspect_health
+
+    lapsed = replace(armed, marketcast=replace(armed.marketcast,
+                                               pod_image_unqualified_override_until="2026-11-30"))
+    monkeypatch.setattr(Q.time, "time", lambda: Q.parse_until("2026-12-01"))
+    conds = _image_qualification_conditions(SimpleNamespace(cfg=lapsed))
+    assert [c["code"] for c in conds] == ["image_after_unqualified", "mkt_image_unqualified"]
+    assert "EXPIRED" in conds[1]["reason"]
+    report = inspect_health(now=1, current_block=1, chain_timestamp=1, era=None,
+                            last_settled_boundary=0, settlement_boundary=0, queues={},
+                            balances={}, cfg=RoundConfig(), image_qualification=conds)
+    assert {c["code"] for c in report["conditions"] if c["scope"] == "image"} == {
+        "image_after_unqualified", "mkt_image_unqualified"}
+    seen: list[str] = []
+    monkeypatch.setattr(lp.log, "error", lambda msg, *a, **k: seen.append(msg % a))
+    assert lp.log_image_qualification(lapsed)["code"] == "image_after_unqualified"
+    assert len(seen) == 2 and "MarketCast" in seen[1]
 
 
 def test_lane_pool_refuses_before_taking_a_lane(armed, tmp_path):
