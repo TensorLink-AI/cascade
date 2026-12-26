@@ -294,6 +294,9 @@ def test_the_request_is_checked():
         BE.checked_request(_request(data_revision_override="no spaces allowed"))
     with pytest.raises(ValueError, match="FEV"):
         BE.checked_request(_request(suites=["gift", "fev"], data_revision_override=label))
+    assert BE.sandbox_spec(_request(model="reference"))["which"] == "king"
+    with pytest.raises(ValueError, match="model"):
+        BE.checked_request(_request(model="king"))
     spec = BE.sandbox_spec(_request())
     assert spec["which"] == "entry" and spec["context"] == 4096 and spec["side_inputs"] == []
 

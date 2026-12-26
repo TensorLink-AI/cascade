@@ -377,6 +377,12 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
 
   The raw sidecar report is in `<digest>.report.json`. A suite with any
   skipped item is `partial` and gets no flat key.
+- **The pinned reference.** `--reference --digest <reference digest>` benches
+  the pinned `[lane_b_arch.reference]` (`<work-dir>/reference/<digest>`)
+  instead of an entry. The judge opens it as `which = king`: the release's
+  pyramid loaded from `config.json` and the weights, with no miner code.
+  `--context` sets its context; the default is 4096, the lane D context
+  the judge gives it.
 - **Disguised data (diagnostic).** `--data-revision-override <label>`
   benches a transformed copy of GIFT-Eval, BOOM or TIME (same layout and
   configs, each series mixed or augmented, e.g. for a memorisation test)

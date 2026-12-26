@@ -97,6 +97,11 @@ BOOT_SECONDS = 900.0
 # FEV is pinned by its manifest's file hashes, so it cannot be disguised.
 OVERRIDE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{7,127}$")
 OVERRIDE_SUITES = ("gift", "boom", "time")
+# ``model = "reference"``: the pinned lane B reference (config.json + weights,
+# no miner code) opened as the judge opens it (``pod_job``: ``which = king``,
+# the release's pyramid through lane_d_scorer._load_model). Default: an entry.
+MODELS = ("entry", "reference")
+REFERENCE_FORMAT = "lane-b-reference"
 
 
 # ── the request ─────────────────────────────────────────────────────────────
@@ -138,6 +143,8 @@ def checked_request(doc) -> dict:
     for k in ("param_cap", "host_mem_cap_mb", "timeout_s"):
         if type(doc.get(k)) is not int or doc[k] < 1:
             raise ValueError(f"request {k} must be a positive int")
+    if doc.get("model", "entry") not in MODELS:
+        raise ValueError(f"request model must be one of {list(MODELS)}")
     ov = doc.get("data_revision_override")
     if ov is not None:
         if not isinstance(ov, str) or not OVERRIDE_RE.match(ov):
@@ -154,7 +161,8 @@ def sandbox_spec(req: Mapping) -> dict:
     entry fields (``which = entry``), no side inputs."""
     return {"pyramid_sha256": req["pyramid_sha256"], "base_moe": dict(req["base_moe"]),
             "contexts": [int(c) for c in req["contexts"]], "device": "cuda",
-            "param_cap": int(req["param_cap"]), "which": "entry",
+            "param_cap": int(req["param_cap"]),
+            "which": "king" if req.get("model") == "reference" else "entry",
             "context": int(req["entry"]["context"]), "side_inputs": []}
 
 
@@ -572,7 +580,8 @@ if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
 
 
-__all__ = ["DEFAULT_SETTINGS", "ForecastServer", "OVERRIDE_RE", "OVERRIDE_SUITES",
+__all__ = ["DEFAULT_SETTINGS", "ForecastServer", "MODELS", "OVERRIDE_RE", "OVERRIDE_SUITES",
+           "REFERENCE_FORMAT",
            "REQUEST_SCHEMA", "RESULT_SCHEMA",
            "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "run",
            "sandbox_spec", "sidecar_argv", "sidecar_env", "summarise", "write_checkpoint_dir"]
