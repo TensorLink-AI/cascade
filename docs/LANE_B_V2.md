@@ -377,6 +377,17 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
 
   The raw sidecar report is in `<digest>.report.json`. A suite with any
   skipped item is `partial` and gets no flat key.
+- **Disguised data (diagnostic).** `--data-revision-override <label>`
+  benches a transformed copy of GIFT-Eval, BOOM or TIME (same layout and
+  configs, each series mixed or augmented, e.g. for a memorisation test)
+  instead of the pinned data. The copy's `_cascade_revision.json` must carry
+  `<label>` as its revision (put the copy's manifest sha256 in the label). The
+  driver refuses FEV, a label equal to a pinned revision and, for local data,
+  a marker without the label. The result expects the label, keeps the real
+  pins in `pinned_revisions` and is marked `disguised: true`. Pinned data
+  under the flag is a revision mismatch, so the result is not `complete`.
+  The default output is `<work-dir>/bench/<digest>.<label>.json`, so it never
+  replaces the entry's real bench file.
 
 ## Tests
 

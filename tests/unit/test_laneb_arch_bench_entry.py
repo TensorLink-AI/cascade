@@ -287,6 +287,13 @@ def test_the_request_is_checked():
         BE.checked_request(_request(suites=["gift", "gift"]))
     with pytest.raises(ValueError, match="settings"):
         BE.checked_request(_request(settings={"num_samples": 100}))
+    label = "disguised-aug-" + "e" * 64
+    assert BE.checked_request(_request(data_revision_override=label))[
+        "data_revision_override"] == label
+    with pytest.raises(ValueError, match="data_revision_override"):
+        BE.checked_request(_request(data_revision_override="no spaces allowed"))
+    with pytest.raises(ValueError, match="FEV"):
+        BE.checked_request(_request(suites=["gift", "fev"], data_revision_override=label))
     spec = BE.sandbox_spec(_request())
     assert spec["which"] == "entry" and spec["context"] == 4096 and spec["side_inputs"] == []
 
@@ -404,3 +411,31 @@ def test_run_records_an_entry_build_fault(tmp_path, monkeypatch):
     st = BE.run(req_path, tmp_path, tmp_path, tmp_path / "out", code_root=ROOT, launch=launch,
                 runner=runner, uv="uv", environ={})
     assert st["state"] == "error" and st["code"] == "moe_rule"
+
+
+def test_run_on_disguised_data_expects_the_label_and_says_so(tmp_path, monkeypatch):
+    label = "disguised-mix-" + "e" * 64
+
+    def go(rev):
+        req_path = tmp_path / "request.json"
+        req_path.write_text(json.dumps(_request(data_revision_override=label)))
+
+        def runner(argv, *, env, stdout, stderr, timeout, check):
+            if argv[1] == "run":
+                Path(argv[argv.index("cascade-benchmark") + 2]).write_text(
+                    json.dumps(_report(rev=rev)))
+            return types.SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+        return BE.run(req_path, tmp_path, tmp_path / "data", tmp_path / "out", code_root=ROOT,
+                      launch=lambda *a, **k: StubSession(), runner=runner, uv="uv",
+                      environ={})
+
+    doc = go(label)
+    assert doc["complete"] and doc["disguised"] and doc["data_revision_override"] == label
+    assert doc["suites"]["gift"]["data_revision"] == label and doc["gifteval_crps"] == 0.48
+    assert doc["pinned_revisions"] == {"gift": BE.pinned_revisions(ROOT)["gift"]}
+    # the PINNED data under a disguised request is a mismatch, never a silent mix
+    wrong = go(BE.pinned_revisions(ROOT)["gift"])
+    assert wrong["data_revision_mismatch"] == ["gift"] and not wrong["complete"]
+    assert wrong["disguised"] and "gifteval_crps" not in wrong

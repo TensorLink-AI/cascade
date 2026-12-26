@@ -272,3 +272,43 @@ def test_transport_streams_never_buffer(tmp_path):
     src = D.data_source_argv("fev", src=PodHandle(pod_id="d", host="e", port=7),
                              src_root="/data/bench")
     assert src[0] == "ssh" and src[-1] == "tar -C /data/bench/fev -cf - ."
+
+
+LABEL = "disguised-mix-" + "e" * 64
+
+
+def test_a_disguised_data_override_is_explicit_checked_and_rides_in_the_request(box):
+    box.args.data_revision_override = LABEL
+    marker = box.data / "gift-eval" / "_cascade_revision.json"
+    # the pinned copy is NOT the disguised one: refused before any rent
+    with pytest.raises(D.BenchRefused, match="not the pinned"):
+        _drive(box)
+    marker.write_text(json.dumps({"revision": LABEL}))
+    got, prov, made = _drive(box)
+    assert "error" not in got["outcome"] and prov.terminated == ["pod0"]
+    assert made[0].request["data_revision_override"] == LABEL
+    assert got["plan"]["data_revision_override"] == LABEL
+    assert got["plan"]["out"].endswith(f"{box.digest}.{LABEL}.json")
+    assert D.summary_lines({"disguised": True, "data_revision_override": LABEL})[0] \
+        .startswith("DISGUISED data " + LABEL)
+
+
+def test_a_bad_override_is_refused_before_any_rent(box):
+    prov = FakeProvider()
+
+    def go(label, suites="gift"):
+        box.args.data_revision_override, box.args.suites = label, suites
+        with pytest.raises(D.BenchRefused) as e:
+            D.drive(box.args, provider=prov, transport=FakeTransport, root=ROOT, run=_git_clean)
+        return str(e.value)
+
+    assert "must match" in go("x y")
+    assert "FEV" in go(LABEL, "gift,fev")
+    assert "pinned revision" in go(pinned_revisions(ROOT)["gift"])
+    assert prov.rented == []
+
+
+def test_without_the_override_the_request_has_none(box):
+    got, _, made = _drive(box)
+    assert "data_revision_override" not in made[0].request
+    assert got["plan"]["data_revision_override"] is None
