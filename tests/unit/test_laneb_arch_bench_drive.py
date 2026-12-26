@@ -387,3 +387,9 @@ def test_an_entry_with_calendar_and_graph_inputs_is_benched_text_is_refused(box)
         else:
             with pytest.raises(D.BenchRefused):
                 _drive(box)
+
+
+def test_timestamps_needs_an_entry_that_declares_calendar(box):
+    box.args.side_calendar = "timestamps"
+    with pytest.raises(D.BenchRefused, match="calendar/1"):
+        _drive(box)

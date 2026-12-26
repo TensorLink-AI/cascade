@@ -176,7 +176,7 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
                   base_moe: Mapping, param_cap: int, contexts: Sequence[int], root: Path,
                   host_mem_cap_mb: int, timeout_s: int,
                   data_revision_override: str | None = None,
-                  model: str | None = None) -> dict:
+                  model: str | None = None, side_calendar: str | None = None) -> dict:
     from .moe_rule import pyramid_sha256
 
     req = {"schema": REQUEST_SCHEMA, "digest": digest, "hotkey": hotkey,
@@ -193,6 +193,8 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
         req["data_revision_override"] = str(data_revision_override)
     if model is not None:
         req["model"] = str(model)
+    if side_calendar is not None and side_calendar != "public":
+        req["side_calendar"] = str(side_calendar)
     return checked_request(req)
 
 
@@ -392,6 +394,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context", type=int, default=4096,
                    help="the reference's context with --reference (the judge gives it the "
                         "lane D context; default 4096)")
+    p.add_argument("--side-calendar", choices=("public", "timestamps"), default="public",
+                   help="calendar/1 of an entry that declares it: 'public' = the judge's "
+                        "public-half rule (zeros; default); 'timestamps' = DIAGNOSTIC origin "
+                        "from GIFT-Eval's start + freq (gift only, labelled in the result)")
     p.add_argument("--num-samples", type=int, default=DEFAULT_SETTINGS["num_samples"])
     p.add_argument("--batch-size", type=int, default=DEFAULT_SETTINGS["batch_size"])
     p.add_argument("--max-series", type=int, default=DEFAULT_SETTINGS["max_series"],
@@ -489,6 +495,10 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
             raise BenchRefused("--data-revision-override names a pinned revision")
         log.warning("bench: DISGUISED data: suites %s must carry revision %s (the result is "
                     "marked disguised, never the benchmark)", ",".join(suites), override)
+    if args.side_calendar == "timestamps" and "calendar/1" not in art.side_inputs:
+        raise BenchRefused("--side-calendar timestamps needs an entry that declares calendar/1")
+    if args.side_calendar == "timestamps" and suites != ["gift"]:
+        raise BenchRefused("--side-calendar timestamps is GIFT-Eval only")
     expected = {s: override for s in suites} if override else pinned
     settings = {"num_samples": int(args.num_samples), "batch_size": int(args.batch_size),
                 "max_series": int(args.max_series), "workers": str(args.workers)}
@@ -497,7 +507,8 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
                             settings=settings, base_moe=base_moe, param_cap=cap,
                             contexts=contexts, root=root, host_mem_cap_mb=cfg.host_mem_cap_mb,
                             timeout_s=timeout_s, data_revision_override=override,
-                            model="reference" if args.reference else None)
+                            model="reference" if args.reference else None,
+                            side_calendar=args.side_calendar)
     if args.data_ssh:
         src = _ssh_host(args.data_ssh, args.data_key)
         sources = {s: data_source_argv(s, src=src, src_root=args.data_root) for s in suites}

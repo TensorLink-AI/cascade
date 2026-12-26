@@ -392,6 +392,13 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
   The server never receives a target, a timestamp or a series id. `text/1`
   and `vision/1` need the judge's pinned encoders and are refused. The result
   records the rule under `side_inputs`.
+  `--side-calendar timestamps` is a labelled DIAGNOSTIC and is not the
+  judge's rule. It applies to GIFT-Eval only and needs an entry that
+  declares `calendar/1`. `calendar/1` then gets each window's real origin
+  from GIFT-Eval's own metadata: item `start` + `freq`, the first target
+  period (`bench_anchor.py`). The origin is looked up by the history, so
+  target values are never read. The result says
+  `side_calendar: "timestamps"`.
 - **Disguised data (diagnostic).** `--data-revision-override <label>`
   benches a transformed copy of GIFT-Eval, BOOM or TIME (same layout and
   configs, each series mixed or augmented, e.g. for a memorisation test)

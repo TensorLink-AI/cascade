@@ -544,3 +544,57 @@ def test_run_records_how_side_inputs_were_supplied(tmp_path, monkeypatch):
     assert launched["spec"]["side_inputs"] == ["calendar/1", "graph/1"]
     assert set(doc["side_inputs"]) == {"calendar/1", "graph/1"}
     assert "public-half" in doc["side_inputs"]["calendar/1"]
+
+
+# ── opt-in timestamps diagnostic (calendar/1 from GIFT-Eval start + freq) ────
+
+
+def test_the_anchor_index_maps_a_history_to_its_origin_and_never_reads_targets():
+    from cascade.laneb_arch import bench_anchor as A
+
+    h1, h2 = np.arange(50, dtype=np.float64), np.ones((3, 40))
+    h2[1, 5] = np.nan
+    idx = A.build_index([(1_700_000_000, 3600, h1), (1_700_003_600, 900, h2),
+                         (1_700_000_000, 3600, h1),                       # same origin: kept
+                         (1_800_000_000, 60, np.arange(10.0)), (1_900_000_000, 60, np.arange(10.0))])
+    assert idx[A.history_key(h1)] == [1_700_000_000, 3600]
+    assert idx[A.window_key(h2)] == [1_700_003_600, 900]                  # a (C, L) window: row 0
+    assert idx[A.history_key(h2[1])] == [1_700_003_600, 900]
+    assert idx[A.history_key(np.arange(10.0))] == [0, 0]                   # conflicting -> unknown
+    side = BE.public_side([h1, np.arange(7.0)], ["calendar/1", "graph/1"],
+                          anchors={k: tuple(v) for k, v in idx.items()})
+    assert side["anchor_ts"].tolist() == [1_700_000_000, 0] and side["step_s"].tolist() == [3600, 0]
+    # graph stays the public-half rule (singleton cohort) under timestamps
+    np.testing.assert_array_equal(side["graph"], BE.public_side([h1, np.arange(7.0)],
+                                                                ["graph/1"])["graph"])
+
+
+def test_timestamps_is_opt_in_gift_only_and_labelled(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="side_calendar"):
+        BE.checked_request(_request(side_calendar="real"))
+    with pytest.raises(ValueError, match="GIFT-Eval only"):
+        BE.checked_request(_request(suites=["boom"], side_calendar="timestamps"))
+    req_path = tmp_path / "request.json"
+    req_path.write_text(json.dumps(_request(side_calendar="timestamps",
+                                            entry={"context": 4096, "format": "laneb-arch/2",
+                                                   "side_inputs": ["calendar/1"]})))
+    from cascade.laneb_arch import bench_anchor as A
+
+    hist = np.arange(60, dtype=np.float64)
+    calls = []
+
+    def runner(argv, *, env, stdout, stderr, timeout, check):
+        calls.append(argv)
+        if any(str(a).endswith("bench_anchor.py") for a in argv):
+            out = Path(argv[argv.index("--out") + 1])
+            out.write_text(json.dumps({A.history_key(hist): [1_700_000_000, 3600]}))
+        elif argv[1] == "run":
+            Path(argv[argv.index("cascade-benchmark") + 2]).write_text(json.dumps(_report()))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    doc = BE.run(req_path, tmp_path, tmp_path / "data", tmp_path / "out", code_root=ROOT,
+                 launch=lambda *a, **k: StubSession(), runner=runner, uv="uv", environ={})
+    assert doc["side_calendar"] == "timestamps" and "DIAGNOSTIC" in doc["side_inputs"]["calendar/1"]
+    assert [c[1] for c in calls] == ["sync", "run", "run"]
+    assert "--frozen" in calls[1] and str(tmp_path / "data" / "gift-eval") in calls[1]

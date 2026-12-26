@@ -113,16 +113,26 @@ REFERENCE_FORMAT = "lane-b-reference"
 # nothing else: the bench server never receives a target, a timestamp or a
 # series id. text/1 / vision/1 need the judge's pinned encoders: refused.
 BENCH_SIDE_CHANNELS = ("calendar/1", "graph/1")
+# OPT-IN diagnostic (owner 2026-12-26 "what timestamps are worth"):
+# ``side_calendar = "timestamps"`` gives calendar/1 the real forecast origin
+# from GIFT-Eval's own metadata (item start + freq, :mod:`.bench_anchor`),
+# looked up by the history; never the judge's rule, always labelled.
+SIDE_CALENDARS = ("public", "timestamps")
+CALENDAR_TIMESTAMPS = ("timestamps (DIAGNOSTIC, not the judge's rule): GIFT-Eval item start + "
+                       "freq, origin = the first target period (bench_anchor index by history)")
+ANCHOR_FILE = "anchors.json"
 SIDE_RULE = {"calendar/1": "judge public-half rule: unknown origin and step -> all-zero "
                            "features (side.calendar_features, anchor_ts = step_s = 0)",
              "graph/1": "judge public-half rule: singleton cohort -> [X, X, X] of the "
                         "window's own history (side.graph_features)"}
 
 
-def public_side(histories, channels) -> dict:
+def public_side(histories, channels, *, anchors=None) -> dict:
     """The side arrays (``sandbox_child.SIDE_KEYS`` names) of one bench batch
     under the judge's public-half rule (:data:`SIDE_RULE`). Reads the
-    histories only; ``{}`` for an entry without side inputs."""
+    histories only; ``{}`` for an entry without side inputs. ``anchors``
+    (the opt-in timestamps diagnostic): a :mod:`.bench_anchor` index, the
+    calendar origin and step looked up by each history (a miss = unknown)."""
     from .side import GRAPH, graph_features
 
     chans = tuple(channels or ())
@@ -131,6 +141,12 @@ def public_side(histories, channels) -> dict:
     n = len(histories)
     zeros = [0] * n
     out = {"anchor_ts": np.zeros(n, dtype=np.int64), "step_s": np.zeros(n, dtype=np.int64)}
+    if anchors is not None:
+        from .bench_anchor import window_key
+
+        for i, h in enumerate(histories):
+            a, st = anchors.get(window_key(h), (0, 0))
+            out["anchor_ts"][i], out["step_s"][i] = int(a), int(st)
     if GRAPH in chans:
         out["graph"] = graph_features(list(histories), [-1] * n, zeros, zeros)
     return out
@@ -160,6 +176,10 @@ def checked_request(doc) -> dict:
         raise ValueError("settings max_series must be an int >= 0")
     if not isinstance(st["workers"], str) or not st["workers"]:
         raise ValueError("settings workers must be a string ('1', 'auto', N)")
+    if doc.get("side_calendar", "public") not in SIDE_CALENDARS:
+        raise ValueError(f"request side_calendar must be one of {list(SIDE_CALENDARS)}")
+    if doc.get("side_calendar") == "timestamps" and list(doc.get("suites") or []) != ["gift"]:
+        raise ValueError("side_calendar = timestamps is GIFT-Eval only (bench_anchor)")
     ent = doc.get("entry")
     if not isinstance(ent, Mapping) or type(ent.get("context")) is not int:
         raise ValueError("request entry.context must be an int")
@@ -231,9 +251,12 @@ class ForecastServer:
     ``ok = false`` and counted; the sidecar then drops that dataset."""
 
     def __init__(self, session, path, *, timeout: float | None = None,
-                 side_inputs=()) -> None:
+                 side_inputs=(), anchors: dict | None = None) -> None:
         self.session = session
         self.side_inputs = tuple(side_inputs or ())
+        self.anchors = anchors
+        self.anchor_hits = 0
+        self.anchor_misses = 0
         self.path = str(path)
         self.timeout = timeout
         self._lock = threading.Lock()
@@ -290,8 +313,12 @@ class ForecastServer:
         with self._lock:
             try:
                 if self.side_inputs:
-                    q, info = self.session.bench(hists, h, timeout=self.timeout,
-                                                 side=public_side(hists, self.side_inputs))
+                    side = public_side(hists, self.side_inputs, anchors=self.anchors)
+                    if self.anchors is not None:
+                        hit = int(np.count_nonzero(side["anchor_ts"]))
+                        self.anchor_hits += hit
+                        self.anchor_misses += len(hists) - hit
+                    q, info = self.session.bench(hists, h, timeout=self.timeout, side=side)
                 else:
                     q, info = self.session.bench(hists, h, timeout=self.timeout)
                 err = None
@@ -347,7 +374,9 @@ class ForecastServer:
     def stats(self) -> dict:
         return {"calls": self.calls, "series": self.series, "errors": self.errors,
                 "seconds": round(self.seconds, 3), "pad_keys": sorted(self.pad_keys),
-                "counts": dict(sorted(self.counts.items())), "first_error": self.first_error}
+                "counts": dict(sorted(self.counts.items())), "first_error": self.first_error,
+                **({"anchor_hits": self.anchor_hits, "anchor_misses": self.anchor_misses}
+                   if self.anchors is not None else {})}
 
 
 # ── the sidecar ─────────────────────────────────────────────────────────────
@@ -494,6 +523,25 @@ def summarise(report: Mapping | None, req: Mapping, *, pinned: Mapping[str, str]
 # ── the run ─────────────────────────────────────────────────────────────────
 
 
+def build_anchors(uv, project: Path, code_root: Path, data_dir: Path, out: Path, env,
+                  runner, log) -> dict:
+    """The :mod:`.bench_anchor` index of the GIFT-Eval test windows, built in
+    the sidecar's venv (gift_eval lives there) into ``<out>/anchors.json``."""
+    from ..eval.benchmarks import bench_uv_args
+
+    here = Path(code_root) / "cascade" / "laneb_arch"
+    dest = Path(out) / ANCHOR_FILE
+    argv = [uv, "run", "--project", str(project), *bench_uv_args([SUITE_NAMES["gift"]]),
+            "python", "-P",
+            str(here / "bench_anchor.py"), "--data", str(Path(data_dir) / SUITE_NAMES["gift"]),
+            "--side-py", str(here / "side.py"), "--out", str(dest)]
+    r = runner(argv, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=INSTALL_TIMEOUT_S,
+               check=False)
+    if r.returncode != 0 or not dest.is_file():
+        raise RuntimeError(f"bench_anchor failed (rc={r.returncode}); see {SIDECAR_LOG}")
+    return {k: tuple(v) for k, v in json.loads(dest.read_text(encoding="utf-8")).items()}
+
+
 def _write_json(path: Path, doc: Mapping) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(doc, sort_keys=True, indent=1, allow_nan=False) + "\n",
@@ -541,6 +589,13 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
             stage("error", error=f"sidecar install failed (uv sync rc={r.returncode}); "
                                  f"see {SIDECAR_LOG}")
             return status
+        side_in = tuple(req["entry"].get("side_inputs") or ())
+        anchors = None
+        stamps = req.get("side_calendar") == "timestamps" and "calendar/1" in side_in
+        if stamps:
+            stage("anchors")
+            anchors = build_anchors(uv, project, code_root, Path(data_dir), out, env, runner,
+                                    log)
         stage("sandbox")
         work = out / "work"
         lim = Limits(mem_mb=int(req["host_mem_cap_mb"]), cpu_seconds=int(req["timeout_s"]) * 8,
@@ -559,9 +614,8 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
             return status
         sock_dir = Path(tempfile.mkdtemp(prefix="laneb-bench-"))
         os.chmod(sock_dir, 0o700)
-        side_in = tuple(req["entry"].get("side_inputs") or ())
         server = ForecastServer(sess, sock_dir / "sock", timeout=CALL_SECONDS,
-                                side_inputs=side_in).start()
+                                side_inputs=side_in, anchors=anchors).start()
         report_path = out / "sidecar-report.json"
         rc = None
         try:
@@ -593,7 +647,10 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
         doc = summarise(report, req, pinned=expected, server=server.stats(),
                         extra={"sidecar": {"rc": rc, "seconds": round(sweep_s, 1)},
                                "wall_s": round(time.time() - t_start, 1), **disguise,
-                               "side_inputs": {c: SIDE_RULE[c] for c in side_in}})
+                               "side_inputs": {c: (CALENDAR_TIMESTAMPS if stamps and
+                                                   c == "calendar/1" else SIDE_RULE[c])
+                                               for c in side_in},
+                               **({"side_calendar": "timestamps"} if stamps else {})})
         _write_json(out / RESULT_FILE, doc)
         if report is None:
             stage("error", error=f"the sidecar wrote no report (rc={rc}); see {SIDECAR_LOG}")
@@ -625,7 +682,8 @@ if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
 
 
-__all__ = ["DEFAULT_SETTINGS", "BENCH_SIDE_CHANNELS", "ForecastServer", "MODELS", "SIDE_RULE", "OVERRIDE_RE", "OVERRIDE_SUITES",
+__all__ = ["DEFAULT_SETTINGS", "BENCH_SIDE_CHANNELS", "ForecastServer", "MODELS", "SIDE_CALENDARS", "SIDE_RULE",
+           "build_anchors", "OVERRIDE_RE", "OVERRIDE_SUITES",
            "REFERENCE_FORMAT",
            "REQUEST_SCHEMA", "RESULT_SCHEMA",
            "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "public_side", "run",
