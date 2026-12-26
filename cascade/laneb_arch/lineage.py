@@ -246,6 +246,12 @@ def _chunk(f, dtype: str, off: int, start: int, count: int) -> tuple[np.ndarray,
     return vals, bits
 
 
+def _sumsq(x: np.ndarray) -> float:
+    """``sum(x * x)`` on ONE core: einsum's plain loop, never a BLAS dot
+    (a multi-threaded BLAS would take every core of the validator's box)."""
+    return float(np.einsum("i,i->", x, x))
+
+
 def norm_sq(path: str | Path) -> float:
     """``||W||^2`` over every float tensor (the early-exit bound)."""
     idx = tensor_index(path)
@@ -254,7 +260,7 @@ def norm_sq(path: str | Path) -> float:
         for _n, (dt, _sh, off, cnt) in sorted(idx.items()):
             for a in range(0, cnt, CHUNK_ELEMS):
                 v, _ = _chunk(f, dt, off, a, min(CHUNK_ELEMS, cnt - a))
-                s += float(np.dot(v, v))
+                s += _sumsq(v)
     return s
 
 
@@ -293,8 +299,8 @@ def compare(a_path: str | Path, b_path: str | Path, *, stop_above: float | None 
                 rec["identical_values"] += k
                 whole = whole and k == c
                 diff = xa - xb
-                dd += float(np.dot(diff, diff))
-                bn += float(np.dot(xb, xb))
+                dd += _sumsq(diff)
+                bn += _sumsq(xb)
                 if limit is not None and dd > limit:
                     rec.update(far=True, bound=float(stop_above))
                     return rec
