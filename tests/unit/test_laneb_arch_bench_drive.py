@@ -77,10 +77,11 @@ def _identity(monkeypatch):
 
 class FakeProvider:
     def __init__(self):
-        self.rented, self.terminated = [], []
+        self.rented, self.terminated, self.labels = [], [], []
 
     def rent(self, *, sku, image, label):
         assert image == IMAGE and label.startswith("laneb-bench-")
+        self.labels.append(label)
         p = PodHandle(pod_id=f"pod{len(self.rented)}", host="10.0.0.1", port=22, sku="L40S")
         self.rented.append(p)
         return p
@@ -312,6 +313,16 @@ def test_without_the_override_the_request_has_none(box):
     got, _, made = _drive(box)
     assert "data_revision_override" not in made[0].request
     assert got["plan"]["data_revision_override"] is None
+
+
+def test_every_run_gets_its_own_pod_name(box):
+    # live 2026-12-26: same-digest runs shared one Lium name -> crossed pods
+    names = set()
+    for _ in range(3):
+        _, prov, _ = _drive(box)
+        names.add(prov.labels[0])
+    assert len(names) == 3 and all(n.startswith(f"laneb-bench-{box.digest[:10]}-") for n in names)
+    assert D.pod_label("ab" * 32, token="x1") == "laneb-bench-ababababab-x1"
 
 
 # ── re-runs: --pod / --keep-pod and the skips (owner 2026-12-26 "do the speed ups") ──

@@ -72,6 +72,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -218,6 +219,15 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
 
 
 # ── the pod ─────────────────────────────────────────────────────────────────
+
+
+def pod_label(digest: str, *, token: str | None = None) -> str:
+    """A pod name prefix UNIQUE per run. Lium pods are addressed by name
+    (``get_ip`` / ``lium rm``): two benches of one digest at once (live
+    2026-12-26: two disguised GIFT runs beside a BOOM/TIME/FEV run of the
+    same entry) shared ``laneb-bench-<digest10>-0``, so one run's handshake
+    reached the other run's pod and its terminate removed a third pod."""
+    return f"{POD_LABEL_PREFIX}{digest[:10]}-{token or uuid.uuid4().hex[:8]}"
 
 
 def judge_provider(cfg, work_dir: Path, *, ttl_hours: float):
@@ -671,7 +681,7 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
         log.warning("bench: reusing %s at %s:%s; it is NOT terminated by this run "
                     "(lium rm %s when done)", pod.pod_id, pod.host, pod.port, pod.pod_id)
     else:
-        label = f"{POD_LABEL_PREFIX}{digest[:10]}"
+        label = pod_label(digest)
         pod = provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label)
         log.warning("bench: rented %s (%s) at %s:%s; %s", pod.pod_id, pod.sku, pod.host,
                     pod.port, "KEPT after this run (--keep-pod)" if keep
@@ -743,6 +753,6 @@ if __name__ == "__main__":  # pragma: no cover
 
 __all__ = ["BenchRefused", "build_parser", "build_request", "check_idle", "check_local_data",
            "clean_code_command", "data_source_argv", "drive", "judge_provider",
-           "local_marker_sha", "pod_data_current", "push_code", "push_suite_data",
+           "local_marker_sha", "pod_data_current", "pod_label", "push_code", "push_suite_data",
            "release_identity", "remote_marker_sha", "resolve_base", "resolve_entry",
            "run_on_pod", "runner_command", "sku_of_gpu", "summary_lines", "wait_done"]
