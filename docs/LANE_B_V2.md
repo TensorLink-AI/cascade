@@ -89,17 +89,59 @@ seccomp, cgroup caps).
   Public means the pinned reference, or every lane B king crowned at or
   before `E`'s reveal block. The distance is `d(E,P) = ||E-P|| / ||P||`,
   taken over the float tensors that have the same name and shape in both.
-  `E` is refused (`derived_from_private`) when `d(E,P) <= lineage_max_rel_l2`
-  (0.30) **and** `d(E,P) <= lineage_ratio` (0.5) × `d(E, nearest public
-  model)`. The ratio guard protects honest miners: two independent
-  fine-tunes of the reference are close to each other and to the reference,
-  so neither is flagged. Bit-identical tensors and identical config/code
-  hashes are recorded as evidence. They do not trigger a refusal. A refused
-  entry is never judged and never paid, and the intake closes it. The
-  knobs (`lineage_check`, default on) are main-only. A refusal has no
-  verdict row, so satellites never see it. Operators can print the table
-  with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest <d>`
-  (read only).
+  `E` is **flagged** when `d(E,P) <= lineage_max_rel_l2` (0.30) **and**
+  `d(E,P) <= lineage_ratio` (0.5) × `d(E, nearest public model)`. The ratio
+  guard protects honest miners: two independent fine-tunes of the reference
+  are close to each other and to the reference, so neither is flagged.
+  **Rule B (owner 2026-12-26):** a flagged entry is refused
+  (`derived_from_private`) only when it also carries `P`'s **private design
+  files**. A design file is private when its sha256 equals `P`'s and differs
+  from the same file of every model public at `E`'s reveal.
+  `lineage_design_match` sets how many design files must match:
+  - `"all"` (the default): both `config.json` and `model/__init__.py` must
+    be private matches.
+  - `"any"`: one is enough. It would also refuse the two clusters that share
+    one private `model/__init__.py` across coldkeys.
+
+  Everything else is logged, never refused. The logged
+  verdicts are `shadow_private` (flagged by distance only) and
+  `shadow_public_finetune` (`d(E, nearest public) <= lineage_max_rel_l2`,
+  a fine-tune of the reference or a published king). A refused entry is
+  never judged and never paid, and the intake closes it.
+  `lineage_mode` (main-only) is `off`, `shadow` or `enforce`:
+  - `shadow` logs every verdict on a low-priority thread and refuses
+    nothing.
+  - `enforce` is the default. It applies rule B before any rental and logs
+    the rest.
+  - `lineage_check = false` is an alias for `off`.
+
+  **The sitting king, retrospectively** (`lineage_vacate_king`, default
+  false, main-only): in `enforce` mode the dispatcher judges the sitting
+  king at its own reveal. If rule B refuses it, the dispatcher records a
+  vacate in the ledger. The next fold pops the slot through the existing
+  vacate path:
+  - The receipt gets a `stale` row with `vacated = "derived_from_private"`.
+    The frozen checker reads no vacate reason (G2 test).
+  - The slot burns until the next crown, and new entries pair against the
+    pinned reference.
+  - The parent `P`'s folded verdicts against that king are voided
+    (`job["voided"]`), so `entry_done` skips them. The intake reopens `P`,
+    and `P` is judged against the reference by the normal rules.
+  - Only `P` is reopened. Other entries that lost to the king keep their
+    verdicts.
+
+  With the knob off, or in `shadow` mode, the verdict is logged as
+  `would_vacate`.
+
+  Each entry is checked once, with an overall time cap
+  (`lineage_entry_timeout_seconds`, 300). A timeout or fault is logged and
+  the entry is judged as normal. Every verdict is a `laneb_arch_event
+  stage=lineage` line (`status=fail` refused, `shadow` logged, `ok` clear)
+  and one line in `laneb_arch_work/lineage_shadow.jsonl` (digest, hotkey,
+  coldkey, private parent and d, nearest public and d, verdict). A refusal
+  has no verdict row, so satellites never see it. Operators can print the
+  table with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest
+  <d>` (read only).
 
 ## Pinned reference (`[lane_b_arch.reference]`)
 
