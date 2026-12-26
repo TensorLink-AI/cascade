@@ -109,6 +109,11 @@ class ArchConfig:
     # king rule B refuses at its own reveal is vacated at the next fold
     # (crown.vacate_reason "derived_from_private"); False: logged would_vacate.
     lineage_vacate_king: bool = False
+    # owner 2026-12-26 "the rightful king is dueled first and by themselves":
+    # after a lineage vacate voids the victim's verdict, ONLY the victim is
+    # planned until it has a conclusive verdict, for at most this many blocks
+    # after the void (2700 = 3 settlements); 0 = no hold.
+    lineage_victim_hold_blocks: int = 2700
     lineage_check: bool = True
     lineage_max_rel_l2: float = 0.30
     lineage_ratio: float = 0.5

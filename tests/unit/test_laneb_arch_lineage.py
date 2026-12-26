@@ -609,6 +609,42 @@ def test_enforce_vacates_a_rule_b_king_and_reopens_only_its_victim(tmp_path):
     assert it._entries[parent.digest]["state"] == CLOSED
 
 
+def test_the_victim_is_judged_first_and_alone(tmp_path):
+    """Owner 2026-12-26: after the vacate, only the victim is planned until
+    it has a conclusive verdict; other open entries wait (bounded hold)."""
+    from cascade.laneb_arch import crown
+    from cascade.laneb_arch.jobs import Ledger, job_key
+    from cascade.laneb_arch.service import ArchEntry
+
+    v, d, p, parent, king, loser = _king_world(
+        tmp_path, cfg=ArchConfig(live_windows=60, max_attempts=2, lineage_vacate_king=True))
+    st = v.state
+    assert d.lineage_king(p) is True
+    crown.fold(st, boundary=1500, round_id="r9", lane_d_king_digest="", terms=_terms(),
+               reference_digest=REF)
+    led = Ledger(st)
+    assert led.pending_victims(2400, hold_blocks=2700) == {parent.digest}
+    assert led.pending_victims(2400, hold_blocks=0) == set()           # knob off: no hold
+    assert led.pending_victims(1500 + 2701, hold_blocks=2700) == set()  # bounded
+    p2 = d.prepare(2400, None)
+    p2.entries = [ArchEntry(hotkey=e.hotkey, coldkey=e.coldkey, uid=5, reveal_ts=1,
+                            entry_dir=e.dir, entry_digest=e.digest) for e in (loser, parent)]
+    p2.extra.update(kind="reference", bar_digest=REF)
+    got = d.candidates(p2)
+    assert [j["entry_digest"] for j in got] == [parent.digest]           # alone
+    # an inconclusive (floors) verdict keeps the hold; a conclusive one lifts it
+    k = job_key(2400, parent.digest, REF)
+    led.ensure(k, hotkey=parent.hotkey, coldkey="ckA", uid=5, reveal_ts=1, king_kind="reference")
+    st.arch_jobs[k].update(status="folded", folded_at=3300,
+                           row={"domain": "arch", "stage": "verdict", "passed": False,
+                                "inconclusive": "floors"})
+    assert Ledger(st).pending_victims(3300, hold_blocks=2700) == {parent.digest}
+    st.arch_jobs[k].update(row={"domain": "arch", "stage": "verdict", "passed": False})
+    assert Ledger(st).pending_victims(3300, hold_blocks=2700) == set()
+    got = d.candidates(p2)
+    assert loser.digest in [j["entry_digest"] for j in got]             # the queue resumes
+
+
 def test_the_vacate_knob_off_only_logs_would_vacate(tmp_path):
     from cascade.laneb_arch import crown
     from cascade.laneb_arch.intake import CLOSED
