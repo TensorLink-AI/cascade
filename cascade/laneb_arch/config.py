@@ -86,6 +86,15 @@ class ArchConfig:
     # tau_public mirrored on live). Main-only (stricter than the frozen rule,
     # so a satellite never burns on it); < 0 = off.
     live_guard_tau: float = 0.01
+    # owner 2026-12-26 ("immediately add"; king 3ef32578 is a 0.135 rel-L2
+    # fine-tune of 6c976064, another coldkey's PRIVATE entry): an entry is
+    # refused before any rental when d(E, P) <= lineage_max_rel_l2 AND
+    # d(E, P) <= lineage_ratio x d(E, nearest public model) for an earlier,
+    # other-coldkey entry P that was not public at E's reveal (.lineage).
+    # Main-only: a refusal has no verdict row, so it never reaches a satellite.
+    lineage_check: bool = True
+    lineage_max_rel_l2: float = 0.30
+    lineage_ratio: float = 0.5
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -190,6 +199,13 @@ def config_problems(c: ArchConfig) -> list[str]:
     if isinstance(c.live_guard_tau, bool) or not isinstance(c.live_guard_tau, (int, float)) \
             or not float(c.live_guard_tau) < 1.0:
         out.append("live_guard_tau must be a number < 1 (< 0 = off)")
+    if not isinstance(c.lineage_check, bool):
+        out.append("lineage_check must be true or false")
+    for k, hi in (("lineage_max_rel_l2", 2.0), ("lineage_ratio", 1.0)):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or not 0.0 < float(v) <= hi:
+            out.append(f"{k} must be a number in (0, {hi:g}]")
     if not 0.0 < c.window_ratio_floor < 1.0:
         out.append("window_ratio_floor must be in (0, 1)")
     if not 1.0 <= c.batch_slack <= 4.0:
