@@ -96,6 +96,8 @@ returns per-source per-window scores. Combining the halves is F4's.
 from __future__ import annotations
 
 import hashlib
+import heapq
+from array import array
 from collections.abc import Mapping
 
 import numpy as np
@@ -252,6 +254,24 @@ def series_band(seed: str, row: Mapping, bands, *, min_history: int,
     return fits[_hint(seed, "band", int(row["ordinal"]), 0) % len(fits)]
 
 
+class _Cell:
+    """One draw cell's members as compact columns (:func:`draw_public`)."""
+
+    __slots__ = ("bands", "hs", "lens", "ords")
+
+    def __init__(self):
+        self.ords = array("q")
+        self.lens = array("q")
+        self.hs = array("q")
+        self.bands = array("B")
+
+    def add(self, ordinal: int, length: int, h: int, band: int) -> None:
+        self.ords.append(ordinal)
+        self.lens.append(length)
+        self.hs.append(h)
+        self.bands.append(band)
+
+
 def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: int,
                 n_windows: int = PUBLIC_WINDOWS_PER_SOURCE,
                 min_history: int = PUBLIC_MIN_HISTORY, bands=None,
@@ -270,55 +290,73 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
         raise ValueError(f"{index_dir}: index of {manifest['source']!r}, not {source!r}")
     h, m, multi = int(horizon), int(min_history), bool(spec.multi_window)
     seed = public_seed(str(boundary_block_hash), source)
-    cells: dict[str, list[tuple[int, int]]] = {}
-    band_of: dict[int, tuple[str, int]] = {}
+    # 2026-12-26 (memory, the lane D step's box_budget_exceeded): each cell's
+    # members are compact columns (ordinal, length, h, band), not a tuple and
+    # a dict entry per series: GiftEvalPretrain's 3,356,339 rows held ~1.2 GB
+    # of Python objects per draw, twice per settlement. Same draw: the index
+    # streams in ordinal order (iter_index checks it), so a cell's members are
+    # already sorted, and each round's ranking keeps only the ``remaining``
+    # first (heapq.nsmallest is sorted(...)[:remaining], ties included).
+    cells: dict[str, _Cell] = {}
+    band_names: list[str] = []
+    band_ids: dict[str, int] = {}
     n_series = 0
     for row in iter_index(index_dir):
         n_series += 1
+        band, hw = None, h
         if bands:
             got = series_band(seed, row, bands, min_history=m, max_horizon=int(max_horizon))
             if got is None:
                 continue
-            band_of[int(row["ordinal"])] = got
-        k = series_slots(row["length"], band_of.get(int(row["ordinal"]), (None, h))[1], m)
-        if k >= 1:
-            cells.setdefault(cell_of(row), []).append((int(row["ordinal"]), int(row["length"])))
+            band, hw = got
+        if series_slots(row["length"], hw, m) >= 1:
+            cell = cells.get(cell_of(row))
+            if cell is None:
+                cell = cells[cell_of(row)] = _Cell()
+            if band is not None and band not in band_ids:
+                band_ids[band] = len(band_names)
+                band_names.append(band)
+            cell.add(int(row["ordinal"]), int(row["length"]), int(hw),
+                     0 if band is None else band_ids[band])
 
-    def h_of(o: int) -> int:
-        return band_of[o][1] if bands else h
-
-    caps = {c: (sum(series_slots(L, h_of(o), m) for o, L in ms) if multi else len(ms))
-            for c, ms in cells.items()}
+    caps = {c: (sum(series_slots(L, hw, m) for L, hw in zip(cell.lens, cell.hs, strict=True))
+                if multi else len(cell.ords)) for c, cell in cells.items()}
     quota = split_quota(caps, int(n_windows))
     picks: dict[int, list[int]] = {}
-    for cell in sorted(cells):
-        members = sorted(cells[cell])
-        length = dict(members)
-        remaining, r = int(quota.get(cell, 0)), 1
+    picked: dict[int, tuple[int, int]] = {}       # ordinal -> (h, band id)
+    for name in sorted(cells):
+        cell = cells[name]
+        remaining, r = int(quota.get(name, 0)), 1
         while remaining > 0:
-            pool = [o for o, L in members
-                    if len(picks.get(o, ())) == r - 1 and series_slots(L, h_of(o), m) >= r]
-            if not pool:
+            pool = (i for i, (o, L, hw) in enumerate(zip(cell.ords, cell.lens, cell.hs,
+                                                         strict=True))
+                    if len(picks.get(o, ())) == r - 1 and series_slots(L, hw, m) >= r)
+            ranked = heapq.nsmallest(
+                remaining, pool, key=lambda i, r=r, cell=cell: (
+                    _hint(seed, "pick", cell.ords[i], r), cell.ords[i]))
+            if not ranked:
                 break
-            ranked = sorted(pool, key=lambda o: (_hint(seed, "pick", o, r), o))
-            for o in ranked[:remaining]:
-                cut = pick_cut(seed, o, r, length[o], h_of(o), m, multi, picks.get(o, []))
+            for i in ranked:
+                o, L, hw = cell.ords[i], cell.lens[i], cell.hs[i]
+                cut = pick_cut(seed, o, r, L, hw, m, multi, picks.get(o, []))
                 picks.setdefault(o, []).append(cut)
+                picked[o] = (hw, cell.bands[i])
                 remaining -= 1
             if not multi:
                 break
             r += 1
+    del cells
     windows = []
     for row in iter_index(index_dir):
         o = int(row["ordinal"])
         for cut in picks.get(o, ()):
-            hw = h_of(o)
+            hw, bid = picked[o]
             windows.append({"window_id": f"{source}:{row['series_id']}:{cut}:h{hw}",
                             "ordinal": o, "series_id": row["series_id"],
                             "dataset": row["dataset"], "family": row["family"],
                             "freq": row["freq"], "cut": int(cut), "h": hw,
                             "length": int(row["length"]), "n_channels": int(row["n_channels"]),
-                            **({"band": band_of[o][0]} if bands else {})})
+                            **({"band": band_names[bid]} if bands else {})})
     windows.sort(key=lambda w: w["window_id"])
     return {"source": source, "repo": spec.repo, "revision": spec.revision,
             "index_sha256": manifest["index_sha256"], "files_sha256": manifest["files_sha256"],

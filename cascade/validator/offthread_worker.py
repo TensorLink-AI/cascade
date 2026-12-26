@@ -31,6 +31,9 @@ Semantics (tests/accept/w19/README.md):
   (:data:`STEP_RSS_BUDGET_BYTES`) is logged as an ERROR naming the budget. The
   lane D step loaded every pinned pool_d snapshot into this process and the
   box OOM-killed the validator twice (04:39, 05:41) with no line saying why.
+  When a step ends (either way) the freed C heap is handed back to the OS
+  (:func:`~cascade.shared.rss_budget.release_free_heap`, 2026-12-26: glibc
+  kept a step's freed pages, so each step started from a higher RSS).
 
 Generic thread infrastructure, deliberately not named ``lane_d_*`` and
 importing no lane D module: ``loop.py`` imports it, and the audit's import
@@ -44,7 +47,13 @@ import logging
 import threading
 from collections.abc import Callable
 
-from ..shared.rss_budget import RSS_SAMPLE_SECONDS, RssWatch, process_rss_bytes, report_rss
+from ..shared.rss_budget import (
+    RSS_SAMPLE_SECONDS,
+    RssWatch,
+    process_rss_bytes,
+    release_free_heap,
+    report_rss,
+)
 
 log = logging.getLogger(__name__)
 
@@ -153,6 +162,7 @@ class LaneDWorker:
         try:
             self.step(boundary)
         except BaseException as e:  # noqa: BLE001 — a step never escapes its thread
+            release_free_heap()
             self._rss_report(boundary, watch.stop())
             with self._lock:
                 self.last_error = e
@@ -162,6 +172,7 @@ class LaneDWorker:
             log.warning("lane D: step for settlement %d failed (%s: %s); retried at a "
                         "later tick", boundary, type(e).__name__, e)
             return
+        release_free_heap()
         self._rss_report(boundary, watch.stop())
         with self._lock:
             self._completed.add(boundary)
