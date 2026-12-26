@@ -79,6 +79,13 @@ class ArchConfig:
     # rule); the public half's own LCB guard (>= -tau_public) still applies.
     # 0 = live only (the pre-2026-12-12 rule).
     public_weight: float = 0.75
+    # 2026-12-26 (miner report + the 3ef32578 full GIFT-Eval 0.285 vs lane D's
+    # 0.484): a public-benchmark gain that comes with a LIVE loss is the sign of
+    # training on the public series, not a better model. The live half's own
+    # LCB guard: a pass needs live LCB >= -live_guard_tau (the public guard's
+    # tau_public mirrored on live). Main-only (stricter than the frozen rule,
+    # so a satellite never burns on it); < 0 = off.
+    live_guard_tau: float = 0.01
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -180,6 +187,9 @@ def config_problems(c: ArchConfig) -> list[str]:
     if isinstance(c.public_weight, bool) or not isinstance(c.public_weight, (int, float)) \
             or not 0.0 <= float(c.public_weight) < 1.0:
         out.append("public_weight must be in [0, 1)")
+    if isinstance(c.live_guard_tau, bool) or not isinstance(c.live_guard_tau, (int, float)) \
+            or not float(c.live_guard_tau) < 1.0:
+        out.append("live_guard_tau must be a number < 1 (< 0 = off)")
     if not 0.0 < c.window_ratio_floor < 1.0:
         out.append("window_ratio_floor must be in (0, 1)")
     if not 1.0 <= c.batch_slack <= 4.0:

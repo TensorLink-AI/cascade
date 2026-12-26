@@ -61,7 +61,11 @@ seccomp, cgroup caps).
   2026-12-12). An entry passes iff:
   - the combined LCB is at least `[lane_b] gain_margin` (0.03);
   - the combined point gain is positive;
-  - the public half's own LCB is at least `-tau_public`.
+  - the public half's own LCB is at least `-tau_public`;
+  - the **live** half's own LCB is at least `-live_guard_tau` (0.01;
+    `laneb_arch.toml`, main-only, since 2026-12-26). A large public-benchmark
+    gain that comes with a live loss is the sign of training on the public
+    series, so it never passes, whatever the combined LCB says. `< 0` = off.
 
   `public_weight = 0` is the earlier live-only rule. Rows carry `target_lcb`
   (the combined LCB), `live_lcb` and `public_weight`.

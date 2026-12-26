@@ -90,6 +90,45 @@ def test_the_public_half_is_a_guard_only():
     assert v.target_lcb >= 0.03                      # gain came from live only
 
 
+def test_a_public_gain_with_a_live_loss_never_passes():
+    """2026-12-26 live guard (ArchConfig.live_guard_tau): an entry far better
+    on the public half but worse on live (the memorised-benchmark pattern)
+    does not pass, though the combined LCB clears the margin; off (< 0) it
+    would."""
+    live, pub = windows(80), windows(30, public=True, seed=1)
+    lh = score_half(live, forecast(live, 0.05, 1), forecast(live, 0.4, 2), horizon=H,
+                    public=False, floor=0.5)                       # entry WORSE on live
+    ph = score_half(pub, forecast(pub, 0.9, 3), forecast(pub, 0.02, 4), horizon=H,
+                    public=True, floor=0.5)                        # far better on public
+    on = judge(lh, ph, TERMS, seed="s", public_expected=30, public_weight=0.8,
+               live_guard_tau=0.01)
+    assert on.target_lcb >= 0.03 and on.live_lcb < -0.01
+    assert not on.passed and "live LCB" in on.guard_reason
+    off = judge(lh, ph, TERMS, seed="s", public_expected=30, public_weight=0.8,
+                live_guard_tau=-1.0)
+    assert off.passed and off.guard_reason == ""
+    # a live gain is untouched by the guard
+    lh2 = score_half(live, forecast(live, 0.6, 1), forecast(live, 0.05, 2), horizon=H,
+                     public=False, floor=0.5)
+    ok = judge(lh2, ph, TERMS, seed="s", public_expected=30, public_weight=0.8,
+               live_guard_tau=0.01)
+    assert ok.passed and ok.guard_reason == ""
+
+
+def test_live_guard_knob_parses_and_validates(tmp_path):
+    from cascade.laneb_arch.config import ArchConfig, config_problems, load_arch_config
+
+    assert ArchConfig().live_guard_tau == 0.01
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text("[lane_b_arch]\nlive_guard_tau = -1.0\n")
+    c = load_arch_config(p)
+    assert c.live_guard_tau == -1.0
+    assert not [x for x in config_problems(c) if "live_guard_tau" in x]
+    from dataclasses import replace
+    with pytest.raises(ValueError, match="live_guard_tau"):
+        replace(c, live_guard_tau=True)            # validated at construction
+
+
 def test_floors_make_an_inconclusive_row():
     live, pub = windows(10, sources=2), windows(30, public=True, seed=1)
     lh = score_half(live, forecast(live, 0.6, 1), forecast(live, 0.05, 2), horizon=H,
