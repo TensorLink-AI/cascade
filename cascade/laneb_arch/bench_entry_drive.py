@@ -19,7 +19,9 @@ cap and ``min_balance_usd``; the pinned judge image ``pod_image``), and on it:
    ``/root/bench_data``, the pinned GIFT-Eval / BOOM / TIME revisions) or,
    with ``--data-ssh``, straight from another host (e.g. the lane D eval
    pod's ``/data/bench``, which also holds FEV): ``ssh src tar | ssh pod``,
-   nothing staged on the box disk;
+   nothing staged on the box disk. ``--data-revision-override LABEL`` benches a
+   DISGUISED copy instead (gift / boom / time whose markers carry LABEL; the
+   result is marked ``disguised``: a diagnostic, never the benchmark);
 4. starts :mod:`.bench_entry` detached on the pod (it installs the sidecar's
    own venv, opens the entry in the lane B sandbox and runs the official
    harness), polls it, pulls ``bench.json`` + the raw report, and
@@ -50,6 +52,8 @@ from types import SimpleNamespace
 
 from .bench_entry import (
     DEFAULT_SETTINGS,
+    OVERRIDE_RE,
+    OVERRIDE_SUITES,
     REQUEST_SCHEMA,
     RESULT_FILE,
     SUITE_NAMES,
@@ -165,7 +169,8 @@ def check_local_data(src: Path, suites: Sequence[str], pinned: Mapping[str, str]
 
 def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], settings: Mapping,
                   base_moe: Mapping, param_cap: int, contexts: Sequence[int], root: Path,
-                  host_mem_cap_mb: int, timeout_s: int) -> dict:
+                  host_mem_cap_mb: int, timeout_s: int,
+                  data_revision_override: str | None = None) -> dict:
     from .moe_rule import pyramid_sha256
 
     req = {"schema": REQUEST_SCHEMA, "digest": digest, "hotkey": hotkey,
@@ -178,6 +183,8 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
            "pyramid_sha256": pyramid_sha256(SimpleNamespace(
                __file__=str(Path(root) / "cascade" / "trainer" / "pyramid_model.py"))),
            "host_mem_cap_mb": int(host_mem_cap_mb), "timeout_s": int(timeout_s)}
+    if data_revision_override is not None:
+        req["data_revision_override"] = str(data_revision_override)
     return checked_request(req)
 
 
@@ -316,6 +323,9 @@ def summary_lines(result: Mapping | None) -> list[str]:
     if not isinstance(result, Mapping):
         return ["no result"]
     lines = []
+    if result.get("disguised"):
+        lines.append(f"DISGUISED data {result.get('data_revision_override')} (not the "
+                     f"benchmark; pinned {result.get('pinned_revisions')})")
     for s, rec in (result.get("suites") or {}).items():
         lines.append(f"{s}: crps {rec.get('crps')} mase {rec.get('mase')} "
                      f"n_items {rec.get('n_items')} partial {rec.get('partial')} "
@@ -354,6 +364,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-key", action="append", default=None,
                    help="ssh key for --data-ssh (repeatable; default the pod keys)")
     p.add_argument("--data-root", default="/data/bench")
+    p.add_argument("--data-revision-override", default=None, metavar="LABEL",
+                   help="bench a DISGUISED copy of the suites (gift/boom/time) whose data "
+                        "markers carry LABEL (e.g. disguised-mix-<manifest sha256>) instead "
+                        "of the pinned revision; the result is marked disguised (a "
+                        "diagnostic, never the benchmark)")
     p.add_argument("--num-samples", type=int, default=DEFAULT_SETTINGS["num_samples"])
     p.add_argument("--batch-size", type=int, default=DEFAULT_SETTINGS["batch_size"])
     p.add_argument("--max-series", type=int, default=DEFAULT_SETTINGS["max_series"],
@@ -421,27 +436,43 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
         raise BenchRefused(f"entry declares side inputs {list(art.side_inputs)}: the public "
                            "suites carry none")
     pinned = pinned_revisions(root)
+    override = args.data_revision_override
+    if override is not None:
+        override = str(override).strip()
+        if not OVERRIDE_RE.match(override):
+            raise BenchRefused(f"--data-revision-override must match {OVERRIDE_RE.pattern}")
+        if any(s not in OVERRIDE_SUITES for s in suites):
+            raise BenchRefused(f"--data-revision-override covers only {list(OVERRIDE_SUITES)} "
+                               "(FEV is pinned by its manifest hashes)")
+        if override in pinned.values():
+            raise BenchRefused("--data-revision-override names a pinned revision")
+        log.warning("bench: DISGUISED data: suites %s must carry revision %s (the result is "
+                    "marked disguised, never the benchmark)", ",".join(suites), override)
+    expected = {s: override for s in suites} if override else pinned
     settings = {"num_samples": int(args.num_samples), "batch_size": int(args.batch_size),
                 "max_series": int(args.max_series), "workers": str(args.workers)}
     timeout_s = int(float(args.timeout_hours) * 3600)
     request = build_request(art=art, digest=digest, hotkey=hotkey, suites=suites,
                             settings=settings, base_moe=base_moe, param_cap=cap,
                             contexts=contexts, root=root, host_mem_cap_mb=cfg.host_mem_cap_mb,
-                            timeout_s=timeout_s)
+                            timeout_s=timeout_s, data_revision_override=override)
     if args.data_ssh:
         src = _ssh_host(args.data_ssh, args.data_key)
         sources = {s: data_source_argv(s, src=src, src_root=args.data_root) for s in suites}
         data_desc = f"{args.data_ssh}:{args.data_root}"
     else:
-        local = check_local_data(args.data_src, suites, pinned)
+        local = check_local_data(args.data_src, suites, expected)
         sources = {s: data_source_argv(s, local=local) for s in suites}
         data_desc = str(args.data_src)
-    out = Path(args.out) if args.out else Path(args.work_dir) / "bench" / f"{digest}.json"
+    # a disguised result never replaces the entry's real bench file
+    stem = f"{digest}.{override}" if override else digest
+    out = Path(args.out) if args.out else Path(args.work_dir) / "bench" / f"{stem}.json"
     plan = {"digest": digest, "hotkey": hotkey, "suites": suites, "settings": settings,
             "entry_dir": str(entry_dir), "context": art.context, "base_dir": str(base_dir),
             "param_cap": cap, "data": data_desc, "release": {"root": str(root), **ident},
             "pod": {"sku": cfg.pod_sku, "image": cfg.pod_image}, "out": str(out),
-            "timeout_s": timeout_s, "max_series": settings["max_series"]}
+            "timeout_s": timeout_s, "max_series": settings["max_series"],
+            "data_revision_override": override}
     if args.dry_run:
         return {"request": request, "plan": plan}
     provider = provider if provider is not None else judge_provider(

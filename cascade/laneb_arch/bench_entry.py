@@ -49,6 +49,7 @@ import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -86,6 +87,16 @@ INSTALL_TIMEOUT_S = 3600
 # 512-series batch at a long context is a few seconds on a 48 GB card.
 CALL_SECONDS = 1800.0
 BOOT_SECONDS = 900.0
+
+
+# A DISGUISED (transformed) copy of a suite instead of the pinned benchmark
+# (owner 2026-12-26, the lane B king memorisation test: the same layout and
+# configs with every series mixed / augmented). Its data dir's download marker
+# carries this label in place of the pinned HF revision; the result then
+# expects the label, keeps the real pins beside it and says ``disguised``.
+# FEV is pinned by its manifest's file hashes, so it cannot be disguised.
+OVERRIDE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:+-]{7,127}$")
+OVERRIDE_SUITES = ("gift", "boom", "time")
 
 
 # ── the request ─────────────────────────────────────────────────────────────
@@ -127,6 +138,14 @@ def checked_request(doc) -> dict:
     for k in ("param_cap", "host_mem_cap_mb", "timeout_s"):
         if type(doc.get(k)) is not int or doc[k] < 1:
             raise ValueError(f"request {k} must be a positive int")
+    ov = doc.get("data_revision_override")
+    if ov is not None:
+        if not isinstance(ov, str) or not OVERRIDE_RE.match(ov):
+            raise ValueError("request data_revision_override must match "
+                             f"{OVERRIDE_RE.pattern}")
+        if any(s not in OVERRIDE_SUITES for s in suites):
+            raise ValueError(f"data_revision_override covers only {list(OVERRIDE_SUITES)} "
+                             "(FEV is pinned by its manifest hashes)")
     return dict(doc)
 
 
@@ -456,6 +475,12 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
     env = sidecar_env(os.environ if environ is None else environ, project)
     suites = list(req["suites"])
     pinned = pinned_revisions(code_root)
+    override = req.get("data_revision_override")
+    # a disguised run expects ITS label in every suite's marker (a pinned
+    # copy, or a mangled one, is then a mismatch: never a silent mix)
+    expected = {s: override for s in suites} if override else pinned
+    disguise = ({"disguised": True, "data_revision_override": override,
+                 "pinned_revisions": {s: pinned.get(s) for s in suites}} if override else {})
     t_start = time.time()
     log = (out / SIDECAR_LOG).open("ab")
     try:
@@ -513,9 +538,9 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
                 shutil.copyfile(report_path, out / REPORT_FILE)
             except ValueError:
                 report = None
-        doc = summarise(report, req, pinned=pinned, server=server.stats(),
+        doc = summarise(report, req, pinned=expected, server=server.stats(),
                         extra={"sidecar": {"rc": rc, "seconds": round(sweep_s, 1)},
-                               "wall_s": round(time.time() - t_start, 1)})
+                               "wall_s": round(time.time() - t_start, 1), **disguise})
         _write_json(out / RESULT_FILE, doc)
         if report is None:
             stage("error", error=f"the sidecar wrote no report (rc={rc}); see {SIDECAR_LOG}")
@@ -547,6 +572,7 @@ if __name__ == "__main__":  # pragma: no cover
     sys.exit(main())
 
 
-__all__ = ["DEFAULT_SETTINGS", "ForecastServer", "REQUEST_SCHEMA", "RESULT_SCHEMA",
+__all__ = ["DEFAULT_SETTINGS", "ForecastServer", "OVERRIDE_RE", "OVERRIDE_SUITES",
+           "REQUEST_SCHEMA", "RESULT_SCHEMA",
            "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "run",
            "sandbox_spec", "sidecar_argv", "sidecar_env", "summarise", "write_checkpoint_dir"]
