@@ -12,7 +12,9 @@ Policy (owner 2026-12-03 + PLAN §5, security audit 2026-12-08):
 * ZERO credentials on the pod: the box pushes only the release code (git
   bundle of the release HEAD), the job request (histories, never targets),
   the bar checkpoint(s) and the entry files; the pod reaches nothing;
-* the box pulls ``reply.json`` + ``forecasts.npz`` only.
+* the box pulls ``reply.json`` + ``forecasts.npz`` only, then deletes the
+  entry, king and request files from the pod (:meth:`Transport.scrub`,
+  owner 2026-12-26) before it terminates it.
 
 Renting is an injected :class:`PodProvider` (this build ships no live
 provider and rents nothing; the Lium adapter is wired by the operator).
@@ -33,6 +35,12 @@ SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
                "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=20",
                "-o", "ConnectTimeout=20")
 REMOTE_ROOT = "/workspace/laneb_arch"
+# owner 2026-12-26: what Transport.scrub removes before a pod is terminated —
+# the job dirs under REMOTE_ROOT (``bench``: bench_entry_drive's) and the
+# sandbox / base-model stages under /tmp (sandbox.SANDBOX_STAGE,
+# pod_job.BASE_STAGE defaults; globs, left unquoted)
+SCRUB_DIRS = ("req", "out", "bench")
+SCRUB_STAGE_GLOBS = ("/tmp/_laneb_arch_*", "/tmp/laneb-base-*")
 
 
 class PodInfraError(RuntimeError):
@@ -196,6 +204,21 @@ class Transport:
         r = self.remote_root
         self.ssh(f"cd {r}/code && .venv/bin/python -P -m cascade.laneb_arch.pod_job run "
                  f"--req {r}/req --out {r}/out", timeout=timeout)
+
+    def scrub_command(self) -> str:
+        """The remote command :meth:`scrub` runs: the job request (entry,
+        king and reference files, histories), the job output, the bench dir
+        and every sandbox / base-model stage the job left under ``/tmp``."""
+        r = self.remote_root
+        dirs = " ".join(shlex.quote(f"{r}/{d}") for d in SCRUB_DIRS)
+        return f"rm -rf {dirs} {' '.join(SCRUB_STAGE_GLOBS)}"
+
+    def scrub(self, *, timeout: float = 120) -> None:
+        """Owner 2026-12-26 (a third-party Lium host can copy what it holds):
+        delete the entry and any private king files from the pod right after
+        the pull, before it is terminated (belt and braces: the pod is
+        terminated anyway, but a terminate can fail and leave it running)."""
+        self.ssh(self.scrub_command(), timeout=timeout)
 
     def pull(self, local: Path) -> None:
         r = shlex.quote(f"{self.remote_root}/out")

@@ -736,6 +736,10 @@ class LaneDStep:
                 return None
         if not self.cfg.lane_d.active(b):
             return None
+        # owner 2026-12-26: no private checkpoint on a rented host outlives
+        # the settlement that used it (start: a crash's leftovers; finally:
+        # this settlement's, success or failure)
+        self._purge_private(b, "start")
         try:
             return self._produce(b)
         except LaneDWiringError as e:
@@ -754,6 +758,21 @@ class LaneDStep:
                             "A/B/C unchanged). A lost state is restored from a backup "
                             "bound to the last published posterior (restore_state).", b, e)
             raise
+        finally:
+            self._purge_private(b, "end")
+
+    def _purge_private(self, boundary: int, phase: str) -> None:
+        """The inputs source's :meth:`~cascade.validator.lane_d_inputs.
+        LaneDInputsSource.purge_private` (no source or none: nothing). Never
+        raises."""
+        purge = getattr(self._inputs, "purge_private", None)
+        if not callable(purge):
+            return
+        try:
+            purge(int(boundary), phase=phase)
+        except Exception as e:  # noqa: BLE001 — a purge never fails the settlement
+            log.warning("lane_d_private_purge_failed settlement %d phase=%s: %s: %s",
+                        boundary, phase, type(e).__name__, e)
 
     def load_published(self, boundary: int) -> bool:
         """The weight fold's catch-up read (2026-11-28): when this process

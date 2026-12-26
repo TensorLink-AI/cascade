@@ -560,14 +560,24 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
     log.warning("bench: rented %s (%s) at %s:%s; it is terminated when this command ends",
                 pod.pod_id, pod.sku, pod.host, pod.port)
     outcome: dict = {"pod_id": pod.pod_id}
+    tr = None
     try:
-        outcome.update(run_on_pod(transport(pod), pod=pod, cfg=cfg, ident=ident, root=root,
+        tr = transport(pod)
+        outcome.update(run_on_pod(tr, pod=pod, cfg=cfg, ident=ident, root=root,
                                   entry_dir=entry_dir, request=request, sources=sources,
                                   out=out, deadline_s=timeout_s + 3600, sleep=sleep,
                                   clock=clock))
     except Exception as e:  # noqa: BLE001 — reported; the pod still goes
         outcome["error"] = f"{type(e).__name__}: {e}"[:1000]
     finally:
+        # owner 2026-12-26: the entry leaves the pod before it is terminated
+        try:
+            (tr if tr is not None else transport(pod)).scrub()
+            outcome["scrubbed"] = True
+        except Exception as e:  # noqa: BLE001 — the terminate still runs
+            outcome["scrubbed"] = False
+            log.warning("bench: scrub of %s failed (%s); terminating it anyway",
+                        pod.pod_id, type(e).__name__)
         try:
             provider.terminate(pod.pod_id)
             outcome["terminated"] = True

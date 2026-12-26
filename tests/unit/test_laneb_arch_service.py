@@ -667,3 +667,66 @@ def test_parallel_jobs_run_pods_together_but_score_one_at_a_time(tmp_path):
     assert box.peak == 1 and box.entered == 6           # request + pull/score, per job
     assert seen_locked == [True] * 3
     assert all(p.terminated == ["pod0"] for _c, _k, p in runs)
+
+
+def _scrub_order(ctx, prov, *, fail=False):
+    """Record scrub / terminate calls in order (owner 2026-12-26)."""
+    order = []
+    base = ctx.transport
+
+    def transport(pod):
+        t = base(pod)
+
+        def scrub():
+            order.append(("scrub", pod.pod_id))
+            if fail:
+                raise PodInfraError("ssh rc=255")
+        t.scrub = scrub
+        return t
+
+    ctx.transport = transport
+    orig = prov.terminate
+
+    def terminate(pod_id):
+        order.append(("terminate", pod_id))
+        orig(pod_id)
+    prov.terminate = terminate
+    return order
+
+
+@pytest.mark.parametrize("mode", ["ok", "ssh", "infra"])
+def test_the_judge_pod_is_scrubbed_after_the_pull_before_terminate(tmp_path, mode):
+    """Owner 2026-12-26: the entry and any private king files leave the judge
+    pod before it is terminated, whatever the job's outcome."""
+    ctx, key, prov = _ctx(tmp_path, mode=mode)
+    order = _scrub_order(ctx, prov)
+    run_job(ctx, key)
+    assert order == [("scrub", "pod0"), ("terminate", "pod0")]
+
+
+def test_a_failed_scrub_never_blocks_the_terminate(tmp_path, caplog):
+    ctx, key, prov = _ctx(tmp_path)
+    order = _scrub_order(ctx, prov, fail=True)
+    with caplog.at_level("WARNING", logger="cascade.laneb_arch"):
+        assert run_job(ctx, key) == "judged"
+    assert order == [("scrub", "pod0"), ("terminate", "pod0")]
+    assert prov.terminated == ["pod0"]
+    assert any("stage=scrub status=fail" in r.getMessage() for r in caplog.records)
+
+
+def test_the_scrub_command_removes_the_entry_king_and_stages(tmp_path):
+    import subprocess
+
+    from cascade.laneb_arch.pod import Transport
+
+    seen = []
+
+    def run(argv, **kw):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+    Transport(PodHandle(pod_id="p", host="h", port=22), run=run).scrub()
+    (argv,) = seen
+    assert argv[0] == "ssh" and argv[-1] == (
+        "rm -rf /workspace/laneb_arch/req /workspace/laneb_arch/out "
+        "/workspace/laneb_arch/bench /tmp/_laneb_arch_* /tmp/laneb-base-*")

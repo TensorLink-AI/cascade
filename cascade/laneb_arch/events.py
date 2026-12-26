@@ -13,7 +13,7 @@ stage=(\\S+) status=fail``, severity WARN (CRIT for stage=sandbox_boot /
 stage=handshake, which are our infrastructure faults).
 
 Stages, in order: ``plan``, ``artifact``, ``windows``, ``rent``,
-``handshake``, ``push``, ``run``, ``pull``, ``terminate``, ``score``,
+``handshake``, ``push``, ``run``, ``pull``, ``scrub``, ``terminate``, ``score``,
 ``verdict``, ``fold``. Values never carry secrets, hosts or miner text.
 """
 
@@ -25,7 +25,8 @@ import re
 log = logging.getLogger("cascade.laneb_arch")
 
 STAGES = ("plan", "artifact", "windows", "rent", "handshake", "push", "run", "pull",
-          "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot", "dispatch")
+          "terminate", "score", "verdict", "fold", "reattach", "sandbox_boot", "dispatch",
+          "scrub")
 STATUSES = ("ok", "fail", "info")
 _SAFE = re.compile(r"[^A-Za-z0-9_.:+\-/]")
 PATTERN = re.compile(r"laneb_arch_event stage=(\S+) status=(\S+) key=(\S*)")
