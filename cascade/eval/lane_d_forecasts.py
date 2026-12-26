@@ -93,20 +93,25 @@ N_LEVELS = 9
 # The third-party modules each worker command imports lazily, and the
 # pyproject extra that installs each (scripts/evalhost/profiles/*.toml
 # uv_extras). ``boto3`` only when the public half reads the Hippius mirror.
+# ``Crypto`` (pycryptodome, via the ``chain`` extra's bittensor): every command
+# that may ingest through a grant decrypts a sealed entry (cascade.shared.
+# entry_crypt, owner 2026-12-26). The live eval pod's venv had no chain extra
+# (dry test 2026-12-26): without this every sealed entry failed its ingest as
+# ModuleNotFoundError -> checkpoint_unavailable at each settlement.
 HOST_MODULES = {
-    "forecast": ("torch", "safetensors"),
+    "forecast": ("torch", "safetensors", "Crypto"),
     # W-OFFBOX: the settlement's pool phase forecasts like `forecast`
-    "settle": ("torch", "safetensors"),
-    "public": ("torch", "safetensors", "pyarrow"),
+    "settle": ("torch", "safetensors", "Crypto"),
+    "public": ("torch", "safetensors", "pyarrow", "Crypto"),
     # owner 2026-12-26: the augmentation guard's copies of the public half
     # (built from the public half's cached cut windows: no parquet read)
-    "aug": ("torch", "safetensors"),
+    "aug": ("torch", "safetensors", "Crypto"),
     # the warm sweep moves bytes only (no decode, no model)
     "warm-public": ("boto3",),
 }
 MIRROR_MODULES = ("boto3",)
 MODULE_EXTRAS = {"torch": "train", "safetensors": "train", "pyarrow": "pool-forge",
-                 "boto3": "hippius"}
+                 "boto3": "hippius", "Crypto": "chain"}
 EVAL_HOST_SYNC = ("uv sync --frozen --extra train --extra hippius --extra chain "
                   "--extra pool-forge")
 EXIT_MISSING_MODULES = 3
