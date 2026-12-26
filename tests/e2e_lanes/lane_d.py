@@ -553,7 +553,10 @@ def _inputs_toml(w: World, d: Path, rig) -> Path:
              "house_pointer": str(rig.house_path),
              "house_signer_ss58": w8c.house_key().ss58_address, "eval_hosts": str(hosts),
              "eval_cache_dir": "/root/lane_d_cache", "readiness": str(rd), "t7": str(t7),
-             "eval_pool_root": str(w.ns.pod_pool_root)}
+             "eval_pool_root": str(w.ns.pod_pool_root),
+             # the pod's B6 forecast cache (default: beside eval_cache_dir,
+             # /root/lane_d_score_cache, not writable on a CI runner)
+             "eval_score_cache_dir": str(d / "pod_score_cache")}
     p.write_text("".join(f"{k} = {json.dumps(v)}\n" for k, v in lines.items())
                  + "eval_cache_budget_bytes = 200000000000\n", encoding="utf-8")
     return p

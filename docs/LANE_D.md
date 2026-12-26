@@ -403,6 +403,14 @@ is not public: only KING_D, the house and the prior (published) kings stay.
 A challenger is fetched from the vault for the settlement that judges it and
 refetched if a later one needs it again (`python -m cascade.eval.lane_d_cache
 purge`; log tags `lane_d_private_purge`, `lane_d_private_purge_failed`).
+Only model files go (weights, model code, config). Forecasts and scores are
+numbers only and stay in the B6 score caches outside the checkpoint cache:
+the box's `score_cache_dir` and the eval host's `eval_score_cache_dir`
+(default `lane_d_score_cache` beside `eval_cache_dir`). A digest whose
+forecasts are cached is not fetched again, and a re-call at a settled
+boundary (a validator restart after the publish) forecasts nothing: on
+2026-12-26 settlement 9809100's re-call public-scored all nine needed digests
+(43 min, each private one re-fetched after the purge).
 
 ## The house, the gate, the sentinel
 

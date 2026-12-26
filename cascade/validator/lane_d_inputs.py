@@ -75,6 +75,7 @@ import io
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -263,6 +264,13 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
     return out, block_hash
 
 
+def already_settled(state: Mapping, boundary: int) -> bool:
+    """Whether ``state`` is settled through ``boundary``: settle_lane_d then
+    returns the persisted report (or refuses ``stale_boundary``) and reads
+    no forecast, public score or guard result."""
+    return int(state["boundary"]) >= int(boundary)
+
+
 def forecast_windows(eval_host: Any, need: dict[str, int], bars: frozenset[str],
                      windows: list[dict], fixed_horizon: int, ns, cache) -> dict:
     """``{digest: {window_id: quantiles}}``: every needed digest's forecasts
@@ -285,7 +293,10 @@ def forecast_windows(eval_host: Any, need: dict[str, int], bars: frozenset[str],
         for dg, per_w in got_h.items():
             out.setdefault(dg, {}).update(per_w)
     if ns is not None:
-        cache.retain(ns, used)
+        try:
+            cache.retain(ns, used)
+        except OSError as e:
+            log.warning("lane_d_score_cache_retain_failed: %s", e)
     return out
 
 
@@ -343,8 +354,13 @@ def _forecast_group(eval_host: Any, need: dict[str, int], bars: frozenset[str],
             out[dg] = LaneDInputsSource._fault(ids, horizon, per)
             continue
         if ns is not None:
-            cache.put(ns, dg, context=need[dg], horizon=horizon, window_ids=row_keys,
-                      quantiles=arr)
+            try:
+                cache.put(ns, dg, context=need[dg], horizon=horizon, window_ids=row_keys,
+                          quantiles=arr)
+            except OSError as e:
+                # 2026-12-26: the cache only saves GPU time (and checkpoint
+                # fetches); a host whose cache dir cannot be written settles
+                log.warning("lane_d_score_cache_write_failed %s: %s", dg[:16], e)
         out[dg] = _per_window(arr, ids, per)
     return out
 
@@ -858,6 +874,15 @@ class LaneDInputsSource:
         asks for the whole ``need``, as before (never a missing forecast)."""
         from .lane_d import judged_digests
 
+        if already_settled(state, b):
+            # 2026-12-26 (settlement 9809100): a re-call at a settled boundary
+            # (a validator restart after the publish) re-scores nothing
+            # (settle_lane_d returns the persisted report), so nothing is
+            # forecast. Asking every needed digest here cost 43 min of public
+            # scoring, each private challenger re-fetched after the purge.
+            log.info("lane_d_forecast_plan settlement %d: already settled through %d; "
+                     "nothing forecast", b, int(state["boundary"]))
+            return {}, {}
         try:
             got = judged_digests(cfg=self.cfg.lane_d, boundary=b, boundary_ts=boundary_ts,
                                  state=state, house=house, entries=entries,
@@ -1170,7 +1195,10 @@ class LaneDInputsSource:
             need=live, bars=bars, cap=cap, bound_lo=bound_lo, block_hash=block_hash,
             pinned={"king_d": str(state["king"]["digest"]), "house": str(house["digest"])},
             armed=[int(c) for c in ctxs], score_ns=host_ns,
-            guard=self._guard_request(b, block_hash, ctxs), guard_need=guard_need)
+            # a re-call at a settled boundary judges nothing: no guard bundle
+            guard=(None if already_settled(state, b)
+                   else self._guard_request(b, block_hash, ctxs)),
+            guard_need=guard_need)
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1878,6 +1906,18 @@ class SSHEvalHost:
         return reply
 
 
+def default_eval_score_cache_dir(eval_cache_dir: str) -> str:
+    """The eval host's B6 forecast cache when ``eval_score_cache_dir`` is
+    not set (2026-12-26): ``lane_d_score_cache`` beside the checkpoint cache
+    root (``/root/lane_d_cache`` -> ``/root/lane_d_score_cache``). Outside
+    the root, so the private-checkpoint purge never touches it and the
+    cache's open-time sweep never takes a namespace for an entry. A settle
+    retry (after the start purge removed its challengers) reads the digests
+    already forecast from it and fetches no checkpoint for them."""
+    root = posixpath.normpath(str(eval_cache_dir).rstrip("/") or "/")
+    return posixpath.join(posixpath.dirname(root), "lane_d_score_cache")
+
+
 INPUTS_FILE_KEYS = ("intake_state_dir", "pool_pins", "house_pointer", "house_signer_ss58",
                     "eval_hosts", "eval_host_name", "eval_cache_dir", "eval_cache_budget_bytes",
                     "eval_device", "eval_timeout_seconds", "grant_expires_seconds",
@@ -1971,6 +2011,8 @@ def load_inputs_services(cfg: Any, path) -> dict:
                                                   # the pinned snapshots (<root>/<snapshot>/);
                                                   # set = the pool phase runs ON the host
         eval_score_cache_dir = "/root/lane_d_score_cache"  # optional: the host's B6 cache
+                                                  # (default: lane_d_score_cache beside
+                                                  # eval_cache_dir, outside the purge)
         box_pool_budget_bytes = 67108864          # optional: the in-process load cap
         guard_vm_hosts = "/abs/lane_d_guard_vm.toml"  # optional (owner 2026-12-08): [[host]]
                                                   # (trainer.remote) of the guard archive host
@@ -2032,7 +2074,8 @@ def load_inputs_services(cfg: Any, path) -> dict:
                        public_cache_dir=raw.get("eval_public_cache_dir", ""),
                        public_cache_budget_bytes=int(raw.get("eval_public_cache_budget_bytes", 0)),
                        pool_root=raw.get("eval_pool_root", ""),
-                       score_cache_dir=raw.get("eval_score_cache_dir", ""))
+                       score_cache_dir=(raw.get("eval_score_cache_dir")
+                                        or default_eval_score_cache_dir(raw["eval_cache_dir"])))
     from ..shared.config.lane_d import ScoringEnvError, load_scoring_envs
 
     try:
@@ -2123,6 +2166,7 @@ class GuardVM:
 __all__ = ["BOX_POOL_BUDGET_BYTES", "INPUTS_ERROR_CODES", "SETTLE_REPLY_SCHEMA",
            "SETTLE_REQUEST_SCHEMA", "DocumentFile", "GuardVM", "HostJudge", "LaneDInputsConfigError",
            "LaneDInputsError", "LaneDInputsSource", "PinFilePool", "RemoteForecasts",
-           "SSHEvalHost", "VaultGetGrants", "build_lane_d_inputs", "forecast_windows",
+           "SSHEvalHost", "VaultGetGrants", "already_settled", "build_lane_d_inputs",
+           "default_eval_score_cache_dir", "forecast_windows",
            "load_inputs_services", "pinned_windows", "pool_dir_bytes",
            "report_vault_readable"]

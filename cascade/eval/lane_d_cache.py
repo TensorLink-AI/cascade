@@ -50,7 +50,10 @@ and creates nothing while lane D is not active (§3.2 invariant 1).
   kings) and not leased; the box runs it (``python -m
   cascade.eval.lane_d_cache purge``) at the start and the end of every lane D
   settlement (:meth:`cascade.validator.lane_d_inputs.LaneDInputsSource.
-  purge_private`). A purged challenger is refetched from the vault next time.
+  purge_private`). A purged challenger is refetched from the vault next time
+  it needs a live forecast; its forecasts and scores (numbers only, the B6
+  score caches outside the root) are kept, so a digest whose forecasts are
+  cached is never fetched again (2026-12-26).
 
 This module is torch-free; the only torch use on the prefetch path is W4's
 finite check inside ``ingest_presigned``.
@@ -398,7 +401,12 @@ class PrefetchCache:
         scored right now) are kept too. Every other ``root/<digest>``
         directory goes, indexed or not, and, with ``work_dir`` (the bench
         host's materialised copies), every ``<digest>-c<context>`` /
-        ``.house-<digest>`` there whose digest is not kept. Returns
+        ``.house-<digest>`` there whose digest is not kept. Only checkpoint
+        files go (a ``<digest>`` directory holds exactly the entry's weights,
+        model code and config: its manifest digest covers every file in
+        it); nothing else under ``root`` is touched (``guard/``, any other
+        non-digest name) and the forecasts / scores (numbers only) live in
+        the B6 score caches outside ``root`` (2026-12-26). Returns
         ``{"removed", "kept", "work_removed"}`` (sorted digests / names)."""
         keep_set = frozenset(_check_digest(d) for d in keep)
         with self._locked():
