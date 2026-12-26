@@ -12,6 +12,23 @@ public_weight = 0.8   # live since 2026-12-22 08:18 UTC (was 0.75)
 # them out). Absent = lane D's public draw (GiftEvalPretrain + RMISC).
 # public_suites = ["gift", "boom", "time", "fev"]
 # public_bench_root = "/data/bench"
+# Owner 2026-12-26: the augmentation guard ("edge retention"; docs/LANE_B_V2.md
+# "Augmentation guard", hardened by the red team). aug_windows copies of public series
+# WITHHELD from the public half, each a seeded affine map + a stack of 1-3 transforms
+# (mix_live with fresh live partners, always when the pool exists; tirex envelope +
+# censoring; spikes), forecast in a FRESH sandbox launch with decoys (every singleton
+# audit runs there too). The public half is credited at min(public, aug / aug_credit_div)
+# in an extra combined LCB (aug_combined_lcb) that must also reach gain_margin. "shadow"
+# writes the row fields only (owner: 24 h = 8 settlements before any enforce); "enforce"
+# blocks a pass below it (needs public_suites). On = public_windows >= 2000 and
+# statistic = "base_skill". aug_credit_div / aug_families are PROVISIONAL (calibrate on
+# Chronos-3 / Timestral / Toto 2 retention). Main-only (only ever blocks a pass).
+# aug_guard_mode = "off"                 # off | shadow | enforce
+# aug_windows = 800                      # withheld twins (the host is asked for these too)
+# aug_families = ["mix_live", "tirex", "spikes"]   # the stackable transforms
+# aug_credit_div = 0.85                  # credit = min(public, aug / div), (0, 1]
+# aug_min_windows = 300                  # fewer usable aug windows = aug_short (ours, retried)
+# aug_audit_fraction = 0.2               # singleton re-run share of the aug windows
 pod_sku = "L40S"
 # judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
 # tag + digest: Lium's launch API takes the tag (it 400-rejects a digest ref), the

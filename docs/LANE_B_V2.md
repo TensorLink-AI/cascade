@@ -143,6 +143,163 @@ seccomp, cgroup caps).
   table with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest
   <d>` (read only).
 
+## Augmentation guard (edge retention, owner 2026-12-26)
+
+The owner asked for "a guard that augments the evals and if it's over a
+threshold it can't win". An entry that trained on the public benchmark series
+has a large public edge that disappears once those series are changed. An
+honest model keeps most of its edge. The guard gives the public half only the
+credit that survives augmentation. A red-team pass the same day hardened the
+first design, and this section describes the hardened one. It is main-only
+and off by default (`aug_guard_mode = "off"`). When it is deployed it runs
+in `shadow` for 24 h (8 settlements) first. `aug_credit_div` and
+`aug_families` are provisional: they are to be calibrated on how Chronos-3,
+Timestral and Toto 2 keep their edge under each transform (the shadow rows
+log retention per transform).
+
+- **Twins withheld.** With the guard on, the eval host is asked for
+  `public_windows + aug_windows` public candidates (`config.public_keep`).
+  The public half draws its `public_windows` first. The aug parents are
+  `aug_windows` (800) further series that the half did not take. A parent
+  appears ONLY as its aug copy, never next to its original. The half must
+  keep at least 2,000 windows (`public_windows >= 2000` whenever the guard
+  is on).
+- **Aug copies** (`cascade/laneb_arch/augment.py`, tag `laneb-arch-aug/1`).
+  Each parent gets one copy. Its seed is `sha256("laneb-arch-aug/1:<boundary
+  block hash>:<settlement>:<parent window id>")`, so the copy is the same for
+  every job of a settlement and different under another block hash. Every
+  parameter is continuous and drawn from that seed. A copy is:
+  1. a random affine map `a x + b`: `log a ~ U(-1.5, 1.5)`, `b ~ U(-2, 2) x`
+     the history mean `|x|`. It is never undone. The statistic is
+     affine-invariant: the base-skill CRPS term is a ratio of pinball losses
+     over the same `sum |y|`, and MASE does not depend on scale or shift. A
+     test checks this;
+  2. then a stack of 1-3 transforms in a random order. `mix_live` is always
+     in the stack when its partner pool is non-empty, and `tirex` and
+     `spikes` join it as a random subset:
+     - `mix_live` (TSMixup) mixes the series with 1-2 fresh live-pool
+       partners. A partner is a series the job does NOT use as a live
+       window, with `h' >= h`. It is aligned at the cut: its history ends at
+       the cut and its first `h` target points fill the target span, so no
+       partner target point is ever in the history. If the pool is empty,
+       there is no `mix_live`; it never falls back to in-job partners.
+       Components are mean-scaled. The public series gets
+       `lambda ~ U(0.2, 0.5)`, so the partners always hold at least half,
+       split `U(0, 1)` between two. The mix is rescaled to the public
+       history's mean `|x|`. The partners' futures are post-reveal data that
+       nobody could have trained on;
+     - `tirex` is a piecewise-linear amplitude envelope with at least 3 knots
+       inside the target span (plus 0-6 more anywhere, at continuous
+       positions and levels in `[0.4, 1.6]`). With p = 0.5 it also censors
+       at a continuous history quantile, so at most 25 % of the history
+       points are clipped;
+     - `spikes` adds 1-6 Gaussian bumps with a continuous centre, height
+       (2-8 history standard deviations, either sign) and width (0.3-4
+       steps).
+
+  `mvmix` (the Chronos-2 multivariatizer) was dropped: a regression on the
+  history identifies it completely.
+
+  History and target are transformed together, then split at the cut. Every
+  level comes from the history only. NaN stays NaN, and a mix is NaN
+  wherever any component is. Leading all-NaN columns are trimmed as
+  `build_window` trims them. The pod builds its observed mask from the NaNs.
+  A copy is redrawn when it fails lane D's scorability (a target with a
+  finite point and scale, no dead target channel, a finite history suffix
+  of at least 128 points), when it is unchanged, or when its target is
+  constant.
+- **Fresh launch** (pod, `pod_job.split_orders` / `_fresh_pass`). With the
+  guard on, the request's main batches hold every window except the aug
+  copies. A request `fresh` section holds the aug copies mixed with decoys
+  (half as many plain windows, forecast again) and EVERY singleton audit
+  re-run (`singleton_audit_fraction` of the plain windows,
+  `aug_audit_fraction` (0.2) of the aug ones). Each miner model (the entry,
+  and the sitting king) forecasts that section in a NEW sandbox launch: a
+  new process with its own stage directory and tmpfs, after its main
+  session has closed. A model that caches by input hash therefore gains
+  nothing. A plain audit window is compared with its main-pass forecast, and
+  so is every decoy. A difference above `singleton_tol` is `batch_coupled`
+  (a charged loss). The trusted reference forecasts the main batches and
+  then the fresh ones, so the wall caps line up batch for batch. Ids are
+  `aug|<parent id>|<stack>` on the box. The pod sees only per-job opaque ids
+  in the shuffled order. Aug copies are never smoke windows. Targets never
+  leave the box.
+- **Statistic and rule** (`stats.aug_guard`). The aug windows are scored
+  with the VERDICT's own per-window statistic (`score_half`, base skill:
+  `0.5` CRPS term `+ 0.5` MASE term, each clipped to `+-base_clip`) against
+  the same bar. A model therefore cannot hide a memorised future in the
+  median behind wide quantiles: the CRPS term alone shows no edge, but the
+  MASE term does. The public half is credited at
+  `credit = min(mean x_public, mean x_aug / aug_credit_div)`, with
+  `aug_credit_div = 0.85`. `aug_combined_lcb` is the LCB of
+  `(1 - public_weight) live + public_weight credit`. It comes from one
+  joint cluster bootstrap: the live half is one draw, and the public and aug
+  halves share one draw over the public half's dataset clusters
+  (`stats.joint_boot`, which keeps negative weights, unlike
+  `parts_linear_lcb`). A pass needs the frozen verdict AND
+  `aug_combined_lcb >= gain_margin`. A sandbagged public half lowers the
+  credit and never raises it. Under the both-kings rule there is one guard
+  per bar, and both must hold. Fewer than `aug_min_windows` (300) usable aug
+  windows is `aug_short`. That is our fault: it is retried and never
+  charged. Under `enforce` it fails before any rental, and in `shadow` it
+  is only recorded.
+- **Modes and row fields.** `shadow` writes `aug_guard`, `aug_guard_lane_d`
+  (both-kings rule only), `aug_combined_lcb`, `aug_n`, `aug_decoys` and
+  `king_aug_guard` (the sitting arch king's own numbers against the
+  reference, `None` while the slot is vacant), and never changes `passed`.
+  Each guard records the full public x (`x_public`), `x_aug`, `credit`,
+  `retention`, `d` (`x_aug - x_public`), `d_paired` (the same, paired by
+  dataset cluster, because the twins are withheld), `aug_combined_lcb`, and
+  the mean x per stack (`by_family`) and per transform (`by_transform`).
+  `enforce` turns a pass with a failing guard into a fail and appends the
+  reason to `guard_reason`. This release never vacates a king on the guard.
+- **Frozen-safe.** The signed row's existing fields and its
+  frozen-derivable verdict are untouched. The guard only ever turns a pass
+  into a fail and only adds fields, so every guarded row is still a
+  frozen-format single-target row. G2 runs the frozen 890fe6d1 checker on
+  guarded receipts.
+- **Memorisation capacity** (`augment.memorisation_bits`). This is a lower
+  bound on the seed-driven entropy of ONE copy. Each continuous parameter
+  is read only at a 1 % resolution (6.6 bits), and a position at one step.
+  - The affine map gives 13 bits.
+  - `mix_live` gives about 24 bits with one partner from a pool of 2,000
+    (11 bits for the pick, 13 for the weights), and more with two.
+  - `tirex` gives about 50 bits at `h = 48` from its three forced
+    in-target knots and the two end levels.
+  - `spikes` gives about 25 bits for a single spike in a 4,096-point
+    series.
+
+  The smallest possible stack (the affine map + `mix_live`) carries at least
+  37 bits per copy, about 2 x 10^11 versions. A typical stack carries 60-100
+  bits. Pre-training on 10^9 augmented copies of every public series covers
+  at most 0.5 % of the smallest stack's space, and far less of a typical
+  60-100-bit stack. Every settlement draws a new block hash, so that
+  training covers none of the next settlement's copies.
+
+  Entropy is not the binding limit, though. A model can be trained to be
+  INVARIANT to the transforms. It cannot know the live partners' futures:
+  they did not exist at training time, and they hold at least half of every
+  `mix_live` copy. The best an invariance-trained memoriser can do on a
+  copy is its honest skill on the partners' share plus its memory of the
+  public share. Its edge from memory is therefore bounded by the public
+  component's weight (`lambda <= 0.5`, as the red team noted). Under the
+  min-credit rule, that is all the public credit it can get.
+- **Gaming.** Twins are withheld and the decoys are mixed in, so a model
+  cannot pair a copy with its original. Opaque, shuffled ids hide which
+  windows are copies. The fresh launch defeats hash caching. The higher
+  audit rate on aug windows defeats batch-coupled detection. The min-credit
+  rule makes sandbagging worthless. The verdict statistic defeats
+  median-only memorisation. The families are pooled rather than given a
+  minimum each.
+- **Pod cost.** With `public_windows = 2000`, the main pass holds 4,000
+  windows (2,000 live + 2,000 public). The fresh launch adds 1,200 batched
+  windows (800 aug + 400 decoys), 30 % more batched forecasts per model.
+  The singleton audits rise from about 200 (5 % of 4,000) to about 360,
+  adding the 20 % of the aug copies. Each miner model also boots and loads
+  one more time. The reference forecasts the 1,200 fresh windows too, and
+  the base model forecasts the 800 copies. Size `job_timeout_seconds` from
+  a shadow run's walls before enforcing.
+
 ## Pinned reference (`[lane_b_arch.reference]`)
 
 **Live since 2026-12-22 08:04 UTC** (owner "push this model live as baseline
