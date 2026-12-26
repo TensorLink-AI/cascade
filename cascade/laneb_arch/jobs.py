@@ -273,6 +273,35 @@ class Ledger:
         if stale:
             job["stale"] = str(stale)
 
+    def pending_victims(self, boundary: int, *, hold_blocks: int) -> set[str]:
+        """Owner 2026-12-26 ("verify that the rightful king is dueled first
+        and by themselves"): entries whose verdict against a king was voided
+        (that king was vacated as derived from THEIR private entry,
+        :func:`.crown.void_victim`) and that have no verdict since. While any
+        is pending, only victims are planned, so the rightful entry is judged
+        first and alone. Bounded: a victim holds the queue for at most
+        ``hold_blocks`` blocks after its void (0 = no hold), so a victim that
+        never reopens cannot stall lane B."""
+        out: set[str] = set()
+        if int(hold_blocks) <= 0:
+            return out
+        for j in self.jobs.values():
+            if is_defence(j) or not j.get("voided"):
+                continue
+            at = int(j.get("voided_at") or 0)
+            if int(boundary) > at + int(hold_blocks):
+                continue
+            p = str(j["entry_digest"])
+            since = any(k["entry_digest"] == p and not k.get("voided") and not is_defence(k)
+                        and int(k.get("folded_at") or k.get("settlement") or 0) > at
+                        and (k["status"] == "refused"
+                             or (k["status"] == "folded" and not k.get("stale")
+                                 and not (k.get("row") or {}).get("inconclusive")))
+                        for k in self.jobs.values())
+            if not since:
+                out.add(p)
+        return out
+
     def entry_done(self, entry_digest: str, king_digest: str) -> bool:
         """True when ``entry`` has a conclusive verdict against ``king`` or
         was refused (it is not queued again). An inconclusive verdict

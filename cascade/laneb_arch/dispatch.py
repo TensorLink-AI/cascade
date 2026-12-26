@@ -905,6 +905,17 @@ class Dispatcher:
                             "t_king": int(t_king),
                             "forward_margin_hours": tm.forward_margin_hours,
                             "per_source_cap": tm.per_source_cap})
+            # owner 2026-12-26: a lineage-vacate victim is judged first and
+            # alone; every other entry waits (bounded by the hold knob).
+            victims = led.pending_victims(
+                p.boundary, hold_blocks=int(getattr(self.rt.cfg, "lineage_victim_hold_blocks", 0)))
+        self._victim_hold = bool(victims)
+        if victims:
+            held = [c["entry_digest"][:12] for c in out
+                    if c["entry_digest"] not in victims and not c.get("defence")]
+            out = [c for c in out if c["entry_digest"] in victims or c.get("defence")]
+            log.info("lane B arch: lineage victim(s) %s judged first and alone at %d; held %s",
+                     sorted(v[:12] for v in victims), p.boundary, held)
         return out
 
     def _lineage_ensure(self, m) -> bool:
@@ -1329,8 +1340,11 @@ class Dispatcher:
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
         with self.access.lock:
+            # a lineage victim hold plans ONLY the candidates (the victim)
+            ents = ([e for e in p.entries if e.entry_digest in by_digest]
+                    if getattr(self, "_victim_hold", False) else p.entries)
             keys = plan_jobs(
-                self.access.state(), p.entries, settlement=p.boundary,
+                self.access.state(), ents, settlement=p.boundary,
                 boundary_ts=p.boundary_ts, block_hash=p.block_hash, bar=p.bar,
                 cfg=self.rt.cfg, terms=p.terms,
                 live_for=lambda e, _tk: live.get(by_digest.get(e.entry_digest, ""), []),
