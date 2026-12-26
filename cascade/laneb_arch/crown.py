@@ -54,6 +54,7 @@ from .stats import frozen_row_problem
 LANE_D_KING = "lane_d"
 ARCH_KING = "arch"
 REFERENCE = "reference"         # the pinned reference is the bar (slot vacant)
+LINEAGE_VACATE = "derived_from_private"   # lineage rule B (owner 2026-12-26)
 
 
 def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
@@ -61,8 +62,10 @@ def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
     a bar that faults must never block its challengers), else None: it could
     not run at all on a job (one is enough: it ran when it was crowned, on
     the same pinned stack), or it faulted on windows in ``strikes`` judged
-    jobs, or (``recheck``, the lane D king rule) it lost a defence. With a
-    pinned reference ``recheck`` is False: a defence never vacates."""
+    jobs, or (``recheck``, the lane D king rule) it lost a defence, or the
+    lineage rule recorded it as derived from another coldkey's private entry
+    (:data:`LINEAGE_VACATE`, owner 2026-12-26). With a pinned reference
+    ``recheck`` is False: a defence never vacates."""
     w = state.wins.get(SLOT)
     if w is None or not w.rebased_pointer:
         return None
@@ -74,7 +77,39 @@ def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
         return f"king_window_faults_in_{soft}_jobs"
     if recheck and led.defence_lost(str(w.rebased_pointer)) is not None:
         return "lost_recheck_vs_lane_d"
+    if led.lineage_vacate(str(w.rebased_pointer)) is not None:
+        # owner 2026-12-26 (rule B, retrospective): the king carries another
+        # coldkey's PRIVATE design + weights at its own reveal. The record is
+        # written by the dispatcher (enforce + lineage_vacate_king); the fold
+        # only reads it (cheap, deterministic). The frozen checker reads no
+        # vacate reason: a stale row with any ``vacated`` string passes it.
+        return LINEAGE_VACATE
     return None
+
+
+VOIDED = "bar_vacated_derived_from_private"
+
+
+def void_victim(state, *, king_digest: str, parent: str, boundary: int) -> list[str]:
+    """Owner 2026-12-26 ("give 6c976064 its chance at the crown, through the
+    rules"): when a king is vacated as derived from ``parent``'s private
+    entry, ``parent``'s folded verdicts against THAT king are voided
+    (``job["voided"]``, ``voided_at``): :meth:`.jobs.Ledger.entry_done` skips
+    them and the intake reopens ``parent`` (``sync_from_ledger``), so it is
+    planned against the bar in force as any open entry. Only ``parent``:
+    other entries that lost to the king keep their verdicts. Receipts are not
+    touched (a voided job was folded at an earlier settlement; nothing new
+    is emitted for it). Returns the voided keys."""
+    out = []
+    if not parent or parent == king_digest:
+        return out
+    for key, j in sorted(state.arch_jobs.items()):
+        if (not j.get("role") and j.get("entry_digest") == parent
+                and j.get("king_digest") == king_digest and j.get("status") == "folded"
+                and not j.get("voided")):
+            j.update(voided=VOIDED, voided_at=int(boundary))
+            out.append(key)
+    return out
 
 
 def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3,
@@ -106,9 +141,14 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
     rows: list[dict] = []
     why = vacate_reason(state, strikes=strikes, recheck=not ref)
     if why is not None:
+        rec = led.lineage_vacate(str(state.wins[SLOT].rebased_pointer)) \
+            if why == LINEAGE_VACATE else None
         old = state.wins.pop(SLOT)
         rows.append({"domain": SLOT, "stage": "stale", "passed": False, "hotkey": old.hotkey,
                      "track": "arch", "vacated": why, "king_digest": old.rebased_pointer})
+        if rec is not None:
+            void_victim(state, king_digest=str(old.rebased_pointer),
+                        parent=str(rec.get("parent") or ""), boundary=boundary)
     for key in led.defences_to_close(boundary):       # read by vacate_reason above
         led.folded(key, boundary)
     todo = led.to_fold(boundary)

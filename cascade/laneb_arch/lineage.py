@@ -21,24 +21,37 @@ The rule, for a candidate entry ``E``:
 * ``d(A, B) = ||A - B|| / ||B||`` over every float tensor both hold under the
   same name and shape (``coverage`` = those elements / ``A``'s float
   elements; a pair below :data:`MIN_COVERAGE` is not comparable);
-* ``E`` is DERIVED from ``P`` when ``d(E, P) <= max_rel_l2`` AND
+* ``E`` is FLAGGED as derived from ``P`` when ``d(E, P) <= max_rel_l2`` AND
   ``d(E, P) <= ratio x d(E, nearest public model)``. The ratio guard is what
   keeps honest entries safe: two independent fine-tunes of the public
   reference are close to each other AND to the reference, so the second is
   never flagged as derived from the first.
+* Rule B (owner 2026-12-26, option B): a flagged ``E`` is REFUSED only when
+  it also carries a PRIVATE design file of ``P``: its ``model/__init__.py``
+  or ``config.json`` sha256 equals ``P``'s and differs from the same file of
+  every model public at ``E``'s reveal (:data:`DESIGN_FILES`). 3ef32578 is
+  6c976064's private code + config; a cluster of entries that share the
+  reference's (public) config.json is flagged by distance only, so it is
+  logged, never refused.
 
-Bit-identical tensors / values and identical ``config.json`` / ``model/``
-code hashes are recorded as evidence, never the trigger.
+Verdicts (:attr:`Verdict.verdict`): ``refuse`` (rule B), ``shadow_private``
+(flagged, no private design file), ``shadow_public_finetune`` (``d(E,
+nearest public) <= max_rel_l2``: a fine-tune of the reference or a published
+king; evidence only) or ``clear``. Bit-identical tensors / values are
+evidence, never a trigger.
 
-Action (:meth:`cascade.laneb_arch.dispatch.Dispatcher.lineage_refuse`):
-before any eval-host call or pod rental the dispatcher refuses a flagged
-entry (ledger status ``refused``, code :data:`CODE`, this module's
-:meth:`Verdict.record` on the job) and the intake closes it (``refused``,
-:meth:`.intake.ArchIntake.sync_from_ledger`): never judged, never paid.
-Main-only (``laneb_arch.toml``: ``lineage_check``, ``lineage_max_rel_l2``,
-``lineage_ratio``): a refused job has no verdict row, so nothing reaches a
-fold, a receipt or the frozen satellites' checker; the rule can only make the
-main validator stricter.
+Modes (``lineage_mode`` in ``laneb_arch.toml``, main-only; default
+``enforce``): ``off``; ``shadow`` (every verdict logged on a low-priority
+thread, nothing refused); ``enforce`` (rule B refuses before any eval-host
+call or pod rental: ledger status ``refused``, code :data:`CODE`,
+:meth:`Verdict.record` on the job, and the intake closes it; every other
+verdict is logged as in shadow). Logged = a ``laneb_arch_event
+stage=lineage`` line and one line per entry in ``<work>/`` :data:`SHADOW_LOG`.
+A refused job has no verdict row, so nothing reaches a fold, a receipt or the
+frozen satellites' checker: the rule can only make the main validator
+stricter. Each entry's pass has an overall time cap
+(``lineage_entry_timeout_seconds``); a timeout or fault is logged and the
+entry is judged as normal.
 
 Box budget (7.9 GB, the validator runs beside it): pure numpy, every tensor
 streamed from the safetensors header offsets in :data:`CHUNK_ELEMS` chunks
@@ -60,6 +73,7 @@ import logging
 import math
 import os
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,6 +96,7 @@ log = logging.getLogger("cascade.laneb_arch.lineage")
 CODE = "derived_from_private"
 SCHEMA = "laneb-arch-lineage/1"
 CACHE_FILE = "lineage_pairs.json"
+SHADOW_LOG = "lineage_shadow.jsonl"     # one line per checked entry (operator record)
 # a pair whose shared tensors hold less than this fraction of the candidate's
 # float elements is not comparable (shared untrained init values, e.g. norm
 # weights at 1.0, must never decide a lineage)
@@ -96,6 +111,19 @@ DEFAULT_WORK = "/root/cascade/laneb_arch_work"
 DEFAULT_ARCH_CONFIG = "/root/cascade/laneb_arch.toml"
 DEFAULT_INDEX = "/root/cascade-state/lane-b/champions/lane_b/index.json"
 DEFAULT_STATE = "/root/cascade/validator_state.db.lane_b.json"
+
+MODES = ("off", "shadow", "enforce")
+
+
+class LineageTimeout(TimeoutError):
+    """The per-entry time cap ran out (``lineage_entry_timeout_seconds``):
+    the entry is judged as normal, never refused on a partial pass."""
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() > deadline:
+        raise LineageTimeout("lineage time cap reached")
+
 
 _DTYPES = {"F64": ("<f8", "<u8"), "F32": ("<f4", "<u4"), "F16": ("<f2", "<u2"),
            "BF16": (None, "<u2")}
@@ -252,25 +280,27 @@ def _sumsq(x: np.ndarray) -> float:
     return float(np.einsum("i,i->", x, x))
 
 
-def norm_sq(path: str | Path) -> float:
+def norm_sq(path: str | Path, *, deadline: float | None = None) -> float:
     """``||W||^2`` over every float tensor (the early-exit bound)."""
     idx = tensor_index(path)
     s = 0.0
     with open(path, "rb") as f:
         for _n, (dt, _sh, off, cnt) in sorted(idx.items()):
             for a in range(0, cnt, CHUNK_ELEMS):
+                _check_deadline(deadline)
                 v, _ = _chunk(f, dt, off, a, min(CHUNK_ELEMS, cnt - a))
                 s += _sumsq(v)
     return s
 
 
 def compare(a_path: str | Path, b_path: str | Path, *, stop_above: float | None = None,
-            b_norm_sq: float | None = None) -> dict:
+            b_norm_sq: float | None = None, deadline: float | None = None) -> dict:
     """``d(A, B) = ||A - B|| / ||B||`` over the float tensors both hold under
     the same name and shape, plus the evidence counts. With ``stop_above``
     and ``b_norm_sq`` (``||B||^2`` over ALL its float tensors) the pass stops
     once ``d`` provably exceeds ``stop_above``: then ``far`` is True,
-    ``distance`` None and the counts are partial."""
+    ``distance`` None and the counts are partial. Past ``deadline``
+    (``time.monotonic``) it raises :class:`LineageTimeout`."""
     ia, ib = tensor_index(a_path), tensor_index(b_path)
     common = sorted(n for n in ia if n in ib and ia[n][1] == ib[n][1])
     a_total = sum(v[3] for v in ia.values())
@@ -292,6 +322,7 @@ def compare(a_path: str | Path, b_path: str | Path, *, stop_above: float | None 
             same = dta == dtb
             whole = cnt > 0 and same
             for s in range(0, cnt, CHUNK_ELEMS):
+                _check_deadline(deadline)
                 c = min(CHUNK_ELEMS, cnt - s)
                 xa, ba = _chunk(fa, dta, oa, s, c)
                 xb, bb = _chunk(fb, dtb, ob, s, c)
@@ -336,6 +367,35 @@ def fingerprint(m: Model) -> tuple[str, str]:
     return cfg, ""
 
 
+DESIGN_FILES = (CONFIG_FILE, MODEL_DIR + "/__init__.py")
+DESIGN_MATCH = ("all", "any")
+
+
+def design_files(m: Model) -> dict[str, str]:
+    """``{file: sha256}`` of the design files rule B compares
+    (:data:`DESIGN_FILES`): from ``entry.json`` for an entry, hashed from
+    disk for a base checkpoint (its ``config.json``; it has no ``model/``)."""
+    d = Path(m.dir)
+    out: dict[str, str] = {}
+    ej = d / ENTRY_FILE
+    if ej.is_file():
+        try:
+            files = json.loads(ej.read_text(encoding="utf-8")).get("files") or {}
+            for f in DESIGN_FILES:
+                sha = str((files.get(f) or {}).get("sha256") or "")
+                if sha:
+                    out[f] = sha
+        except (OSError, ValueError, TypeError, AttributeError):
+            return {}
+        return out
+    import hashlib
+
+    for f in DESIGN_FILES:
+        if (d / f).is_file():
+            out[f] = hashlib.sha256((d / f).read_bytes()).hexdigest()
+    return out
+
+
 # ── the pair cache ──────────────────────────────────────────────────────────
 
 
@@ -357,13 +417,14 @@ class PairCache:
                 pass
         self.dirty = False
 
-    def norm(self, m: Model) -> float:
+    def norm(self, m: Model, *, deadline: float | None = None) -> float:
         if m.digest not in self.norms:
-            self.norms[m.digest] = norm_sq(m.weights)
+            self.norms[m.digest] = norm_sq(m.weights, deadline=deadline)
             self.dirty = True
         return self.norms[m.digest]
 
-    def pair(self, a: Model, b: Model, *, stop_above: float | None) -> dict:
+    def pair(self, a: Model, b: Model, *, stop_above: float | None,
+             deadline: float | None = None) -> dict:
         """The cached result when it answers this question (an exact one
         always; a ``far`` one when its bound is >= ``stop_above``)."""
         k = f"{a.digest}:{b.digest}"
@@ -371,8 +432,9 @@ class PairCache:
         if got is not None and (not got.get("far") or (
                 stop_above is not None and float(got.get("bound", 0.0)) >= float(stop_above))):
             return dict(got)
-        bn = self.norm(b) if stop_above is not None else None
-        rec = compare(a.weights, b.weights, stop_above=stop_above, b_norm_sq=bn)
+        bn = self.norm(b, deadline=deadline) if stop_above is not None else None
+        rec = compare(a.weights, b.weights, stop_above=stop_above, b_norm_sq=bn,
+                      deadline=deadline)
         self.pairs[k] = rec
         self.dirty = True
         return dict(rec)
@@ -403,15 +465,45 @@ class Verdict:
     public_distance: float | None = None   # d(E, public); None = no comparable public model
     rows: list = field(default_factory=list)
     unchecked: list = field(default_factory=list)
+    # rule B: flagged AND the parent's private design file(s) are carried
+    enforce: bool = False
+    design_match: list = field(default_factory=list)   # files that are PRIVATE matches of the parent
+    design_shared: list = field(default_factory=list)  # files equal to the parent's (public or not)
+    design_files: dict = field(default_factory=dict)   # E's {file: sha256} (evidence)
+
+    @property
+    def verdict(self) -> str:
+        """``refuse`` (rule B), ``shadow_private`` (flagged by distance, no
+        private design file: logged only), ``shadow_public_finetune`` (a
+        fine-tune of a public model: logged only) or ``clear``."""
+        if self.enforce:
+            return "refuse"
+        if self.flagged:
+            return "shadow_private"
+        if self.public_finetune:
+            return "shadow_public_finetune"
+        return "clear"
+
+    @property
+    def public_finetune(self) -> bool:
+        """The fine-tune signal (owner 2026-12-26, evidence only, never a
+        trigger): ``d(E, nearest public) <= max_rel_l2``, i.e. ``E`` is a
+        fine-tune of the reference or of a published king."""
+        return self.public_distance is not None and self.public_distance <= self.max_rel_l2
 
     def record(self) -> dict:
         """The job record's ``lineage`` field (compact; no hosts, no text)."""
         ev = next((r for r in self.rows if r["digest"] == self.parent), {}) if self.parent else {}
-        return {"schema": SCHEMA, "code": CODE if self.flagged else "", "flagged": self.flagged,
+        return {"schema": SCHEMA, "code": CODE if self.enforce else "", "flagged": self.flagged,
+                "enforce": self.enforce, "verdict": self.verdict,
+                "design_match": list(self.design_match),
+                "design_shared": list(self.design_shared),
+                "design_files": dict(self.design_files),
                 "parent": self.parent, "parent_coldkey": ev.get("coldkey", ""),
                 "parent_reveal_block": ev.get("reveal_block", 0),
                 "distance": self.distance, "public": self.public,
-                "public_distance": self.public_distance, "max_rel_l2": self.max_rel_l2,
+                "public_distance": self.public_distance,
+                "public_finetune": self.public_finetune, "max_rel_l2": self.max_rel_l2,
                 "ratio": self.ratio,
                 "evidence": {k: ev.get(k) for k in ("identical_tensors", "identical_values",
                                                     "common_tensors", "common_values",
@@ -436,15 +528,23 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
                   kings: Mapping[str, int], *, max_rel_l2: float = DEFAULT_MAX_REL_L2,
                   ratio: float = DEFAULT_RATIO, cache: PairCache | None = None,
                   ensure: Callable[[Model], bool] | None = None,
-                  exact: bool = False) -> Verdict:
+                  exact: bool = False, deadline: float | None = None,
+                  design_match: str = "all") -> Verdict:
     """Apply the rule to ``e``. ``pool`` = every revealed entry (the intake
     queue), ``base`` = the public base checkpoint(s), ``kings`` = ``{digest:
     crown block}``. ``ensure(m)`` makes ``m``'s files available (the
     dispatcher fetches; default: they exist or not); a model it cannot
     provide is listed in ``unchecked`` (never flagged on). ``exact`` = every
     distance in full (the operator table); otherwise a parent stops as soon
-    as it is provably beyond ``max_rel_l2`` and the publics are read (in
-    full) only when a parent is within it."""
+    as it is provably beyond ``max_rel_l2``. The public models (a handful)
+    are always read in full: the ratio guard and the fine-tune signal
+    (:attr:`Verdict.public_finetune`) need their exact distances. Past
+    ``deadline`` (``time.monotonic``) it raises :class:`LineageTimeout`.
+    ``design_match`` (rule B): ``"all"`` = refused only when EVERY design
+    file (:data:`DESIGN_FILES`) is a private match of the parent, ``"any"``
+    = when one is."""
+    if design_match not in DESIGN_MATCH:
+        raise ValueError(f"design_match must be one of {DESIGN_MATCH}")
     cache = cache if cache is not None else PairCache()
     have = ensure or (lambda m: m.weights.is_file())
     v = Verdict(digest=e.digest, flagged=False, max_rel_l2=float(max_rel_l2), ratio=float(ratio))
@@ -456,10 +556,13 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
 
     def one(m: Model, role: str, stop: float | None) -> dict | None:
         try:
+            _check_deadline(deadline)
             if not have(m):
                 v.unchecked.append(m.digest)
                 return None
-            rec = cache.pair(e, m, stop_above=None if exact else stop)
+            rec = cache.pair(e, m, stop_above=None if exact else stop, deadline=deadline)
+        except LineageTimeout:
+            raise                          # a TimeoutError is an OSError: never "unchecked"
         except (OSError, ArtifactRefused, ValueError) as ex:
             log.warning("lane B lineage: %s vs %s not compared (%s)", e.digest[:12],
                         m.digest[:12], type(ex).__name__)
@@ -474,13 +577,10 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
         row = one(m, "private", float(max_rel_l2))
         if row is not None and _usable(row) and float(row["distance"]) <= float(max_rel_l2):
             close.append(row)
-    if not close and not exact:
-        return v
     best = min(close, key=lambda r: (float(r["distance"]), r["digest"])) if close else None
-    # the publics (a handful: the base + the kings), read in full only when a
-    # parent is close, so the ratio guard and the record carry exact numbers
+    # the publics (a handful: the base + the kings), always in full: the ratio
+    # guard and the fine-tune signal carry exact numbers
     nearest = None
-    guard_ok = True
     for m in publics:
         row = one(m, "public", None)
         if row is None or not _usable(row):
@@ -491,12 +591,31 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
         v.public, v.public_distance = nearest["digest"], float(nearest["distance"])
     if best is None:
         return v
-    if nearest is not None:
-        guard_ok = float(best["distance"]) <= float(ratio) * float(nearest["distance"])
-    if guard_ok:
-        v.flagged, v.parent, v.distance = True, best["digest"], float(best["distance"])
-    else:
+    q = sorted((r for r in close if nearest is None or
+                float(r["distance"]) <= float(ratio) * float(nearest["distance"])),
+               key=lambda r: (float(r["distance"]), r["digest"]))
+    if not q:
         v.distance = float(best["distance"])
+        return v
+    v.flagged, v.parent, v.distance = True, q[0]["digest"], float(q[0]["distance"])
+    # rule B (owner 2026-12-26): refused only when E also carries the
+    # parent's PRIVATE design files (equal to P's, equal to no model public at
+    # E's reveal): every one of them ("all", the default) or one ("any")
+    by_digest = {m.digest: m for m in parents}
+    e_files = design_files(e)
+    v.design_files = dict(e_files)
+    pub_files = [design_files(m) for m in publics]
+    for i, r in enumerate(q):
+        p_files = design_files(by_digest[r["digest"]])
+        shared = [f for f in DESIGN_FILES if e_files.get(f) and e_files[f] == p_files.get(f)]
+        private = [f for f in shared if all(e_files[f] != pf.get(f) for pf in pub_files)]
+        if i == 0:
+            v.design_shared, v.design_match = shared, private
+        hit = len(private) == len(DESIGN_FILES) if design_match == "all" else bool(private)
+        if hit:
+            v.enforce, v.design_shared, v.design_match = True, shared, private
+            v.parent, v.distance = r["digest"], float(r["distance"])
+            break
     return v
 
 
@@ -517,7 +636,8 @@ def _fmt(x, nd=3) -> str:
 def table(e: Model, v: Verdict, kings: Mapping[str, int]) -> str:
     lines = [f"lane B lineage: {e.digest[:12]}  coldkey {e.coldkey[:8]}  revealed block "
              f"{e.reveal_block} ts {e.reveal_ts}",
-             f"rule: derived when d <= {v.max_rel_l2:g} and d <= {v.ratio:g} x d(nearest public)"
+             f"rule: flagged when d <= {v.max_rel_l2:g} and d <= {v.ratio:g} x d(nearest public);"
+             f" refused (rule B) when it also shares a private config.json / model/__init__.py"
              f"  [d(E,P) = ||E-P|| / ||P||, same name+shape float tensors]",
              f"{'model':14} {'role':8} {'coldkey':9} {'reveal':>8} {'crown':>8} {'d(E,P)':>8} "
              f"{'cover':>6} {'ident_t':>8} {'ident_vals':>11} {'cfg=':>4} {'code=':>5}"]
@@ -534,15 +654,29 @@ def table(e: Model, v: Verdict, kings: Mapping[str, int]) -> str:
     if v.unchecked:
         lines.append("unchecked (not cached / unreadable): "
                      + ", ".join(d[:12] for d in v.unchecked))
-    if v.flagged:
-        lines.append(f"VERDICT: DERIVED from private {v.parent[:12]} (d {v.distance:.3f} <= "
-                     f"{v.max_rel_l2:g}; nearest public {v.public[:12] or 'none'} d "
-                     f"{_fmt(v.public_distance)}) -> refused {CODE}")
+    if v.enforce:
+        lines.append(f"VERDICT: REFUSE (rule B) derived from private {v.parent[:12]} (d "
+                     f"{v.distance:.3f} <= {v.max_rel_l2:g}; nearest public "
+                     f"{v.public[:12] or 'none'} d {_fmt(v.public_distance)}) carrying its "
+                     f"private {' + '.join(v.design_match)} -> {CODE}")
+    elif v.flagged:
+        lines.append(f"VERDICT: shadow_private: near private {v.parent[:12]} (d "
+                     f"{v.distance:.3f}; nearest public {v.public[:12] or 'none'} d "
+                     f"{_fmt(v.public_distance)}) but rule B's private design match is not "
+                     f"met -> logged only")
     else:
         why = ("no private parent within max_rel_l2" if v.distance is None else
                f"nearest private parent d {v.distance:.3f} but nearest public "
                f"{v.public[:12]} d {_fmt(v.public_distance)} (ratio guard)")
         lines.append(f"VERDICT: not derived ({why})")
+    if v.flagged:
+        files = ", ".join(f"{k} {h[:12]}" for k, h in v.design_files.items())
+        lines.append(f"design files: E {files}; equal to the parent's: "
+                     f"{', '.join(v.design_shared) or 'none'}; private matches: "
+                     f"{', '.join(v.design_match) or 'none'}")
+    lines.append(f"fine-tune of a public model (evidence only): "
+                 f"{'yes' if v.public_finetune else 'no'} (nearest public "
+                 f"{v.public[:12] or 'none'} d {_fmt(v.public_distance)} vs {v.max_rel_l2:g})")
     return "\n".join(lines)
 
 
@@ -566,12 +700,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="the validator's lane B state (kings + crown blocks)")
     ap.add_argument("--max-rel-l2", type=float, default=None)
     ap.add_argument("--ratio", type=float, default=None)
+    ap.add_argument("--design-match", choices=("all", "any"), default=None,
+                    help="rule B: every design file (all) or one (any) a private match")
     ap.add_argument("--json", action="store_true", help="one JSON line per digest")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Exit 0 = no entry flagged, 1 = at least one flagged, 2 = usage."""
+    """Exit 0 = no entry refused, 1 = rule B refuses at least one, 2 = usage."""
     args = build_arg_parser().parse_args(argv)
     from .config import load_arch_config, reference_digest
 
@@ -600,8 +736,9 @@ def main(argv: list[str] | None = None) -> int:
     flagged = 0
     for prefix in args.digest:
         e = _resolve(prefix, pool)
-        v = check_lineage(e, pool, base, kings, max_rel_l2=mx, ratio=ratio, exact=True)
-        flagged += int(v.flagged)
+        v = check_lineage(e, pool, base, kings, max_rel_l2=mx, ratio=ratio, exact=True,
+                          design_match=args.design_match or cfg.lineage_design_match)
+        flagged += int(v.enforce)
         if args.json:
             print(json.dumps({**v.record(), "digest": e.digest, "rows": v.rows}, sort_keys=True))
         else:

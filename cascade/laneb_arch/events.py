@@ -31,6 +31,10 @@ STAGES = ("plan", "artifact", "windows", "rent", "handshake", "push", "run", "pu
 STATUSES = ("ok", "fail", "info")
 _SAFE = re.compile(r"[^A-Za-z0-9_.:+\-/]")
 PATTERN = re.compile(r"laneb_arch_event stage=(\S+) status=(\S+) key=(\S*)")
+# the lineage rule's shadow mode (owner 2026-12-26): logged with its full
+# numbers, never acted on (an alert never keys on it)
+SHADOW = "shadow"
+STATUSES = (*STATUSES, SHADOW)
 
 
 def _clean(v) -> str:

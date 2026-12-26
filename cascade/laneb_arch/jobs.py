@@ -49,6 +49,16 @@ _HEX = re.compile(r"[0-9a-f]{64}")
 
 
 DEFENCE = "defence"
+# the lineage rule's record of a sitting king it vacates (owner 2026-12-26):
+# keyed ``lineage:<king digest>``, status ``refused`` (terminal: never
+# planned, run or folded), ``vacate`` True; read by crown.vacate_reason
+LINEAGE = "lineage"
+
+
+def lineage_key(king_digest: str) -> str:
+    if not _HEX.fullmatch(str(king_digest)):
+        raise LedgerError("job digests must be 64 lowercase hex")
+    return f"{LINEAGE}:{king_digest}"
 
 
 class LedgerError(RuntimeError):
@@ -184,6 +194,29 @@ class Ledger:
                 return dict(j["row"])
         return None
 
+    def lineage_vacate(self, king_digest: str) -> dict | None:
+        """The lineage rule's vacate record of ``king_digest`` (its
+        ``lineage`` verdict), else None."""
+        j = self.jobs.get(lineage_key(king_digest)) if _HEX.fullmatch(str(king_digest)) else None
+        if j is not None and j.get("role") == LINEAGE and j.get("vacate"):
+            return dict(j.get("lineage") or {})
+        return None
+
+    def record_lineage_vacate(self, king_digest: str, *, settlement: int, hotkey: str,
+                              coldkey: str, uid: int, reveal_ts: int, record: Mapping) -> dict:
+        """Write the vacate record (idempotent: an existing one is kept)."""
+        key = lineage_key(king_digest)
+        if key in self.jobs:
+            return self.jobs[key]
+        job = {"settlement": int(settlement), "entry_digest": str(king_digest),
+               "king_digest": str(king_digest), "hotkey": str(hotkey), "coldkey": str(coldkey),
+               "uid": int(uid), "reveal_ts": int(reveal_ts), "king_kind": "arch",
+               "status": "refused", "attempts": 0, "stage": "",
+               "error": str(record.get("code") or "derived_from_private"), "row": None,
+               "pod": {}, "role": LINEAGE, "vacate": True, "lineage": dict(record)}
+        self.jobs[key] = job
+        return job
+
     def defence_at(self, settlement: int, king_digest: str) -> list[tuple[str, dict]]:
         return [(k, j) for k, j in sorted(self.jobs.items())
                 if is_defence(j) and int(j["settlement"]) == int(settlement)
@@ -247,6 +280,8 @@ class Ledger:
         for j in self.jobs.values():
             if j["entry_digest"] != entry_digest or is_defence(j):
                 continue
+            if j.get("voided"):
+                continue                      # its bar was vacated as derived from it
             if j["status"] == "refused":
                 return True
             if j.get("stale"):

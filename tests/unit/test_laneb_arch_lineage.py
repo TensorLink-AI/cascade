@@ -62,7 +62,7 @@ def _entry(root: Path, digest: str, w: dict, *, code: bytes = b"def build_model(
            dtype: str = "F32") -> Path:
     d = root / digest
     _write_st(d / "weights.safetensors", w, dtype)
-    cfg = b'{"d": 1}'
+    cfg = CFG
     (d / "config.json").write_bytes(cfg)
     (d / "model").mkdir(parents=True, exist_ok=True)
     (d / "model" / "__init__.py").write_bytes(code)
@@ -81,8 +81,13 @@ def _m(root: Path, ch: str, w: dict | None, *, ck: str, block: int, **kw) -> L.M
                    reveal_block=block)
 
 
-def _ref(root: Path, w: dict) -> L.Model:
+CFG = b'{"d": 1}'
+
+
+def _ref(root: Path, w: dict, *, config: bytes | None = None) -> L.Model:
     _write_st(root / "ref" / "weights.safetensors", w)
+    if config is not None:                            # the public reference's config.json
+        (root / "ref" / "config.json").write_bytes(config)
     return L.Model(digest=REF, dir=root / "ref", role="reference", label="ref")
 
 
@@ -136,6 +141,9 @@ def test_derived_from_a_private_entry_is_flagged(world):
     assert v.flagged and v.parent == parent.digest
     assert v.distance == pytest.approx(L.compare(e.weights, parent.weights)["distance"])
     assert v.distance <= 0.3 and v.public == REF and v.public_distance > 1.0
+    # rule B: it carries the parent's PRIVATE config.json + model/__init__.py
+    assert v.enforce and v.verdict == "refuse"
+    assert v.design_match == ["config.json", "model/__init__.py"]
     rec = v.record()
     assert rec["code"] == L.CODE and rec["parent_coldkey"] == "ckA"
     ev = rec["evidence"]
@@ -150,7 +158,47 @@ def test_two_fine_tunes_of_the_public_reference_are_not_flagged(world):
     v = L.check_lineage(second, [first, second], [world.ref], {})
     assert v.distance is not None and v.distance <= 0.3          # close to each other ...
     assert v.public == REF and v.public_distance < v.distance     # ... and to the reference
-    assert not v.flagged
+    assert not v.flagged and not v.enforce
+    # the fine-tune signal (evidence only): a fine-tune of the public reference
+    assert v.public_finetune and v.verdict == "shadow_public_finetune"
+    assert v.record()["public_finetune"] is True
+
+
+def test_rule_b_never_refuses_a_near_copy_that_shares_only_public_design(tmp_path):
+    """The 2026-12-26 cluster case: near each other by distance, sharing the
+    reference's (public) config.json, each with its own code: flagged by
+    distance, logged as shadow_private, never refused."""
+    ref = _ref(tmp_path, _weights(0), config=CFG)
+    p_w = _weights(25)
+    parent = _m(tmp_path, "a", p_w, ck="ckA", block=100, code=b"# miner A\n")
+    e = _m(tmp_path, "b", _tune(p_w, 26), ck="ckB", block=200, code=b"# miner B\n")
+    v = L.check_lineage(e, [parent, e], [ref], {})
+    assert v.flagged and not v.enforce and v.design_match == []
+    assert v.verdict == "shadow_private" and v.record()["code"] == ""
+    # the same near-copy WITH the parent's private code (config still the
+    # public one): "all" (the default) logs it, "any" refuses it
+    e2 = _m(tmp_path, "c", _tune(p_w, 27), ck="ckC", block=300, code=b"# miner A\n")
+    v2 = L.check_lineage(e2, [parent, e2], [ref], {})
+    assert v2.flagged and not v2.enforce and v2.verdict == "shadow_private"
+    assert v2.design_shared == ["config.json", "model/__init__.py"]
+    assert v2.design_match == ["model/__init__.py"]           # the shared private __init__
+    assert v2.design_files["model/__init__.py"] == hashlib.sha256(b"# miner A\n").hexdigest()
+    v3 = L.check_lineage(e2, [parent, e2], [ref], {}, design_match="any")
+    assert v3.enforce and v3.design_match == ["model/__init__.py"]
+
+
+def test_rule_b_a_design_file_a_public_king_carries_is_public(tmp_path):
+    ref = _ref(tmp_path, _weights(0))
+    king = _m(tmp_path, "k", _weights(28), ck="ckK", block=50, code=b"# shared\n")
+    p_w = _weights(29)
+    parent = _m(tmp_path, "a", p_w, ck="ckA", block=100, code=b"# shared\n")
+    e = _m(tmp_path, "b", _tune(p_w, 30), ck="ckB", block=200, code=b"# shared\n")
+    (tmp_path / e.digest / "config.json").write_bytes(b'{"own": 1}')
+    ej = json.loads((tmp_path / e.digest / "entry.json").read_text())
+    ej["files"]["config.json"]["sha256"] = hashlib.sha256(b'{"own": 1}').hexdigest()
+    (tmp_path / e.digest / "entry.json").write_text(json.dumps(ej))
+    v = L.check_lineage(e, [king, parent, e], [ref], {king.digest: 60})
+    assert v.flagged and not v.enforce             # the code was public (the king's)
 
 
 def test_the_same_coldkey_may_build_on_its_own_entry(world):
@@ -223,19 +271,31 @@ def test_kings_from_state_and_index():
 
 
 def test_lineage_knobs_default_on_and_round_trip_through_the_loader(tmp_path):
+    from cascade.laneb_arch.config import lineage_mode_in_force
+
     c = ArchConfig()
     assert (c.lineage_check, c.lineage_max_rel_l2, c.lineage_ratio) == (True, 0.30, 0.5)
+    assert c.lineage_mode == "enforce" and lineage_mode_in_force(c) == "enforce"
+    assert c.lineage_entry_timeout_seconds == 300.0
     p = tmp_path / "laneb_arch.toml"
     p.write_text("[lane_b_arch]\nlineage_check = false\nlineage_max_rel_l2 = 0.25\n"
                  "lineage_ratio = 0.4\n")
     got = load_arch_config(p)
     assert (got.lineage_check, got.lineage_max_rel_l2, got.lineage_ratio) == (False, 0.25, 0.4)
-    for bad in ("lineage_max_rel_l2 = 0", "lineage_ratio = 1.5", 'lineage_check = "yes"'):
+    assert lineage_mode_in_force(got) == "off"            # the old switch is an alias for off
+    for mode in ("off", "shadow", "enforce"):
+        p.write_text(f'[lane_b_arch]\nlineage_mode = "{mode}"\n'
+                     "lineage_entry_timeout_seconds = 42.5\n")
+        got = load_arch_config(p)
+        assert lineage_mode_in_force(got) == mode and got.lineage_entry_timeout_seconds == 42.5
+    for bad in ("lineage_max_rel_l2 = 0", "lineage_ratio = 1.5", 'lineage_check = "yes"',
+                'lineage_mode = "on"', "lineage_entry_timeout_seconds = 0"):
         p.write_text(f"[lane_b_arch]\n{bad}\n")
         with pytest.raises(ValueError):
             load_arch_config(p)
     assert config_problems(ArchConfig()) == []
     assert "stage=lineage" in event_line("lineage", "fail", "k", code=L.CODE)
+    assert "status=shadow" in event_line("lineage", "shadow", "k", verdict="shadow_private")
 
 
 # ── the dispatcher: refused before any rental ───────────────────────────────
@@ -357,9 +417,239 @@ def test_lineage_off_plans_the_entry_as_before(tmp_path):
     e = _m(entries_dir, "b", _tune(p_w, 91), ck="ckB", block=200)
     arch = [ArchEntry(hotkey=e.hotkey, coldkey=e.coldkey, uid=7, reveal_ts=1,
                       entry_dir=e.dir, entry_digest=e.digest)]
+    for cfg in (ArchConfig(live_windows=60, max_attempts=2, lineage_check=False),
+                ArchConfig(live_windows=60, max_attempts=2, lineage_mode="off")):
+        v, d, _ran = _dispatcher(tmp_path, arch, [_queue(parent), _queue(e)], cfg=cfg)
+        calls = []
+        orig, L.check_lineage = L.check_lineage, lambda *a, _c=calls, **k: _c.append(a)
+        try:
+            assert d.lineage_refuse(d.prepare(900, None)) == []
+            assert d.lineage_shadow(d.prepare(900, None)) is None
+        finally:
+            L.check_lineage = orig
+        assert not calls                                # off: no work at all
+        assert v.state.arch_jobs == {}
+        assert d.candidates(d.prepare(900, None))       # still a candidate
+        assert not (tmp_path / "work" / L.SHADOW_LOG).exists()
+
+
+def _two(tmp_path, *, code_e=b"def build_model(c, p): pass\n"):
+    from cascade.laneb_arch.service import ArchEntry
+
+    _ref(tmp_path, _weights(0))
+    entries_dir = tmp_path / "work" / "entries"
+    p_w = _weights(95)
+    parent = _m(entries_dir, "a", p_w, ck="ckA", block=100)
+    e = _m(entries_dir, "b", _tune(p_w, 96), ck="ckB", block=200, code=code_e)
+    arch = [ArchEntry(hotkey=e.hotkey, coldkey=e.coldkey, uid=7, reveal_ts=1,
+                      entry_dir=e.dir, entry_digest=e.digest)]
+    return parent, e, arch
+
+
+def _shadow_lines(tmp_path) -> list[dict]:
+    p = tmp_path / "work" / L.SHADOW_LOG
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_shadow_mode_judges_normally_and_logs_on_its_own_thread(tmp_path, caplog):
+    parent, e, arch = _two(tmp_path)
     v, d, _ran = _dispatcher(tmp_path, arch, [_queue(parent), _queue(e)],
                              cfg=ArchConfig(live_windows=60, max_attempts=2,
-                                            lineage_check=False))
+                                            lineage_mode="shadow"))
+    planned = []
+    d.candidates = lambda p_: planned.append([x.entry_digest for x in p_.entries]) or []
+    caplog.set_level("INFO", logger="cascade.laneb_arch")
+    assert d.run_boundary(900) == []
+    d._lineage_thread.join(30)
+    assert planned == [[e.digest]]                      # planned as normal
+    assert v.state.arch_jobs == {}                      # never refused
+    rows = _shadow_lines(tmp_path)
+    assert [(r["digest"], r["verdict"], r["mode"]) for r in rows] == \
+        [(e.digest, "shadow_refuse", "shadow")]
+    assert rows[0]["parent"] == parent.digest and rows[0]["public"] == REF
+    assert rows[0]["parent_d"] <= 0.3 and rows[0]["public_d"] > 1.0
+    assert rows[0]["coldkey"] == "ckB" and rows[0]["public_finetune"] is False
+    assert any("stage=lineage status=shadow" in m for m in caplog.messages)
+    # checked once: the next boundary starts no second pass
+    assert d.lineage_shadow(d.prepare(1800, None)) is None
+
+
+def test_enforce_logs_a_distance_only_flag_as_shadow_and_judges_it(tmp_path):
+    parent, e, arch = _two(tmp_path, code_e=b"# its own code\n")
+    (tmp_path / "ref" / "config.json").write_bytes(CFG)     # the shared config is public
+    v, d, _ran = _dispatcher(tmp_path, arch, [_queue(parent), _queue(e)])
     assert d.lineage_refuse(d.prepare(900, None)) == []
     assert v.state.arch_jobs == {}
-    assert d.candidates(d.prepare(900, None))           # still a candidate
+    assert [r["verdict"] for r in _shadow_lines(tmp_path)] == ["shadow_private"]
+    assert d.candidates(d.prepare(900, None))
+
+
+def test_a_lineage_timeout_is_logged_and_the_entry_judged(tmp_path):
+    parent, e, arch = _two(tmp_path)
+    v, d, _ran = _dispatcher(tmp_path, arch, [_queue(parent), _queue(e)],
+                             cfg=ArchConfig(live_windows=60, max_attempts=2,
+                                            lineage_entry_timeout_seconds=1e-9))
+    assert d.lineage_refuse(d.prepare(900, None)) == []
+    assert v.state.arch_jobs == {}
+    assert [r["verdict"] for r in _shadow_lines(tmp_path)] == ["timeout"]
+    assert d.candidates(d.prepare(900, None))           # judged as normal
+
+
+# ── the sitting king, retrospectively (rule B) + the victim's reopen ────────
+
+
+def _terms():
+    from cascade.laneb_arch.config import ConsensusTerms
+
+    return ConsensusTerms(gain_margin=0.03, alpha=0.05, tau_domain=0.01, tau_public=0.01,
+                          min_target_windows=20, min_target_clusters=4, bootstrap_B=100)
+
+
+def _king_world(tmp_path, *, cfg, parent_public=False):
+    """P (ckA, block 100, private) -> king K (ckB, block 200): K is P's
+    weights fine-tuned with P's config.json + model/__init__.py. K was
+    crowned at 300; P lost to K (folded at 1200); loser X (ckC) lost to K
+    too."""
+    from cascade.laneb_arch.jobs import Ledger, job_key
+
+    _ref(tmp_path, _weights(0))
+    entries_dir = tmp_path / "work" / "entries"
+    p_w = _weights(110)
+    parent = _m(entries_dir, "a", p_w, ck="ckA", block=100)
+    king = _m(entries_dir, "c", _tune(p_w, 111), ck="ckB", block=200)
+    loser = _m(entries_dir, "e", _weights(112), ck="ckC", block=250, code=b"# X\n")
+    v, d, _ran = _dispatcher(tmp_path, [], [_queue(parent), _queue(king), _queue(loser)],
+                             cfg=cfg)
+    st = v.state
+    if parent_public:                                   # P was crowned (public) before K's reveal
+        st.history.append(DomainWin(domain="arch", hotkey=parent.hotkey, uid=5, round_id="r0",
+                                    merge_block=150, rebased_pointer=parent.digest))
+    st.wins["arch"] = DomainWin(domain="arch", hotkey=king.hotkey, uid=9, round_id="r1",
+                                merge_block=300, target_lcb=0.2, rebased_pointer=king.digest,
+                                king_pointer=REF)
+    st.history.append(st.wins["arch"])
+    led = Ledger(st)
+    for m in (parent, loser):
+        k = job_key(1100, m.digest, king.digest)
+        led.ensure(k, hotkey=m.hotkey, coldkey=m.coldkey, uid=7, reveal_ts=m.reveal_ts,
+                   king_kind="arch")
+        st.arch_jobs[k].update(status="folded", folded_at=1200,
+                               row={"domain": "arch", "stage": "verdict", "passed": False,
+                                    "target_lcb": 0.01})
+    p = d.prepare(1500, None)
+    p.extra.update(kind="arch", bar_digest=king.digest)
+    return v, d, p, parent, king, loser
+
+
+def _intake_shell(digests):
+    import threading
+
+    from cascade.laneb_arch.intake import CLOSED, ArchIntake
+
+    it = ArchIntake.__new__(ArchIntake)
+    it._entries = {dg: {"state": CLOSED, "closed_reason": "judged", "hotkey": "h",
+                        "reveal_ts": 1} for dg in digests}
+    it._lock = threading.RLock()
+    it._commit = lambda before: None
+    return it
+
+
+def test_enforce_vacates_a_rule_b_king_and_reopens_only_its_victim(tmp_path):
+    from cascade.laneb_arch import crown
+    from cascade.laneb_arch.intake import CLOSED, REVEALED
+    from cascade.laneb_arch.jobs import Ledger, lineage_key
+
+    v, d, p, parent, king, loser = _king_world(
+        tmp_path, cfg=ArchConfig(live_windows=60, max_attempts=2, lineage_vacate_king=True))
+    st = v.state
+    assert crown.sitting_bar(st, "", reference_digest=REF) == (king.digest, "arch")
+    assert d.lineage_king(p) is True                    # recorded, not yet folded
+    rec = st.arch_jobs[lineage_key(king.digest)]
+    assert rec["vacate"] and rec["status"] == "refused" and rec["lineage"]["parent"] == \
+        parent.digest
+    # a pending vacate already makes the reference the bar for new jobs
+    assert crown.sitting_bar(st, "", reference_digest=REF) == (REF, "reference")
+    assert d.lineage_king(p) is False                   # idempotent
+    rows = crown.fold(st, boundary=1500, round_id="r9", lane_d_king_digest="", terms=_terms(),
+                      reference_digest=REF)
+    assert rows == [{"domain": "arch", "stage": "stale", "passed": False,
+                     "hotkey": king.hotkey, "track": "arch", "vacated": "derived_from_private",
+                     "king_digest": king.digest}]
+    assert "arch" not in st.wins                        # the slot burns until the next crown
+    assert crown.sitting_bar(st, "", reference_digest=REF) == (REF, "reference")
+    led = Ledger(st)
+    pj = [j for j in st.arch_jobs.values() if j["entry_digest"] == parent.digest]
+    xj = [j for j in st.arch_jobs.values() if j["entry_digest"] == loser.digest]
+    assert [j.get("voided") for j in pj] == [crown.VOIDED]
+    assert [j.get("voided") for j in xj] == [None]      # only the victim is reopened
+    assert not led.entry_done(parent.digest, REF) and not led.entry_done(parent.digest,
+                                                                         king.digest)
+    it = _intake_shell([parent.digest, loser.digest, king.digest])
+    it.sync_from_ledger(st.arch_jobs, crowned=[king.digest])
+    assert it._entries[parent.digest]["state"] == REVEALED
+    assert it._entries[loser.digest]["state"] == CLOSED
+    assert it._entries[king.digest]["state"] == CLOSED
+    # the reopened victim is planned against the reference as any open entry
+    from cascade.laneb_arch.service import ArchEntry
+
+    p2 = d.prepare(2400, None)
+    p2.entries = [ArchEntry(hotkey=parent.hotkey, coldkey=parent.coldkey, uid=5, reveal_ts=1,
+                            entry_dir=parent.dir, entry_digest=parent.digest)]
+    p2.extra.update(kind="reference", bar_digest=REF)
+    got = d.candidates(p2)
+    assert [(j["entry_digest"], j["king_digest"]) for j in got] == [(parent.digest, REF)]
+    # a later loss against the reference closes it again
+    from cascade.laneb_arch.jobs import job_key
+
+    k = job_key(2400, parent.digest, REF)
+    led.ensure(k, hotkey=parent.hotkey, coldkey="ckA", uid=5, reveal_ts=1, king_kind="reference")
+    st.arch_jobs[k].update(status="folded", folded_at=3300,
+                           row={"domain": "arch", "stage": "verdict", "passed": False})
+    it.sync_from_ledger(st.arch_jobs, crowned=[king.digest])
+    assert it._entries[parent.digest]["state"] == CLOSED
+
+
+def test_the_vacate_knob_off_only_logs_would_vacate(tmp_path):
+    from cascade.laneb_arch import crown
+    from cascade.laneb_arch.intake import CLOSED
+    from cascade.laneb_arch.jobs import lineage_key
+
+    for cfg in (ArchConfig(live_windows=60, max_attempts=2),                      # knob off
+                ArchConfig(live_windows=60, max_attempts=2, lineage_mode="shadow",
+                           lineage_vacate_king=True)):                            # shadow
+        root = tmp_path / cfg.lineage_mode
+        v, d, p, parent, king, _loser = _king_world(root, cfg=cfg)
+        assert d.lineage_king(p) is False
+        assert lineage_key(king.digest) not in v.state.arch_jobs
+        assert [r["verdict"] for r in _shadow_lines(root)] == ["would_vacate"]
+        assert crown.fold(v.state, boundary=1500, round_id="r9", lane_d_king_digest="",
+                          terms=_terms(), reference_digest=REF) == []
+        assert v.state.wins["arch"].rebased_pointer == king.digest
+        assert not any(j.get("voided") for j in v.state.arch_jobs.values())
+        it = _intake_shell([parent.digest])
+        it.sync_from_ledger(v.state.arch_jobs, crowned=[king.digest])
+        assert it._entries[parent.digest]["state"] == CLOSED
+
+
+def test_a_king_whose_parent_was_public_at_its_reveal_is_not_vacated(tmp_path):
+    from cascade.laneb_arch.jobs import lineage_key
+
+    v, d, p, _parent, king, _loser = _king_world(
+        tmp_path, cfg=ArchConfig(live_windows=60, max_attempts=2, lineage_vacate_king=True),
+        parent_public=True)
+    assert d.lineage_king(p) is False
+    assert lineage_key(king.digest) not in v.state.arch_jobs
+    assert [r["verdict"] for r in _shadow_lines(tmp_path)] == ["king_clear"]
+
+
+def test_vacate_knob_round_trips_through_the_loader(tmp_path):
+    c = ArchConfig()
+    assert c.lineage_vacate_king is False and c.lineage_design_match == "all"
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text('[lane_b_arch]\nlineage_vacate_king = true\nlineage_design_match = "any"\n')
+    got = load_arch_config(p)
+    assert got.lineage_vacate_king is True and got.lineage_design_match == "any"
+    for bad in ('lineage_vacate_king = "yes"', 'lineage_design_match = "some"'):
+        p.write_text(f"[lane_b_arch]\n{bad}\n")
+        with pytest.raises(ValueError):
+            load_arch_config(p)
