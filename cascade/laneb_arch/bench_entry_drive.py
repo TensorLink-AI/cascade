@@ -46,6 +46,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -189,6 +190,15 @@ def build_request(*, art, digest: str, hotkey: str, suites: Sequence[str], setti
 
 
 # ── the pod ─────────────────────────────────────────────────────────────────
+
+
+def pod_label(digest: str, *, token: str | None = None) -> str:
+    """A pod name prefix UNIQUE per run. Lium pods are addressed by name
+    (``get_ip`` / ``lium rm``): two benches of one digest at once (live
+    2026-12-26: two disguised GIFT runs beside a BOOM/TIME/FEV run of the
+    same entry) shared ``laneb-bench-<digest10>-0``, so one run's handshake
+    reached the other run's pod and its terminate removed a third pod."""
+    return f"laneb-bench-{digest[:10]}-{token or uuid.uuid4().hex[:8]}"
 
 
 def judge_provider(cfg, work_dir: Path, *, ttl_hours: float):
@@ -478,7 +488,7 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
     provider = provider if provider is not None else judge_provider(
         cfg, args.work_dir, ttl_hours=float(args.timeout_hours) + TTL_MARGIN_HOURS)
     transport = transport or (lambda pod: Transport(pod))
-    label = f"laneb-bench-{digest[:10]}"
+    label = pod_label(digest)
     pod = provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label)
     log.warning("bench: rented %s (%s) at %s:%s; it is terminated when this command ends",
                 pod.pod_id, pod.sku, pod.host, pod.port)
@@ -538,5 +548,5 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 __all__ = ["BenchRefused", "build_parser", "build_request", "check_local_data",
-           "data_source_argv", "drive", "judge_provider", "release_identity", "resolve_base",
-           "resolve_entry", "run_on_pod", "runner_command", "summary_lines", "wait_done"]
+           "data_source_argv", "drive", "judge_provider", "pod_label", "release_identity",
+           "resolve_base", "resolve_entry", "run_on_pod", "runner_command", "summary_lines", "wait_done"]
