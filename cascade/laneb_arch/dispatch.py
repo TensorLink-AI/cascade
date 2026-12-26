@@ -59,6 +59,7 @@ import hashlib
 import io
 import json
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -634,6 +635,13 @@ class Prepared:
     extra: dict = field(default_factory=dict)
 
 
+# lineage_shadow.jsonl verdicts that are final for an entry (checked once)
+FINAL_VERDICTS = ("refused", "shadow_refuse", "shadow_private", "shadow_public_finetune",
+                  "clear")
+# the sitting king's retrospective check (lineage_king): logged once per verdict
+KING_VERDICTS = ("vacate", "would_vacate", "king_clear")
+
+
 class Dispatcher:
     """One validator's Track A dispatcher. Built only when the track is
     enabled (``laneb_arch.toml``) on the MAIN validator."""
@@ -662,6 +670,7 @@ class Dispatcher:
         self._bundle_lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._failures: dict[int, int] = {}
+        self._lineage_thread: threading.Thread | None = None   # the shadow pass
         self._done_path = Path(validator.cfg.validator.state_db_path).parent / STATE_FILE
         self.cfg.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -896,6 +905,17 @@ class Dispatcher:
                             "t_king": int(t_king),
                             "forward_margin_hours": tm.forward_margin_hours,
                             "per_source_cap": tm.per_source_cap})
+            # owner 2026-12-26: a lineage-vacate victim is judged first and
+            # alone; every other entry waits (bounded by the hold knob).
+            victims = led.pending_victims(
+                p.boundary, hold_blocks=int(getattr(self.rt.cfg, "lineage_victim_hold_blocks", 0)))
+        self._victim_hold = bool(victims)
+        if victims:
+            held = [c["entry_digest"][:12] for c in out
+                    if c["entry_digest"] not in victims and not c.get("defence")]
+            out = [c for c in out if c["entry_digest"] in victims or c.get("defence")]
+            log.info("lane B arch: lineage victim(s) %s judged first and alone at %d; held %s",
+                     sorted(v[:12] for v in victims), p.boundary, held)
         return out
 
     def _lineage_ensure(self, m) -> bool:
@@ -916,34 +936,30 @@ class Dispatcher:
             return False
         return m.weights.is_file()
 
-    def lineage_refuse(self, p: Prepared) -> list[str]:
-        """Owner 2026-12-26: refuse every open entry DERIVED from an earlier,
-        other-coldkey entry that was not public at its reveal
-        (:func:`.lineage.check_lineage`; ``lineage_check``,
-        ``lineage_max_rel_l2``, ``lineage_ratio`` in ``laneb_arch.toml``).
-        A flagged entry gets a ``refused`` ledger job (code
-        :data:`.lineage.CODE`, the numbers under ``lineage``): it is never
-        planned, rented for, judged or paid, and the intake closes it. Runs
-        before any eval-host call; a fault here never blocks the boundary
-        (the entry is checked again at the next one). Returns the refused
-        job keys."""
-        cfg = self.rt.cfg
-        if not getattr(cfg, "lineage_check", False) or not p.entries:
-            return []
+    def lineage_mode(self) -> str:
+        from .config import lineage_mode_in_force
+
+        return lineage_mode_in_force(self.rt.cfg)
+
+    def _lineage_inputs(self, p: Prepared, entries) -> tuple | None:
+        """``(pool by digest, pool, base, kings, todo)`` for the lineage
+        rule, or None (no queue / nothing to check). ``todo`` = the entries
+        of ``entries`` that are open (not the sitting king, no conclusive
+        verdict, in the intake queue)."""
         from . import lineage as L
         from .intake import QUEUE_FILENAME
-        from .jobs import Ledger, LedgerError, job_key
+        from .jobs import Ledger
 
         try:
             pool = L.pool_from_queue(self.cfg.intake_state_dir / QUEUE_FILENAME,
                                      self.cfg.work_dir / "entries")
         except (OSError, ValueError) as e:
             log.warning("lane B arch: lineage skipped (queue unreadable: %s)", type(e).__name__)
-            return []
+            return None
         if not pool:
-            return []
+            return None
         by_digest = {m.digest: m for m in pool}
-        king, kind = str(p.extra["bar_digest"]), str(p.extra["kind"])
+        king = str(p.extra["bar_digest"])
         base_digest = str(getattr(p.bar, "reference_digest", "") or p.bar.lane_d_digest or "")
         base = [L.Model(digest=base_digest, dir=Path(p.bar.lane_d_dir), role="reference",
                         label=str(getattr(p.bar, "reference_label", "") or "base"))] \
@@ -952,36 +968,139 @@ class Dispatcher:
             st = self.access.state()
             led = Ledger(st)
             kings = L.kings_from_state(st)
-            todo = [e for e in p.entries
+            todo = [e for e in entries
                     if e.entry_digest != king and not led.entry_done(e.entry_digest, king)
                     and e.entry_digest in by_digest]
-        if not todo:
+        return (by_digest, pool, base, kings, todo) if todo else None
+
+    def _lineage_check(self, L, model, pool, base, kings, cache):
+        """One entry's pass under the per-entry time cap; ``(verdict, "")``
+        or ``(None, reason)`` on a timeout / error (logged; the entry is
+        judged as normal)."""
+        cfg = self.rt.cfg
+        cap = float(getattr(cfg, "lineage_entry_timeout_seconds", 300.0))
+        try:
+            return L.check_lineage(model, pool, base, kings,
+                                   max_rel_l2=float(cfg.lineage_max_rel_l2),
+                                   ratio=float(cfg.lineage_ratio), cache=cache,
+                                   ensure=self._lineage_ensure,
+                                   deadline=time.monotonic() + cap,
+                                   design_match=str(getattr(cfg, "lineage_design_match",
+                                                            "all"))), ""
+        except L.LineageTimeout:
+            log.warning("lane B arch: lineage pass of %s hit its %gs cap; judged as normal",
+                        model.digest[:12], cap)
+            return None, "timeout"
+        except Exception as ex:  # noqa: BLE001 — never blocks judging
+            log.warning("lane B arch: lineage check of %s failed (%s: %s); judged as normal",
+                        model.digest[:12], type(ex).__name__, ex)
+            return None, "error"
+        finally:
+            with contextlib.suppress(OSError):
+                cache.save()
+
+    @staticmethod
+    def _lineage_nums(v) -> dict:
+        return {"d": "-" if v.distance is None else f"{v.distance:.4f}",
+                "d_public": "-" if v.public_distance is None else f"{v.public_distance:.4f}",
+                "public": v.public[:16], "public_finetune": int(v.public_finetune),
+                "max_rel_l2": v.max_rel_l2, "ratio": v.ratio, "unchecked": len(v.unchecked)}
+
+    def _lineage_log(self, boundary: int, mode: str, e, v, verdict: str) -> None:
+        """One line per checked entry in ``<work>/lineage_shadow.jsonl`` (the
+        operator's record of what the rule saw; never read by judging)."""
+        from . import lineage as L
+
+        row = {"ts": int(time.time()), "boundary": int(boundary), "mode": mode,
+               "digest": e.entry_digest, "hotkey": e.hotkey, "coldkey": e.coldkey,
+               "verdict": verdict}
+        if v is not None:
+            row.update(parent=v.parent, parent_d=v.distance, public=v.public,
+                       public_d=v.public_distance, public_finetune=v.public_finetune,
+                       design_match=list(v.design_match), design_shared=list(v.design_shared),
+                       init_sha=v.design_files.get("model/__init__.py", ""),
+                       config_sha=v.design_files.get("config.json", ""),
+                       max_rel_l2=v.max_rel_l2, ratio=v.ratio, unchecked=len(v.unchecked))
+        try:
+            path = self.cfg.work_dir / L.SHADOW_LOG
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except OSError as ex:
+            log.warning("lane B arch: lineage log not written (%s)", type(ex).__name__)
+
+    def _lineage_logged(self) -> set[str]:
+        """Digests that already have a final line (any verdict, nothing
+        unchecked) in the shadow log: the verdict cannot change (the earlier
+        entries and the kings crowned by its reveal are fixed), so each entry
+        is checked once, not every settlement."""
+        from . import lineage as L
+
+        out: set[str] = set()
+        try:
+            with open(self.cfg.work_dir / L.SHADOW_LOG, encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if r.get("verdict") in FINAL_VERDICTS and not r.get("unchecked"):
+                        out.add(str(r.get("digest")))
+        except OSError:
+            pass
+        return out
+
+    def _lineage_report(self, p: Prepared, mode: str, e, key: str, v) -> None:
+        """Log a verdict that is not acted on (event + shadow log)."""
+        verdict = v.verdict
+        if verdict == "refuse":
+            verdict = "shadow_refuse"                 # shadow mode: what enforce would do
+        nums = self._lineage_nums(v)
+        if verdict == "clear":
+            emit("lineage", "ok", key, mode=mode, **nums)
+        else:
+            emit("lineage", "shadow", key, mode=mode, verdict=verdict, parent=v.parent[:16],
+                 design_match="+".join(v.design_match) or "-", **nums)
+        self._lineage_log(p.boundary, mode, e, v, verdict)
+
+    def lineage_refuse(self, p: Prepared) -> list[str]:
+        """``enforce`` mode (owner 2026-12-26, rule B): refuse every open
+        entry DERIVED from an earlier, other-coldkey entry that was not public
+        at its reveal AND carrying that entry's PRIVATE ``config.json`` or
+        ``model/__init__.py`` (:func:`.lineage.check_lineage`,
+        ``Verdict.enforce``). A refused entry gets a ``refused`` ledger job
+        (code :data:`.lineage.CODE`, the numbers under ``lineage``): it is
+        never planned, rented for, judged or paid, and the intake closes it.
+        Every other verdict (``shadow_private``, ``shadow_public_finetune``,
+        ``clear``) is only logged. Runs before any eval-host call; each entry
+        is checked once (its verdict is fixed) under the per-entry time cap,
+        and a timeout or fault never blocks the boundary (the entry is judged
+        as normal). Returns the refused job keys. Not ``enforce``: nothing."""
+        if self.lineage_mode() != "enforce" or not p.entries:
             return []
+        from . import lineage as L
+        from .jobs import Ledger, LedgerError, job_key
+
+        got = self._lineage_inputs(p, p.entries)
+        if got is None:
+            return []
+        by_digest, pool, base, kings, todo = got
+        done = self._lineage_logged()
+        todo = [e for e in todo if e.entry_digest not in done]
+        king, kind = str(p.extra["bar_digest"]), str(p.extra["kind"])
         cache = L.PairCache(self.cfg.work_dir / L.CACHE_FILE)
         out = []
         for e in todo:
             key = job_key(p.boundary, e.entry_digest, king)
-            try:
-                with self._box_lock:
-                    v = L.check_lineage(by_digest[e.entry_digest], pool, base, kings,
-                                        max_rel_l2=float(cfg.lineage_max_rel_l2),
-                                        ratio=float(cfg.lineage_ratio), cache=cache,
-                                        ensure=self._lineage_ensure)
-            except Exception as ex:  # noqa: BLE001 — never blocks the boundary
-                log.warning("lane B arch: lineage check of %s failed (%s: %s)",
-                            e.entry_digest[:12], type(ex).__name__, ex)
-                emit("lineage", "info", key, reason="error", err=type(ex).__name__)
+            v, why = self._lineage_check(L, by_digest[e.entry_digest], pool, base, kings, cache)
+            if v is None:
+                emit("lineage", "info", key, reason=why, mode="enforce")
+                self._lineage_log(p.boundary, "enforce", e, None, why)
                 continue
-            finally:
-                with contextlib.suppress(OSError):
-                    cache.save()
-            nums = {"d": "-" if v.distance is None else f"{v.distance:.4f}",
-                    "d_public": "-" if v.public_distance is None else f"{v.public_distance:.4f}",
-                    "public": v.public[:16], "max_rel_l2": v.max_rel_l2, "ratio": v.ratio,
-                    "unchecked": len(v.unchecked)}
-            if not v.flagged:
-                emit("lineage", "ok", key, parent=v.parent[:16], **nums)
+            if not v.enforce:
+                self._lineage_report(p, "enforce", e, key, v)
                 continue
+            nums = self._lineage_nums(v)
             rec = v.record()
             with self.access.lock:
                 led = Ledger(self.access.state())
@@ -999,12 +1118,163 @@ class Dispatcher:
                 job["lineage"] = rec
                 self.v._persist_lane_b()
             emit("lineage", "fail", key, code=L.CODE, parent=v.parent[:16],
+                 design_match="+".join(v.design_match),
                  identical_tensors=rec["evidence"].get("identical_tensors"), **nums)
-            log.warning("lane B arch: %s REFUSED (%s): d %.4f to private %s, nearest public "
-                        "%s d %s", e.entry_digest[:12], L.CODE, v.distance, v.parent[:12],
-                        v.public[:12] or "none", nums["d_public"])
+            self._lineage_log(p.boundary, "enforce", e, v, "refused")
+            log.warning("lane B arch: %s REFUSED (%s): d %.4f to private %s (its %s), nearest "
+                        "public %s d %s", e.entry_digest[:12], L.CODE, v.distance,
+                        v.parent[:12], "+".join(v.design_match), v.public[:12] or "none",
+                        nums["d_public"])
             out.append(key)
         return out
+
+    def lineage_king(self, p: Prepared) -> bool:
+        """Owner 2026-12-26 (rule B, retrospective): the SITTING arch king
+        judged at its own reveal (parents revealed before it that were
+        private then, :func:`.lineage.check_lineage`). Refused under rule B
+        and ``enforce`` + ``lineage_vacate_king``: the vacate is RECORDED in
+        the ledger (:meth:`.jobs.Ledger.record_lineage_vacate`); the next fold
+        reads it (:func:`.crown.vacate_reason` ``derived_from_private``),
+        pops the slot through the existing vacate path and voids the parent's
+        verdicts against this king (:func:`.crown.void_victim`). Otherwise it
+        is only logged (``would_vacate``). Returns True when a vacate was
+        recorded now (the caller re-prepares: the bar is then the reference).
+        Never raises; a timeout / fault leaves the king as it is."""
+        mode = self.lineage_mode()
+        if mode == "off" or p.extra.get("kind") != "arch":
+            return False
+        from . import lineage as L
+        from .jobs import Ledger, lineage_key
+
+        king = str(p.extra["bar_digest"])
+        with self.access.lock:
+            st = self.access.state()
+            if lineage_key(king) in st.arch_jobs:
+                return False                          # already recorded
+            win = st.wins.get("arch")
+        try:
+            from .intake import QUEUE_FILENAME
+
+            pool = L.pool_from_queue(self.cfg.intake_state_dir / QUEUE_FILENAME,
+                                     self.cfg.work_dir / "entries")
+        except (OSError, ValueError):
+            return False
+        model = next((m for m in pool if m.digest == king), None)
+        if model is None or win is None:
+            return False
+        base_digest = str(getattr(p.bar, "reference_digest", "") or p.bar.lane_d_digest or "")
+        base = [L.Model(digest=base_digest, dir=Path(p.bar.lane_d_dir), role="reference",
+                        label=str(getattr(p.bar, "reference_label", "") or "base"))] \
+            if base_digest and p.bar.lane_d_dir else []
+        with self.access.lock:
+            kings = L.kings_from_state(self.access.state())
+        cache = L.PairCache(self.cfg.work_dir / L.CACHE_FILE)
+        v, why = self._lineage_check(L, model, pool, base, kings, cache)
+        key = lineage_key(king)
+        who = SimpleNamespace(entry_digest=king, hotkey=model.hotkey, coldkey=model.coldkey)
+        if v is None:
+            emit("lineage", "info", key, reason=why, role="king")
+            return False
+        logged = self._lineage_king_logged()
+        if not v.enforce:
+            if (king, "king_clear") not in logged:
+                emit("lineage", "ok", key, role="king", **self._lineage_nums(v))
+                self._lineage_log(p.boundary, mode, who, v, "king_clear")
+            return False
+        nums = self._lineage_nums(v)
+        act = mode == "enforce" and bool(getattr(self.rt.cfg, "lineage_vacate_king", False))
+        if not act:
+            if (king, "would_vacate") not in logged:
+                emit("lineage", "shadow", key, role="king", verdict="would_vacate",
+                     parent=v.parent[:16], design_match="+".join(v.design_match), **nums)
+                self._lineage_log(p.boundary, mode, who, v, "would_vacate")
+                log.warning("lane B arch: sitting king %s WOULD be vacated (derived from "
+                            "private %s, its %s); lineage_vacate_king is off", king[:12],
+                            v.parent[:12], "+".join(v.design_match))
+            return False
+        with self.access.lock:
+            led = Ledger(self.access.state())
+            led.record_lineage_vacate(king, settlement=p.boundary, hotkey=model.hotkey,
+                                      coldkey=model.coldkey, uid=int(win.uid),
+                                      reveal_ts=model.reveal_ts, record=v.record())
+            self.v._persist_lane_b()
+        emit("lineage", "fail", key, role="king", verdict="vacate", code=L.CODE,
+             parent=v.parent[:16], design_match="+".join(v.design_match), **nums)
+        self._lineage_log(p.boundary, mode, who, v, "vacate")
+        log.warning("lane B arch: sitting king %s is VACATED at the next fold (derived from "
+                    "private %s, its %s, d %.4f); the bar is the reference", king[:12],
+                    v.parent[:12], "+".join(v.design_match), v.distance)
+        return True
+
+    def _lineage_king_logged(self) -> set[tuple[str, str]]:
+        from . import lineage as L
+
+        out: set[tuple[str, str]] = set()
+        try:
+            with open(self.cfg.work_dir / L.SHADOW_LOG, encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    if r.get("verdict") in KING_VERDICTS:
+                        out.add((str(r.get("digest")), str(r.get("verdict"))))
+        except OSError:
+            pass
+        return out
+
+    def lineage_shadow(self, p: Prepared) -> threading.Thread | None:
+        """``shadow`` mode (owner 2026-12-26 "let's shadow it a few days"):
+        the same pass as ``enforce`` on the open entries, on its OWN low-priority thread
+        (never the dispatcher's, so it never blocks or delays a duel), one
+        at a time, each under the per-entry time cap. It only logs: event
+        ``stage=lineage status=shadow`` with the full numbers (verdict
+        ``shadow_refuse`` = what ``enforce`` would refuse) and one line in
+        ``<work>/lineage_shadow.jsonl`` per entry (each entry once). It never
+        writes the ledger: every entry is judged as normal. Returns
+        the thread (None = nothing to do or a pass still running)."""
+        if self.lineage_mode() != "shadow" or not p.entries:
+            return None
+        if self._lineage_thread is not None and self._lineage_thread.is_alive():
+            return None                            # the previous pass is still going
+        got = self._lineage_inputs(p, p.entries)
+        if got is None:
+            return None
+        by_digest, pool, base, kings, todo = got
+        done = self._lineage_logged()
+        todo = [e for e in todo if e.entry_digest not in done]
+        if not todo:
+            return None
+        king = str(p.extra["bar_digest"])
+
+        def run() -> None:
+            from . import lineage as L
+            from .jobs import job_key
+
+            with contextlib.suppress(OSError, AttributeError):
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 19)
+            cache = L.PairCache(self.cfg.work_dir / L.CACHE_FILE)
+            for e in todo:
+                key = job_key(p.boundary, e.entry_digest, king)
+                v, why = self._lineage_check(L, by_digest[e.entry_digest], pool, base, kings,
+                                             cache)
+                if v is None:
+                    emit("lineage", "info", key, reason=why, mode="shadow")
+                    self._lineage_log(p.boundary, "shadow", e, None, why)
+                    continue
+                self._lineage_report(p, "shadow", e, key, v)
+
+        def safe() -> None:
+            try:
+                run()
+            except Exception as ex:  # noqa: BLE001 — a shadow pass never matters to judging
+                log.warning("lane B arch: lineage shadow pass failed (%s: %s)",
+                            type(ex).__name__, ex)
+
+        t = threading.Thread(target=safe, name=f"laneb-lineage-{p.boundary}", daemon=True)
+        self._lineage_thread = t
+        t.start()
+        return t
 
     def host_request(self, p: Prepared, jobs: Sequence[Mapping]) -> dict:
         from ..validator.lane_d import lane_d_config_record
@@ -1042,9 +1312,17 @@ class Dispatcher:
         if p is None:
             emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
             return []
+        if self.lineage_king(p):
+            # the king's vacate is recorded: the bar is now the reference
+            p = self.prepare(boundary, chain)
+            if p is None:
+                emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
+                return []
         # owner 2026-12-26: an entry derived from another miner's private
-        # entry is refused here, before any eval-host call or rental
+        # entry is refused here (enforce), before any eval-host call or
+        # rental; in shadow the same pass runs on its own thread, logs only
         self.lineage_refuse(p)
+        self.lineage_shadow(p)
         jobs = self.candidates(p)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
@@ -1062,8 +1340,11 @@ class Dispatcher:
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
         with self.access.lock:
+            # a lineage victim hold plans ONLY the candidates (the victim)
+            ents = ([e for e in p.entries if e.entry_digest in by_digest]
+                    if getattr(self, "_victim_hold", False) else p.entries)
             keys = plan_jobs(
-                self.access.state(), p.entries, settlement=p.boundary,
+                self.access.state(), ents, settlement=p.boundary,
                 boundary_ts=p.boundary_ts, block_hash=p.block_hash, bar=p.bar,
                 cfg=self.rt.cfg, terms=p.terms,
                 live_for=lambda e, _tk: live.get(by_digest.get(e.entry_digest, ""), []),
