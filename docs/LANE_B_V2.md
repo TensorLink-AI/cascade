@@ -284,7 +284,8 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
   with `--data-ssh user@host:port --data-root /data/bench`, from a host
   holding FEV as well. Everything is streamed with `tar | ssh`, so nothing
   is staged on the box. On the pod, `bench_entry` installs the sidecar's own
-  venv: `uv sync --project benchmarks --frozen`, with `UV_PROJECT_ENVIRONMENT`
+  venv: `uv sync --project benchmarks --frozen --extra time --extra fev` (the
+  extras of the suites requested), with `UV_PROJECT_ENVIRONMENT`
   forced away from the judge venv. It opens the entry once in the lane B
   sandbox, as `pod_job` does. It runs `cascade-benchmark` with the lane D
   king bench settings: `--num-samples 100 --batch-size 512 --max-series 0
