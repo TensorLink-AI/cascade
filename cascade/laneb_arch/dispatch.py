@@ -370,6 +370,18 @@ class LiumJudgeProvider:
         log.info("lane B arch: rented %s (%s) at %s:%s", pod, pick, addr.ip, addr.ssh_port)
         return PodHandle(pod_id=str(pod), host=str(addr.ip), port=int(addr.ssh_port), sku=pick)
 
+    def attach(self, name: str) -> PodHandle:
+        """A handle on an ALREADY-RENTED pod by its Lium name (the bench
+        driver's ``--pod``): it must be listed RUNNING with an ssh endpoint.
+        Nothing is rented or claimed; the GPU type is left unknown (the
+        caller's handshake takes it from the pod)."""
+        addr = self.provider.live_pod_address(str(name))
+        if addr is None:
+            raise PodInfraError(f"pod {name!r} is not listed RUNNING with an ssh endpoint "
+                                "(lium ps)")
+        log.info("lane B arch: attached %s at %s:%s", name, addr.ip, addr.ssh_port)
+        return PodHandle(pod_id=str(name), host=str(addr.ip), port=int(addr.ssh_port))
+
     def terminate(self, pod_id: str) -> None:
         self.provider.terminate(pod_id)
         with self._lock:

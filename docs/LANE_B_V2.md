@@ -388,6 +388,30 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
   under the flag is a revision mismatch, so the result is not `complete`.
   The default output is `<work-dir>/bench/<digest>.<label>.json`, so it never
   replaces the entry's real bench file.
+- **Re-runs on one pod.** `--keep-pod` leaves the pod this run rented up
+  and prints its Lium name. `--pod NAME` runs on that pod and never
+  terminates it, because this run did not rent it. Remove it with `lium rm
+  NAME` when you are done. Its rent-time TTL still applies. Only
+  `laneb-bench-*` pods are accepted, never a dispatcher judge pod or an
+  eval host. A pod that is already running a bench is refused. The lane B
+  handshake runs again. Work already on the pod is skipped, and each skip is
+  logged:
+  - the code push, when the pod's hello already reports this release HEAD
+    and package hash (after a push of another release, files left from the
+    old one are cleaned and the sidecar venv is kept);
+  - `uv sync`, when the sidecar venv's stamp (`uv.lock` and
+    `pyproject.toml` sha256 plus the sync arguments, which carry the
+    extras) matches;
+  - a suite's data stream, when the pod's push stamp (written only after a
+    complete stream) and its on-pod marker (`_cascade_revision.json`, or
+    FEV's `manifest.json`) both match the source marker's sha256.
+- **Concurrency.** The suites of one run share one sidecar process and one
+  sandboxed entry. `ForecastServer` serialises batches to the single sandbox
+  child under a lock, one socket per sidecar process. Concurrency on one
+  pod comes from the sidecar's own `--workers`, which interleaves units
+  across suites and gives the same report for every value. The default is
+  `1`, which runs suites sequentially. For more wall-clock parallelism, run
+  each suite on its own pod.
 
 ## Tests
 

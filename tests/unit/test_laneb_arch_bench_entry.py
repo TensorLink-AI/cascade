@@ -374,7 +374,7 @@ def test_run_end_to_end(tmp_path, monkeypatch):
     def runner(argv, *, env, stdout, stderr, timeout, check):
         calls.append(list(argv))
         if argv[1] == "sync":
-            assert env["UV_PROJECT_ENVIRONMENT"].endswith("benchmarks/.venv")
+            assert env["UV_PROJECT_ENVIRONMENT"] == str(tmp_path / "venv")
             return types.SimpleNamespace(returncode=0)
         ck, report = Path(argv[argv.index("cascade-benchmark") + 1]), \
             Path(argv[argv.index("cascade-benchmark") + 2])
@@ -386,7 +386,8 @@ def test_run_end_to_end(tmp_path, monkeypatch):
 
     monkeypatch.setattr(tempfile, "tempdir", "/tmp")
     doc = BE.run(req_path, entry, tmp_path / "data", tmp_path / "out", code_root=ROOT,
-                 launch=launch, runner=runner, uv="uv", environ={"PATH": "/bin"})
+                 launch=launch, runner=runner, uv="uv", environ={"PATH": "/bin"},
+                 venv=tmp_path / "venv")
     assert doc["schema"] == BE.RESULT_SCHEMA and doc["complete"]
     assert doc["suites"]["gift"]["crps"] == 0.48 and doc["forecast"]["series"] == 1
     assert launched["spec"]["which"] == "entry" and launched["cap"] == 0
@@ -409,7 +410,7 @@ def test_run_records_an_entry_build_fault(tmp_path, monkeypatch):
         return types.SimpleNamespace(returncode=0)
 
     st = BE.run(req_path, tmp_path, tmp_path, tmp_path / "out", code_root=ROOT, launch=launch,
-                runner=runner, uv="uv", environ={})
+                runner=runner, uv="uv", environ={}, venv=tmp_path / "venv")
     assert st["state"] == "error" and st["code"] == "moe_rule"
 
 
@@ -429,7 +430,7 @@ def test_run_on_disguised_data_expects_the_label_and_says_so(tmp_path, monkeypat
         monkeypatch.setattr(tempfile, "tempdir", "/tmp")
         return BE.run(req_path, tmp_path, tmp_path / "data", tmp_path / "out", code_root=ROOT,
                       launch=lambda *a, **k: StubSession(), runner=runner, uv="uv",
-                      environ={})
+                      environ={}, venv=tmp_path / "venv")
 
     doc = go(label)
     assert doc["complete"] and doc["disguised"] and doc["data_revision_override"] == label
@@ -439,3 +440,73 @@ def test_run_on_disguised_data_expects_the_label_and_says_so(tmp_path, monkeypat
     wrong = go(BE.pinned_revisions(ROOT)["gift"])
     assert wrong["data_revision_mismatch"] == ["gift"] and not wrong["complete"]
     assert wrong["disguised"] and "gifteval_crps" not in wrong
+
+
+# ── the sidecar venv skip on a kept pod (owner 2026-12-26 "do the speed ups") ──
+
+
+def _venv_run(tmp_path, monkeypatch, venv, *, sync_rc=0, suites=("gift",)):
+    req_path = tmp_path / "request.json"
+    req_path.write_text(json.dumps(_request(suites=list(suites))))
+    (tmp_path / "entry").mkdir(exist_ok=True)
+    calls = []
+
+    def runner(argv, *, env, stdout, stderr, timeout, check):
+        calls.append(argv[1])
+        if argv[1] == "sync":
+            assert env["UV_PROJECT_ENVIRONMENT"] == str(venv)
+            if sync_rc == 0:
+                (venv / "bin").mkdir(parents=True, exist_ok=True)
+                (venv / "bin" / "python").write_text("")
+            return types.SimpleNamespace(returncode=sync_rc)
+        report = Path(argv[argv.index("cascade-benchmark") + 2])
+        report.write_text(json.dumps(_report()))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    out = tmp_path / "out"
+    shutil.rmtree(out, ignore_errors=True)
+    BE.run(req_path, tmp_path / "entry", tmp_path / "data", out, code_root=ROOT,
+           launch=lambda *a, **k: StubSession(), runner=runner, uv="uv",
+           environ={"PATH": "/bin"}, venv=venv)
+    return calls, json.loads((out / BE.STATUS_FILE).read_text())
+
+
+def test_the_sidecar_venv_is_synced_once_then_skipped_while_its_stamp_matches(
+        tmp_path, monkeypatch):
+    venv = tmp_path / "venv"
+    calls, st = _venv_run(tmp_path, monkeypatch, venv)
+    assert calls == ["sync", "run"] and st["install"] == "sync"
+    stamp = json.loads((venv / BE.VENV_STAMP).read_text())
+    assert stamp["uv_lock_sha256"] and stamp["pyproject_sha256"]
+    assert stamp["args"][:3] == ["sync", "--project", str(ROOT / "benchmarks")]
+    calls, st = _venv_run(tmp_path, monkeypatch, venv)
+    assert calls == ["run"] and st["install"] == "skipped" and st["state"] == "done"
+    assert b"uv sync skipped" in (tmp_path / "out" / BE.SIDECAR_LOG).read_bytes()
+
+
+def test_a_changed_lock_or_extras_or_missing_python_resyncs(tmp_path, monkeypatch):
+    venv = tmp_path / "venv"
+    _venv_run(tmp_path, monkeypatch, venv)
+    # other extras (TIME adds --extra time): the stamp no longer matches
+    calls, _ = _venv_run(tmp_path, monkeypatch, venv, suites=("time",))
+    assert calls[0] == "sync"
+    st = json.loads((venv / BE.VENV_STAMP).read_text())
+    assert st["args"][-2:] == ["--extra", "time"]
+    st["uv_lock_sha256"] = "0" * 64                     # another lock
+    (venv / BE.VENV_STAMP).write_text(json.dumps(st))
+    calls, _ = _venv_run(tmp_path, monkeypatch, venv, suites=("time",))
+    assert calls[0] == "sync"
+    (venv / "bin" / "python").unlink()                 # a broken venv
+    calls, _ = _venv_run(tmp_path, monkeypatch, venv, suites=("time",))
+    assert calls[0] == "sync"
+
+
+def test_a_failed_sync_leaves_no_stamp(tmp_path, monkeypatch):
+    venv = tmp_path / "venv"
+    _venv_run(tmp_path, monkeypatch, venv)
+    (venv / BE.VENV_STAMP).write_text("{}")             # stale: forces a sync
+    calls, st = _venv_run(tmp_path, monkeypatch, venv, sync_rc=1)
+    assert calls == ["sync"] and st["state"] == "error"
+    assert not (venv / BE.VENV_STAMP).exists()
+    assert not BE.venv_current(venv, BE.venv_stamp(ROOT / "benchmarks", ["uv", "sync"]))

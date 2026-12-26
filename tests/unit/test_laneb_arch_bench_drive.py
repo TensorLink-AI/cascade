@@ -312,3 +312,231 @@ def test_without_the_override_the_request_has_none(box):
     got, _, made = _drive(box)
     assert "data_revision_override" not in made[0].request
     assert got["plan"]["data_revision_override"] is None
+
+
+# ── re-runs: --pod / --keep-pod and the skips (owner 2026-12-26 "do the speed ups") ──
+
+
+class ReuseProvider(FakeProvider):
+    def __init__(self):
+        super().__init__()
+        self.attached = []
+
+    def attach(self, name):
+        self.attached.append(name)
+        return PodHandle(pod_id=name, host="10.0.0.2", port=2222)
+
+
+class PodState(FakeTransport):
+    """A pod with state: the release it runs, a running bench, data stamps."""
+
+    def __init__(self, pod, *, head=GIT, busy=False, stamps=None, markers=None, **kw):
+        super().__init__(pod, **kw)
+        self.head, self.busy = head, busy
+        self.stamps = dict(stamps or {})          # suite dir name -> stamp text
+        self.markers = dict(markers or {})        # suite dir name -> on-pod marker sha
+        self.cmds = []
+
+    def push_code_stream(self, root, head):
+        super().push_code_stream(root, head)
+        self.head = head
+
+    def hello(self):
+        self._step("hello")
+        return {**super().hello(), "git_head": self.head}
+
+    def push_stream(self, argv, name):
+        super().push_stream(argv, name)
+        self.markers[name.rsplit("/", 1)[-1]] = "pushed-marker"
+
+    def ssh(self, cmd, *, timeout, input_bytes=None):
+        self.cmds.append(cmd)
+        if "pgrep" in cmd:
+            self._step("idle-check")
+            return subprocess.CompletedProcess([], 0, stdout=b"BUSY\n" if self.busy
+                                               else b"IDLE\n")
+        if "clean -q -ffdx" in cmd:
+            self._step("clean")
+        if "sha256sum" in cmd and ".pushed" in cmd:
+            name = cmd.split("/data/.", 1)[1].split(".pushed", 1)[0]
+            out = f"{self.stamps.get(name, '')}\n{self.markers.get(name, '')}  x\n"
+            return subprocess.CompletedProcess([], 0, stdout=out.encode())
+        if ".pushed" in cmd and input_bytes is not None:
+            name = cmd.split("/data/.", 1)[1].split(".pushed", 1)[0]
+            self.stamps[name] = input_bytes.decode()
+            self._step(f"stamp:{name}")
+            return subprocess.CompletedProcess([], 0, stdout=b"")
+        return super().ssh(cmd, timeout=timeout, input_bytes=input_bytes)
+
+
+def _drive_with(box, prov, **kw):
+    made = []
+
+    def transport(pod):
+        t = PodState(pod, **kw)
+        made.append(t)
+        return t
+
+    got = D.drive(box.args, provider=prov, transport=transport, root=ROOT, run=_git_clean,
+                  sleep=lambda s: None)
+    return got, made[0]
+
+
+def _marker_sha(box):
+    return D.local_marker_sha(box.data / "gift-eval", "gift")
+
+
+def test_reuse_never_terminates_the_pod_it_did_not_rent(box):
+    box.args.pod = "laneb-bench-abc-0"
+    prov = ReuseProvider()
+    got, t = _drive_with(box, prov)
+    oc = got["outcome"]
+    assert "error" not in oc, oc.get("error")
+    assert prov.attached == ["laneb-bench-abc-0"] and prov.rented == []
+    assert prov.terminated == [] and oc["terminated"] is False and oc["kept"]
+    assert oc["rented"] is False and oc["result"]["complete"]
+    # the handshake ran again; the GPU type came from the pod (attach knows none)
+    assert t.log[0] == "idle-check" and "hello" in t.log and oc["pod"]["sku"] == "L40S"
+
+
+@pytest.mark.parametrize("step", ["hello", "stream:bench/data/gift-eval", "start",
+                                  "idle-check"])
+def test_reuse_never_terminates_whatever_fails(box, step):
+    box.args.pod = "laneb-bench-abc-0"
+    prov = ReuseProvider()
+    got, _ = _drive_with(box, prov, fail_at=step)
+    assert prov.terminated == [] and got["outcome"]["terminated"] is False
+    assert "failed" in got["outcome"]["error"]
+
+
+def test_reuse_refuses_a_busy_pod_and_leaves_it_alone(box):
+    box.args.pod = "laneb-bench-abc-0"
+    prov = ReuseProvider()
+    got, t = _drive_with(box, prov, busy=True)
+    assert "already running" in got["outcome"]["error"] and prov.terminated == []
+    assert t.log == ["idle-check"]                  # nothing pushed onto a running bench
+
+
+def test_reuse_accepts_only_this_tools_pods(box):
+    prov = ReuseProvider()
+    for name in ("cascade-pod-0", "laneb-arch-0123456789-0", "eval-host"):
+        box.args.pod = name
+        with pytest.raises(D.BenchRefused, match="laneb-bench"):
+            D.drive(box.args, provider=prov, transport=PodState, root=ROOT, run=_git_clean)
+    assert prov.attached == [] and prov.rented == [] and prov.terminated == []
+
+
+def test_reuse_skips_code_and_data_already_on_the_pod(box):
+    box.args.pod = "laneb-bench-abc-0"
+    sha = _marker_sha(box)
+    got, t = _drive_with(box, ReuseProvider(), stamps={"gift-eval": sha},
+                         markers={"gift-eval": sha})
+    assert "error" not in got["outcome"], got["outcome"].get("error")
+    assert "code" not in t.log and "clean" not in t.log          # same HEAD + package hash
+    assert not any(x.startswith("stream:") for x in t.log)        # same data marker
+    assert got["outcome"]["streamed"] == [] and "dir:bench/entry" in t.log
+
+
+def test_reuse_pushes_and_cleans_an_older_release(box):
+    box.args.pod = "laneb-bench-abc-0"
+    got, t = _drive_with(box, ReuseProvider(), head="9" * 40)
+    assert "error" not in got["outcome"], got["outcome"].get("error")
+    i = t.log.index("code")
+    assert t.log[i + 1:i + 3] == ["clean", "hello"]               # re-handshake after the push
+    clean = next(c for c in t.cmds if "clean -q -ffdx" in c)
+    assert "-e /.venv -e /benchmarks/.venv" in clean              # judge link + sidecar venv kept
+
+
+@pytest.mark.parametrize("stamp,marker", [("", "same"), ("same", "other"), ("old", "old")])
+def test_reuse_streams_data_unless_the_complete_push_matches(box, stamp, marker):
+    box.args.pod = "laneb-bench-abc-0"
+    sha = _marker_sha(box)
+    fix = {"same": sha, "": "", "other": "f" * 64, "old": "e" * 64}
+    got, t = _drive_with(box, ReuseProvider(), stamps={"gift-eval": fix[stamp]},
+                         markers={"gift-eval": fix[marker]})
+    assert got["outcome"]["streamed"] == ["gift"]
+    # stamp cleared before the stream and written only after it
+    i = t.log.index("stream:bench/data/gift-eval")
+    assert t.log[i + 1] == "stamp:gift-eval" and t.stamps["gift-eval"] == sha
+    rm = [n for n, c in enumerate(t.cmds) if "rm -f" in c and ".gift-eval.pushed" in c]
+    wr = [n for n, c in enumerate(t.cmds) if c.startswith("cat > ") and ".pushed" in c]
+    assert rm and wr and rm[0] < wr[0]
+
+
+def test_keep_pod_rents_and_does_not_terminate(box):
+    box.args.keep_pod = True
+    prov = ReuseProvider()
+    got, t = _drive_with(box, prov)
+    oc = got["outcome"]
+    assert [p.pod_id for p in prov.rented] == ["pod0"] and prov.attached == []
+    assert prov.terminated == [] and oc["kept"] and oc["terminated"] is False
+    # a fresh pod: no idle check, no clean, everything pushed; the stamp lets
+    # the next --pod run skip the data
+    assert "idle-check" not in t.log and "clean" not in t.log and "code" in t.log
+    assert t.stamps["gift-eval"] == _marker_sha(box)
+
+
+def test_keep_pod_survives_a_failure_too(box):
+    box.args.keep_pod = True
+    prov = ReuseProvider()
+    got, _ = _drive_with(box, prov, fail_at="start")
+    assert prov.terminated == [] and got["outcome"]["kept"]
+
+
+def test_default_path_is_unchanged_rent_push_all_terminate(box):
+    prov = ReuseProvider()
+    got, t = _drive_with(box, prov, stamps={"gift-eval": _marker_sha(box)},
+                         markers={"gift-eval": _marker_sha(box)})
+    oc = got["outcome"]
+    assert prov.attached == [] and prov.terminated == ["pod0"] and oc["terminated"]
+    assert "kept" not in oc and oc["rented"]
+    # never a skip on a pod this run rented: code and data always pushed
+    assert t.log[:4] == ["code", "hello", "dir:bench/entry", "stream:bench/data/gift-eval"]
+    assert "idle-check" not in t.log and "clean" not in t.log
+    assert not any(x.startswith("stamp:") for x in t.log)
+    assert not any(".pushed" in c for c in t.cmds)              # no stamp traffic at all
+    assert box.args.workers == "1" and t.request["settings"]["workers"] == "1"
+
+
+def test_dry_run_plan_names_the_pod_mode(box):
+    box.args.dry_run, box.args.pod = True, "laneb-bench-abc-0"
+    prov = ReuseProvider()
+    got = D.drive(box.args, provider=prov, transport=PodState, root=ROOT, run=_git_clean)
+    assert got["plan"]["pod"]["reuse"] == "laneb-bench-abc-0" and not got["plan"]["pod"]["keep"]
+    assert prov.attached == []
+
+
+def test_the_runner_clears_a_previous_runs_output():
+    cmd = D.runner_command("/w")
+    assert "rm -rf /w/bench/exit_code /w/bench/out" in cmd
+    assert cmd.index("/w/bench/out") < cmd.index("setsid nohup")
+
+
+def test_sku_of_a_reused_pod_is_the_allowed_type_it_reports(box):
+    cfg = types.SimpleNamespace()
+    assert D.sku_of_gpu("NVIDIA L40S", cfg) == "L40S"
+    assert D.sku_of_gpu("NVIDIA L40", cfg) == "L40"
+    assert D.sku_of_gpu("NVIDIA RTX 6000 Ada Generation", cfg) == "RTX6000"
+    assert D.sku_of_gpu("NVIDIA B200", cfg) == ""
+
+
+def test_attach_resolves_a_running_pod_and_rents_nothing():
+    from cascade.laneb_arch.dispatch import LiumJudgeProvider
+
+    class Lium:
+        def __init__(self, addr):
+            self.addr, self.launched = addr, []
+
+        def live_pod_address(self, name):
+            return self.addr
+
+        def launch(self, spec):                       # pragma: no cover — must not run
+            self.launched.append(spec)
+
+    jp = LiumJudgeProvider.__new__(LiumJudgeProvider)
+    jp.provider = Lium(types.SimpleNamespace(ip="1.2.3.4", ssh_port=4022))
+    h = jp.attach("laneb-bench-x-0")
+    assert (h.pod_id, h.host, h.port, h.sku) == ("laneb-bench-x-0", "1.2.3.4", 4022, "")
+    jp.provider = Lium(None)
+    with pytest.raises(PodInfraError, match="not listed RUNNING"):
+        jp.attach("laneb-bench-x-0")
