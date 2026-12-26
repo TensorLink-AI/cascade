@@ -568,3 +568,274 @@ def test_public_weight_knob_default_parse_and_bounds(tmp_path):
     for bad in (1.0, -0.1, True):
         with pytest.raises(ValueError, match="public_weight"):
             ArchConfig(public_weight=bad)
+
+
+# ── augmentation guard ("edge retention", owner 2026-12-26 + red team) ─────
+
+def _half(x, clusters):
+    from cascade.laneb_arch.stats import HalfScores
+
+    return HalfScores(np.asarray(x, dtype=np.float64), list(clusters), 0, 0, "base_skill")
+
+
+def _xs(rng, n, m, sd=0.15, k=30):
+    z = rng.normal(0, sd, n)
+    return z - z.mean() + m, [f"gift|d{i % k}" for i in range(n)]
+
+
+def test_joint_bootstrap_one_member_is_the_linear_lcb_draw():
+    from cascade.laneb_arch.stats import joint_linear_lcb, linear_lcb
+
+    rng = np.random.default_rng(0)
+    x, cl = _xs(rng, 300, 0.1)
+    want = linear_lcb(x, cl, alpha=0.05, B=500, seed="k")
+    assert joint_linear_lcb([[(x, cl)]], [[1.0]], alpha=0.05, B=500, seed="k") == want
+
+
+def test_joint_bootstrap_keeps_negative_weights_and_draws_jointly():
+    from cascade.laneb_arch.stats import joint_linear_lcb, parts_linear_lcb
+
+    rng = np.random.default_rng(1)
+    x, cl = _xs(rng, 300, 0.1)
+    # the trap: parts_linear_lcb silently drops a part of weight <= 0
+    assert parts_linear_lcb([(x, cl, 1.0), (x, cl, -1.0)], alpha=0.05, B=500, seed="k") == \
+        parts_linear_lcb([(x, cl, 1.0)], alpha=0.05, B=500, seed="k")
+    # one joint draw: x - x is exactly 0 in EVERY replicate, so its LCB is 0
+    assert joint_linear_lcb([[(x, cl), (x, cl)]], [[1.0, -1.0]], alpha=0.05, B=500,
+                            seed="k") == 0.0
+    # independent draws of the same series do not cancel
+    assert joint_linear_lcb([[(x, cl)], [(x, cl)]], [[1.0], [-1.0]], alpha=0.05, B=500,
+                            seed="k") < -0.005
+    # a constant series: LCB of -mean is exactly -c
+    c = np.full(50, 0.3)
+    assert joint_linear_lcb([[(c, cl[:50])]], [[-1.0]], alpha=0.05, B=200,
+                            seed="k") == pytest.approx(-0.3, abs=1e-12)
+    # signed weights: LCB(2a - b) of two constants
+    a = np.full(40, 0.5)
+    b = np.full(40, 0.2)
+    assert joint_linear_lcb([[(a, cl[:40]), (b, cl[:40])]], [[2.0, -1.0]], alpha=0.05, B=200,
+                            seed="k") == pytest.approx(0.8, abs=1e-12)
+
+
+def test_joint_bootstrap_matches_the_normal_bound_on_iid_data():
+    from cascade.laneb_arch.stats import joint_linear_lcb
+
+    rng = np.random.default_rng(2)
+    x = rng.normal(0.2, 1.0, 4000)
+    lcb = joint_linear_lcb([[(x, [str(i) for i in range(x.size)])]], [[1.0]], alpha=0.05,
+                           B=4000, seed="n")
+    want = x.mean() - 1.645 * x.std(ddof=1) / math.sqrt(x.size)
+    assert abs(lcb - want) < 0.15 * (x.mean() - want)
+
+
+def test_a_member_missing_from_a_replicate_takes_its_point_mean():
+    from cascade.laneb_arch.stats import joint_boot
+
+    x = np.array([1.0, 2.0, 3.0])
+    y = np.array([5.0])                                   # only in cluster "c"
+    (res,) = joint_boot([[(x, ["a", "b", "c"]), (y, ["c"])]], B=300, seed="z")
+    (tx, Tx), (ty, Ty) = res
+    assert tx == 2.0 and ty == 5.0 and np.isfinite(Ty).all() and (Ty == 5.0).all()
+
+
+def test_aug_credit_lcb_is_the_min_credit_combined_statistic():
+    from cascade.laneb_arch.stats import aug_credit_lcb
+
+    rng = np.random.default_rng(3)
+    lv, pb, ag = _xs(rng, 400, 0.05), _xs(rng, 600, 0.30), _xs(rng, 300, 0.085)
+    lcb, t, credit = aug_credit_lcb(_half(*lv), _half(*pb), _half(*ag), w=0.8, div=0.85,
+                                    alpha=0.05, B=2000, seed="c")
+    assert credit == pytest.approx(min(0.30, 0.085 / 0.85))
+    assert t == pytest.approx(0.2 * 0.05 + 0.8 * credit) and lcb < t
+
+
+def _guard(live, pub, aug, fams=None, **kw):
+    from cascade.laneb_arch.stats import aug_guard
+
+    fams = fams or ["mix_live+tirex"] * len(aug[0])
+    return aug_guard(_half(*live), _half(*pub), _half(*aug), fams, TERMS,
+                     **{"w": 0.8, "div": 0.85, "seed": "g", "min_windows": 300, **kw})
+
+
+@pytest.mark.parametrize("name,orig,aug,live", [
+    # memtest numbers (2026-12-26): orig edge vs the reference, aug edges per family
+    ("3ef32578 memoriser", 0.474, (0.322, 0.046, -0.092), 0.01),
+    ("1243358e honest", 0.069, (0.071, 0.049, 0.064), 0.069),
+    ("78605efd honest", 0.074, (0.065, 0.020, 0.067), 0.074),
+    ("d71f honest", 0.106, (0.100, 0.102, 0.094), 0.106),
+])
+def test_memtest_pairs_get_the_credit_they_retain(name, orig, aug, live):
+    rng = np.random.default_rng(4)
+    xa = np.concatenate([_xs(rng, 267, m)[0] for m in aug])
+    cl = [f"gift|d{i % 30}" for i in range(xa.size)]
+    fams = [f for f in ("mix_live", "mix_live+tirex", "tirex+spikes") for _ in range(267)]
+    g = _guard(_xs(rng, 2000, live), _xs(rng, 2000, orig), (xa, cl), fams)
+    assert g.credit == pytest.approx(min(orig, float(np.mean(aug)) / 0.85))
+    if name.endswith("memoriser"):
+        assert g.credit < 0.25 * orig                     # its public credit collapses
+    else:
+        assert g.credit >= 0.8 * orig and g.ok            # honest: (nearly) full credit
+    assert g.by_transform["mix_live"][0] == 534 and set(g.by_family) == set(fams)
+    import json
+    json.dumps(g.row(), allow_nan=False)
+
+
+def test_a_sandbagging_memoriser_gains_nothing():
+    rng = np.random.default_rng(5)
+    live, aug = _xs(rng, 2000, 0.0), _xs(rng, 800, 0.0)
+    out = [_guard(live, _xs(rng, 2000, m), aug) for m in (0.45, 0.2, 0.05, 0.02)]
+    assert all(g.credit <= 1e-12 and not g.ok for g in out)
+    lcbs = [g.aug_combined_lcb for g in out]
+    assert max(lcbs) < 0.03                               # never a pass, however it sandbags
+
+
+def test_the_median_memoriser_with_wide_quantiles_is_caught():
+    """Red team: the memorised future in the median and wide quantiles. The
+    CRPS term alone shows NO public edge (the old trip-wire never fires);
+    the verdict's statistic (0.5 CRPS + 0.5 MASE) does, and its aug copies
+    keep none of it."""
+    from cascade.laneb_arch.stats import aug_guard
+
+    def fc(ws, noise, spread, seed):
+        rng = np.random.default_rng(seed)
+        q = np.empty((len(ws), H, 9))
+        for i, w in enumerate(ws):
+            med = np.asarray(w["target"]) + rng.normal(0, noise, H)
+            q[i] = med[:, None] + (LEVELS - 0.5)[None, :] * spread
+        return q
+
+    live, pub = windows(80), windows(60, public=True, seed=1)
+    aug = windows(300, public=True, seed=2)
+    kw = {"statistic": "base_skill", "floor": 0.5, "horizon": H}
+
+    def half(ws, ent, pub_):
+        return score_half(ws, fc(ws, 0.3, 0.5, 1), ent, public=pub_,
+                          fc_base=fc(ws, 0.3, 0.5, 3), **kw)
+
+    lh = half(live, fc(live, 0.3, 0.5, 1), False)        # exactly the bar on live
+    ph = half(pub, fc(pub, 0.0, 3.0, 2), True)            # memorised median, wide spread
+    ah = half(aug, fc(aug, 0.3, 3.0, 2), True)            # no memory on the copies
+    from cascade.eval.lane_d_scorer import score_window
+
+    crps_only = np.mean([
+        (score_window(b, w["target"], w["history"], 1)[0]
+         - score_window(e, w["target"], w["history"], 1)[0])
+        / score_window(z, w["target"], w["history"], 1)[0]
+        for w, b, e, z in zip(pub, fc(pub, 0.3, 0.5, 1), fc(pub, 0.0, 3.0, 2),
+                              fc(pub, 0.3, 0.5, 3), strict=True)])
+    assert crps_only < 0.02 < float(ph.x.mean())          # CRPS alone misses it
+    v = judge(lh, ph, TERMS, seed="s", public_expected=60, public_weight=0.8)
+    assert v.passed                                       # the frozen verdict passes it
+    g = aug_guard(lh, ph, ah, ["mix_live"] * 300, TERMS, w=0.8, div=0.85, seed="m",
+                  min_windows=300)
+    assert not g.ok and g.aug_combined_lcb < TERMS.gain_margin and g.credit < 0
+
+
+def test_aug_guard_needs_enough_windows():
+    rng = np.random.default_rng(6)
+    with pytest.raises(JobFailed) as e:
+        _guard(_xs(rng, 100, 0.1), _xs(rng, 100, 0.1), _xs(rng, 150, 0.1))
+    assert e.value.code == "aug_short"
+
+
+def _passing_verdict():
+    live, pub = windows(80), windows(30, public=True, seed=1)
+    lh = score_half(live, forecast(live, 0.6, 1), forecast(live, 0.05, 2), horizon=H,
+                    public=False, floor=0.5)
+    ph = score_half(pub, forecast(pub, 0.3, 3), forecast(pub, 0.1, 4), horizon=H,
+                    public=True, floor=0.5)
+    v = judge(lh, ph, TERMS, seed="s", public_expected=30)
+    assert v.passed
+    return v
+
+
+def _bad_good():
+    rng = np.random.default_rng(8)
+    bad = _guard(_xs(rng, 2000, 0.0), _xs(rng, 2000, 0.45), _xs(rng, 800, 0.0))
+    good = _guard(_xs(rng, 2000, 0.1), _xs(rng, 2000, 0.1), _xs(rng, 800, 0.1))
+    assert not bad.ok and good.ok
+    return bad, good
+
+
+def test_shadow_never_changes_passed_and_enforce_blocks_a_pass():
+    from cascade.laneb_arch.stats import apply_aug_guard
+
+    v = _passing_verdict()
+    bad, good = _bad_good()
+    for mode in ("off", "shadow"):
+        assert apply_aug_guard(v, [bad], mode) is v
+    assert apply_aug_guard(v, [good], "enforce") is v
+    assert apply_aug_guard(v, [], "enforce") is v
+    out = apply_aug_guard(v, [good, bad], "enforce")      # any bar's guard blocks
+    assert not out.passed and "aug combined LCB" in out.guard_reason
+    assert out.target_lcb == v.target_lcb                 # only `passed` / the reason move
+    failing = entry_fault_verdict("forecast_nonfinite")
+    assert apply_aug_guard(failing, [bad], "enforce") is failing
+    prior = apply_aug_guard(type(v)(**{**v.__dict__, "guard_reason": "x"}), [bad], "enforce")
+    assert prior.guard_reason.startswith("x; aug combined LCB")
+
+
+def test_every_guarded_row_is_frozen_clean():
+    import json
+
+    from cascade.laneb_arch.stats import apply_aug_guard
+
+    v = _passing_verdict()
+    bad, good = _bad_good()
+    rows = []
+    for mode in ("shadow", "enforce"):
+        for g in (bad, good):
+            out = apply_aug_guard(v, [g], mode)
+            rows.append(verdict_row(out, hotkey="hk", uid=3, provenance={
+                "code_hash": "c" * 64, "aug_guard": g.row(), "king_aug_guard": good.row(),
+                "aug_combined_lcb": g.aug_combined_lcb, "aug_n": 800}))
+    rows.append(verdict_row(apply_aug_guard(v, [], "shadow"), hotkey="hk", uid=3,
+                            provenance={"aug_guard": {"schema": "laneb-arch-aug/1",
+                                                      "mode": "shadow", "ok": None,
+                                                      "reason": "aug_short: 3 < 300"},
+                                        "king_aug_guard": None}))
+    assert [r["passed"] for r in rows] == [True, True, False, True, True]
+    for r in rows:
+        assert frozen_row_problem(r, TERMS) is None
+        json.dumps(r, allow_nan=False)
+
+
+def test_aug_knobs_round_trip_and_validate(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import cascade.laneb_arch.config as C
+    from cascade.laneb_arch.config import ArchConfig, config_problems, load_arch_config
+
+    d = ArchConfig()
+    assert d.aug_guard_mode == "off" and d.aug_windows == 800 and d.aug_credit_div == 0.85
+    assert d.aug_families == ("mix_live", "tirex", "spikes")
+    assert d.aug_min_windows == 300 and d.aug_audit_fraction == 0.2
+    want = {"aug_guard_mode": "enforce", "aug_windows": 640, "aug_families": ("tirex", "spikes"),
+            "aug_credit_div": 0.9, "aug_min_windows": 200, "aug_audit_fraction": 0.25,
+            "public_windows": 2400}
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text("[lane_b_arch]\npublic_suites = [\"gift\"]\npublic_windows = 2400\n"
+                 "aug_guard_mode = \"enforce\"\naug_windows = 640\n"
+                 "aug_families = [\"tirex\", \"spikes\"]\naug_credit_div = 0.9\n"
+                 "aug_min_windows = 200\naug_audit_fraction = 0.25\n", encoding="utf-8")
+    c = load_arch_config(p)
+    assert {k: getattr(c, k) for k in want} == want
+    assert isinstance(c.aug_families, tuple)
+    base = ArchConfig(public_suites=("gift",), public_windows=2000)
+    bad = [({"aug_guard_mode": "on"}, "aug_guard_mode"),
+           ({"aug_families": ("tirex", "mvmix")}, "unknown families"),
+           ({"aug_families": ()}, "aug_families"),
+           ({"aug_credit_div": 0.0}, "aug_credit_div"), ({"aug_credit_div": 1.2}, "aug_credit_div"),
+           ({"aug_min_windows": 900}, "aug_min_windows must be <= aug_windows"),
+           ({"aug_audit_fraction": 0.0}, "aug_audit_fraction"),
+           ({"aug_guard_mode": "shadow", "statistic": "log_ratio"}, "base_skill"),
+           ({"aug_guard_mode": "enforce", "public_suites": ()}, "public_suites"),
+           ({"aug_guard_mode": "shadow", "public_windows": 600}, "public_windows >= 2000")]
+    for kw, msg in bad:
+        with pytest.raises(ValueError, match=msg):
+            replace(base, **kw)
+    assert not config_problems(replace(base, aug_credit_div=1.0, aug_guard_mode="shadow"))
+    assert not config_problems(ArchConfig(aug_guard_mode="shadow", public_windows=2000))
+    assert ArchConfig(public_windows=600).public_windows == 600     # off: no size rule
+    monkeypatch.setattr(C, "AUG_MIN_PUBLIC", 10)
+    assert not config_problems(ArchConfig(aug_guard_mode="shadow", public_windows=10))
