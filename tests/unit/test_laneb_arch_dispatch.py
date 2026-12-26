@@ -751,12 +751,20 @@ def test_intake_sync_once_closes_judged_entries(tmp_path):
 
     state = tmp_path / "lb.json"
     state.write_text(json.dumps({"arch_jobs": {"k": {"status": "folded", "entry_digest": "a",
-                                                     "row": {}}}}))
+                                                     "row": {}}},
+                                 "wins": {"arch": {"domain": "arch", "rebased_pointer": "c"}},
+                                 "history": [{"domain": "arch", "rebased_pointer": "b"},
+                                             {"domain": "other", "rebased_pointer": "x"}]}))
     got = []
-    intake = SimpleNamespace(refresh=lambda: 1,
-                             sync_from_ledger=lambda jobs: got.append(jobs) or ["a" * 12])
+
+    def sync(jobs, crowned=()):
+        got.append((jobs, list(crowned)))
+        return ["a" * 12]
+
+    intake = SimpleNamespace(refresh=lambda: 1, sync_from_ledger=sync)
     assert sync_once(intake, state) == ["a" * 12]
-    assert got[0]["k"]["status"] == "folded"
+    assert got[0][0]["k"]["status"] == "folded"
+    assert sorted(got[0][1]) == ["b", "c"]            # every arch king, current + past
     bad = SimpleNamespace(refresh=lambda: 1 / 0, sync_from_ledger=lambda j: 1 / 0)
     assert sync_once(bad, state) == []
 

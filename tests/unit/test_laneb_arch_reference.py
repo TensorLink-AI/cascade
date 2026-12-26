@@ -529,3 +529,20 @@ def test_weights_fixture_is_a_valid_header():
     n = struct.unpack("<Q", WTS[:8])[0]
     assert json.loads(WTS[8:8 + n])["w"]["shape"] == [1000]
     assert np.frombuffer(WTS[8 + n:], dtype=np.float32).size == 1000
+
+
+def test_a_stale_fold_is_marked_on_the_job_and_never_closes_the_entry():
+    """2026-12-26 (6c976064): the fold's stale reason is kept on the job, and
+    entry_done ignores it, so the entry is judged against the sitting king."""
+    from cascade.laneb_arch.jobs import Ledger
+
+    st = _crowned()
+    _judged(st, 400, "1" * 64, "9" * 64, {"reference_digest": RD})   # judged vs a gone king
+    rows = fold(st, boundary=400, round_id="r4", lane_d_king_digest="", terms=TERMS,
+                reference_digest=RD)
+    assert rows[0]["stage"] == "stale" and rows[0]["stale_reason"] == "king changed since judged"
+    led = Ledger(st)
+    job = next(j for j in led.jobs.values() if j["entry_digest"] == "1" * 64)
+    assert job["status"] == "folded" and job["stale"] == "king changed since judged"
+    assert not led.entry_done("1" * 64, "9" * 64)
+    assert not led.entry_done("1" * 64, st.wins[SLOT].rebased_pointer)

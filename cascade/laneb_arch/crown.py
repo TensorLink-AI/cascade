@@ -150,6 +150,8 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
             king_pointer=str(job["king_digest"]), targets=(SLOT,)))
         for r in rows:
             r["crowned"] = r["job_key"] == key
+    stale = {r["job_key"]: r.get("stale_reason") for r in rows
+             if r.get("job_key") and r.get("stage") == "stale"}
     for key, _job in todo:
-        led.folded(key, boundary)
+        led.folded(key, boundary, stale=stale.get(key))
     return rows
