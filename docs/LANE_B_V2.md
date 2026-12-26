@@ -82,6 +82,24 @@ seccomp, cgroup caps).
 - **Blame.** An entry's own fault (NaN/inf, malformed output, timeout, caps,
   MoE rule) is a charged loss. Our side's failures are retried and never
   charged.
+- **Lineage: no entries built from another miner's private entry (owner
+  2026-12-26).** Before the eval host is asked for windows or a pod is
+  rented, the dispatcher compares every open entry `E` with every entry `P`
+  revealed before it by another coldkey that was not public at `E`'s reveal.
+  Public means the pinned reference, or every lane B king crowned at or
+  before `E`'s reveal block. The distance is `d(E,P) = ||E-P|| / ||P||`,
+  taken over the float tensors that have the same name and shape in both.
+  `E` is refused (`derived_from_private`) when `d(E,P) <= lineage_max_rel_l2`
+  (0.30) **and** `d(E,P) <= lineage_ratio` (0.5) × `d(E, nearest public
+  model)`. The ratio guard protects honest miners: two independent
+  fine-tunes of the reference are close to each other and to the reference,
+  so neither is flagged. Bit-identical tensors and identical config/code
+  hashes are recorded as evidence. They do not trigger a refusal. A refused
+  entry is never judged and never paid, and the intake closes it. The
+  knobs (`lineage_check`, default on) are main-only. A refusal has no
+  verdict row, so satellites never see it. Operators can print the table
+  with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest <d>`
+  (read only).
 
 ## Pinned reference (`[lane_b_arch.reference]`)
 

@@ -53,6 +53,7 @@ any pod still recorded alive is terminated (:meth:`Dispatcher._sweep_pods`).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import io
@@ -897,6 +898,114 @@ class Dispatcher:
                             "per_source_cap": tm.per_source_cap})
         return out
 
+    def _lineage_ensure(self, m) -> bool:
+        """The lineage rule's file hook: a cached entry, else fetched from
+        the private vault (streamed); False = not available (that model is
+        listed ``unchecked``, never flagged on)."""
+        if m.weights.is_file():
+            return True
+        if m.role != "entry" or not m.hotkey or self.arch_vault is None:
+            return False
+        from .intake import fetch_entry
+
+        try:
+            fetch_entry(self.arch_vault, m.hotkey, m.digest, m.dir)
+        except Exception as e:  # noqa: BLE001 — this settlement only
+            log.warning("lane B arch: lineage fetch of %s skipped (%s)", m.digest[:12],
+                        type(e).__name__)
+            return False
+        return m.weights.is_file()
+
+    def lineage_refuse(self, p: Prepared) -> list[str]:
+        """Owner 2026-12-26: refuse every open entry DERIVED from an earlier,
+        other-coldkey entry that was not public at its reveal
+        (:func:`.lineage.check_lineage`; ``lineage_check``,
+        ``lineage_max_rel_l2``, ``lineage_ratio`` in ``laneb_arch.toml``).
+        A flagged entry gets a ``refused`` ledger job (code
+        :data:`.lineage.CODE`, the numbers under ``lineage``): it is never
+        planned, rented for, judged or paid, and the intake closes it. Runs
+        before any eval-host call; a fault here never blocks the boundary
+        (the entry is checked again at the next one). Returns the refused
+        job keys."""
+        cfg = self.rt.cfg
+        if not getattr(cfg, "lineage_check", False) or not p.entries:
+            return []
+        from . import lineage as L
+        from .intake import QUEUE_FILENAME
+        from .jobs import Ledger, LedgerError, job_key
+
+        try:
+            pool = L.pool_from_queue(self.cfg.intake_state_dir / QUEUE_FILENAME,
+                                     self.cfg.work_dir / "entries")
+        except (OSError, ValueError) as e:
+            log.warning("lane B arch: lineage skipped (queue unreadable: %s)", type(e).__name__)
+            return []
+        if not pool:
+            return []
+        by_digest = {m.digest: m for m in pool}
+        king, kind = str(p.extra["bar_digest"]), str(p.extra["kind"])
+        base_digest = str(getattr(p.bar, "reference_digest", "") or p.bar.lane_d_digest or "")
+        base = [L.Model(digest=base_digest, dir=Path(p.bar.lane_d_dir), role="reference",
+                        label=str(getattr(p.bar, "reference_label", "") or "base"))] \
+            if base_digest and p.bar.lane_d_dir else []
+        with self.access.lock:
+            st = self.access.state()
+            led = Ledger(st)
+            kings = L.kings_from_state(st)
+            todo = [e for e in p.entries
+                    if e.entry_digest != king and not led.entry_done(e.entry_digest, king)
+                    and e.entry_digest in by_digest]
+        if not todo:
+            return []
+        cache = L.PairCache(self.cfg.work_dir / L.CACHE_FILE)
+        out = []
+        for e in todo:
+            key = job_key(p.boundary, e.entry_digest, king)
+            try:
+                with self._box_lock:
+                    v = L.check_lineage(by_digest[e.entry_digest], pool, base, kings,
+                                        max_rel_l2=float(cfg.lineage_max_rel_l2),
+                                        ratio=float(cfg.lineage_ratio), cache=cache,
+                                        ensure=self._lineage_ensure)
+            except Exception as ex:  # noqa: BLE001 — never blocks the boundary
+                log.warning("lane B arch: lineage check of %s failed (%s: %s)",
+                            e.entry_digest[:12], type(ex).__name__, ex)
+                emit("lineage", "info", key, reason="error", err=type(ex).__name__)
+                continue
+            finally:
+                with contextlib.suppress(OSError):
+                    cache.save()
+            nums = {"d": "-" if v.distance is None else f"{v.distance:.4f}",
+                    "d_public": "-" if v.public_distance is None else f"{v.public_distance:.4f}",
+                    "public": v.public[:16], "max_rel_l2": v.max_rel_l2, "ratio": v.ratio,
+                    "unchecked": len(v.unchecked)}
+            if not v.flagged:
+                emit("lineage", "ok", key, parent=v.parent[:16], **nums)
+                continue
+            rec = v.record()
+            with self.access.lock:
+                led = Ledger(self.access.state())
+                job = led.ensure(key, hotkey=e.hotkey, coldkey=e.coldkey, uid=e.uid,
+                                 reveal_ts=e.reveal_ts, king_kind=kind)
+                if job["status"] not in ("queued", "failed"):
+                    log.warning("lane B arch: %s is derived from %s but its job is %s; "
+                                "left as it is", e.entry_digest[:12], v.parent[:12],
+                                job["status"])
+                    continue
+                try:
+                    led.refuse(key, L.CODE)
+                except LedgerError:
+                    continue
+                job["lineage"] = rec
+                self.v._persist_lane_b()
+            emit("lineage", "fail", key, code=L.CODE, parent=v.parent[:16],
+                 identical_tensors=rec["evidence"].get("identical_tensors"), **nums)
+            log.warning("lane B arch: %s REFUSED (%s): d %.4f to private %s, nearest public "
+                        "%s d %s", e.entry_digest[:12], L.CODE, v.distance, v.parent[:12],
+                        v.public[:12] or "none", nums["d_public"])
+            out.append(key)
+        return out
+
     def host_request(self, p: Prepared, jobs: Sequence[Mapping]) -> dict:
         from ..validator.lane_d import lane_d_config_record
 
@@ -933,6 +1042,9 @@ class Dispatcher:
         if p is None:
             emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
             return []
+        # owner 2026-12-26: an entry derived from another miner's private
+        # entry is refused here, before any eval-host call or rental
+        self.lineage_refuse(p)
         jobs = self.candidates(p)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
