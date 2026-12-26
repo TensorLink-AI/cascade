@@ -69,6 +69,15 @@ lane D per the lanes B/C/D defaults rule.
   (`cascade.eval.settlement_eval_build`, niced, its pinned copies re-hashed
   against the report's `snapshot_sha256`), streamed to the box's stage and
   re-verified there; the box loads no pool.
+- `lane-d/evals/<boundary>/{public_windows.npz, public_manifest.json}` (owner
+  2026-12-01): the settlement's judged PUBLIC windows, published once its
+  signed report is in the bucket (public data: no wait). Built on the eval host
+  from the settlement's cut-window cache (`cascade.eval.lane_d_public_export`
+  over `lane_d_public_cut.CutCache`, file found by its window ids, payload
+  re-hashed), streamed to the stage, checked on the box from the `window_id` /
+  `models` / score-shape members only, listed in the index item
+  (`public_windows*`). A settlement whose cut file is gone is recorded in
+  `public_unavailable.txt` and not retried.
 - `marketcast/evals/<round>/{windows.json, README.md, manifest.json}` +
   `marketcast/evals/index.json`; bars = the public post-embargo bars.
 - `public-read` on `lane_b/round-*`, `lane_c/round-*` (also at write, trainer)
