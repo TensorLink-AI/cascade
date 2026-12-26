@@ -225,6 +225,30 @@ def judge_provider(cfg, work_dir: Path, *, ttl_hours: float):
     return LiumJudgeProvider(dc)
 
 
+REFERENCE_FILES = ("config.json", "weights.safetensors")
+
+
+def reference_model_dir(base_dir: Path, work_dir: Path, digest: str) -> Path:
+    """The pinned reference as the judge stages it (``service``: only its two
+    files): ``<work-dir>/bench/ref-<digest>`` holding hard links (a copy across
+    file systems) of ``config.json`` and ``weights.safetensors``. The cache
+    dir's own bookkeeping (e.g. ``.complete``) would make the sandbox refuse
+    the dir (``which = king`` admits ``.json`` / ``.safetensors`` only)."""
+    import os
+    import shutil
+
+    out = Path(work_dir) / "bench" / f"ref-{digest}"
+    if out.exists():
+        shutil.rmtree(out)
+    out.mkdir(parents=True)
+    for name in REFERENCE_FILES:
+        try:
+            os.link(Path(base_dir) / name, out / name)
+        except OSError:
+            shutil.copyfile(Path(base_dir) / name, out / name)
+    return out
+
+
 def data_source_argv(suite: str, *, local: Mapping[str, Path] | None = None,
                      src: PodHandle | None = None, src_root: str = "/data/bench") -> list[str]:
     """The argv writing ``suite``'s data dir as a tar stream on stdout."""
@@ -467,7 +491,7 @@ def drive(args, *, provider=None, transport: Callable | None = None, root: Path 
                                f"{reference_digest(cfg.reference)[:16]}")
         if int(args.context) not in SCORER_CONTEXTS:
             raise BenchRefused(f"--context must be one of {sorted(SCORER_CONTEXTS)}")
-        entry_dir = base_dir
+        entry_dir = reference_model_dir(base_dir, Path(args.work_dir), digest)
         art = SimpleNamespace(context=int(args.context), format_id=REFERENCE_FORMAT,
                               side_inputs=(), entry_digest=digest)
     else:
@@ -591,5 +615,5 @@ if __name__ == "__main__":  # pragma: no cover
 
 
 __all__ = ["BenchRefused", "build_parser", "build_request", "check_local_data",
-           "data_source_argv", "drive", "judge_provider", "pod_label", "release_identity",
+           "data_source_argv", "drive", "reference_model_dir", "judge_provider", "pod_label", "release_identity",
            "resolve_base", "resolve_entry", "run_on_pod", "runner_command", "summary_lines", "wait_done"]

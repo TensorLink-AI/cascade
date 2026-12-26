@@ -338,6 +338,7 @@ def test_the_pinned_reference_is_benched_as_the_judge_opens_it(box):
     rd = reference_digest(ref)
     (box.work / "reference").mkdir()
     base.rename(box.work / "reference" / rd)
+    (box.work / "reference" / rd / ".complete").write_text("cache bookkeeping")
     arch = box.tmp / "laneb_arch.toml"
     arch.write_text(arch.read_text() + "\n[lane_b_arch.reference]\n" + "".join(
         f'{k} = "{v}"\n' for k, v in ref.items()))
@@ -351,7 +352,10 @@ def test_the_pinned_reference_is_benched_as_the_judge_opens_it(box):
     req = made[0].request
     assert req["model"] == "reference" and req["entry"]["context"] == 4096
     assert req["entry"]["format"] == "lane-b-reference"
-    assert got["plan"]["entry_dir"] == str(box.work / "reference" / rd)
+    staged = box.work / "bench" / f"ref-{rd}"
+    assert got["plan"]["entry_dir"] == str(staged)
+    # only the judge's two files reach the pod (a cache marker would be refused)
+    assert sorted(p.name for p in staged.iterdir()) == ["config.json", "weights.safetensors"]
     # refused: an entry digest, or an explicit base / entry dir
     with pytest.raises(D.BenchRefused, match="not the pinned reference"):
         D.drive(D.build_parser().parse_args([
