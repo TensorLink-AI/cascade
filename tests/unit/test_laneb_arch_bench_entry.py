@@ -34,8 +34,9 @@ class StubSession:
         self.fail_on = fail_on
         self.closed = False
 
-    def bench(self, histories, horizon, *, timeout=None):
+    def bench(self, histories, horizon, *, timeout=None, side=None):
         self.batches.append([np.array(h) for h in histories])
+        self.sides = getattr(self, "sides", []) + [side]
         if self.fail_on is not None and self.fail_on(histories):
             raise EntryFault("FloatingPointError", "non-finite pyramid quantiles")
         n = len(histories)
@@ -182,8 +183,12 @@ class FakeMask:
     def _q(self, n, *mid):
         return np.broadcast_to(np.asarray(Q21) + self.length, (n, *mid, 21)).copy()
 
+    side_t = None
+
     def forecast_quantiles_batch(self, hs, h):
         self.log.append(("uni", self.length, len(hs)))
+        if self.side_t is not None:
+            self.log.append(("side", self.length, self.side_t))
         assert all(min(np.size(x), 4096) <= self.length for x in hs)   # never a whole pad patch
         assert all(self.length - min(np.size(x), 4096) < 32 for x in hs)
         return self._q(len(hs), h)
@@ -281,8 +286,10 @@ def _request(**over):
 
 def test_the_request_is_checked():
     assert BE.checked_request(_request())["suites"] == ["gift"]
-    with pytest.raises(ValueError, match="side inputs"):
-        BE.checked_request(_request(entry={"context": 4096, "side_inputs": ["calendar/1"]}))
+    with pytest.raises(ValueError, match="side_inputs"):
+        BE.checked_request(_request(entry={"context": 4096, "side_inputs": ["text/1"]}))
+    ok = _request(entry={"context": 4096, "side_inputs": ["calendar/1", "graph/1"]})
+    assert BE.sandbox_spec(BE.checked_request(ok))["side_inputs"] == ["calendar/1", "graph/1"]
     with pytest.raises(ValueError, match="suites"):
         BE.checked_request(_request(suites=["gift", "gift"]))
     with pytest.raises(ValueError, match="settings"):
@@ -442,3 +449,152 @@ def test_run_on_disguised_data_expects_the_label_and_says_so(tmp_path, monkeypat
     wrong = go(BE.pinned_revisions(ROOT)["gift"])
     assert wrong["data_revision_mismatch"] == ["gift"] and not wrong["complete"]
     assert wrong["disguised"] and "gifteval_crps" not in wrong
+
+
+# ── side inputs on the public suites (the judge's public-half rule) ──────────
+
+
+def test_public_side_is_the_judges_public_half_rule_from_histories_only():
+    from cascade.laneb_arch.side import graph_features
+
+    rng = np.random.default_rng(0)
+    series = [rng.normal(size=300).cumsum() for _ in range(3)]
+    hist = [x[:-48] for x in series]
+    side = BE.public_side(hist, ["calendar/1", "graph/1"])
+    assert not side["anchor_ts"].any() and not side["step_s"].any()     # unknown origin
+    want = graph_features(hist, [-1, -1, -1], [0, 0, 0], [0, 0, 0])
+    np.testing.assert_array_equal(side["graph"], want)
+    # a singleton cohort: a window's features never depend on its batch
+    np.testing.assert_array_equal(BE.public_side(hist[:1], ["graph/1"])["graph"][0],
+                                  side["graph"][0])
+    # the TARGET never reaches a side input: the history decides everything;
+    # changing every target point changes nothing, while the full series
+    # (history + target) would give other features
+    other = [np.concatenate([h, rng.normal(size=48) * 1e3]) for h in hist]
+    np.testing.assert_array_equal(BE.public_side([o[:-48] for o in other],
+                                                 ["graph/1"])["graph"], side["graph"])
+    assert not np.array_equal(BE.public_side(other, ["graph/1"])["graph"], side["graph"])
+    assert BE.public_side(hist, []) == {}
+    assert set(BE.SIDE_RULE) == set(BE.BENCH_SIDE_CHANNELS)
+
+
+def test_the_server_sends_each_batch_its_histories_side_arrays(served):
+    sess = StubSession()
+    srv, wrapper = served(sess)
+    srv.side_inputs = ("calendar/1", "graph/1")
+    hs = [np.arange(60, dtype=np.float64), np.sin(np.arange(80, dtype=np.float64))]
+    wrapper().forecast_quantiles_batch(hs, 8)
+    side = sess.sides[-1]
+    got = [np.asarray(h) for h in sess.batches[-1]]
+    np.testing.assert_array_equal(side["graph"], BE.public_side(got, ["graph/1"])["graph"])
+    assert side["anchor_ts"].tolist() == [0, 0] and side["step_s"].tolist() == [0, 0]
+
+
+def test_bench_quantiles_hands_each_micro_batch_its_windows_side_tensors():
+    cfg = types.SimpleNamespace(patch_size=32)
+    log, calls = [], []
+
+    def fake_tensors(channels, side, idx, length, n_future, device):
+        calls.append((channels, list(idx), length, n_future))
+        return {"graph/1": np.asarray(side["graph"])[list(idx)]}
+
+    hs = [np.ones(100)] * 5
+    side = {"graph": np.arange(5)[:, None] * np.ones((5, 48)),
+            "anchor_ts": np.zeros(5, dtype=np.int64), "step_s": np.zeros(5, dtype=np.int64)}
+    bench_quantiles(None, cfg, None, hs, context=4096, horizon=48, device="cpu",
+                    wrapper_factory=lambda n: FakeMask(n, log), max_tokens=4 * 6,
+                    side_inputs=("graph/1",), side=side, side_tensors=fake_tensors)
+    assert [c[1] for c in calls] == [[0, 1, 2, 3], [4]]
+    assert calls[0][2:] == (128, 64)
+    seen = [x[2]["graph/1"][:, 0].tolist() for x in log if x[0] == "side"]
+    assert seen == [[0, 1, 2, 3], [4]]
+
+
+def test_the_entry_call_gets_side_only_when_set():
+    from cascade.laneb_arch.bench_mask import _SideCall
+
+    got = []
+    owner = types.SimpleNamespace(side_t=None)
+    call = _SideCall(lambda z, **kw: got.append(sorted(kw)), owner)
+    call(1, mask=2, with_parameters=True)
+    owner.side_t = {"graph/1": 0}
+    call(1, mask=2, with_parameters=True)
+    assert got == [["mask", "with_parameters"], ["mask", "side", "with_parameters"]]
+
+
+def test_run_records_how_side_inputs_were_supplied(tmp_path, monkeypatch):
+    req_path = tmp_path / "request.json"
+    req_path.write_text(json.dumps(_request(entry={"context": 4096, "format": "laneb-arch/2",
+                                                   "side_inputs": ["calendar/1", "graph/1"]})))
+
+    def runner(argv, *, env, stdout, stderr, timeout, check):
+        if argv[1] == "run":
+            Path(argv[argv.index("cascade-benchmark") + 2]).write_text(json.dumps(_report()))
+        return types.SimpleNamespace(returncode=0)
+
+    launched = {}
+
+    def launch(work, *, code_root, model_dir, spec, limits, gpu_mem_cap_mb):
+        launched["spec"] = spec
+        return StubSession()
+
+    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    doc = BE.run(req_path, tmp_path, tmp_path / "data", tmp_path / "out", code_root=ROOT,
+                 launch=launch, runner=runner, uv="uv", environ={})
+    assert launched["spec"]["side_inputs"] == ["calendar/1", "graph/1"]
+    assert set(doc["side_inputs"]) == {"calendar/1", "graph/1"}
+    assert "public-half" in doc["side_inputs"]["calendar/1"]
+
+
+# ── opt-in timestamps diagnostic (calendar/1 from GIFT-Eval start + freq) ────
+
+
+def test_the_anchor_index_maps_a_history_to_its_origin_and_never_reads_targets():
+    from cascade.laneb_arch import bench_anchor as A
+
+    h1, h2 = np.arange(50, dtype=np.float64), np.ones((3, 40))
+    h2[1, 5] = np.nan
+    idx = A.build_index([(1_700_000_000, 3600, h1), (1_700_003_600, 900, h2),
+                         (1_700_000_000, 3600, h1),                       # same origin: kept
+                         (1_800_000_000, 60, np.arange(10.0)), (1_900_000_000, 60, np.arange(10.0))])
+    assert idx[A.history_key(h1)] == [1_700_000_000, 3600]
+    assert idx[A.window_key(h2)] == [1_700_003_600, 900]                  # a (C, L) window: row 0
+    assert idx[A.history_key(h2[1])] == [1_700_003_600, 900]
+    assert idx[A.history_key(np.arange(10.0))] == [0, 0]                   # conflicting -> unknown
+    side = BE.public_side([h1, np.arange(7.0)], ["calendar/1", "graph/1"],
+                          anchors={k: tuple(v) for k, v in idx.items()})
+    assert side["anchor_ts"].tolist() == [1_700_000_000, 0] and side["step_s"].tolist() == [3600, 0]
+    # graph stays the public-half rule (singleton cohort) under timestamps
+    np.testing.assert_array_equal(side["graph"], BE.public_side([h1, np.arange(7.0)],
+                                                                ["graph/1"])["graph"])
+
+
+def test_timestamps_is_opt_in_gift_only_and_labelled(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="side_calendar"):
+        BE.checked_request(_request(side_calendar="real"))
+    with pytest.raises(ValueError, match="GIFT-Eval only"):
+        BE.checked_request(_request(suites=["boom"], side_calendar="timestamps"))
+    req_path = tmp_path / "request.json"
+    req_path.write_text(json.dumps(_request(side_calendar="timestamps",
+                                            entry={"context": 4096, "format": "laneb-arch/2",
+                                                   "side_inputs": ["calendar/1"]})))
+    from cascade.laneb_arch import bench_anchor as A
+
+    hist = np.arange(60, dtype=np.float64)
+    calls = []
+
+    def runner(argv, *, env, stdout, stderr, timeout, check):
+        calls.append(argv)
+        if any(str(a).endswith("bench_anchor.py") for a in argv):
+            out = Path(argv[argv.index("--out") + 1])
+            out.write_text(json.dumps({A.history_key(hist): [1_700_000_000, 3600]}))
+        elif argv[1] == "run":
+            Path(argv[argv.index("cascade-benchmark") + 2]).write_text(json.dumps(_report()))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    doc = BE.run(req_path, tmp_path, tmp_path / "data", tmp_path / "out", code_root=ROOT,
+                 launch=lambda *a, **k: StubSession(), runner=runner, uv="uv", environ={})
+    assert doc["side_calendar"] == "timestamps" and "DIAGNOSTIC" in doc["side_inputs"]["calendar/1"]
+    assert [c[1] for c in calls] == ["sync", "run", "run"]
+    assert "--frozen" in calls[1] and str(tmp_path / "data" / "gift-eval") in calls[1]

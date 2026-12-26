@@ -358,3 +358,38 @@ def test_the_pinned_reference_is_benched_as_the_judge_opens_it(box):
             "--digest", box.digest, "--hotkey", "x", "--reference", "--arch-config", str(arch),
             "--work-dir", str(box.work), "--data-src", str(box.data)]),
             provider=FakeProvider(), transport=FakeTransport, root=ROOT, run=_git_clean)
+
+
+def test_an_entry_with_calendar_and_graph_inputs_is_benched_text_is_refused(box):
+    work = box.work
+    for chans, ok in ((["calendar/1", "graph/1"], True), (["text/1"], False)):
+        d = work / "entries" / "side"
+        if d.exists():
+            import shutil
+
+            shutil.rmtree(d)
+        (d / "model").mkdir(parents=True)
+        (d / "model" / "__init__.py").write_text("def build_model(config, pyramid):\n"
+                                                 "    return None\n")
+        (d / "config.json").write_text(json.dumps({"moe": {"d_model": 8}}))
+        _weights(d / "weights.safetensors")
+        write_entry_manifest(d, context=4096, weights_dtype="F32", fmt="laneb-arch/2",
+                             side_inputs=chans)
+        from cascade.laneb_arch.artifact import canonical
+
+        dg = __import__("hashlib").sha256(canonical(json.loads((d / "entry.json")
+                                                                .read_text()))).hexdigest()
+        box.args.digest, box.args.entry_dir = dg, d
+        if ok:
+            got, prov, made = _drive(box)
+            assert "error" not in got["outcome"], got["outcome"].get("error")
+            assert made[0].request["entry"]["side_inputs"] == chans
+        else:
+            with pytest.raises(D.BenchRefused):
+                _drive(box)
+
+
+def test_timestamps_needs_an_entry_that_declares_calendar(box):
+    box.args.side_calendar = "timestamps"
+    with pytest.raises(D.BenchRefused, match="calendar/1"):
+        _drive(box)

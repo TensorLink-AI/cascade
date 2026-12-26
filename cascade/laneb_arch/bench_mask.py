@@ -78,7 +78,11 @@ class EntryObservedMask(ObservedMaskWrapper):
         self.pad_hook = None
         self.inner = None
         self.m = pm
-        self.model = model
+        self.side_t = None
+        # an entry with side inputs gets ``side=`` on every model call (the
+        # judge's call convention, sandbox_child._forward_side); the side
+        # tensors of the current micro-batch are set by bench_quantiles
+        self.model = _SideCall(model, self)
         self.device = device
         levels = list(pm.QUANTILE_LEVELS)
         self.cfg = SimpleNamespace(context_length=int(context), patch_size=int(patch_size),
@@ -89,6 +93,19 @@ class EntryObservedMask(ObservedMaskWrapper):
     @property
     def pad_keys_mode(self) -> str:
         return "native" if self.native_pad else "trimmed"
+
+
+class _SideCall:
+    """``model(...)`` with ``side=owner.side_t`` added when it is set."""
+
+    def __init__(self, model, owner) -> None:
+        self.model = model
+        self.owner = owner
+
+    def __call__(self, *args, **kw):
+        if self.owner.side_t is not None:
+            kw["side"] = self.owner.side_t
+        return self.model(*args, **kw)
 
 
 def window_kind(histories) -> int:
@@ -128,13 +145,17 @@ def chunk_size(length: int, horizon: int, patch_size: int, channels: int,
 
 
 def bench_quantiles(pm, cfg, model, histories, *, context: int, horizon: int, device: str,
-                    contexts=None, wrapper_factory=None, max_tokens: int | None = None
-                    ) -> tuple[np.ndarray, dict]:
+                    contexts=None, wrapper_factory=None, max_tokens: int | None = None,
+                    side_inputs=(), side: dict | None = None,
+                    side_tensors=None) -> tuple[np.ndarray, dict]:
     """``(q, info)``: ``q`` is ``(B, horizon, 9)`` for 1-D histories or
     ``(B, C, horizon, 9)`` for ``(C, L)`` windows, at the benchmark levels
     (0.1 .. 0.9), in input order; ``info`` = ``{"pad_keys": mode, "counts":
     {...}}``. ``wrapper_factory(length)`` replaces :class:`EntryObservedMask`
-    at input length ``length`` (tests)."""
+    at input length ``length`` (tests). ``side_inputs`` / ``side``: the
+    entry's declared channels and the batch's window-aligned side arrays;
+    each micro-batch's model call gets its windows' tensors
+    (``sandbox_child._side_tensors``, or ``side_tensors`` in tests)."""
     from ..eval import lane_d_scorer as S
 
     ctx = S.declared_context(context, S.SCORER_CONTEXTS if contexts is None else contexts)
@@ -163,6 +184,12 @@ def bench_quantiles(pm, cfg, model, histories, *, context: int, horizon: int, de
         step = chunk_size(length, h, ps, c or 1, tokens)
         for s in range(0, len(idx), step):
             part = [ws[i] for i in idx[s:s + step]]
+            if side_inputs:
+                if side_tensors is None:
+                    from .sandbox_child import _side_tensors as side_tensors
+                n_future = -(-h // ps) * ps
+                w.side_t = side_tensors(tuple(side_inputs), side or {}, idx[s:s + step],
+                                        length, n_future, device)
             if c:
                 q = np.asarray(w.forecast_quantiles_joint(part, h), dtype=np.float64)
                 want = (len(part), c, h, len(w.quantile_levels))

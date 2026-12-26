@@ -383,6 +383,22 @@ python -P -m cascade.laneb_arch.bench_entry_drive \
   pyramid loaded from `config.json` and the weights, with no miner code.
   `--context` sets its context; the default is 4096, the lane D context
   the judge gives it.
+- **Side inputs.** An entry that declares `calendar/1` or `graph/1` is
+  benched with them supplied exactly as the judge supplies its PUBLIC half
+  (`side.side_request`). A public window has no known origin or step, so
+  `calendar/1` is all zeros (unknown) and `graph/1` is `[X, X, X]` of the
+  window's own history (a singleton cohort, `side.graph_features`). Both are
+  computed by the trusted bench server from the histories the sidecar sends.
+  The server never receives a target, a timestamp or a series id. `text/1`
+  and `vision/1` need the judge's pinned encoders and are refused. The result
+  records the rule under `side_inputs`.
+  `--side-calendar timestamps` is a labelled DIAGNOSTIC and is not the
+  judge's rule. It applies to GIFT-Eval only and needs an entry that
+  declares `calendar/1`. `calendar/1` then gets each window's real origin
+  from GIFT-Eval's own metadata: item `start` + `freq`, the first target
+  period (`bench_anchor.py`). The origin is looked up by the history, so
+  target values are never read. The result says
+  `side_calendar: "timestamps"`.
 - **Disguised data (diagnostic).** `--data-revision-override <label>`
   benches a transformed copy of GIFT-Eval, BOOM or TIME (same layout and
   configs, each series mixed or augmented, e.g. for a memorisation test)

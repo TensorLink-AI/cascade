@@ -308,15 +308,17 @@ class ModelSession:
             raise EntryFault("forecast_malformed", "no forecast array")
         return np.asarray(q, dtype=np.float64)
 
-    def bench(self, histories, horizon: int, *, timeout: float | None = None
-              ) -> tuple[np.ndarray, dict]:
+    def bench(self, histories, horizon: int, *, timeout: float | None = None,
+              side: dict | None = None) -> tuple[np.ndarray, dict]:
         """One public-bench batch (owner 2026-12-26, :mod:`.bench_entry`):
         the child's ``bench`` op (:func:`.bench_mask.bench_quantiles`, the
         sidecar's ``observed_mask/3`` context convention), ``(B, h, 9)`` for
         1-D histories or ``(B, C, h, 9)`` for ``(C, L)`` windows, plus the
         reply header's extras (``pad_keys``, ``counts``). Display only: no
-        wall is recorded, nothing here is a verdict."""
-        self._send("bench", histories, horizon)
+        wall is recorded, nothing here is a verdict. ``side``: the batch's
+        side arrays (:func:`.bench_entry.public_side`) for an entry that
+        declares side inputs."""
+        self._send("bench", histories, horizon, side)
         header, out = self._recv(self.limits.call_seconds if timeout is None else timeout)
         if not header.get("ok"):
             raise EntryFault(str(header.get("code") or "forecast_failed"),
