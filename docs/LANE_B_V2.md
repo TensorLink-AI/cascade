@@ -309,10 +309,76 @@ sit there as a commented block (the template stays unarmed).
    check it against the live overlay with
    `python -P -m cascade.laneb_arch.overlay_snapshot`.
 
+## Full public bench of one entry (display only)
+
+The verdict's public half is a rotating draw scored per window
+(`stats.half_stat`). That is not the benchmark score. To get an entry's
+official GIFT-Eval number (BOOM, TIME and FEV work the same way), which you
+can compare with the lane D king bench (`lane_d_king_bench/<digest>.json`),
+run this from a clean checkout of a release that includes
+`cascade.laneb_arch.bench_entry`. Keep `LIUM_API_KEY` in the environment.
+
+```bash
+python -P -m cascade.laneb_arch.bench_entry_drive \
+    --digest <entry digest> --hotkey <ss58> --suites gift --dry-run   # checks only
+python -P -m cascade.laneb_arch.bench_entry_drive \
+    --digest <entry digest> --hotkey <ss58> --suites gift
+```
+
+- **Pod.** The driver rents one judge pod through `LiumJudgeProvider`, with
+  the same SKU ladder, floors, price cap and `min_balance_usd` as judging,
+  and the pinned `pod_image`. It runs the lane B handshake. It terminates the
+  pod when it finishes or fails, including on Ctrl-C or SIGTERM. A Lium TTL
+  of the timeout plus 2 h is the backstop. Do not start it while a lane B
+  settlement is judging, because the two compete for capacity.
+- **What runs where.** The release code is streamed as a git bundle. The
+  entry comes from `<work-dir>/entries/<digest>`, or from the vault when you
+  pass `--chain-toml`. The data comes from `--data-src` (default
+  `/root/bench_data`: GIFT-Eval, BOOM and TIME at the pinned revisions) or,
+  with `--data-ssh user@host:port --data-root /data/bench`, from a host
+  holding FEV as well. Everything is streamed with `tar | ssh`, so nothing
+  is staged on the box. On the pod, `bench_entry` installs the sidecar's own
+  venv: `uv sync --project benchmarks --frozen --extra time --extra fev` (the
+  extras of the suites requested), with `UV_PROJECT_ENVIRONMENT`
+  forced away from the judge venv. It opens the entry once in the lane B
+  sandbox, as `pod_job` does. It runs `cascade-benchmark` with the lane D
+  king bench settings: `--num-samples 100 --batch-size 512 --max-series 0
+  --bench-method observed_mask/3`. The sidecar's `forecast_wrapper.py` is
+  `bench_client.py`. It holds no model and forwards each batch over a
+  root-only unix socket to the sandboxed session. Miner code runs only in the
+  sandbox.
+- **Masking.** The client sets `handles_missing`, so the sidecar never
+  forward-fills or back-fills. Inside the sandbox, `bench_mask.py` applies
+  the `observed_mask/3` code (`ObservedMaskWrapper`):
+  - NaN and left padding become 0.0 and are unobserved in the input mask.
+  - The scaler counts observed points only.
+  - A patch that is more than half missing is masked as a whole.
+  - Multivariate series are forecast jointly, with up to 32 channels per
+    input.
+
+  Leading padding is never an attention key. An entry whose `forward` takes
+  `pad_mask` gets it natively at its full context (`pad_keys: "native"`).
+  Any other entry is never given a patch that is entirely padding: its input
+  stops at its own patch boundary (`pad_keys: "trimmed"`). The lane D king
+  bench hooks the released pyramid attention instead. A miner's attention
+  cannot be hooked safely.
+- **Output.** `<work-dir>/bench/<digest>.json` (`laneb-entry-bench/1`) has
+  the lane D king bench's fields:
+  - `suites.<s>.{crps, mase, n_items, partial, status, bench_method,
+    data_revision}`
+  - the flat keys `gifteval_crps` and `gifteval_mase`
+  - `data_revisions` and `complete`
+  - the per-item `rows`
+  - the forecast counters (`calls`, `errors`, `pad_keys`)
+
+  The raw sidecar report is in `<digest>.report.json`. A suite with any
+  skipped item is `partial` and gets no flat key.
+
 ## Tests
 
 - **Box (torch-free, in CI `laneb-v2-gates`):** `tests/accept/laneb_v2` and
-  `tests/unit/test_laneb_arch_*.py` (king publication:
-  `tests/unit/test_laneb_arch_king_publish.py`; the miner's `kings` /
-  `pull-king`: `tests/unit/test_miner_lane_b_kings.py`).
+  `tests/unit/test_laneb_arch_*.py`. The torch half of the bench mask,
+  `test_laneb_arch_bench_mask_torch.py`, runs in the full CI suite. King
+  publication: `tests/unit/test_laneb_arch_king_publish.py`; the miner's
+  `kings` / `pull-king`: `tests/unit/test_miner_lane_b_kings.py`.
 - **Judge pod (torch):** `CASCADE_LANEB_POD=1 pytest tests/unit/test_laneb_arch_pod_v2.py`.
