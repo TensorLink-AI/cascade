@@ -410,10 +410,19 @@ def make_world(tmp: Path, monkeypatch, capsys, caplog) -> World:
     w.ns.vault = FilesystemStorage(w.tmp / "vault")
     w.ns.minter = _minter_cls()(w.ns.vault)
     w.ns.intake_dir = w.tmp / "intake"
+    # owner 2026-12-26: uploads are sealed to the entry key; the box (intake,
+    # validator, publication) decrypts with $CASCADE_ENTRY_KEY_FILE
+    from cascade.shared.entry_crypt import KEY_FILE_ENV, UploadPolicy
+
+    key_file = w.tmp / "entry.key"
+    key_file.write_text(w10._ENTRY_SEED.hex())
+    key_file.chmod(0o600)
+    monkeypatch.setenv(KEY_FILE_ENV, str(key_file))
     w.ns.intake = LaneDIntake(storage=w.ns.vault, reads=w.ns.reads, minter=w.ns.minter,
                               cfg=w.ns.cfg.lane_d, ops=lane_d_ops_config(w.ns.cfg),
                               state_dir=w.ns.intake_dir, now=time.time,
-                              per_ip_rpm=10_000, per_hotkey_rpm=10_000)
+                              per_ip_rpm=10_000, per_hotkey_rpm=10_000,
+                              policy=UploadPolicy(public=w10.entry_key().public))
     w10.cli_env(monkeypatch, w.tmp)
     return w
 
@@ -427,7 +436,7 @@ def _cli(w: World, *argv: str):
 
 def _chain_args() -> list[str]:
     return ["--wallet-name", "e2e", "--wallet-hotkey", "lane-d", "--chain-toml",
-            str(w10.CHAIN_TOML)]
+            str(w10.sealed_chain_toml())]
 
 
 # ── stages ───────────────────────────────────────────────────────────────────
@@ -453,7 +462,9 @@ def stage_submit(w: World) -> None:
         res = _cli(w, "lane-d", "submit", srv.url, str(entry), "--context", str(CONTEXT),
                    *_chain_args())
     w.ns.digest = res.data["digest"]
-    assert res.data["uploaded_bytes"] == sum(len(b) for b in files.values())
+    from cascade.shared.entry_crypt import sealed_size
+
+    assert res.data["uploaded_bytes"] == sum(sealed_size(len(b)) for b in files.values())
     w.cycle.ran("submit", w.ns.digest)
 
 

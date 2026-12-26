@@ -62,7 +62,8 @@ import re
 import sys
 from pathlib import Path
 
-from ..shared.atomic import write_text_atomic
+from ..shared.atomic import write_chunks_atomic, write_text_atomic
+from ..shared.json_stream import sha256_of_chunks, text_equals_chunks
 from ..shared.marketcast_report import INFRA_DEFERRED, REPORT_ABSENT
 from . import lane_d_report
 
@@ -152,8 +153,11 @@ def _sha256(data: bytes) -> str:
 
 
 def state_digest(state: dict) -> str:
-    """sha256 hex of :func:`canonical_state` (key order never changes it)."""
-    return _sha256(canonical_state(state))
+    """sha256 hex of :func:`canonical_state` (key order never changes it),
+    hashed piece by piece (2026-12-26: the 177 MB state's one-call
+    serialisation and its bytes copy were ~350 MB of the lane D step's
+    ``box_budget_exceeded`` growth)."""
+    return sha256_of_chunks(lane_d_report.iter_canonical_json(state))
 
 
 def report_digest(report: dict) -> str:
@@ -169,10 +173,11 @@ def _is_hex64(value) -> bool:
 # ── strict parsing ──────────────────────────────────────────────────────────
 
 
-def _parse_object(raw: bytes, where) -> dict:
+def _parse_object(raw: bytes | str, where) -> dict:
     """``raw`` as a JSON object, refusing bad UTF-8, bad JSON, NaN/Infinity,
     a non-object top level (``bad_json``) and a key repeated in any object at
-    any depth (``duplicate_key``, checked while parsing)."""
+    any depth (``duplicate_key``, checked while parsing). ``raw`` may be the
+    text already decoded from UTF-8."""
 
     def pairs_hook(pairs):
         out = {}
@@ -185,10 +190,13 @@ def _parse_object(raw: bytes, where) -> dict:
     def refuse_constant(name):
         raise LaneDStateError("bad_json", f"{where}: non-finite number {name}")
 
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as e:
-        raise LaneDStateError("bad_json", f"{where}: not UTF-8 ({e})") from e
+    if isinstance(raw, str):
+        text = raw
+    else:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise LaneDStateError("bad_json", f"{where}: not UTF-8 ({e})") from e
     try:
         obj = json.loads(text, object_pairs_hook=pairs_hook, parse_constant=refuse_constant)
     except LaneDStateError:
@@ -215,6 +223,19 @@ def _read_state_file(p: Path) -> tuple[dict, bytes]:
     """The state file at ``p`` and its exact bytes, strictly: absent is
     ``state_missing``, not a readable regular file is ``state_unreadable``,
     then ``bad_json``, ``duplicate_key``, ``not_canonical``, ``unknown_schema``."""
+    state, _, raw = _load_state_file(p, keep_raw=True)
+    return state, raw
+
+
+def _load_state_file(p: Path, *, keep_raw: bool = False) -> tuple[dict, str, bytes | None]:
+    """:func:`_read_state_file` as ``(state, sha256 hex of the bytes, the
+    bytes or None)``, same checks in the same order. 2026-12-26 (the lane D
+    step's ``box_budget_exceeded``, 1.4-2.0 GB per settlement on a 177 MB
+    state): the bytes are hashed and dropped once decoded (unless
+    ``keep_raw``) and the canonical check compares the text piece by piece,
+    so the bytes, the text, a whole serialisation and its encoded copy are
+    never held together with the parsed state. The bytes are canonical iff
+    the strict UTF-8 text equals the (ASCII) canonical serialisation."""
     if not os.path.lexists(p):
         raise LaneDStateError("state_missing", f"{p}: the lane D state file is absent")
     if not p.is_file():
@@ -227,15 +248,24 @@ def _read_state_file(p: Path) -> tuple[dict, bytes]:
     except OSError as e:
         raise LaneDStateError("state_unreadable", f"{p}: cannot read the lane D state "
                               f"({e})") from e
-    state = _parse_object(raw, p)
-    if canonical_state(state) != raw:
+    sha = _sha256(raw)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise LaneDStateError("bad_json", f"{p}: not UTF-8 ({e})") from e
+    if not keep_raw:
+        raw = None
+    state = _parse_object(text, p)
+    canonical = text_equals_chunks(text, lane_d_report.iter_canonical_text(state))
+    del text
+    if not canonical:
         raise LaneDStateError("not_canonical", f"{p}: the bytes are not the canonical "
                               "serialisation of the state (re-indented or hand-edited)")
     if state.get("schema") != STATE_SCHEMA:
         raise LaneDStateError("unknown_schema",
                               f"{p}: lane D state schema {state.get('schema')!r} "
                               f"is not {STATE_SCHEMA}")
-    return state, raw
+    return state, sha, raw
 
 
 def load_state(path: str | os.PathLike, house: dict, *, expect_sha256: str | None = None
@@ -251,12 +281,12 @@ def load_state(path: str | os.PathLike, house: dict, *, expect_sha256: str | Non
     p = Path(path)
     if not os.path.lexists(p):
         state = genesis(house)
-        raw = canonical_state(state)
+        sha = _sha256(canonical_state(state))
     else:
-        state, raw = _read_state_file(p)
-    if expect_sha256 is not None and _sha256(raw) != expect_sha256:
+        state, sha, _ = _load_state_file(p)
+    if expect_sha256 is not None and sha != expect_sha256:
         raise LaneDStateError("state_digest_mismatch",
-                              f"{p}: state digest {_sha256(raw)} != expected {expect_sha256!r}")
+                              f"{p}: state digest {sha} != expected {expect_sha256!r}")
     return state
 
 
@@ -304,8 +334,10 @@ def load_prior_state(state_path: str | os.PathLike, house: dict, boundary: int, 
                                   f"but settlements are persisted at {others}; restore it "
                                   "from a backup (restore_state), never genesis")
         state = genesis(house)
+        got = state_digest(state)
     else:
-        state, _ = _read_state_file(p)
+        # the canonical file's own bytes hash to the state's digest
+        state, got, _ = _load_state_file(p)
         settled = state.get("boundary")
         if isinstance(settled, bool) or not isinstance(settled, int):
             raise LaneDStateError("state_digest_mismatch", f"{p}: the state boundary "
@@ -315,7 +347,6 @@ def load_prior_state(state_path: str | os.PathLike, house: dict, boundary: int, 
             raise LaneDStateError("state_digest_mismatch", f"{p}: the state is at boundary "
                                   f"{settled} but settlements are persisted at {ahead} "
                                   "(a rolled-back state)")
-    got = state_digest(state)
     if expect_prior_sha256 is not None and got != expect_prior_sha256:
         raise LaneDStateError("state_digest_mismatch", f"{p}: state digest {got} != the "
                               f"expected prior {expect_prior_sha256!r}")
@@ -374,8 +405,9 @@ def restore_state(state_path: str | os.PathLike, backup_path: str | os.PathLike,
 
 
 def save_state(path: str | os.PathLike, state: dict) -> None:
-    """Write :func:`canonical_state` atomically (temp + fsync + ``os.replace``)."""
-    write_text_atomic(path, canonical_state(state).decode("ascii"))
+    """Write :func:`canonical_state` atomically (temp + fsync + ``os.replace``),
+    piece by piece (the same bytes; never one 100+ MB string, 2026-12-26)."""
+    write_chunks_atomic(path, lane_d_report.iter_canonical_json(state))
 
 
 def house_entry(house: dict) -> dict:

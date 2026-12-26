@@ -314,6 +314,89 @@ def test_g2_negative_control_the_deployed_acceptance_block_burns(tmp_path):
     assert res["results"][0]["status"] == "FAIL"
 
 
+def _aug_rows():
+    """Owner 2026-12-26 augmentation guard rows, built by the CURRENT code
+    (stats.aug_guard / apply_aug_guard / verdict_row): a shadow pass carrying
+    a FAILING guard, an enforce pass the guard turned into a fail, an
+    enforce pass with a passing guard, and a challenger to the arch king
+    with the king's own retention."""
+    import numpy as np
+
+    from cascade.laneb_arch.stats import (
+        HalfScores,
+        Verdict,
+        apply_aug_guard,
+        aug_guard,
+        verdict_row,
+    )
+
+    def half(n, m, seed):
+        z = np.random.default_rng(seed).normal(0, 0.15, n)
+        return HalfScores(z - z.mean() + m, [f"gift|d{i % 30}" for i in range(n)], 0, 0,
+                          "base_skill")
+
+    def guard(live, pub, aug, mode):
+        return aug_guard(half(2000, live, 1), half(2000, pub, 2), half(800, aug, 3),
+                         ["mix_live+tirex"] * 800, TERMS, w=0.8, div=0.85, seed="g2",
+                         min_windows=300, mode=mode)
+
+    def row(hotkey, lcb, g, mode, king=None):
+        v = Verdict(True, lcb, 0.05, 0.004, 0.05, 300, 12, 600, "", "")
+        prov = {k: val for k, val in _row(hotkey, True, lcb).items()
+                if k not in verdict_row(v, hotkey=hotkey, uid=1, provenance={})}
+        prov.update(aug_n=800, aug_guard=g.row(), aug_combined_lcb=g.aug_combined_lcb,
+                    king_aug_guard=king)
+        return verdict_row(apply_aug_guard(v, [g], mode), hotkey=hotkey, uid=UIDS[hotkey],
+                           provenance=prov)
+
+    bad = {m: guard(0.0, 0.45, 0.0, m) for m in ("shadow", "enforce")}
+    good = guard(0.1, 0.1, 0.1, "enforce")
+    assert not bad["shadow"].ok and not bad["enforce"].ok and good.ok
+    return {"shadow_pass": row("hk_win", 0.051, bad["shadow"], "shadow"),
+            "enforce_blocked": row("hk_lose", 0.06, bad["enforce"], "enforce"),
+            "enforce_pass": row("hk_inc", 0.04, good, "enforce"),
+            "vs_king_blocked": row("hk_late", 0.07, bad["enforce"], "enforce",
+                                   king=good.row())}
+
+
+def test_g2_frozen_passes_aug_guarded_rows(tmp_path):
+    """Owner 2026-12-26 (satellites never update): the augmentation guard is
+    main-only, only ever turns a pass into a fail and adds row fields, so
+    every guarded receipt must PASS the frozen checker and pay the crowned
+    shadow/enforce passes only."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r = _aug_rows()
+    assert r["shadow_pass"]["passed"] and not r["enforce_blocked"]["passed"]
+    assert "aug combined LCB" in r["enforce_blocked"]["guard_reason"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["shadow_pass"])
+    _judge(st, B1, "2" * 64, KD, r["enforce_blocked"])
+    recs = [_receipt("aug_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    _judge(st, B2, "4" * 64, "1" * 64, r["vs_king_blocked"], "arch")
+    recs.append(_receipt("aug_held", st, cfg, B2,
+                         fold(st, boundary=B2, round_id="r2", lane_d_king_digest=KD,
+                              terms=TERMS), "r2"))
+    _judge(st, B3, "3" * 64, "1" * 64, r["enforce_pass"], "arch")
+    recs.append(_receipt("aug_dethrone", st, cfg, B3,
+                         fold(st, boundary=B3, round_id="r3", lane_d_king_digest=KD,
+                              terms=TERMS), "r3"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {x["name"]: x for x in res["results"]}
+    for name, x in by.items():
+        assert x["status"] == "PASS", (name, x)
+        assert x["pay_why"] is None, (name, x)
+    assert by["aug_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["aug_held"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["aug_dethrone"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
+
+
 # ── G1 invariants ───────────────────────────────────────────────────────────
 
 

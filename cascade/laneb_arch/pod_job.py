@@ -415,6 +415,71 @@ def _batches(order: list[list[int]], n: int, horizons: list[int]) -> list[list[i
     return [list(b) for b in order]
 
 
+def split_orders(spec: dict, n: int, horizons: list[int]):
+    """``(main order, fresh)`` of a request. Without ``fresh`` the main order
+    covers every window (unchanged). With it (owner 2026-12-26 augmentation
+    guard, red team): the main order covers every window except the aug
+    windows; ``fresh["order"]`` covers the aug windows and the ``decoys``
+    (plain windows forecast again) exactly once; ``fresh["audit"]`` (every
+    singleton re-run of the job) indexes any window. Pure; raises
+    ``ValueError`` on a malformed layout."""
+    fresh = spec.get("fresh")
+    if not fresh:
+        return _batches(spec["order"], n, horizons), None
+    main = [list(map(int, b)) for b in spec["order"]]
+    forder = [list(map(int, b)) for b in fresh["order"]]
+    decoys = sorted(int(i) for i in fresh.get("decoys") or ())
+    audit = [int(i) for i in fresh.get("audit") or ()]
+    m_seen = sorted(i for b in main for i in b)
+    f_seen = sorted(i for b in forder for i in b)
+    if len(set(m_seen)) != len(m_seen) or len(set(f_seen)) != len(f_seen):
+        raise ValueError("a window is batched twice in one pass")
+    aug = sorted(set(f_seen) - set(decoys))
+    if not set(decoys) <= set(m_seen) or not set(decoys) <= set(f_seen):
+        raise ValueError("decoys must be main windows batched again in the fresh pass")
+    if sorted(m_seen + aug) != list(range(n)):
+        raise ValueError("main + aug windows must cover every window exactly once")
+    if any(not 0 <= i < n for i in audit) or len(set(audit)) != len(audit):
+        raise ValueError("fresh audit indices out of range or repeated")
+    if any(len({horizons[i] for i in b}) != 1 for b in main + forder):
+        raise ValueError("every batch must hold windows of one horizon")
+    return main, {"order": forder, "decoys": decoys, "audit": sorted(audit), "aug": aug}
+
+
+def _fresh_pass(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, horizons,
+                fresh: dict, q_main: list, *, limits, gpu_mem_cap_mb: int, timeouts,
+                side_arrays, audit_tol: float, audit_timeout):
+    """A NEW sandbox launch of a miner model (owner 2026-12-26 red team: no
+    process or state shared with the main pass, so a model that caches by
+    input hash gains nothing): the aug windows mixed with the decoys, then
+    every singleton audit re-run (against the main pass's forecasts for a
+    plain window, this launch's for an aug one). A decoy whose fresh
+    forecast differs from its main one beyond ``audit_tol`` is
+    ``batch_coupled``. Returns ``(merged forecasts, walls, peak_mb,
+    audit_max_rel)``: aug windows from this launch, the rest from main."""
+    from .sandbox import EntryFault
+
+    sess, fq = _run_model(work, code_root, model_dir, mspec, hists, fresh["order"], horizons,
+                          limits=limits, gpu_mem_cap_mb=gpu_mem_cap_mb, timeouts=timeouts,
+                          side_arrays=side_arrays, audit=fresh["audit"], audit_tol=audit_tol,
+                          audit_timeout=audit_timeout, q0=q_main)
+    try:
+        worst = sess.audit_max_rel or 0.0
+        for i in fresh["decoys"]:
+            d = audit_problem(q_main[i], fq[i], audit_tol)
+            if d is None:
+                continue
+            worst = max(worst, d)
+            if not d <= audit_tol:
+                raise EntryFault("batch_coupled", f"a window's forecast depends on its launch "
+                                                  f"({d:.3g} > {audit_tol})")
+        aug = set(fresh["aug"])
+        merged = [fq[i] if i in aug else q_main[i] for i in range(len(q_main))]
+        return merged, list(sess.walls), int(sess.peak_mb), worst
+    finally:
+        sess.close()
+
+
 def split_batch(out: np.ndarray, hists, h: int) -> list[np.ndarray] | None:
     """One batch's forecast (the recipe's rows: 1 per univariate window, C
     per ``(C, L)`` one, ``(rows, h, 9)``) as per-window ``(h, 9)`` /
@@ -436,7 +501,7 @@ def split_batch(out: np.ndarray, hists, h: int) -> list[np.ndarray] | None:
 def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, order,
                horizons: list[int], *, limits, gpu_mem_cap_mb: int, timeouts=None,
                side_arrays: dict | None = None, audit=(), audit_tol: float = 0.0,
-               audit_timeout: float | None = None):
+               audit_timeout: float | None = None, q0=None):
     from .sandbox import EntryFault, launch
     from .stats import window_shapes
 
@@ -446,7 +511,9 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
     try:
         shapes = window_shapes([{"history": hh, "h": h}
                                 for hh, h in zip(hists, horizons, strict=True)])
-        q = [np.full(s, np.nan) for s in shapes]
+        # q0: another launch's forecasts (the fresh pass audits against them)
+        q = ([np.array(x, dtype=np.float64) for x in q0] if q0 is not None
+             else [np.full(s, np.nan) for s in shapes])
         for j, b in enumerate(order):
             t = None if timeouts is None else timeouts[j]
             h = horizons[b[0]]
@@ -477,6 +544,19 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
         raise
 
 
+def _export_smoke(sess, spec: dict, hists, horizons, side_arrays, ent_spec: dict):
+    """The verifier's graph export of the entry on the request's smoke
+    windows (univariate public windows at ``smoke_horizon``)."""
+    from .sandbox import SandboxInfraError
+
+    smoke = [int(i) for i in spec["smoke"]]
+    smoke_h = int(spec["smoke_horizon"])
+    if not smoke or any(np.ndim(hists[i]) != 1 or horizons[i] != smoke_h for i in smoke):
+        raise SandboxInfraError("smoke windows must be univariate at smoke_horizon")
+    return sess.export([hists[i] for i in smoke], smoke_h,
+                       side=model_side(side_arrays, ent_spec["side_inputs"], smoke))
+
+
 def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     from .sandbox import EntryFault, Limits, SandboxInfraError
 
@@ -495,9 +575,14 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     horizons = [int(h) for h in spec["horizons"]]
     if len(horizons) != len(hists):
         raise ValueError("one horizon per window")
-    order = _batches(spec["order"], len(hists), horizons)
+    order, fresh = split_orders(spec, len(hists), horizons)
     defence = bool(spec.get("defence"))
     audit = [int(i) for i in spec.get("audit") or ()]
+    if fresh and (audit or defence):
+        raise ValueError("a fresh pass carries every audit and never a defence")
+    # the trusted ref forecasts the main batches, then the fresh ones (its
+    # walls line up with the miner models' main + fresh walls)
+    ref_order = order + (fresh["order"] if fresh else [])
     audit_tol = float(spec.get("audit_tol") or 0.0)
     lim = Limits(mem_mb=int(spec["host_mem_cap_mb"]))
     common = {"pyramid_sha256": spec["pyramid_sha256"], "base_moe": spec["base_moe"],
@@ -527,8 +612,8 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         reply["infra"] = f"ref: {why}"
         return _write(out, reply, arrays)
     try:
-        sess, rq = _run_model(work, code_root, req / "ref", ref_spec, hists, order, horizons,
-                              limits=lim, gpu_mem_cap_mb=0)
+        sess, rq = _run_model(work, code_root, req / "ref", ref_spec, hists, ref_order,
+                              horizons, limits=lim, gpu_mem_cap_mb=0)
         reply["ref"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb}
         sess.close()
     except (SandboxInfraError, EntryFault) as e:
@@ -539,6 +624,7 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     timeouts = [max(float(spec["min_batch_timeout"]), slack * k_arch * float(w) + 30.0)
                 for w in kw]
     a_timeout = max(float(spec["min_batch_timeout"]), float(max(timeouts)) if timeouts else 0.0)
+    t_main, t_fresh = timeouts[:len(order)], timeouts[len(order):]
     # 1b. the sitting arch king (miner code, its own launch), when there is one
     if spec.get("king"):
         king_spec = {**common, "which": "entry", "context": spec["king"]["context"],
@@ -546,12 +632,20 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         try:
             sess, kq = _run_model(work, code_root, req / "king", king_spec, hists, order,
                                   horizons, limits=lim,
-                                  gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=timeouts,
+                                  gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=t_main,
                                   side_arrays=side_arrays, audit=audit, audit_tol=audit_tol,
                                   audit_timeout=a_timeout)
             reply["king"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb,
                              "audit_max_rel": sess.audit_max_rel}
             sess.close()
+            if fresh:
+                kq, fw, fpk, famr = _fresh_pass(
+                    work, code_root, req / "king", king_spec, hists, horizons, fresh, kq,
+                    limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=t_fresh,
+                    side_arrays=side_arrays, audit_tol=audit_tol, audit_timeout=a_timeout)
+                reply["king"].update(walls=list(reply["king"]["walls"]) + fw,
+                                     peak_mb=max(int(reply["king"]["peak_mb"]), fpk),
+                                     audit_max_rel=famr, fresh_walls=fw)
             arrays["bar_q"] = pack(kq)            # non-finite rows = the bar's window faults
             arrays["ref_q"] = pack(rq)            # the entry must beat BOTH kings
         except SandboxInfraError as e:
@@ -568,15 +662,38 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     try:
         sess, eq = _run_model(work, code_root, req / "entry", ent_spec, hists, order, horizons,
                               limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
-                              timeouts=timeouts, side_arrays=side_arrays, audit=audit,
+                              timeouts=t_main, side_arrays=side_arrays, audit=audit,
                               audit_tol=audit_tol, audit_timeout=a_timeout)
+        smoke = [int(i) for i in spec.get("smoke") or ()]
+        smoke_h = int(spec["smoke_horizon"]) if spec.get("smoke_horizon") is not None else 0
+        pre = None
+        fresh_walls: list = []
         try:
-            ew = np.asarray(sess.walls, dtype=np.float64)
+            ew_main, peak, amr = list(sess.walls), int(sess.peak_mb), sess.audit_max_rel
+            report = sess.report
+            if fresh:
+                # the fresh launch needs the GPU to itself (one model at a time):
+                # export the smoke graph from THIS session first, then close it
+                pre = _export_smoke(sess, spec, hists, horizons, side_arrays, ent_spec)
+        except BaseException:
+            sess.close()
+            raise
+        if fresh:
+            sess.close()
+            eq, fresh_walls, fpk, amr = _fresh_pass(
+                work, code_root, req / "entry", ent_spec, hists, horizons, fresh, eq,
+                limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=t_fresh,
+                side_arrays=side_arrays, audit_tol=audit_tol, audit_timeout=a_timeout)
+            peak = max(peak, fpk)
+        try:
+            ew = np.asarray(ew_main + fresh_walls, dtype=np.float64)
             ratio = float(ew.sum() / max(kw.sum(), 1e-9))
             worst = float(np.max(ew / np.maximum(kw, 1e-9)))
-            reply["entry"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb,
-                              "report": sess.report, "wall_ratio": ratio,
-                              "worst_batch_ratio": worst, "audit_max_rel": sess.audit_max_rel}
+            reply["entry"] = {"ok": True, "walls": list(ew_main) + fresh_walls, "peak_mb": peak,
+                              "report": report, "wall_ratio": ratio,
+                              "worst_batch_ratio": worst, "audit_max_rel": amr}
+            if fresh:
+                reply["entry"]["fresh_walls"] = fresh_walls
             if defence:
                 graph = None
             else:
@@ -587,16 +704,11 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
                                                  f"{k_arch}")
                 if worst > slack * k_arch:
                     raise EntryFault("too_slow", f"a batch ran {worst:.2f} x the lane D king")
-                smoke = [int(i) for i in spec["smoke"]]
-                smoke_h = int(spec["smoke_horizon"])
-                if not smoke or any(np.ndim(hists[i]) != 1 or horizons[i] != smoke_h
-                                    for i in smoke):
-                    raise SandboxInfraError("smoke windows must be univariate at smoke_horizon")
-                graph, consts = sess.export([hists[i] for i in smoke], smoke_h,
-                                            side=model_side(side_arrays,
-                                                            ent_spec["side_inputs"], smoke))
+                graph, consts = pre if fresh else _export_smoke(sess, spec, hists, horizons,
+                                                                side_arrays, ent_spec)
         finally:
-            sess.close()
+            if not fresh:
+                sess.close()
         arrays["entry_q"] = pack(eq)
         if graph is not None:
             # 3. the trusted verifier (no miner code)

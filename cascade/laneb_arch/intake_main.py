@@ -133,6 +133,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from ..shared.chain import ChainClient
     from ..shared.config import load_chain_config
     from ..shared.config.lane_d_ops import lane_d_ops_config
+    from ..shared.entry_crypt import UploadPolicy
     from .config import load_arch_config
     from .intake import ArchIntake, IntakeApp
 
@@ -146,7 +147,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     vault = VaultClient(VaultEndpoint.from_storage(cfg.storage, bucket=ops.vault_bucket))
     intake = ArchIntake(storage=S3VaultStorage(vault), reads=ChainArchReads(client),
                         minter=HippiusMultipartMinter(vault), cfg=arch,
-                        contexts=cfg.lane_d.contexts, state_dir=state_dir, now=time.time)
+                        contexts=cfg.lane_d.contexts, state_dir=state_dir, now=time.time,
+                        policy=UploadPolicy.from_ops(ops))
+    # owner 2026-12-26: new uploads are sealed to [lane_d_ops] entry_pubkey (the
+    # lane B intake reads no file: it needs no private key)
+    if intake.policy.public is None and not intake.policy.allow_plaintext:
+        log.error("laneb_arch_intake_no_entry_key [lane_d_ops] entry_pubkey is not set: every "
+                  "new submit is refused (entry_key_unconfigured)")
     stop = threading.Event()
 
     def tick():

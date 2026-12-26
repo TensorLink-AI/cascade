@@ -74,6 +74,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from .config import public_keep
 from .events import emit
 from .pod import PodHandle, PodInfraError
 
@@ -1286,14 +1287,14 @@ class Dispatcher:
             # owner 2026-12-23: the benchmark suites (bench_public), drawn by
             # the eval host from its pinned copy at the settlement block hash
             pub = {"suites": sorted(suites), "root": str(self.rt.cfg.public_bench_root),
-                   "n_keep": int(self.rt.cfg.public_windows)}
+                   "n_keep": public_keep(self.rt.cfg)}
         elif self.cfg.public_indexes and want_public:
             from ..validator.lane_d import public_draws
             from ..validator.lane_d_public import draw_series
 
             draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
             pub = {"draws": draws, "series": draw_series(draws),
-                   "n_keep": int(self.rt.cfg.public_windows)}
+                   "n_keep": public_keep(self.rt.cfg)}
         return {"schema": "laneb-arch-host-windows-request/1",
                 "snapshot": str(p.pin["snapshot"]), "pool_sha256": str(p.pin["sha256"]),
                 "lane_d": lane_d_config_record(p.lane_d_cfg),

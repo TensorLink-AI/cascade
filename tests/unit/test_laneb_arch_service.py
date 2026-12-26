@@ -730,3 +730,223 @@ def test_the_scrub_command_removes_the_entry_king_and_stages(tmp_path):
     assert argv[0] == "ssh" and argv[-1] == (
         "rm -rf /workspace/laneb_arch/req /workspace/laneb_arch/out "
         "/workspace/laneb_arch/bench /tmp/_laneb_arch_* /tmp/laneb-base-*")
+
+
+# ── augmentation guard ("edge retention", owner 2026-12-26 + red team) ─────
+
+AUG_KW = {"aug_windows": 40, "aug_min_windows": 20, "public_suites": ("gift",)}
+
+
+def _hk(a) -> str:
+    return hashlib.sha256(np.asarray(a, dtype=np.float64).tobytes()).hexdigest()
+
+
+def _aug_ctx(tmp_path, monkeypatch, *, mode, memoriser=False, king_kind="lane_d", **kw):
+    """A job with the guard in ``mode`` and 60 extra public candidates (the
+    withheld twins come from them). The fake pod forecasts every window
+    around its true target; a ``memoriser`` entry is near-perfect on the
+    public half only (it memorised it) and exactly the bar elsewhere (live
+    and aug windows), so its edge does not survive the augmentation."""
+    from dataclasses import replace
+
+    import cascade.laneb_arch.config as C
+    import cascade.laneb_arch.service as S
+
+    monkeypatch.setattr(C, "AUG_MIN_PUBLIC", 16)        # the test suite is small
+    ctx, key, prov = _ctx(tmp_path, king_kind=king_kind)
+    ctx.cfg = replace(CFG, aug_guard_mode=mode, **{**AUG_KW, **kw})
+    rng = np.random.default_rng(7)
+    extra = [_win(100 + i, 4100, rng, public=True) for i in range(60)]
+    ctx.public = list(ctx.public) + extra
+    targets = ctx.transport(None).targets
+    for w in extra:
+        targets[_hk(w["history"])] = w["target"]
+    seen = {"made": [], "parents": [], "partners": []}
+    real = S.augment_windows
+
+    def spy(parents, partners, **k):
+        out = real(parents, partners, **k)
+        seen["parents"] = [w["window_id"] for w in parents]
+        seen["partners"] = [w["window_id"] for w in partners]
+        for w in out:
+            targets[_hk(w["history"])] = w["target"]
+            seen["made"].append({"id": w["window_id"], "history": np.array(w["history"]),
+                                 "target": np.array(w["target"]), "parent": w["parent"]})
+        return out
+
+    monkeypatch.setattr(S, "augment_windows", spy)
+    if memoriser:
+        _memorise(ctx, {_hk(w["history"]) for w in ctx.public})
+    return ctx, key, prov, seen
+
+
+def _memorise(ctx, public_hashes):
+    """The entry's forecasts = the bar's on every window that is not a
+    (memorised) public original."""
+    from cascade.laneb_arch.stats import unpack, window_shapes
+
+    real = ctx.transport
+
+    def spy(pod):
+        tr = real(pod)
+        orig = tr.pull
+
+        def pull(local):
+            orig(local)
+            spec = tr.spec
+            hs = tr.hists
+            shapes = window_shapes([{"history": h, "h": z}
+                                    for h, z in zip(hs, spec["horizons"], strict=True)])
+            with np.load(local / "forecasts.npz") as z:
+                arrays = {k: np.array(z[k]) for k in z.files}
+            bar, ent = unpack(arrays["bar_q"], shapes), unpack(arrays["entry_q"], shapes)
+            for i, h in enumerate(hs):
+                if _hk(h) not in public_hashes:
+                    ent[i] = bar[i]
+            arrays["entry_q"] = pack(ent)
+            np.savez(local / "forecasts.npz", **arrays)
+        tr.pull = pull
+        return tr
+
+    ctx.transport = spy
+
+
+def _spy_request(ctx, seen):
+    real = ctx.transport
+
+    def spy(pod):
+        tr = real(pod)
+        orig = tr.push_dir
+
+        def push_dir(local, name):
+            seen["spec"] = json.loads((Path(local) / "request.json").read_text())
+            with np.load(Path(local) / "histories.npz") as z:
+                seen["hists"] = [z[k] for k in z.files]
+            orig(local, name)
+        tr.push_dir = push_dir
+        return tr
+
+    ctx.transport = spy
+
+
+def test_off_adds_no_aug_window_and_no_row_field(tmp_path):
+    ctx, key, _ = _ctx(tmp_path)
+    assert ctx.cfg.aug_guard_mode == "off"
+    seen = {}
+    _spy_request(ctx, seen)
+    assert run_job(ctx, key) == "judged"
+    assert "fresh" not in seen["spec"] and seen["spec"]["audit"]
+    row = Ledger(ctx.state).get(key)["row"]
+    assert not [k for k in row if k.startswith("aug") or k == "king_aug_guard"]
+
+
+def test_shadow_never_changes_passed(tmp_path, monkeypatch):
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ctx, key, _, seen = _aug_ctx(tmp_path, monkeypatch, mode="shadow", memoriser=True)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    g = row["aug_guard"]
+    assert g["mode"] == "shadow" and g["ok"] is False
+    assert g["aug_combined_lcb"] < 0.03 <= row["target_lcb"]
+    assert row["passed"] is True and "aug" not in row["guard_reason"]
+    assert row["king_aug_guard"] is None                  # the slot is vacant
+    assert row["aug_n"] == len(seen["made"]) == 40 == g["n_aug"]
+    assert g["credit"] == min(g["x_public"], g["x_aug"] / 0.85)
+    assert set(g["by_transform"]) <= {"mix_live", "tirex", "spikes"} and g["by_family"]
+    assert frozen_row_problem(row, TERMS) is None
+    json.dumps(row, allow_nan=False)
+
+
+def test_enforce_turns_a_memoriser_pass_into_a_fail(tmp_path, monkeypatch):
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ctx, key, prov, _ = _aug_ctx(tmp_path / "m", monkeypatch, mode="enforce", memoriser=True)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["aug_guard"]["ok"] is False and row["passed"] is False
+    assert "aug combined LCB" in row["guard_reason"] and row["target_lcb"] >= 0.03
+    assert frozen_row_problem(row, TERMS) is None and prov.terminated == ["pod0"]
+    ctx, key, _, _ = _aug_ctx(tmp_path / "h", monkeypatch, mode="enforce")
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["aug_guard"]["ok"] is True and row["passed"] is True
+    assert row["aug_combined_lcb"] >= 0.03 and frozen_row_problem(row, TERMS) is None
+
+
+def test_the_sitting_king_gets_its_own_retention(tmp_path, monkeypatch):
+    ctx, key, _, _ = _aug_ctx(tmp_path, monkeypatch, mode="shadow", king_kind="arch")
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    k = row["king_aug_guard"]
+    assert k["schema"] == "laneb-arch-aug/1" and k["n_aug"] == 40
+    for f in ("aug_combined_lcb", "x_public", "x_aug", "credit", "d", "by_family"):
+        assert f in k and f in row["aug_guard"]
+    assert "aug_guard_lane_d" in row                     # both kings: one guard per bar
+
+
+def test_twins_withheld_partners_fresh_and_a_fresh_launch_layout(tmp_path, monkeypatch):
+    ctx, key, _, seen = _aug_ctx(tmp_path, monkeypatch, mode="shadow")
+    _spy_request(ctx, seen)
+    assert run_job(ctx, key) == "judged"
+    spec, hists = seen["spec"], seen["hists"]
+    assert spec["n"] == len(hists) == len(spec["ids"]) and len(set(spec["ids"])) == spec["n"]
+    aug_at = {_hk(m["history"]): m for m in seen["made"]}
+    idx = [i for i, h in enumerate(hists) if _hk(h) in aug_at]
+    assert len(idx) == 40
+    # twins withheld: no parent series is a window of the request
+    parents = {w["window_id"]: w for w in ctx.public if w["window_id"] in seen["parents"]}
+    assert len(parents) == 40
+    req_hashes = {_hk(h) for h in hists}
+    assert not {_hk(w["history"]) for w in parents.values()} & req_hashes
+    # partners: live-pool series the job does not use as live windows
+    live_ids = {w["window_id"] for w in ctx.live if _hk(w["history"]) in req_hashes}
+    assert live_ids and seen["partners"] and not set(seen["partners"]) & live_ids
+    # never an aug target in histories.npz (a censored point sits at a history quantile)
+    for i in idx:
+        t = aug_at[_hk(hists[i])]["target"]
+        own = t[np.isfinite(t) & ~np.isin(t, hists[i])]
+        assert own.size
+        for h in hists:
+            assert not np.isin(own, h).any()
+    # the fresh launch: aug windows only there (with decoys), every audit there
+    fresh = spec["fresh"]
+    main = {i for b in spec["order"] for i in b}
+    f = {i for b in fresh["order"] for i in b}
+    assert set(idx) == f - set(fresh["decoys"]) and not set(idx) & main
+    assert set(fresh["decoys"]) <= main and len(fresh["decoys"]) == 20
+    assert spec["audit"] == [] and len(set(fresh["audit"]) & set(idx)) == 8   # ceil(0.2 x 40)
+    assert not set(idx) & set(spec["smoke"])
+    from cascade.laneb_arch.pod_job import split_orders
+    split_orders(spec, spec["n"], spec["horizons"])      # the pod accepts the layout
+
+
+def test_too_few_aug_windows_is_ours_and_rents_nothing_under_enforce(tmp_path, monkeypatch):
+    # no partner pool and only spikes ... but every candidate taken: zero parents
+    ctx, key, prov, _ = _aug_ctx(tmp_path / "e", monkeypatch, mode="enforce",
+                                 aug_windows=40, aug_min_windows=40)
+    ctx.public = ctx.public[:24]                          # nothing left to withhold
+    assert run_job(ctx, key) == "failed"
+    job = Ledger(ctx.state).get(key)
+    assert job["error"].startswith("aug_short") and prov.rented == []
+    ctx, key, _, _ = _aug_ctx(tmp_path / "s", monkeypatch, mode="shadow")
+    ctx.public = ctx.public[:24]
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is True and row["aug_guard"]["reason"].startswith("aug_short")
+
+
+def test_dispatch_asks_the_host_for_the_withheld_twins_too():
+    from dataclasses import replace
+
+    from cascade.laneb_arch.config import public_keep
+
+    assert public_keep(CFG) == CFG.public_windows
+    import cascade.laneb_arch.config as C
+    old = C.AUG_MIN_PUBLIC
+    try:
+        C.AUG_MIN_PUBLIC = 16
+        c = replace(CFG, aug_guard_mode="shadow", aug_windows=40, aug_min_windows=20)
+    finally:
+        C.AUG_MIN_PUBLIC = old
+    assert public_keep(c) == CFG.public_windows + 40

@@ -33,6 +33,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -44,6 +45,8 @@ import numpy as np
 
 from . import SLOT
 from .artifact import ArtifactRefused, check_entry
+from .augment import DECOY_FRACTION, augment_windows
+from .augment import HALF as AUG
 from .config import (
     ArchConfig,
     ConsensusTerms,
@@ -61,6 +64,8 @@ from .pod_job import REPLY_SCHEMA, REQUEST_SCHEMA
 from .side import SIDE_SCHEMA, SideLeak, side_request
 from .stats import (
     JobFailed,
+    apply_aug_guard,
+    aug_guard,
     defence_verdict,
     entry_fault_verdict,
     entry_forecast_problem,
@@ -72,7 +77,15 @@ from .stats import (
     window_h,
     window_shapes,
 )
-from .windows import audit_indices, draw, draw_seed, judging_open, opaque_ids, window_ids_sha256
+from .windows import (
+    audit_indices,
+    draw,
+    draw_seed,
+    judging_open,
+    opaque_ids,
+    series_key,
+    window_ids_sha256,
+)
 
 _log = logging.getLogger("cascade.laneb_arch")
 
@@ -284,6 +297,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     public idx, request facts for the row)."""
     defence = is_defence(job)
     windows = [("live", w) for w in live] + [("public", w) for w in public]
+    windows += [(AUG, w) for w in _aug_windows(ctx, job, live, public, defence)]
     seed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                      entry_digest=job["entry_digest"], king_digest=job["king_digest"],
                      half="order")
@@ -291,24 +305,51 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     ordered = [windows[int(i)] for i in perm]
     n = len(ordered)
     horizons = [window_h(w, ctx.horizon) for _h, w in ordered]
-    order = h_batches(horizons, int(ctx.cfg.batch_windows))
+    plain = [i for i, (h, _w) in enumerate(ordered) if h != AUG]
+    augs = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
+    order = _sub_batches(plain, horizons, int(ctx.cfg.batch_windows))
     smoke, smoke_h = smoke_windows(ordered, horizons, context=art.context,
                                    k=ctx.cfg.smoke_windows)
     if len(smoke) < ctx.cfg.smoke_windows and not defence:
         raise JobFailed("smoke_short", f"{len(smoke)} univariate public windows at one h reach "
                                        f"context {art.context}")
-    audit = audit_indices(n, seed=draw_seed(settlement=job["settlement"],
-                                            block_hash=ctx.block_hash,
-                                            entry_digest=job["entry_digest"],
-                                            king_digest=job["king_digest"], half="audit"),
-                          fraction=ctx.cfg.singleton_audit_fraction)
+    # aug windows (owner 2026-12-26) are audited apart, at aug_audit_fraction;
+    # without them this is the unchanged draw over every window
+    audit = [plain[j] for j in audit_indices(
+        len(plain), seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+                                   entry_digest=job["entry_digest"],
+                                   king_digest=job["king_digest"], half="audit"),
+        fraction=ctx.cfg.singleton_audit_fraction)]
+    if augs:
+        audit = sorted(audit + [augs[j] for j in audit_indices(
+            len(augs), seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+                                      entry_digest=job["entry_digest"],
+                                      king_digest=job["king_digest"], half="aug_audit"),
+            fraction=ctx.cfg.aug_audit_fraction)])
+    fresh = None
+    if augs:
+        # red team 2026-12-26: the aug windows, mixed with decoys (plain windows
+        # forecast again), and EVERY singleton audit run in a FRESH sandbox
+        # launch of each miner model (no state shared with the main pass)
+        k = min(len(plain), int(math.ceil(DECOY_FRACTION * len(augs))))
+        dseed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+                          entry_digest=job["entry_digest"], king_digest=job["king_digest"],
+                          half="aug_decoys")
+        decoys = sorted(plain[int(j)] for j in
+                        np.random.default_rng(dseed).choice(len(plain), size=k, replace=False))
+        fresh = {"order": _sub_batches(sorted(augs + decoys), horizons,
+                                       int(ctx.cfg.batch_windows)),
+                 "decoys": decoys, "audit": audit}
+        audit = []
     req.mkdir(parents=True, exist_ok=True)
     np.savez(req / "histories.npz",
              **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
                 for i, (_h, w) in enumerate(ordered)})
     king_side = tuple(king_art.side_inputs) if king_art is not None else ()
     channels = sorted(set(art.side_inputs) | set(king_side))
-    facts: dict = {"audit_n": len(audit)}
+    facts: dict = {"audit_n": len(fresh["audit"] if fresh else audit)}
+    if fresh:
+        facts.update(aug_n=len(augs), aug_decoys=len(fresh["decoys"]))
     if channels:
         try:
             side = side_request(ordered, channels, effective_pins(ctx.cfg))
@@ -336,6 +377,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
                        "ablate_layer_min": ctx.cfg.ablate_layer_min,
                        "ablate_seed": int(seed % (2 ** 31))},
             "ids": opaque_ids([w for _h, w in ordered], seed),
+            **({"fresh": fresh} if fresh else {}),
             # owner 2026-12-10 (option A): the pinned base model, run by the
             # pod in its own runtime image; the box's base_skill needs base_q
             "base": (dict(ctx.cfg.base_model)
@@ -355,6 +397,41 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     live_idx = [i for i, (h, _w) in enumerate(ordered) if h == "live"]
     pub_idx = [i for i, (h, _w) in enumerate(ordered) if h == "public"]
     return ordered, live_idx, pub_idx, facts
+
+
+def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
+                 defence: bool) -> list[dict]:
+    """The augmentation guard's windows (owner 2026-12-26, :mod:`.augment`;
+    none when the guard is off or for a defence job). The parents are public
+    candidates the job's public half did NOT take (twins withheld, red team
+    2026-12-26); the ``mix_live`` partners are live-pool candidates whose
+    series the job does not use as live windows (none = no ``mix_live``).
+    Under ``enforce`` too few is ``aug_short`` before any rental (ours:
+    retried, never charged)."""
+    cfg = ctx.cfg
+    mode = getattr(cfg, "aug_guard_mode", "off")
+    if mode == "off" or defence:
+        return []
+    taken = {series_key(w) for w in list(live) + list(public)}
+    parents = draw(list(ctx.public), int(cfg.aug_windows),
+                   seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+                                  entry_digest=job["entry_digest"],
+                                  king_digest=job["king_digest"], half="aug_parents"),
+                   per_source_cap=1.0, taken=taken)
+    used = {series_key(w) for w in live}
+    partners = [w for w in ctx.live if series_key(w) not in used]
+    out = augment_windows(parents, partners, block_hash=ctx.block_hash,
+                          settlement=int(job["settlement"]), families=tuple(cfg.aug_families),
+                          horizon=ctx.horizon)
+    if mode == "enforce" and len(out) < int(cfg.aug_min_windows):
+        raise JobFailed("aug_short", f"{len(out)} aug windows < {cfg.aug_min_windows}")
+    return out
+
+
+def _sub_batches(idx: Sequence[int], horizons: Sequence[int], bw: int) -> list[list[int]]:
+    """:func:`h_batches` over the windows ``idx`` (in their shuffled order)."""
+    idx = list(idx)
+    return [[idx[j] for j in b] for b in h_batches([horizons[i] for i in idx], bw)]
 
 
 def _ref_spec(ctx: JobContext) -> dict:
@@ -755,6 +832,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     live_w = [ordered[i][1] for i in live_idx]
     pub_w = [ordered[i][1] for i in pub_idx]
     floor = ctx.cfg.window_ratio_floor
+    halves: dict = {}
 
     def verdict_vs(bq, tag):
         lh = score_half(live_w, _at(bq, live_idx), _at(ent_q, live_idx), horizon=ctx.horizon,
@@ -763,6 +841,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
                         public=True, floor=floor, **_base_kw(ctx, base_q, pub_idx))
         emit("score", "ok", key, vs=tag, live=int(lh.x.size), public=int(ph.x.size),
              bar_faults=lh.bar_faults + ph.bar_faults)
+        halves[tag] = (lh, ph, bq)               # the augmentation guard reuses them
         return judge(lh, ph, ctx.terms, seed=f"laneb-arch|{key}" + ("" if tag == "bar" else
                                                                     f"|{tag}"),
                      public_expected=len(pub_w), public_weight=ctx.cfg.public_weight,
@@ -777,10 +856,89 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         if not ref_q or entry_forecast_problem(ref_q, shapes) is not None:
             raise PodInfraError("lane D king forecasts missing / unusable")
         v, extra = judge_both(v, verdict_vs(ref_q, "lane_d"))
-    row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"], provenance={**prov, **extra})
+    v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
+                         bar_q, base_q, v)
+    row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
+                      provenance={**prov, **extra, **aug})
     led.judged(key, row)
     emit("verdict", "ok", key, passed=v.passed, lcb=v.target_lcb)
     return "judged"
+
+
+def _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q, bar_q,
+                base_q, v):
+    """The augmentation guard (owner 2026-12-26 + red team, :func:`.stats.
+    aug_guard`): ``(verdict, row fields)``. The aug windows are scored with
+    the VERDICT's own statistic against every bar the verdict used
+    (``halves``: the live / public halves already scored, reused). Row
+    fields: ``aug_guard`` (the entry vs the bar), ``aug_guard_lane_d`` (vs
+    the lane D king, both-kings rule only), ``aug_combined_lcb`` (the
+    smaller) and ``king_aug_guard`` (the sitting arch king's own numbers vs
+    the reference; None while the slot is vacant). ``shadow`` never changes
+    the verdict; ``enforce`` turns a pass into a fail when any guard's
+    ``aug_combined_lcb < gain_margin``. ``aug_short`` is ours (retried)
+    under ``enforce``; in ``shadow`` it is only recorded."""
+    cfg = ctx.cfg
+    mode = getattr(cfg, "aug_guard_mode", "off")
+    if mode == "off":
+        return v, {}
+    aug_idx = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
+
+    def retention(lh, ph, bq, eq, tag, keep=None):
+        ix = [i for i in aug_idx if keep is None or keep[i]]
+        aw = [ordered[i][1] for i in ix]
+        if not aw:
+            raise JobFailed("aug_short", "0 aug windows")
+        ah = score_half(aw, _at(bq, ix), _at(eq, ix), horizon=ctx.horizon, public=True,
+                        floor=cfg.window_ratio_floor, **_base_kw(ctx, base_q, ix))
+        if ah.dropped:
+            raise JobFailed("aug_unscorable", f"{ah.dropped} aug windows without scale")
+        return aug_guard(lh, ph, ah, [str(w.get("aug_family", "")) for w in aw], ctx.terms,
+                         w=cfg.public_weight, div=cfg.aug_credit_div,
+                         seed=f"laneb-arch-aug|{key}|{tag}", min_windows=cfg.aug_min_windows,
+                         mode=mode)
+
+    def short(e: JobFailed) -> dict:
+        return {"schema": "laneb-arch-aug/1", "mode": mode, "ok": None,
+                "reason": f"{e.code}: {e.detail}"[:200]}
+
+    fields: dict = {}
+    guards = []
+    try:
+        for tag, (lh, ph, bq) in halves.items():
+            guards.append(retention(lh, ph, bq, ent_q, tag))
+        fields["aug_guard"] = guards[0].row()
+        if len(guards) > 1:
+            fields["aug_guard_lane_d"] = guards[1].row()
+        fields["aug_combined_lcb"] = fields["aug_guard"]["aug_combined_lcb"] if len(guards) == 1 \
+            else min(g.aug_combined_lcb for g in guards)
+    except JobFailed as e:
+        if mode == "enforce" or e.code != "aug_short":
+            raise
+        guards, fields["aug_guard"] = [], short(e)
+    fields["king_aug_guard"] = None
+    if job["king_kind"] == "arch" and ref_q and bar_q:
+        # the sitting king's own retention vs the reference, from its forecasts
+        # (windows where it faulted are left out)
+        keep = [bool(np.isfinite(q).all()) for q in bar_q]
+        lw = [i for i in live_idx if keep[i]]
+        pw = [i for i in pub_idx if keep[i]]
+        try:
+            lh = score_half([ordered[i][1] for i in lw], _at(ref_q, lw), _at(bar_q, lw),
+                            horizon=ctx.horizon, public=False, floor=cfg.window_ratio_floor,
+                            **_base_kw(ctx, base_q, lw))
+            ph = score_half([ordered[i][1] for i in pw], _at(ref_q, pw), _at(bar_q, pw),
+                            horizon=ctx.horizon, public=True, floor=cfg.window_ratio_floor,
+                            **_base_kw(ctx, base_q, pw))
+            fields["king_aug_guard"] = retention(lh, ph, ref_q, bar_q, "king", keep).row()
+        except JobFailed as e:
+            if e.code not in ("aug_short", "no_windows"):
+                raise
+            fields["king_aug_guard"] = short(e)
+    out = apply_aug_guard(v, guards, mode)
+    emit("score", "ok", key, vs="aug", mode=mode, n_aug=len(aug_idx),
+         lcb=fields.get("aug_combined_lcb"), blocked=bool(v.passed and not out.passed))
+    return out, fields
 
 
 def terminate_leftovers(state, provider: PodProvider, persist: Callable[[], None]) -> int:

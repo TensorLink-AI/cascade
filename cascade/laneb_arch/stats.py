@@ -44,6 +44,12 @@ D's ``score_window``: per-channel CRPS / MASE, then the channel mean), its
 missing target points masked by lane D's scorers. Forecasts are ragged
 (:func:`window_shapes`) and travel flat (:func:`pack` / :func:`unpack`).
 
+AUGMENTATION GUARD (owner 2026-12-26, ``aug_guard_mode``; :func:`aug_guard`,
+:mod:`.augment`): the verdict's own per-window statistic on augmented copies
+of withheld public series; the public half is credited at ``min(public,
+aug / aug_credit_div)`` in an extra combined LCB that must also reach
+``gain_margin``. Main-only; it only ever turns a pass into a fail.
+
 The row is a frozen-format SINGLE-TARGET lane B verdict row (no
 ``targets`` / ``gain_bar`` keys), so the frozen 890fe6d1
 ``_lane_b_row_verdict`` checks exactly ``passed => target_lcb >=
@@ -55,7 +61,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -480,6 +486,197 @@ def verdict_row(v: Verdict, *, hotkey: str, uid: int, provenance: Mapping) -> di
             raise ValueError(f"provenance key {k!r} collides with a verdict field")
         row[k] = val
     return row
+
+
+# ── augmentation guard ("edge retention", owner 2026-12-26) ─────────────────
+#
+# Red-team revision (2026-12-26): the per-window statistic is the VERDICT's
+# own (score_half; base_skill = 0.5 CRPS term + 0.5 MASE term, clip
+# +- base_clip), so a model cannot hide a memorised future in the median
+# behind wide quantiles. The public half is CREDITED at
+#     credit = min(mean x_public, mean x_aug / aug_credit_div)
+# and the guard's statistic is the combined (1 - w) live + w credit, its LCB
+# from ONE joint cluster draw (the public and aug windows share the public
+# half's dataset clusters). A pass needs aug_combined_lcb >= gain_margin on
+# top of the frozen verdict: sandbagging the public half lowers the credit,
+# never raises it. Main-only and pass-blocking only: the signed row's fields
+# and its frozen-derivable verdict are untouched (frozen_row_problem holds).
+
+AUG_MODES = ("off", "shadow", "enforce")
+AUG_SCHEMA = "laneb-arch-aug/1"
+
+
+def _codebook(groups: Sequence[Sequence]) -> list[np.ndarray]:
+    """Shared cluster codes across one draw group's members (first seen,
+    member order): ``[codes of member m]``."""
+    book: dict = {}
+    out = []
+    for clusters in groups:
+        out.append(np.asarray([book.setdefault(c, len(book)) for c in clusters],
+                              dtype=np.int64))
+    return out
+
+
+def joint_boot(groups: Sequence[Sequence[tuple]], *, B: int, seed: str
+               ) -> list[list[tuple[float, np.ndarray]]]:
+    """The joint cluster bootstrap: ``groups`` is ``[[(x, clusters), ...],
+    ...]`` in a fixed order. ONE ``(B, g)`` cluster draw per GROUP (one
+    generator seeded by ``seed``, groups in order) over the group's shared
+    codebook; every member of a group is resampled with the SAME clusters.
+    Returns, per member, ``(point mean, (B,) replicate means)``. A replicate
+    that draws no window of a member takes that member's point mean. A
+    one-member group is exactly :func:`parts_linear_lcb`'s draw."""
+    from ..eval.bootstrap import _seed_to_int
+
+    rng = np.random.default_rng(_seed_to_int(seed))
+    out = []
+    for members in groups:
+        xs = [np.asarray(x, dtype=np.float64) for x, _c in members]
+        codes = _codebook([list(c) for _x, c in members])
+        g = max(int(c.max()) + 1 for c in codes)
+        idx = rng.integers(0, g, size=(int(B), g))
+        res = []
+        for x, c in zip(xs, codes, strict=True):
+            if x.size == 0:
+                res.append((float("nan"), np.full(int(B), np.nan)))
+                continue
+            cnt = np.bincount(c, minlength=g).astype(np.float64)[idx].sum(axis=1)
+            s = np.bincount(c, weights=x, minlength=g)[idx].sum(axis=1)
+            t = float(x.mean())
+            res.append((t, np.where(cnt > 0, s / np.maximum(cnt, 1.0), t)))
+        out.append(res)
+    return out
+
+
+def studentised_lcb(t: float, T: np.ndarray, alpha: float) -> float:
+    """``parts_linear_lcb``'s studentised bootstrap bound of a point ``t``
+    from its replicates ``T``."""
+    se = max(float(np.std(T, ddof=1)), 1e-12)
+    crit = float(np.quantile((t - T) / se, 1.0 - float(alpha)))
+    return float(t - crit * se)
+
+
+def joint_linear_lcb(groups, weights, *, alpha: float, B: int, seed: str) -> float:
+    """The LCB of ``sum w_gm mean(x_gm)`` with SIGNED weights (negative ones
+    kept, unlike :func:`parts_linear_lcb`), every group one joint draw."""
+    boot = joint_boot(groups, B=B, seed=seed)
+    t, T = 0.0, np.zeros(int(B))
+    for res, ws in zip(boot, weights, strict=True):
+        for (tm, Tm), w in zip(res, ws, strict=True):
+            t += float(w) * tm
+            T = T + float(w) * Tm
+    return studentised_lcb(t, T, alpha)
+
+
+def aug_credit_lcb(live: HalfScores, public: HalfScores, aug: HalfScores, *, w: float,
+                   div: float, alpha: float, B: int, seed: str) -> tuple[float, float, float]:
+    """``(lcb, point, credit)`` of ``(1 - w) live + w min(public, aug / div)``:
+    the live half one draw, the public and aug halves ONE joint draw over
+    the public half's dataset clusters (each replicate takes the min of its
+    own resampled means)."""
+    boot = joint_boot([[(live.x, live.clusters)],
+                       [(public.x, public.clusters), (aug.x, aug.clusters)]], B=B, seed=seed)
+    (tl, Tl), = boot[0]
+    (tp, Tp), (ta, Ta) = boot[1]
+    w = float(w)
+    credit = min(tp, ta / float(div))
+    t = (1.0 - w) * tl + w * credit
+    T = (1.0 - w) * Tl + w * np.minimum(Tp, Ta / float(div))
+    return studentised_lcb(t, T, alpha), float(t), float(credit)
+
+
+@dataclass(frozen=True)
+class AugGuard:
+    """One model's edge retention against one bar. ``ok`` = its
+    ``aug_combined_lcb >= gain_margin``."""
+
+    mode: str
+    ok: bool
+    aug_combined_lcb: float
+    aug_combined_gain: float
+    x_public: float                  # mean x over the public half (the "full" x)
+    x_aug: float                     # mean x over the aug windows
+    credit: float                    # min(x_public, x_aug / div)
+    d: float                         # x_aug - x_public
+    d_paired: float | None           # the same, paired by dataset cluster
+    n_aug: int
+    n_public: int
+    div: float
+    by_family: dict                  # {stack label: [n, mean x]}
+    by_transform: dict               # {transform: [n, mean x]} over the stacks holding it
+    reason: str = ""
+
+    def row(self) -> dict:
+        """The row field (finite floats only: a receipt never carries NaN)."""
+        def f(v):
+            return float(v) if v is not None and math.isfinite(float(v)) else None
+        return {"schema": AUG_SCHEMA, "mode": self.mode, "ok": bool(self.ok),
+                "aug_combined_lcb": f(self.aug_combined_lcb),
+                "aug_combined_gain": f(self.aug_combined_gain),
+                "x_public": f(self.x_public), "x_aug": f(self.x_aug), "credit": f(self.credit),
+                "retention": f(self.x_aug / self.x_public) if self.x_public else None,
+                "d": f(self.d), "d_paired": f(self.d_paired), "n_aug": int(self.n_aug),
+                "n_public": int(self.n_public), "credit_div": float(self.div),
+                "by_family": {k: [int(n), f(m)] for k, (n, m) in sorted(self.by_family.items())},
+                "by_transform": {k: [int(n), f(m)]
+                                 for k, (n, m) in sorted(self.by_transform.items())},
+                "reason": self.reason}
+
+
+def _paired(public: HalfScores, aug: HalfScores) -> float | None:
+    """Mean over the dataset clusters present in both halves of
+    ``mean x_aug - mean x_public`` (the twins are withheld, so pairing is
+    by dataset)."""
+    def means(h):
+        acc: dict = {}
+        for c, x in zip(h.clusters, h.x, strict=True):
+            acc.setdefault(c, []).append(float(x))
+        return {c: float(np.mean(v)) for c, v in acc.items()}
+    mp, ma = means(public), means(aug)
+    both = sorted(set(mp) & set(ma))
+    return float(np.mean([ma[c] - mp[c] for c in both])) if both else None
+
+
+def aug_guard(live: HalfScores, public: HalfScores, aug: HalfScores, families: Sequence[str],
+              terms: ConsensusTerms, *, w: float, div: float, seed: str, min_windows: int,
+              mode: str = "shadow") -> AugGuard:
+    """The guard (module comment above). ``families``: each aug window's
+    stack label (``"tirex+mix_live"``), aligned with ``aug.x``. Fewer than
+    ``min_windows`` aug windows is :class:`JobFailed` ``aug_short`` (ours:
+    retried, never charged)."""
+    if aug.x.size < int(min_windows):
+        raise JobFailed("aug_short", f"{aug.x.size} usable aug windows < {int(min_windows)}")
+    if public.x.size == 0 or live.x.size == 0:
+        raise JobFailed("aug_short", "no scorable public / live window")
+    lcb, gain, credit = aug_credit_lcb(live, public, aug, w=w, div=div, alpha=terms.alpha,
+                                       B=terms.bootstrap_B, seed=seed)
+    xp, xa = float(np.mean(public.x)), float(np.mean(aug.x))
+    fam: dict = {}
+    tr: dict = {}
+    for lab, x in zip(families, aug.x, strict=True):
+        fam.setdefault(str(lab), []).append(float(x))
+        for t in str(lab).split("+"):
+            tr.setdefault(t, []).append(float(x))
+    ok = bool(lcb >= terms.gain_margin)
+    reason = "" if ok else (f"aug combined LCB {lcb:.4f} < {terms.gain_margin} (public "
+                            f"{xp:.4f}, aug {xa:.4f}, credit {credit:.4f})")
+    return AugGuard(mode, ok, lcb, gain, xp, xa, credit, xa - xp, _paired(public, aug),
+                    int(aug.x.size), int(public.x.size), float(div),
+                    {k: (len(v), float(np.mean(v))) for k, v in fam.items()},
+                    {k: (len(v), float(np.mean(v))) for k, v in tr.items()}, reason)
+
+
+def apply_aug_guard(v: Verdict, guards: Sequence[AugGuard], mode: str) -> Verdict:
+    """``enforce``: a pass with any failing guard (one per bar the entry
+    must beat) becomes a fail, the reason appended to ``guard_reason``.
+    ``shadow`` / ``off``: ``v`` unchanged. Only ever blocks a pass, so the
+    frozen ``passed =>`` rule still holds on the row."""
+    bad = [g for g in guards if not g.ok]
+    if mode != "enforce" or not bad or not v.passed:
+        return v
+    why = "; ".join(g.reason for g in bad)
+    return replace(v, passed=False,
+                   guard_reason=f"{v.guard_reason}; {why}" if v.guard_reason else why)
 
 
 def frozen_row_problem(row: Mapping, terms: ConsensusTerms) -> str | None:

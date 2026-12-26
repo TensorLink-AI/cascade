@@ -50,3 +50,6 @@ cascade/website/llms-model-design.txt
 # Benchmark-suite public half (owner 2026-12-23): [lane_b_arch] public_suites draws the public
 # half from GIFT-Eval / BOOM / TIME / fev on the lane D eval host (cascade/laneb_arch/bench_public.py).
 tests/unit/test_laneb_arch_bench_public.py
+# Augmentation guard ("edge retention", owner 2026-12-26): aug windows (cascade/laneb_arch/augment.py)
+# and stats.aug_guard; off / shadow / enforce in [lane_b_arch].
+tests/unit/test_laneb_arch_augment.py

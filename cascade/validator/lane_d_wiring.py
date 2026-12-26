@@ -879,17 +879,20 @@ class LaneDStep:
                                    f"settlement {b}: the inputs picked channels by block hash "
                                    f"{str(picked_with)[:18]}, not the boundary's")
         state = self._local_state(inp.house)
-        settled = int(state["boundary"])
+        settled, has_report = int(state["boundary"]), "last_report" in state
+        # 2026-12-26 (memory): settle_lane_d loads the state itself; this
+        # check's copy (~265 MB parsed at 177 MB of JSON) is not held beside it.
+        del state
         latest_b = None if latest is None else int(latest["boundary"])
         if latest_b is not None and latest_b > b:
             cause = LaneDStateError("stale_boundary", f"lane D is published through "
                                     f"{latest_b}; got {b}")
             raise LaneDWiringError("settle_refused", str(cause)) from cause
-        if (0 < settled < b and "last_report" in state
+        if (0 < settled < b and has_report
                 and (latest_b is None or settled > latest_b)):
             latest = self._catch_up(settled, inp, latest)
             latest_b = settled
-        if settled == b and "last_report" in state:
+        if settled == b and has_report:
             # A re-call at a settled boundary: nothing re-scored, no bench.
             published = latest_b == b
             s = self._settle(b, inp,

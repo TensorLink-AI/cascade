@@ -38,6 +38,10 @@ WEIGHT_DTYPES = ("F32", "BF16")
 MAX_PARALLEL_PODS = 8
 
 
+# Owner 2026-12-26 (red team): with the augmentation guard on, the public half
+# the aug twins are withheld from keeps at least this many windows.
+AUG_MIN_PUBLIC = 2000
+
 # Owner 2026-12-10: the base model is Chronos-3 large (1.5B, Apache-2.0).
 # The [lane_b_arch.base_model] pin names this repo; its file sha256s and the
 # runtime image digest are filled in at pod time (base_pin_problems refuses
@@ -171,6 +175,21 @@ class ArchConfig:
     base_model: dict = field(default_factory=dict)
     base_floor: float = 0.1             # denominator >= base_floor x the bar's CRPS
     base_clip: float = 2.0              # each per-window term clipped to +- base_clip
+    # augmentation guard ("edge retention", owner 2026-12-26 + red-team
+    # revision; stats.aug_guard, augment.py): aug_windows copies of public
+    # series WITHHELD from the public half, each under a seeded stack of
+    # transforms (aug_families), forecast in a FRESH sandbox launch with
+    # decoys. The public half is credited at min(public, aug / aug_credit_div)
+    # in an extra combined LCB that must reach gain_margin: "enforce" blocks a
+    # pass below it, "shadow" (owner: 24 h = 8 settlements) only writes the
+    # row fields. aug_credit_div and aug_families are PROVISIONAL (owner: to
+    # be calibrated on Chronos-3 / Timestral / Toto 2 retention). Main-only.
+    aug_guard_mode: str = "off"
+    aug_windows: int = 800
+    aug_families: tuple = ("mix_live", "tirex", "spikes")
+    aug_credit_div: float = 0.85
+    aug_min_windows: int = 300
+    aug_audit_fraction: float = 0.2
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -262,6 +281,7 @@ def config_problems(c: ArchConfig) -> list[str]:
     if not 0.0 < c.singleton_tol <= 1e-2:
         out.append("singleton_tol must be in (0, 0.01]")
     out += public_suite_problems(c)
+    out += aug_config_problems(c)
     out += side_config_problems(c)
     out += base_config_problems(c)
     if not isinstance(c.reference, dict):
@@ -302,6 +322,56 @@ def public_suite_problems(c: ArchConfig) -> list[str]:
     root = c.public_bench_root
     if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/"):
         out.append("public_bench_root must be an absolute path without '..'")
+    return out
+
+
+def public_keep(c: ArchConfig) -> int:
+    """The public candidates the eval host is asked for: the public half,
+    plus (augmentation guard on) the series its aug twins come from, which
+    the half never holds (owner 2026-12-26 red team: twins withheld)."""
+    return int(c.public_windows) + (int(c.aug_windows) if c.aug_guard_mode != "off" else 0)
+
+
+def aug_config_problems(c: ArchConfig) -> list[str]:
+    """The augmentation guard's knobs (owner 2026-12-26)."""
+    from .augment import FAMILIES
+    from .stats import AUG_MODES
+
+    out = []
+    if c.aug_guard_mode not in AUG_MODES:
+        out.append(f"aug_guard_mode must be one of {AUG_MODES}")
+    fams = c.aug_families
+    if not isinstance(fams, (tuple, list)) or any(not isinstance(x, str) for x in fams) \
+            or not fams:
+        out.append("aug_families must be a non-empty list of family names")
+    else:
+        bad = sorted(set(fams) - set(FAMILIES))
+        if bad:
+            out.append(f"aug_families: unknown families {bad} (known {list(FAMILIES)})")
+        if len(set(fams)) != len(fams):
+            out.append("aug_families: a family is named twice")
+    for k in ("aug_windows", "aug_min_windows"):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            out.append(f"{k} must be a positive integer")
+    for k in ("aug_credit_div", "aug_audit_fraction"):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or not 0.0 < float(v) <= 1.0:
+            out.append(f"{k} must be in (0, 1]")
+    if isinstance(c.aug_windows, int) and isinstance(c.aug_min_windows, int) \
+            and c.aug_min_windows > c.aug_windows:
+        out.append("aug_min_windows must be <= aug_windows")
+    if c.aug_guard_mode in ("shadow", "enforce") and c.statistic != "base_skill":
+        out.append("aug_guard_mode shadow / enforce needs statistic = \"base_skill\" "
+                   "(x is in base-model CRPS units)")
+    if c.aug_guard_mode != "off" and isinstance(c.public_windows, int) \
+            and c.public_windows < AUG_MIN_PUBLIC:
+        out.append(f"aug_guard_mode {c.aug_guard_mode!r} needs public_windows >= "
+                   f"{AUG_MIN_PUBLIC} (the public half the aug twins are withheld from)")
+    if c.aug_guard_mode == "enforce" and not c.public_suites:
+        out.append("aug_guard_mode = \"enforce\" needs public_suites (the benchmark-suite "
+                   "public half)")
     return out
 
 
@@ -471,6 +541,9 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "public_suites" in table and isinstance(table["public_suites"], list):
         # owner 2026-12-23: the benchmark-suite public half (a TOML array)
         table = {**table, "public_suites": tuple(table["public_suites"])}
+    if "aug_families" in table and isinstance(table["aug_families"], list):
+        # owner 2026-12-26: the augmentation guard's families (a TOML array)
+        table = {**table, "aug_families": tuple(table["aug_families"])}
     if "reference" in table:
         # [lane_b_arch.reference] (owner 2026-12-21): a sub-table; anything
         # else is refused by config_problems ("reference must be a table")
