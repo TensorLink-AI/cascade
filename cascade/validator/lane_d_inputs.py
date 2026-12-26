@@ -71,11 +71,14 @@ production collaborators: :class:`PinFilePool`, :class:`SSHEvalHost`,
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
+import re
 import shlex
 import subprocess
+import tempfile
 import threading
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
@@ -1348,6 +1351,26 @@ PURGE_TIMEOUT_S = 300.0
 
 
 
+# str.splitlines' line boundaries (\r\n is \r then \n: an empty piece between).
+_LINE_BREAKS = ("\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028",
+                "\u2029")
+_NON_SPACE = re.compile(r"\S")
+
+
+def last_output_line(text: str) -> str | None:
+    """``[ln for ln in text.splitlines() if ln.strip()][-1]`` (``None`` when
+    no line is blank-free) without splitting a 177 MB reply into a list of
+    copies (2026-12-26): line ends are found from the end; ``\\S`` is
+    ``str.strip``'s whitespace rule (both are ``Py_UNICODE_ISSPACE``)."""
+    end = len(text)
+    while end > 0:
+        start = max(text.rfind(c, 0, end) for c in _LINE_BREAKS) + 1
+        if _NON_SPACE.search(text, start, end):
+            return text[start:end]
+        end = start - 1
+    return None
+
+
 STDERR_TAIL_CHARS = 600
 STDERR_FATAL_CHARS = 900
 
@@ -1610,9 +1633,83 @@ class SSHEvalHost:
             args += ["--score-cache-dir", self.score_cache_dir]
         if host.chain_toml:
             args += ["--chain-toml", host.chain_toml]
-        payload = json.dumps({**request, "grants": grants}, sort_keys=True).encode("utf-8")
+        body = {**request, "grants": grants}
         limit = self.timeout_s * max(1, len(request.get("need") or {}))
-        return json.loads(self._ssh(host, args, payload, timeout_s=limit))
+
+        def write(fp) -> None:
+            # json.dumps(body, sort_keys=True).encode("utf-8"), byte for byte,
+            # one piece at a time (cascade.shared.json_stream)
+            from ..shared.json_stream import iter_json_bytes
+
+            for piece in iter_json_bytes(body, sort_keys=True):
+                fp.write(piece)
+
+        def release() -> None:
+            # 2026-12-26 (memory): the judge request's prior state is on the
+            # wire; nothing on the box reads it again (lane_d.remote_judge).
+            judge = request.get("judge")
+            if isinstance(judge, dict):
+                judge.pop("state", None)
+
+        line = self._ssh_spooled(host, args, write, timeout_s=limit, release=release)
+        return json.loads(line)
+
+    def _ssh_spooled(self, host, args: list[str], write: Callable[[Any], None], *,
+                     timeout_s: float, release: Callable[[], None] | None = None) -> str:
+        """:meth:`_ssh` for a request and a reply each the size of the lane D
+        state (``settle``: 177 MB of JSON each way, 2026-12-26). With the real
+        ``subprocess.run`` the request is written by ``write(fp)`` into a temp
+        file that is the ssh's stdin and the reply goes to a temp file, so
+        neither the payload bytes, nor the captured stdout, its decoded copy
+        and its split lines sit in this process; ``release()`` runs once the
+        request is spooled, before the host is called. An injected ``run``
+        (tests) gets the same bytes as ``input=``. The answer is the same:
+        the last non-blank stdout line (:func:`last_output_line`), the same
+        errors."""
+        from ..trainer.remote import build_ssh_argv
+
+        cmd = self.remote_command(host, args, timeout_s=float(timeout_s))
+        argv = build_ssh_argv(host, cmd)
+        if self._run is not subprocess.run:
+            buf = io.BytesIO()
+            write(buf)
+            payload = buf.getvalue()
+            del buf
+            if release is not None:
+                release()
+            proc = self._run(argv, input=payload, capture_output=True, timeout=timeout_s,
+                             check=False)
+            del payload
+            text = self._checked_stdout(host, proc, proc.stdout, timeout_s)
+        else:
+            with tempfile.TemporaryFile(prefix="lane_d_settle_req.") as req, \
+                    tempfile.TemporaryFile(prefix="lane_d_settle_out.") as out:
+                write(req)
+                req.flush()
+                req.seek(0)
+                if release is not None:
+                    release()
+                proc = subprocess.run(argv, stdin=req, stdout=out, stderr=subprocess.PIPE,
+                                      timeout=timeout_s, check=False)
+                out.seek(0)
+                text = self._checked_stdout(host, proc, out.read(), timeout_s)
+        line = last_output_line(text)
+        del text
+        if line is None:
+            raise RuntimeError(f"{host.name}: lane D eval host answered nothing: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        return line
+
+    @staticmethod
+    def _checked_stdout(host, proc, raw: bytes | None, timeout_s: float) -> str:
+        """:meth:`_ssh`'s exit checks; then the stdout ``raw`` as text."""
+        if proc.returncode == 124:
+            raise RuntimeError(f"{host.name}: lane D eval host request timed out on the host "
+                               f"(timeout {max(1, int(timeout_s) - REMOTE_KILL_GRACE_S)}s)")
+        if proc.returncode != 0:
+            raise RuntimeError(f"{host.name}: lane D eval host exited {proc.returncode}: "
+                               f"{stderr_excerpt(proc.stderr)}")
+        return (raw or b"").decode("utf-8")
 
     def public_scores(self, digest: str, *, context: int, horizon: int, draws,
                       block_hash: str, max_channels: int, keep: dict | None = None) -> dict:

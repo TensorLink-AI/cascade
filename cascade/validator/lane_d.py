@@ -2336,8 +2336,20 @@ def remote_judge(pool_phase, phase: dict) -> dict:
     """:func:`_judge_pools` on the lane D eval host: ``pool_phase(request)``
     returns the judged record (:func:`judged_record`), checked for its keys
     and types here (its binding to the pinned snapshots is the caller's,
-    :class:`~cascade.validator.lane_d_inputs.LaneDInputsSource`)."""
-    got = pool_phase(judge_request(phase))
+    :class:`~cascade.validator.lane_d_inputs.LaneDInputsSource`).
+
+    Memory (2026-12-26, the step's ``box_budget_exceeded``): the prior state
+    (177 MB of JSON, ~265 MB parsed) moves into the request: ``phase`` lets
+    go of it here, and the SSH transport
+    (:meth:`~cascade.validator.lane_d_inputs.SSHEvalHost.settle`) drops the
+    request's copy once it is spooled to the host, so the prior and the
+    posterior state the reply carries are never parsed side by side on the
+    box. Nothing reads the prior state after this call (the posterior comes
+    back)."""
+    request = judge_request(phase)
+    phase.pop("state", None)
+    got = pool_phase(request)
+    del request
     if not isinstance(got, dict) or set(got) != set(JUDGE_RECORD_KEYS):
         raise ValueError("lane D judged record: not the judge keys "
                          f"({sorted(got) if isinstance(got, dict) else type(got).__name__})")
@@ -2522,7 +2534,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                 pool_dir, prior_pool_dirs, cfg), **phase)
     else:
         # W-OFFBOX (2026-11-28): the pools, windows, forecasts and scores stay
-        # on the lane D eval host; the box gets the judged record back.
+        # on the lane D eval host; the box gets the judged record back. The
+        # prior state's only reference is ``phase`` (remote_judge hands it to
+        # the request, 2026-12-26 memory): nothing below reads the prior.
+        state = None
         judged = remote_judge(pool_phase, phase)
         state = judged["state"]
         # owner 2026-12-07: the eval pool guard the eval host computed with
