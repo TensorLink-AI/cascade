@@ -80,6 +80,13 @@ STATUS_FILE = "status.json"
 RESULT_FILE = "bench.json"
 REPORT_FILE = "report.json"
 SIDECAR_LOG = "sidecar.log"
+# The sidecar venv's install stamp (inside the venv, so a fresh or removed
+# venv has none): the ``uv.lock`` / ``pyproject.toml`` hashes and the exact
+# ``uv sync`` arguments of the last SUCCESSFUL install. A kept judge pod
+# (``bench_entry_drive --keep-pod`` / ``--pod``) skips ``uv sync`` when it
+# matches (the sidecar's ``uv run --frozen`` still checks the env itself).
+VENV_STAMP = ".cascade_bench_stamp.json"
+VENV_STAMP_SCHEMA = "laneb-bench-venv/1"
 DEFAULT_TIMEOUT_S = 6 * 3600
 INSTALL_TIMEOUT_S = 3600
 # The sandbox child for a whole-suite sweep: one launch serves every batch,
@@ -317,7 +324,8 @@ def write_checkpoint_dir(ck: Path, *, socket_path: str, code_root: Path) -> Path
     return ck
 
 
-def sidecar_env(base: Mapping[str, str], project: Path) -> dict[str, str]:
+def sidecar_env(base: Mapping[str, str], project: Path, *,
+                venv: Path | None = None) -> dict[str, str]:
     """The sidecar's environment. ``UV_PROJECT_ENVIRONMENT`` is FORCED to the
     sidecar's own venv: the judge image sets it to the judge venv
     (``/opt/cascade/.venv``), and a ``uv sync`` there would replace the
@@ -326,7 +334,8 @@ def sidecar_env(base: Mapping[str, str], project: Path) -> dict[str, str]:
     env = {k: v for k, v in base.items()
            if k not in ("CASCADE_BENCH_GIFTEVAL_DATASETS", "CASCADE_BENCH_METHOD",
                         "VIRTUAL_ENV", "PYTHONPATH")}
-    env["UV_PROJECT_ENVIRONMENT"] = str(Path(project) / ".venv")
+    env["UV_PROJECT_ENVIRONMENT"] = str(Path(venv) if venv is not None
+                                        else Path(project) / ".venv")
     env["HF_HUB_OFFLINE"] = "1"
     env["HF_DATASETS_OFFLINE"] = "1"
     return env
@@ -337,6 +346,37 @@ def install_argv(uv: str, project: Path, suites: Sequence[str]) -> list[str]:
 
     return [uv, "sync", "--project", str(project),
             *bench_uv_args([SUITE_NAMES[s] for s in suites])]
+
+
+def _sha256(path: Path) -> str | None:
+    import hashlib
+
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def venv_stamp(project: Path, argv: Sequence[str]) -> dict:
+    """What the sidecar venv was installed from: the project's lock +
+    pyproject hashes and the ``uv sync`` arguments (``argv`` without the uv
+    binary, so the extras are part of it)."""
+    return {"schema": VENV_STAMP_SCHEMA, "uv_lock_sha256": _sha256(Path(project) / "uv.lock"),
+            "pyproject_sha256": _sha256(Path(project) / "pyproject.toml"),
+            "args": [str(a) for a in list(argv)[1:]]}
+
+
+def venv_current(venv: Path, want: Mapping) -> bool:
+    """True iff ``venv`` has an interpreter and its stamp equals ``want``
+    (a missing lock hash never matches)."""
+    venv = Path(venv)
+    if not want.get("uv_lock_sha256") or not (venv / "bin" / "python").exists():
+        return False
+    try:
+        have = json.loads((venv / VENV_STAMP).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return have == dict(want)
 
 
 def sidecar_argv(uv: str, project: Path, ck: Path, report: Path, suites: Sequence[str],
@@ -453,10 +493,13 @@ def _write_json(path: Path, doc: Mapping) -> None:
 
 def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root: Path,
         launch: Callable | None = None, runner: Callable = subprocess.run,
-        uv: str | None = None, environ: Mapping[str, str] | None = None) -> dict:
+        uv: str | None = None, environ: Mapping[str, str] | None = None,
+        venv: Path | None = None) -> dict:
     """Answer one request (module docstring) and return the written result.
     ``launch`` / ``runner`` are injectable (tests: a stub session and a fake
-    sidecar); errors are written to :data:`STATUS_FILE`, never swallowed."""
+    sidecar); errors are written to :data:`STATUS_FILE`, never swallowed.
+    ``venv`` is the sidecar venv (default ``<code_root>/benchmarks/.venv``);
+    its ``uv sync`` is skipped when :data:`VENV_STAMP` matches."""
     from .sandbox import EntryFault, Limits, SandboxInfraError
 
     out = Path(out)
@@ -472,7 +515,8 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
     code_root = Path(code_root)
     project = code_root / "benchmarks"
     uv = uv or shutil.which("uv") or "/bin/uv"
-    env = sidecar_env(os.environ if environ is None else environ, project)
+    venv = Path(venv) if venv is not None else project / ".venv"
+    env = sidecar_env(os.environ if environ is None else environ, project, venv=venv)
     suites = list(req["suites"])
     pinned = pinned_revisions(code_root)
     override = req.get("data_revision_override")
@@ -484,13 +528,26 @@ def run(req_path: Path, entry_dir: Path, data_dir: Path, out: Path, *, code_root
     t_start = time.time()
     log = (out / SIDECAR_LOG).open("ab")
     try:
-        stage("install")
-        r = runner(install_argv(uv, project, suites), env=env, stdout=log,
-                   stderr=subprocess.STDOUT, timeout=INSTALL_TIMEOUT_S, check=False)
-        if r.returncode != 0:
-            stage("error", error=f"sidecar install failed (uv sync rc={r.returncode}); "
-                                 f"see {SIDECAR_LOG}")
-            return status
+        argv = install_argv(uv, project, suites)
+        want = venv_stamp(project, argv)
+        if venv_current(venv, want):
+            log.write(f"[bench_entry] sidecar venv {venv} matches uv.lock "
+                      f"{want['uv_lock_sha256'][:12]} and {want['args'][3:]}: "
+                      "uv sync skipped\n".encode())
+            log.flush()
+            stage("install", install="skipped")
+        else:
+            stage("install", install="sync")
+            # a failed or interrupted sync leaves no stamp behind
+            (venv / VENV_STAMP).unlink(missing_ok=True)
+            r = runner(argv, env=env, stdout=log, stderr=subprocess.STDOUT,
+                       timeout=INSTALL_TIMEOUT_S, check=False)
+            if r.returncode != 0:
+                stage("error", error=f"sidecar install failed (uv sync rc={r.returncode}); "
+                                     f"see {SIDECAR_LOG}")
+                return status
+            if (venv / "bin" / "python").exists():
+                _write_json(venv / VENV_STAMP, want)
         stage("sandbox")
         work = out / "work"
         lim = Limits(mem_mb=int(req["host_mem_cap_mb"]), cpu_seconds=int(req["timeout_s"]) * 8,
@@ -575,4 +632,5 @@ if __name__ == "__main__":  # pragma: no cover
 __all__ = ["DEFAULT_SETTINGS", "ForecastServer", "OVERRIDE_RE", "OVERRIDE_SUITES",
            "REQUEST_SCHEMA", "RESULT_SCHEMA",
            "SUITE_NAMES", "checked_request", "install_argv", "pinned_revisions", "run",
-           "sandbox_spec", "sidecar_argv", "sidecar_env", "summarise", "write_checkpoint_dir"]
+           "sandbox_spec", "sidecar_argv", "sidecar_env", "summarise", "venv_current", "venv_stamp",
+           "write_checkpoint_dir"]
