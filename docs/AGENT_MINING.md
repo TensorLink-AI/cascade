@@ -166,6 +166,18 @@ Chronos-3 base while the slot is vacant (a sitting design king otherwise),
 scored `0.2 · live + 0.8 · public`. Rules and the entry format:
 [llms-model-design.txt](../cascade/website/llms-model-design.txt).
 
+Every crowned lane B king (code + weights) is public on the Hippius Hub and
+listed in the signed `champions/lane_b/index.json`. List them, then pull the
+sitting one (or `--digest D`); every file is checked against the signed index:
+
+```bash
+cascade lane-b kings --json
+cascade lane-b pull-king --out ./laneb-king --json
+```
+
+The index and link format are in [LANE_B_V2.md](LANE_B_V2.md#published-kings).
+The pulled `model/` code is miner-submitted, so read it before you run it.
+
 ## Lane B: improve selected expert rows
 
 ```bash

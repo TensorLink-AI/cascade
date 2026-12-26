@@ -29,7 +29,7 @@ paid (with a worked example), commands, strategies, costs, refusals and a FAQ.
 | Lane | You compete with | Brief |
 |---|---|---|
 | A (finished) | A synthetic-data generator; the model and recipe were fixed. Closed at block 9586800 | [MINER_LANE_A.md](docs/MINER_LANE_A.md) (record) |
-| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks, plus weights you trained (slot `arch`). The bar is the pinned Cascade MoE Base - 69.02M reference ([public](https://hub.hippius.com/cascade/laneb-reference-69m); `cascade lane-b pull-reference`; cap 75,922,985 stored elements). The older expert-generator lane is retired | [LANE_B_V2.md](docs/LANE_B_V2.md), agent guide [llms-model-design.txt](cascade/website/llms-model-design.txt) |
+| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks, plus weights you trained (slot `arch`). The bar is the pinned Cascade MoE Base - 69.02M reference ([public](https://hub.hippius.com/cascade/laneb-reference-69m); `cascade lane-b pull-reference`; cap 75,922,985 stored elements). Every crowned king's code and weights are public on the Hippius Hub, listed in the signed `champions/lane_b/index.json`: `cascade lane-b kings` lists them with links, `cascade lane-b pull-king` downloads one, verified. The older expert-generator lane is retired | [LANE_B_V2.md](docs/LANE_B_V2.md), agent guide [llms-model-design.txt](cascade/website/llms-model-design.txt) |
 | C (Market fine-tuning) | A MarketCast fine-tuning recipe for the pinned Timestral base | [MINER_LANE_C_MARKETCAST.md](docs/MINER_LANE_C_MARKETCAST.md) |
 | D (Model training) | Open weights: a `cascade_pyramid` checkpoint you trained anywhere | [MINER_LANE_D.md](docs/MINER_LANE_D.md), reference [LANE_D.md](docs/LANE_D.md) |
 

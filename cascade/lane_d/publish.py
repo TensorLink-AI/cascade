@@ -56,6 +56,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import storage as _storage
@@ -180,6 +181,39 @@ def canonical_json(obj) -> bytes:
                       allow_nan=False).encode("utf-8")
 
 
+@dataclass(frozen=True)
+class EntryLayout:
+    """How one lane's vault entry and its public mirror keys are laid out, so
+    the spool / stream / read-back machinery here serves more than lane D
+    (lane B kings, :mod:`cascade.laneb_arch.king_publish`, owner 2026-12-26).
+
+    ``vault_prefix(hotkey, digest)`` is the entry's private vault prefix
+    (``IntakeError`` on a bad identity), ``manifest_object`` the manifest's
+    file name in it, ``digest_of(manifest)`` the content digest of a parsed
+    manifest, ``size_field`` the per-file size key of ``manifest["files"]``
+    and ``kings_prefix`` the first component of every public mirror key
+    (``<kings_prefix>/<digest>/<file>``). :data:`LANE_D_LAYOUT` is lane D's,
+    the default everywhere."""
+
+    vault_prefix: Callable[[str, str], str]
+    manifest_object: str
+    digest_of: Callable[[Mapping], str]
+    size_field: str
+    kings_prefix: str
+
+    def mirror_prefix(self, digest: str) -> str:
+        """The mirror prefix of one king (trailing ``/``)."""
+        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+            raise PublishError("index_field_invalid",
+                               f"digest {digest!r} is not 64 lowercase hex")
+        return f"{self.kings_prefix}/{digest}/"
+
+
+LANE_D_LAYOUT = EntryLayout(vault_prefix=entry_prefix, manifest_object=MANIFEST_OBJECT,
+                            digest_of=manifest_digest, size_field="size",
+                            kings_prefix=KINGS_PREFIX)
+
+
 # ── the vault entry and its re-hash ──────────────────────────────────────────
 
 
@@ -192,8 +226,9 @@ class _Hashed:
     forwarded to ``out`` when given. More than ``limit`` bytes is
     :class:`_Overrun` (a file is never read past its manifest size)."""
 
-    def __init__(self, limit: int, out=None):
+    def __init__(self, limit: int, out=None, size_field: str = "size"):
         self._sha = hashlib.sha256()
+        self._size_field = size_field
         self._limit = int(limit)
         self._out = out
         self.size = 0
@@ -208,7 +243,8 @@ class _Hashed:
         return len(chunk)
 
     def matches(self, meta: Mapping) -> bool:
-        return self._sha.hexdigest() == str(meta["sha256"]) and self.size == int(meta["size"])
+        return (self._sha.hexdigest() == str(meta["sha256"])
+                and self.size == int(meta[self._size_field]))
 
 
 def _read_into(client, key: str, sink) -> None:
@@ -232,16 +268,16 @@ def _put_spooled(client, key: str, path: Path, size: int) -> None:
         client.put(key, path.read_bytes())
 
 
-def spool_bytes_needed(manifest: Mapping) -> int:
+def spool_bytes_needed(manifest: Mapping, layout: EntryLayout = LANE_D_LAYOUT) -> int:
     """Free disk the spool of this entry needs: every file, the largest one
     once more (a mirror read-back that downloads to disk) and
     :data:`SPOOL_MARGIN_BYTES`."""
-    sizes = [int(meta["size"]) for meta in manifest["files"].values()]
+    sizes = [int(meta[layout.size_field]) for meta in manifest["files"].values()]
     return sum(sizes) + max(sizes, default=0) + SPOOL_MARGIN_BYTES
 
 
-def _vault_files(vault, hotkey: str, digest: str,
-                 spool: Path | None = None) -> tuple[bytes, dict, dict[str, Path]]:
+def _vault_files(vault, hotkey: str, digest: str, spool: Path | None = None,
+                 layout: EntryLayout = LANE_D_LAYOUT) -> tuple[bytes, dict, dict[str, Path]]:
     """``(manifest bytes, manifest, {name: spooled path})`` of a vault entry
     whose manifest hashes to ``digest`` and whose every file hashes to its
     manifest sha256 and size; ``PublishError("vault_digest_mismatch")``
@@ -249,24 +285,25 @@ def _vault_files(vault, hotkey: str, digest: str,
     ``spool`` (a directory) it is also written there, after a check that the
     disk has room (``spool_disk_low``, no file fetched); without it nothing
     is kept and the paths are empty."""
+    mobj = layout.manifest_object
     try:
-        prefix = entry_prefix(hotkey, digest)
+        prefix = layout.vault_prefix(hotkey, digest)
     except IntakeError as e:
         raise PublishError("vault_digest_mismatch", str(e)) from None
     try:
-        raw = bytes(vault.get(prefix + MANIFEST_OBJECT))
+        raw = bytes(vault.get(prefix + mobj))
         manifest = json.loads(raw.decode("utf-8"))
-        if manifest_digest(manifest) != digest:
+        if layout.digest_of(manifest) != digest:
             raise PublishError("vault_digest_mismatch",
-                               f"{prefix}{MANIFEST_OBJECT} does not hash to {digest}")
+                               f"{prefix}{mobj} does not hash to {digest}")
     except KeyError:
-        raise PublishError("vault_digest_mismatch", f"no {prefix}{MANIFEST_OBJECT}") from None
+        raise PublishError("vault_digest_mismatch", f"no {prefix}{mobj}") from None
     except (UnicodeDecodeError, ValueError) as e:
         if isinstance(e, PublishError):
             raise
         raise PublishError("vault_digest_mismatch", f"unreadable manifest: {e}") from None
     if spool is not None:
-        need, free = spool_bytes_needed(manifest), shutil.disk_usage(spool).free
+        need, free = spool_bytes_needed(manifest, layout), shutil.disk_usage(spool).free
         if free < need:
             raise PublishError("spool_disk_low",
                                f"{spool} has {free} bytes free, king {digest} needs {need} "
@@ -275,12 +312,12 @@ def _vault_files(vault, hotkey: str, digest: str,
     for i, (name, meta) in enumerate(sorted(manifest["files"].items())):
         try:
             if spool is None:
-                sink = _Hashed(meta["size"])
+                sink = _Hashed(meta[layout.size_field], size_field=layout.size_field)
                 _read_into(vault, prefix + name, sink)
             else:
                 paths[name] = spool / f"{i:04d}"
                 with open(paths[name], "wb") as out:
-                    sink = _Hashed(meta["size"], out)
+                    sink = _Hashed(meta[layout.size_field], out, layout.size_field)
                     _read_into(vault, prefix + name, sink)
         except KeyError:
             raise PublishError("vault_digest_mismatch", f"no {prefix}{name}") from None
@@ -304,23 +341,23 @@ def _vault_hotkey(vault, digest: str) -> str | None:
 # ── mirrors ──────────────────────────────────────────────────────────────────
 
 
-def _verify_one(digest: str, mirror) -> str:
+def _verify_one(digest: str, mirror, layout: EntryLayout = LANE_D_LAYOUT) -> str:
     """One mirror's verdict on ``digest``, re-read and re-hashed now (each
     file chunk by chunk when the mirror streams)."""
-    prefix = mirror_prefix(digest)
+    prefix = layout.mirror_prefix(digest)
     try:
-        raw = bytes(mirror.get(prefix + MANIFEST_OBJECT))
+        raw = bytes(mirror.get(prefix + layout.manifest_object))
     except KeyError:
         return MISSING
     try:
         manifest = json.loads(raw.decode("utf-8"))
-        if manifest_digest(manifest) != digest:
+        if layout.digest_of(manifest) != digest:
             return DIGEST_MISMATCH
         files = manifest["files"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError):
         return DIGEST_MISMATCH
     for name, meta in sorted(files.items()):
-        sink = _Hashed(meta["size"])
+        sink = _Hashed(meta[layout.size_field], size_field=layout.size_field)
         try:
             _read_into(mirror, prefix + name, sink)
         except KeyError:
@@ -332,16 +369,17 @@ def _verify_one(digest: str, mirror) -> str:
     return OK
 
 
-def verify_mirrors(digest: str, mirrors: Mapping) -> dict[str, str]:
+def verify_mirrors(digest: str, mirrors: Mapping,
+                   layout: EntryLayout = LANE_D_LAYOUT) -> dict[str, str]:
     """``name -> "ok" | "missing" | "digest_mismatch"`` for every given
     mirror, re-reading and re-hashing the bytes on each call."""
-    return {name: _verify_one(digest, client) for name, client in mirrors.items()}
+    return {name: _verify_one(digest, client, layout) for name, client in mirrors.items()}
 
 
 def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
                  alert: Callable[[dict], object],
                  spool_dir: str | os.PathLike | None = None,
-                 king_mirrors=None) -> dict:
+                 king_mirrors=None, layout: EntryLayout = LANE_D_LAYOUT) -> dict:
     """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the king mirrors
     (``king_mirrors``, :func:`king_mirror_names`: the Hub only by default)
     under ``lane-d-kings/<digest>/`` and read each of them back. A client in
@@ -357,7 +395,8 @@ def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
     ``spool_dir`` (default: the system temp directory) and sent to the mirrors
     from there; that directory is removed before this returns or raises. A
     disk without room for it is refused first (``spool_disk_low``, nothing
-    fetched, nothing written)."""
+    fetched, nothing written). ``layout`` (:class:`EntryLayout`, default lane
+    D's) names the vault prefix, manifest and mirror keys."""
     names = king_mirror_names(king_mirrors)
     absent = [name for name in names if name not in mirrors]
     if absent:
@@ -366,28 +405,29 @@ def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
     spool = Path(tempfile.mkdtemp(prefix=SPOOL_PREFIX, dir=spool_dir))
     try:
         return _publish_spooled(hotkey, digest, vault, {n: mirrors[n] for n in names}, alert,
-                                spool)
+                                spool, layout)
     finally:
         shutil.rmtree(spool, ignore_errors=True)
 
 
 def _publish_spooled(hotkey: str, digest: str, vault, mirrors: Mapping,
-                     alert: Callable[[dict], object], spool: Path) -> dict:
+                     alert: Callable[[dict], object], spool: Path,
+                     layout: EntryLayout = LANE_D_LAYOUT) -> dict:
     try:
-        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest, spool)
+        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest, spool, layout)
     except PublishError as e:
         if e.code == "vault_digest_mismatch":
             alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
         raise
-    prefix = mirror_prefix(digest)
+    prefix = layout.mirror_prefix(digest)
     for client in mirrors.values():
-        if _verify_one(digest, client) == OK:
+        if _verify_one(digest, client, layout) == OK:
             continue
         for fname in sorted(files):
             _put_spooled(client, prefix + fname, files[fname],
-                         int(manifest["files"][fname]["size"]))
-        client.put(prefix + MANIFEST_OBJECT, raw_manifest)
-    verdicts = {name: _verify_one(digest, client) for name, client in mirrors.items()}
+                         int(manifest["files"][fname][layout.size_field]))
+        client.put(prefix + layout.manifest_object, raw_manifest)
+    verdicts = {name: _verify_one(digest, client, layout) for name, client in mirrors.items()}
     bad = [name for name, v in verdicts.items() if v != OK]
     for name in bad:
         alert({"code": "mirror_digest_mismatch", "mirror": name, "digest": digest,
@@ -791,7 +831,7 @@ def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, s
     return build_index(kings, signer)
 
 
-__all__ = ["DEFAULT_KING_MIRRORS", "HF_MIRROR_REPO", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
+__all__ = ["DEFAULT_KING_MIRRORS", "EntryLayout", "HF_MIRROR_REPO", "LANE_D_LAYOUT", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
            "MIRRORS", "PUBLISH_CODES", "PUBLISH_REQUESTS_DIR", "PUBLISH_REQUEST_SCHEMA",
            "PublishError", "SENTINEL_NOT_ARMED", "SPOOL_MARGIN_BYTES", "SPOOL_PREFIX",
            "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS", "build_index", "check_one_digest",

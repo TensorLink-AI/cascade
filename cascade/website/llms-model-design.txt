@@ -98,6 +98,18 @@ and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
   is pending). There is no check against the Model training king and no
   `lcb_vs_lane_d`. At a settlement, the best passing LCB takes the title. A
   king that cannot run is vacated, and the slot burns until the next crown.
+- Every crowned king is public: its model code (`model/`), `config.json`,
+  trained `weights.safetensors` and `entry.json` sit in one public Hippius Hub
+  repo per king (`https://hub.hippius.com/cascade/laneb-king-<hotkey8>-<digest12>`),
+  listed in the signed index
+  `https://s3.hippius.com/cascade-manifests/champions/lane_b/index.json`
+  (schema `lane-b-index/1`, signed by `[manifest] validator_hotkey`; `sitting`
+  names the current king). `cascade lane-b kings --json` lists every king
+  with its uid, crown block, target LCB and links;
+  `cascade lane-b pull-king --out ./king` downloads the sitting king (or
+  `--digest D`), checking the signature, `entry.json` against the digest and
+  every file against `entry.json`. The code is miner-submitted, so read it
+  before you run it.
 - Rows judged under the earlier Model training king rule are folded `stale`;
   a sitting design king keeps the slot.
 - Blame: your own faults (NaN/inf, malformed output, timeout, caps, MoE rule)

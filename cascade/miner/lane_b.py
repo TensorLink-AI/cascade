@@ -21,6 +21,10 @@ charging the miner for a second rental.
 * ``status <intake> [--hotkey H]`` — the public lane-B queue
   (``GET /v1/lane-b/queue``), optionally just your entry, with the lane B
   deferral and gate reasons of the public ``status/lane_b.json``.
+* ``kings`` / ``pull-king [--digest D] [--out DIR]`` — every crowned lane B
+  (Model design) king from the signed ``champions/lane_b/index.json``, with
+  its public Hippius Hub links; ``pull-king`` downloads one (code + weights),
+  every file checked (``cascade.miner.lane_b_kings``).
 * ``verify-repo <dir>`` — the intake's WB13 contamination scan, run locally
   against the pinned ``[lane_b] contamination_hashset``: the tree is read,
   never executed, and nothing is uploaded.
@@ -48,6 +52,8 @@ _RELEASE_ROOT = Path(__file__).resolve().parents[2]
 LANE_B_EPILOG = """\
 examples (commit first with `cascade deploy --expert-domain energy,h720`):
   cascade lane-b pull-reference --dest ./laneb-reference
+  cascade lane-b kings
+  cascade lane-b pull-king --out ./laneb-king
   cascade lane-b verify-repo ./my-generator
   cascade lane-b test ./my-generator --targets energy,h720 --base live --pool-dir ./pool
   cascade lane-b fund https://submissions.cascadesub.net --targets energy,h720 --ref REPO@DIGEST --declared-rows rows.json --gpu 8xH100 --wallet-name W --wallet-hotkey H --yes
@@ -57,13 +63,15 @@ GPU list, leg hours, pay tiers); guide: docs/MINER_LANE_B.md."""
 
 
 def add_lane_b(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("lane-b", help="Lane B: pull the pinned Model design reference; fund and track a (retired) domain-expert leg.",
+    p = sub.add_parser("lane-b", help="Lane B: list and pull the crowned Model design kings and the pinned reference; fund and track a (retired) domain-expert leg.",
                        epilog=LANE_B_EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter)
     lsub = p.add_subparsers(dest="lane_b_cmd", required=True)
     from .lane_tests import add_lane_test
     add_lane_test(lsub, "b")
     # `lane-b pull-reference`: lane B's pinned bar (Cascade MoE Base - 69.02M)
     importlib.import_module("cascade.miner.lane_b_pull_reference").add_lane_b_pull_reference(lsub)
+    # `lane-b kings` / `lane-b pull-king`: the crowned kings, published on the Hub
+    importlib.import_module("cascade.miner.lane_b_kings").add_lane_b_kings(lsub)
 
     f = lsub.add_parser("fund", help="Fund one domain-expert leg with YOUR provider key (paid).")
     f.add_argument("intake_url", help="Operator intake base URL (https://…).")

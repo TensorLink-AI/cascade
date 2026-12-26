@@ -170,6 +170,56 @@ Further details:
   lane D king rule, is folded `stale` and never crowns. A sitting arch king
   keeps the slot when the reference is armed or re-pinned.
 
+## Published kings
+
+Every crowned lane B king is made public under `champions/lane_b/` (owner 2026-12-26): its model code
+(`model/`), `config.json`, the trained `weights.safetensors` and its
+`entry.json`. The main validator's `laneb-king-publish` job
+(`python -P -m cascade.laneb_arch.king_publish`) copies each one out of the
+private vault once it is crowned. Past kings are included.
+
+| | |
+|---|---|
+| Which kings | every `arch` win in the validator's lane B state: the history (every crown the fold recorded) plus the sitting `wins["arch"]`. The crown block is the win's `merge_block`, the settlement boundary that crowned it. The index only grows, so a vacated or replaced king stays listed. |
+| Weights + code | one **public** Hippius Hub model repo per king, `https://hub.hippius.com/cascade/laneb-king-<hotkey8>-<digest12>` (`hotkey8` = the first 8 characters of the miner hotkey, lowercased). It holds the entry's files at their entry paths, `entry.json` and a `README.md` card. A file downloads anonymously from `https://hub.hippius.com/<repo>/resolve/main/<file>`. |
+| Signed index | `https://s3.hippius.com/cascade-manifests/champions/lane_b/index.json`, schema `lane-b-index/1`, signed (sr25519) by the main validator hotkey `[manifest] validator_hotkey`, the same key that signs the lane D index. |
+| Per-king record | `https://s3.hippius.com/cascade-manifests/champions/lane_b/<digest>/PROVENANCE.json`: the index entry, the entry's files (sha256 + bytes) and the public links. |
+
+The index looks like this (`kings` ordered by crown block; `sitting` is the
+current king's digest, `null` while the slot is vacant):
+
+```json
+{"schema": "lane-b-index/1", "signer": "<validator hotkey>", "signature": "<128 hex>",
+ "sitting": "<digest>",
+ "kings": [{"digest": "<64 hex>", "hotkey": "<ss58>", "uid": 200, "crown_block": 9802800,
+            "round_id": "...", "target_lcb": 0.2596, "bar_digest": "<digest it beat>",
+            "format": "laneb-arch/1", "context": 4096,
+            "hub_repo": "cascade/laneb-king-5ccz2myt-3ef325782e02"}]}
+```
+
+The signature covers the canonical JSON of the index without `signature`
+(sorted keys, compact separators). The digest is the sha256 of the king's
+canonical `entry.json`, the digest the intake assigned. A copy is genuine
+when `entry.json` hashes to the signed digest and every file matches the
+sha256 and byte count that `entry.json` lists.
+
+From the miner CLI (read-only, no credential; nothing is imported or run):
+
+```bash
+cascade lane-b kings                       # every king, its uid, crown block and public links
+cascade lane-b kings --json                # the same, plus each king's links object
+cascade lane-b pull-king --out ./laneb-king   # the sitting king (else the newest crown)
+cascade lane-b pull-king --digest 3ef325782e02 --out ./laneb-king-3ef3
+```
+
+`pull-king` verifies the index signature against `[manifest]
+validator_hotkey` and then checks every file. It writes `--out` only when all
+of them match, and adds `PROVENANCE.json`. The `model/` code is
+miner-submitted, so read it before you run it.
+
+Operator side: the `cascade-laneb-king-publish` service and timer
+(`deploy/laned/systemd/`, docs/OPERATOR.md "Lane D recurring jobs").
+
 ## Images
 
 Both images are built by CI (`.github/workflows/publish-laneb.yml`, on a
@@ -250,7 +300,11 @@ sit there as a commented block (the template stays unarmed).
    fev `manifest.json` / `tasks.yaml`, under `public_bench_root`), then add
    `public_suites = ["gift", "boom", "time", "fev"]`. The eval host's release
    must include `cascade.laneb_arch.bench_public`.
-5. **Go-live overlay.** Sign `deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml`
+5. **King publication.** Install `cascade-laneb-king-publish.service` and
+   `.timer` from `deploy/laned/systemd/` (they ship `--dry-run`; review the
+   plan, then add a live drop-in). See [Published kings](#published-kings)
+   and docs/OPERATOR.md.
+6. **Go-live overlay.** Sign `deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml`
    (one `arch` slot, `gain_margin` 0.03, the split). Before anyone signs it,
    check it against the live overlay with
    `python -P -m cascade.laneb_arch.overlay_snapshot`.
@@ -258,5 +312,7 @@ sit there as a commented block (the template stays unarmed).
 ## Tests
 
 - **Box (torch-free, in CI `laneb-v2-gates`):** `tests/accept/laneb_v2` and
-  `tests/unit/test_laneb_arch_*.py`.
+  `tests/unit/test_laneb_arch_*.py` (king publication:
+  `tests/unit/test_laneb_arch_king_publish.py`; the miner's `kings` /
+  `pull-king`: `tests/unit/test_miner_lane_b_kings.py`).
 - **Judge pod (torch):** `CASCADE_LANEB_POD=1 pytest tests/unit/test_laneb_arch_pod_v2.py`.
