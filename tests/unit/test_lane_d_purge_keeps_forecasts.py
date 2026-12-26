@@ -226,3 +226,22 @@ def test_judged_plan_is_empty_once_the_state_is_settled():
     assert src._judged(100, need, [], {"boundary": 101}, {}, 0, {}, {}) == ({}, {})
     assert m.already_settled({"boundary": 100}, 100)
     assert not m.already_settled({"boundary": 99}, 100)
+
+
+def test_an_unwritable_forecast_cache_never_fails_the_forecasts(tmp_path, caplog):
+    """The eval host's cache is on by default now: a cache dir it cannot
+    write (here a file in the way) costs the cache, never the settlement."""
+    blocker = tmp_path / "lane_d_score_cache"
+    blocker.write_bytes(b"not a directory")
+    sc = ScoreCache(blocker)
+
+    class Host:
+        def forecast(self, digest, *, context, horizon, windows):
+            return _quantiles(digest, len(windows))
+
+    wins = _windows()
+    with caplog.at_level("WARNING"):
+        got = m.forecast_windows(Host(), {KING: CONTEXT}, frozenset({KING}), wins, HORIZON,
+                                 NS, sc)
+    assert sorted(got[KING]) == [w["window_id"] for w in wins]
+    assert "lane_d_score_cache_write_failed" in caplog.text

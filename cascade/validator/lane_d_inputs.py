@@ -293,7 +293,10 @@ def forecast_windows(eval_host: Any, need: dict[str, int], bars: frozenset[str],
         for dg, per_w in got_h.items():
             out.setdefault(dg, {}).update(per_w)
     if ns is not None:
-        cache.retain(ns, used)
+        try:
+            cache.retain(ns, used)
+        except OSError as e:
+            log.warning("lane_d_score_cache_retain_failed: %s", e)
     return out
 
 
@@ -351,8 +354,13 @@ def _forecast_group(eval_host: Any, need: dict[str, int], bars: frozenset[str],
             out[dg] = LaneDInputsSource._fault(ids, horizon, per)
             continue
         if ns is not None:
-            cache.put(ns, dg, context=need[dg], horizon=horizon, window_ids=row_keys,
-                      quantiles=arr)
+            try:
+                cache.put(ns, dg, context=need[dg], horizon=horizon, window_ids=row_keys,
+                          quantiles=arr)
+            except OSError as e:
+                # 2026-12-26: the cache only saves GPU time (and checkpoint
+                # fetches); a host whose cache dir cannot be written settles
+                log.warning("lane_d_score_cache_write_failed %s: %s", dg[:16], e)
         out[dg] = _per_window(arr, ids, per)
     return out
 
