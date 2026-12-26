@@ -134,6 +134,64 @@ class Transport:
         if out.returncode != 0:
             raise PodInfraError(f"push_dir rc={out.returncode}")
 
+    def ssh_argv(self, remote_cmd: str) -> list[str]:
+        """The ssh argv that runs ``remote_cmd`` on this pod (for a pipe)."""
+        return self._ssh_argv(remote_cmd)
+
+    def _pipe(self, pipe: str, *, timeout: float, what: str) -> None:
+        try:
+            out = self._run(["bash", "-c", pipe], capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise PodInfraError(f"{what}: {type(e).__name__}") from e
+        if out.returncode != 0:
+            tail = (out.stderr or b"")[-300:]
+            tail = tail.decode("utf-8", "replace") if isinstance(tail, bytes) else str(tail)
+            raise PodInfraError(f"{what} rc={out.returncode}: {tail.strip()}")
+
+    def push_code_stream(self, release_root: Path, head: str, *, timeout: float = 900) -> None:
+        """:meth:`push_code` with the git bundle streamed (``git bundle |
+        ssh``), never held in box memory (owner 2026-12-26: the bench driver
+        runs beside the validator on the 7.9 GB box)."""
+        r = shlex.quote(self.remote_root)
+        cmd = (f"mkdir -p {r} && cat > {r}/code.bundle && rm -rf {r}/code.git && "
+               f"git clone -q --no-checkout {r}/code.bundle {r}/code.git && "
+               f"git -C {r}/code.git checkout -q {shlex.quote(head)} && "
+               f"mkdir -p {r}/code && cp -a {r}/code.git/. {r}/code/ && "
+               f"(test -x {r}/code/.venv/bin/python || ln -s /opt/cascade/.venv {r}/code/.venv)")
+        bundle = shlex.join(["git", "-C", str(release_root), "bundle", "create", "-", "HEAD"])
+        self._pipe(f"set -o pipefail; {bundle} | {shlex.join(self._ssh_argv(cmd))}",
+                   timeout=timeout, what="push_code")
+
+    def push_stream(self, source_argv: list[str], remote_name: str, *,
+                    timeout: float = 3600) -> None:
+        """Unpack the tar stream ``source_argv`` writes on stdout (a local
+        ``tar -cf -`` or an ssh to another host running one) into
+        ``<remote_root>/<remote_name>``: ``source | ssh pod tar -x``, nothing
+        staged on the box disk or held in its memory."""
+        r = shlex.quote(f"{self.remote_root}/{remote_name}")
+        remote = self._ssh_argv(f"rm -rf {r} && mkdir -p {r} && tar -C {r} -xf -")
+        self._pipe(f"set -o pipefail; {shlex.join(source_argv)} | {shlex.join(remote)}",
+                   timeout=timeout, what=f"push {remote_name}")
+
+    def fetch_file(self, remote_path: str, local: Path, *, timeout: float = 600) -> None:
+        """``remote_path`` (relative to ``remote_root``) streamed into
+        ``local`` (``ssh cat > file``; never in box memory)."""
+        p = shlex.quote(f"{self.remote_root}/{remote_path}")
+        local = Path(local)
+        local.parent.mkdir(parents=True, exist_ok=True)
+        tmp = local.with_name(local.name + ".part")
+        try:
+            with tmp.open("wb") as fh:
+                out = self._run(self._ssh_argv(f"cat {p}"), stdout=fh,
+                                stderr=subprocess.PIPE, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            tmp.unlink(missing_ok=True)
+            raise PodInfraError(f"fetch {remote_path}: {type(e).__name__}") from e
+        if out.returncode != 0:
+            tmp.unlink(missing_ok=True)
+            raise PodInfraError(f"fetch {remote_path} rc={out.returncode}")
+        tmp.replace(local)
+
     def run_job(self, *, timeout: float) -> None:
         r = self.remote_root
         self.ssh(f"cd {r}/code && .venv/bin/python -P -m cascade.laneb_arch.pod_job run "

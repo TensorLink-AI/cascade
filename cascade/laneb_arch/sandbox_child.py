@@ -353,6 +353,23 @@ def main(argv: list[str]) -> int:  # pragma: no cover — runs inside the pod sa
                 out.write(encode_frame({"op": "export", "ok": True, "constants": names}, arrs))
                 out.flush()
                 continue
+            if op == "bench":
+                # the public-bench path (owner 2026-12-26, bench_mask.py):
+                # the sidecar's observed_mask/3 contexts, display only
+                from cascade.laneb_arch.bench_mask import bench_quantiles
+
+                if counter is not None:
+                    counter.reset()
+                q, info = bench_quantiles(pm, cfg, model, hists, context=int(spec["context"]),
+                                          horizon=int(header["horizon"]),
+                                          device=spec["device"],
+                                          contexts=tuple(spec["contexts"]))
+                if counter is not None:
+                    counter.check()
+                    moe_rule.verify_snapshot(pm, snap)
+                out.write(encode_frame({"op": "bench", "ok": True, **info}, {"q": q}))
+                out.flush()
+                continue
             if counter is not None:
                 counter.reset()
             q = forecast_loaded(pm, cfg, model, hists, context=int(spec["context"]),
