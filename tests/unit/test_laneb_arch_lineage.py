@@ -267,6 +267,104 @@ def test_kings_from_state_and_index():
         {"b" * 64: 9}
 
 
+# ── a king vacated as a copy is private to its victim (owner 2026-12-27) ────
+
+
+def _vacate(st: LaneBState, king: L.Model, parent: L.Model, *, crown: int) -> None:
+    """``king`` crowned at ``crown``, then vacated by the lineage rule as
+    derived from ``parent`` (the dispatcher's ledger record)."""
+    w = DomainWin(domain="arch", hotkey=king.hotkey, uid=9, round_id="r1", merge_block=crown,
+                  target_lcb=0.2, rebased_pointer=king.digest, king_pointer=REF)
+    st.history.append(w)
+    Ledger(st).record_lineage_vacate(king.digest, settlement=crown + 900, hotkey=king.hotkey,
+                                     coldkey=king.coldkey, uid=9, reveal_ts=king.reveal_ts,
+                                     record={"code": L.CODE, "parent": parent.digest})
+
+
+def _copy_world(root: Path, *, e_ck: str = "ckC", e_code: bytes = b"# its own code\n",
+                parent_crown: int | None = None):
+    """The 2026-12-27 shape: P = 6c976064 (ckA, private, block 100); V =
+    3ef32578 (ckB, block 200) = P's weights fine-tuned (~0.1) with P's
+    config.json + model/__init__.py, crowned at 300 and vacated as derived
+    from P; E = f94f4ce3 (block 400) = V fine-tuned by ~0.004 with its own
+    design files."""
+    ref = _ref(root, _weights(0))
+    p_w = _weights(130)
+    parent = _m(root, "a", p_w, ck="ckA", block=100)
+    v_w = _tune(p_w, 131)
+    copy = _m(root, "c", v_w, ck="ckB", block=200)
+    e = _m(root, "e", _tune(v_w, 132, rel=0.004), ck=e_ck, block=400, code=e_code)
+    st = LaneBState()
+    _vacate(st, copy, parent, crown=300)
+    if parent_crown is not None:
+        st.history.append(DomainWin(domain="arch", hotkey=parent.hotkey, uid=5, round_id="r2",
+                                    merge_block=parent_crown, rebased_pointer=parent.digest))
+    return ref, parent, copy, e, st
+
+
+def test_a_finetune_of_a_vacated_copy_king_is_derived_from_its_victim(tmp_path):
+    """f94f4ce3: d_public 0.0036 from the vacated king 3ef32578 (a copy of
+    6c976064) was logged as shadow_public_finetune public=3ef32578. The
+    vacated king is not public: E is flagged as derived from 6c976064."""
+    ref, parent, copy, e, st = _copy_world(tmp_path)
+    pool = [parent, copy, e]
+    # the old reading: every past win is public
+    old = L.check_lineage(e, pool, [ref], {copy.digest: 300})
+    assert old.verdict == "shadow_public_finetune" and old.public == copy.digest
+    assert old.public_distance < 0.01
+    # the rule: the vacated copy is private to its victim
+    kings, vacated = L.kings_from_state(st), L.vacated_from_state(st)
+    assert kings == {} and vacated == {copy.digest: parent.digest}
+    v = L.check_lineage(e, pool, [ref], kings, vacated=vacated)
+    assert v.flagged and v.parent == parent.digest and v.via == copy.digest
+    assert v.distance < 0.01 and v.public == REF and v.public_distance > 1.0
+    # its own model/__init__.py (only the fixture's config.json is P's): the
+    # same rule B as any flag ("all") -> logged, not refused
+    assert not v.enforce and v.verdict == "shadow_private"
+    assert v.design_match == ["config.json"]
+    rec = v.record()
+    assert rec["parent"] == parent.digest and rec["via"] == copy.digest
+    assert rec["parent_coldkey"] == "ckA" and rec["code"] == ""
+    json.dumps(rec)
+    # even when a stale index still lists the vacated king as crowned
+    v2 = L.check_lineage(e, pool, [ref], {copy.digest: 300}, vacated=vacated)
+    assert v2.flagged and v2.parent == parent.digest
+
+
+def test_a_finetune_of_a_vacated_copy_carrying_the_victims_design_is_refused(tmp_path):
+    ref, parent, copy, e, st = _copy_world(tmp_path, e_code=b"def build_model(c, p): pass\n")
+    v = L.check_lineage(e, [parent, copy, e], [ref], L.kings_from_state(st),
+                        vacated=L.vacated_from_state(st))
+    assert v.enforce and v.verdict == "refuse" and v.parent == parent.digest
+    assert v.via == copy.digest and v.design_match == ["config.json", "model/__init__.py"]
+    assert v.record()["code"] == L.CODE
+
+
+def test_the_victim_may_build_on_the_copy_and_the_copier_may_not(tmp_path):
+    ref, parent, copy, e, st = _copy_world(tmp_path / "victim", e_ck="ckA")
+    v = L.check_lineage(e, [parent, copy, e], [ref], L.kings_from_state(st),
+                        vacated=L.vacated_from_state(st))
+    assert not v.flagged and not [r for r in v.rows if r["role"] == "private"]
+    ref, parent, copy, e, st = _copy_world(tmp_path / "copier", e_ck="ckB")
+    v = L.check_lineage(e, [parent, copy, e], [ref], L.kings_from_state(st),
+                        vacated=L.vacated_from_state(st))
+    assert v.flagged and v.parent == parent.digest and v.via == copy.digest
+
+
+def test_a_vacated_copy_is_public_once_its_victim_is(tmp_path):
+    ref, parent, copy, e, st = _copy_world(tmp_path, parent_crown=350)
+    kings = L.kings_from_state(st)
+    assert kings == {parent.digest: 350}
+    v = L.check_lineage(e, [parent, copy, e], [ref], kings, vacated=L.vacated_from_state(st))
+    assert not v.flagged and v.public == copy.digest and v.verdict == "shadow_public_finetune"
+
+
+def test_index_kings_marked_vacated_are_not_public():
+    idx = {"kings": [{"digest": "b" * 64, "crown_block": 9},
+                     {"digest": "c" * 64, "crown_block": 10, "vacated": L.CODE}]}
+    assert L.kings_from_index(idx) == {"b" * 64: 9}
+
+
 # ── config ──────────────────────────────────────────────────────────────────
 
 
@@ -482,6 +580,40 @@ def test_enforce_logs_a_distance_only_flag_as_shadow_and_judges_it(tmp_path):
     assert v.state.arch_jobs == {}
     assert [r["verdict"] for r in _shadow_lines(tmp_path)] == ["shadow_private"]
     assert d.candidates(d.prepare(900, None))
+
+
+def test_a_verdict_that_leaned_on_a_since_vacated_king_is_checked_again(tmp_path):
+    """The live f94f4ce3 line (shadow_public_finetune public=3ef32578) was
+    final; once 3ef32578 is vacated as a copy it is not, and the entry is
+    re-checked against its victim."""
+    from cascade.laneb_arch.service import ArchEntry
+
+    entries_dir = tmp_path / "work" / "entries"
+    _ref_, parent, copy, e, st = _copy_world(entries_dir)
+    _ref(tmp_path, _weights(0))
+    arch = [ArchEntry(hotkey=e.hotkey, coldkey=e.coldkey, uid=7, reveal_ts=1,
+                      entry_dir=e.dir, entry_digest=e.digest)]
+    v, d, _ran = _dispatcher(tmp_path, arch, [_queue(parent), _queue(copy), _queue(e)])
+    v.state = st
+    log = tmp_path / "work" / L.SHADOW_LOG
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(json.dumps({"digest": e.digest, "verdict": "shadow_public_finetune",
+                               "public": copy.digest, "unchecked": 0}) + "\n")
+    assert e.digest not in d._lineage_logged()
+    assert d.lineage_refuse(d.prepare(900, None)) == []      # own design: logged, judged
+    rows = _shadow_lines(tmp_path)
+    assert rows[-1]["verdict"] == "shadow_private" and rows[-1]["parent"] == parent.digest
+    assert rows[-1]["via"] == copy.digest and rows[-1]["public"] == REF
+    assert e.digest in d._lineage_logged()                   # final now
+    # the live line: written AFTER the vacate (9812700 > 9809100) by the old
+    # rule (no ``via``) -> re-checked; a line of this rule after the vacate is
+    # final whatever its public (the copy is public once its victim is)
+    line = {"digest": e.digest, "verdict": "shadow_public_finetune", "public": copy.digest,
+            "boundary": 10 ** 6, "unchecked": 0}
+    log.write_text(json.dumps(line) + "\n")
+    assert e.digest not in d._lineage_logged()
+    log.write_text(json.dumps({**line, "via": ""}) + "\n")
+    assert e.digest in d._lineage_logged()
 
 
 def test_a_lineage_timeout_is_logged_and_the_entry_judged(tmp_path):

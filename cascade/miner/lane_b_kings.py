@@ -14,7 +14,8 @@ against the pinned main-validator hotkey ``[manifest] validator_hotkey`` and
 prints every king with its public links (the Hub repo page, the direct
 ``resolve/main`` download URLs and ``champions/lane_b/<digest>/
 PROVENANCE.json``). ``pull-king`` picks the sitting king (else the newest
-crown) or ``--digest``, pulls ``entry.json`` from the king's Hub repo
+crown; a king marked ``vacated``, a copy of another miner's private entry,
+is never picked by default: owner 2026-12-27) or ``--digest``, pulls ``entry.json`` from the king's Hub repo
 anonymously, requires it to hash to the signed digest, then pulls each file
 it lists and requires its sha256 and byte count to match; ``--out`` is
 written only when everything verified.
@@ -125,13 +126,19 @@ def load_index(url: str, signer_ss58: str, *, fetch=None) -> dict:
 
 def pick_king(index: dict, digest: str | None = None) -> dict:
     """The entry of ``digest`` (or a unique prefix), else the sitting king,
-    else the newest crown."""
+    else the newest crown that is not ``vacated`` (a vacated king is not a
+    public king: only an explicit ``digest`` names one)."""
     kings = sorted(index.get("kings") or (), key=lambda k: (k["crown_block"], k["digest"]))
     if not kings:
         raise _err("no_king", f"the signed lane B index lists no king yet. {NO_KING_HINT}")
     if digest is None:
         sitting = index.get("sitting")
-        return next((k for k in kings if k["digest"] == sitting), kings[-1])
+        public = [k for k in kings if not k.get("vacated")]
+        got = next((k for k in public if k["digest"] == sitting), public[-1] if public else None)
+        if got is None:
+            raise _err("no_king", f"every lane B king in the signed index is vacated. "
+                                  f"{NO_KING_HINT}")
+        return got
     want = str(digest).strip().lower()
     hits = [k for k in kings if k["digest"].startswith(want)] if len(want) >= 8 else []
     if len(hits) != 1:
@@ -163,11 +170,14 @@ def cmd_lane_b_kings(args) -> int:
     for k in kings:
         lk = _links(k, cfg)
         mark = "  <- sitting king" if k["digest"] == sitting else ""
+        if k.get("vacated"):
+            mark += f"  VACATED ({k['vacated']}): not a public king"
         out.info(f"  {k['digest'][:12]}  uid {k['uid']:<4} {k['hotkey'][:6]}…{k['hotkey'][-4:]}"
                  f"  crowned at block {k['crown_block']}  target LCB {k['target_lcb']:+.4f}"
                  f"  {k['format']} c{k['context']}{mark}")
         out.info(f"      {lk['hub']}")
-        rows.append({**k, "sitting": k["digest"] == sitting, "links": lk})
+        rows.append({**k, "sitting": k["digest"] == sitting, "vacated": k.get("vacated", ""),
+                     "links": lk})
     if sitting is None:
         out.info("the lane B slot is vacant (no sitting king)")
     out.info("download one: cascade lane-b pull-king --digest <digest>")
@@ -301,6 +311,9 @@ def cmd_lane_b_pull_king(args) -> int:
              f"{king['crown_block']}) is in {res['dir']}; every file matched the signed index")
     out.info(f"public page: {lk['hub']}")
     out.info("its model/ code is miner-submitted: read it before you run it")
+    if king.get("vacated"):
+        out.info(f"VACATED ({king['vacated']}): not a public king; an entry built from it "
+                 f"is judged as built from the private entry it copied")
     out.result(**res, links=lk, index_url=url, signer=signer)
     return OK
 

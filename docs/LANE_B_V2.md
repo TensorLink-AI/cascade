@@ -178,6 +178,15 @@ seccomp, cgroup caps).
   With the knob off, or in `shadow` mode, the verdict is logged as
   `would_vacate`.
 
+  **A vacated copy is not public** (owner 2026-12-27): a king vacated as
+  derived from `P` is private to `P`. It is never a public model at a
+  later entry's reveal (until `P` itself is public). As a parent it carries
+  `P`'s identity, so `P`'s miner may build on it and the copier may not.
+  An entry near it is flagged as derived from `P` (`parent` = `P`, `via` =
+  the vacated king), and rule B compares it with `P`'s design files. A
+  logged verdict whose nearest public model is a since-vacated king is not
+  final, so that entry is checked again.
+
   Each entry is checked once, with an overall time cap
   (`lineage_entry_timeout_seconds`, 300). A timeout or fault is logged and
   the entry is judged as normal. Every verdict is a `laneb_arch_event
@@ -470,7 +479,7 @@ private vault once it is crowned. Past kings are included.
 
 | | |
 |---|---|
-| Which kings | every `arch` win in the validator's lane B state: the history (every crown the fold recorded) plus the sitting `wins["arch"]`. The crown block is the win's `merge_block`, the settlement boundary that crowned it. The index only grows, so a vacated or replaced king stays listed. |
+| Which kings | every `arch` win in the validator's lane B state: the history (every crown the fold recorded) plus the sitting `wins["arch"]`. The crown block is the win's `merge_block`, the settlement boundary that crowned it. The index only grows, so a vacated or replaced king stays listed. A king vacated as derived from another miner's private entry is marked `"vacated": "derived_from_private"` and is not a public king: `pull-king` never picks it by default. One vacated before it was published is never published. |
 | Weights + code | one **public** Hippius Hub model repo per king, `https://hub.hippius.com/cascade/laneb-king-<hotkey8>-<digest12>` (`hotkey8` = the first 8 characters of the miner hotkey, lowercased). It holds the entry's files at their entry paths, `entry.json` and a `README.md` card. A file downloads anonymously from `https://hub.hippius.com/<repo>/resolve/main/<file>`. |
 | Signed index | `https://s3.hippius.com/cascade-manifests/champions/lane_b/index.json`, schema `lane-b-index/1`, signed (sr25519) by the main validator hotkey `[manifest] validator_hotkey`, the same key that signs the lane D index. |
 | Per-king record | `https://s3.hippius.com/cascade-manifests/champions/lane_b/<digest>/PROVENANCE.json`: the index entry, the entry's files (sha256 + bytes) and the public links. |
