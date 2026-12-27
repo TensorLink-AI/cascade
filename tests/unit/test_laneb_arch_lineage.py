@@ -605,6 +605,15 @@ def test_a_verdict_that_leaned_on_a_since_vacated_king_is_checked_again(tmp_path
     assert rows[-1]["verdict"] == "shadow_private" and rows[-1]["parent"] == parent.digest
     assert rows[-1]["via"] == copy.digest and rows[-1]["public"] == REF
     assert e.digest in d._lineage_logged()                   # final now
+    # the live line: written AFTER the vacate (9812700 > 9809100) by the old
+    # rule (no ``via``) -> re-checked; a line of this rule after the vacate is
+    # final whatever its public (the copy is public once its victim is)
+    line = {"digest": e.digest, "verdict": "shadow_public_finetune", "public": copy.digest,
+            "boundary": 10 ** 6, "unchecked": 0}
+    log.write_text(json.dumps(line) + "\n")
+    assert e.digest not in d._lineage_logged()
+    log.write_text(json.dumps({**line, "via": ""}) + "\n")
+    assert e.digest in d._lineage_logged()
 
 
 def test_a_lineage_timeout_is_logged_and_the_entry_judged(tmp_path):

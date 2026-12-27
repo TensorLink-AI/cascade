@@ -1038,13 +1038,19 @@ class Dispatcher:
         unchecked) in the shadow log: the verdict cannot change (the earlier
         entries and the kings crowned by its reveal are fixed), so each entry
         is checked once, not every settlement. One exception (owner
-        2026-12-27): a line whose nearest public model is a king since
-        vacated as derived from private is not final (that king is no longer
-        public), so the entry is checked again."""
+        2026-12-27): a line whose nearest public model is a king vacated as
+        derived from private is not final when it was written before this
+        rule (no ``via`` field: it read the vacated king as public; the live
+        f94f4ce3 line) or at / before the vacate (its ``settlement``): the
+        entry is checked again, once. A later line naming such a king is
+        final (the king is public only once its victim is)."""
         from . import lineage as L
+        from .jobs import lineage_key
 
         with self.access.lock:
-            vacated = L.vacated_from_state(self.access.state())
+            st = self.access.state()
+            vacated_at = {k: int((st.arch_jobs.get(lineage_key(k)) or {}).get("settlement") or 0)
+                          for k in L.vacated_from_state(st)}
         out: set[str] = set()
         try:
             with open(self.cfg.work_dir / L.SHADOW_LOG, encoding="utf-8") as f:
@@ -1053,8 +1059,11 @@ class Dispatcher:
                         r = json.loads(ln)
                     except ValueError:
                         continue
-                    if (r.get("verdict") in FINAL_VERDICTS and not r.get("unchecked")
-                            and str(r.get("public") or "") not in vacated):
+                    pub = str(r.get("public") or "")
+                    if pub in vacated_at and ("via" not in r or int(r.get("boundary") or 0)
+                                              <= vacated_at[pub]):
+                        continue                  # it read a vacated king as public
+                    if r.get("verdict") in FINAL_VERDICTS and not r.get("unchecked"):
                         out.add(str(r.get("digest")))
         except OSError:
             pass
