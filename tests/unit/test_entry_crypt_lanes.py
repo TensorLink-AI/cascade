@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -432,8 +433,9 @@ def test_cli_check_grants_uses_the_sealed_sizes_and_entry_key_prints(tmp_path, e
     assert e.value.code == "sealed_upload_not_granted"
     src = (Path(__file__).resolve().parents[2] / "chain.toml").read_text()
     toml = tmp_path / "chain.toml"
-    toml.write_text(src.replace('entry_pubkey            = ""',
-                                f'entry_pubkey            = "{ekey[0].public.hex()}"'))
+    toml.write_text(re.sub(r'^entry_pubkey( +)= "[0-9a-f]*"',
+                           lambda m: f'entry_pubkey{m.group(1)}= "{ekey[0].public.hex()}"',
+                           src, count=1, flags=re.M))
     from cascade.miner.cli import main
 
     assert main(["entry-key", "--chain-toml", str(toml), "--json"]) == 0
