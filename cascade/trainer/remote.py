@@ -2315,7 +2315,27 @@ class RemoteDispatcher:
     # default here so test doubles keep their exact ssh call sequence; the
     # live trainer arms it from config.
     prefetch_shards: bool = False
+    # Lane C warm-starts (2026-12-27): ``stage_init(host, init_pointer,
+    # init_sha256)`` puts a recipe's ``init_pointer`` checkpoint on the pod
+    # before a FRESH ``mkt_finetune`` launch (the trainer fetches it with its
+    # own credentials: cascade.trainer.marketcast_runner.mkt_init_stager). An
+    # isolated pod holds no credential to fetch it itself, so without a stager
+    # such a leg is refused before launch instead of failing hours in.
+    stage_init: object = field(default=None, repr=False)
     _runner: object = field(default=None, repr=False)  # injectable for tests
+
+    def _stage_init_on(self, host: RemoteHost, role: str, init_ptr: str,
+                       init_sha: str) -> None:
+        if self.stage_init is None:
+            return
+        try:
+            self.stage_init(host, init_ptr, init_sha)
+        except RemoteDispatchError:
+            raise
+        except Exception as e:  # noqa: BLE001 — the trainer's side, never the miner's
+            raise RemoteDispatchError(
+                f"remote {role} on {host.name}: staging the warm-start init "
+                f"{init_ptr[:100]} failed: {e}") from e
 
     def dispatch(
         self,
@@ -2359,6 +2379,16 @@ class RemoteDispatcher:
                     "worker that could not upload its checkpoint")
             local_checkpoint = True
             auto_harvest = True
+        init_ptr, init_sha = "", ""
+        if role == "mkt_finetune" and finetune_recipe:
+            from .marketcast_runner import recipe_init
+
+            init_ptr, init_sha = recipe_init(finetune_recipe)
+            if init_ptr and host.isolated and self.stage_init is None:
+                raise RemoteDispatchError(
+                    f"remote {role} on {host.name}: the recipe warm-starts from "
+                    f"{init_ptr[:100]} but this dispatcher cannot stage it and an "
+                    "isolated pod holds no credential to fetch it — refusing to launch")
         mirror = None
         use_continuation = bool(self.continuation_root)
         if use_continuation:
@@ -2482,6 +2512,14 @@ class RemoteDispatcher:
             if prior:
                 log.warning("dispatch role=%s → %s: a run of this leg is already on the "
                             "pod (%s) — attaching, not relaunching", role, host.name, prior)
+            if prior is None and init_ptr:
+                try:
+                    self._stage_init_on(host, role, init_ptr, init_sha)
+                except Exception:
+                    if mirror is not None:
+                        with contextlib.suppress(Exception):
+                            mirror.close()
+                    raise
             run_dir = prior or detached_run_dir(host, tag)
             body = _guarded_worker(_lane_prefix(host, lane_count) + _progress_prefix(run_dir),
                                    argv)
@@ -2510,6 +2548,8 @@ class RemoteDispatcher:
             if attach_only():
                 raise ReattachMissing(f"{REATTACH_REFUSED}: attached dispatch cannot "
                                       f"re-attach a running {role} leg on {host.name}")
+            if init_ptr:
+                self._stage_init_on(host, role, init_ptr, init_sha)
             remote_cmd, stdin_env = build_remote_command(
                 host, argv, env, lane_count=lane_count, wrap=_arm_prefetch)
             ssh_argv = build_ssh_argv(host, remote_cmd)
