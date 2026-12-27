@@ -18,6 +18,13 @@ The rule, for a candidate entry ``E``:
   before ``E``'s reveal block (a king is public from its crown block: the
   lane B state history's ``merge_block`` / the champions index's
   ``crown_block``);
+* a lane B king VACATED as derived from private ``V`` (``crown.vacate_reason``
+  ``derived_from_private``, the ledger's ``lineage:<king>`` record, owner
+  2026-12-27) is NOT public: it is private to ``V`` (the entry it copied),
+  so it is a candidate parent with ``V``'s identity and an entry derived from
+  it is flagged as derived from ``V`` (``parent`` = ``V``, ``via`` = the
+  vacated king) under the same rules below. Once ``V`` itself is public at
+  ``E``'s reveal, so is the copy;
 * ``d(A, B) = ||A - B|| / ||B||`` over every float tensor both hold under the
   same name and shape (``coverage`` = those elements / ``A``'s float
   elements; a pair below :data:`MIN_COVERAGE` is not comparable);
@@ -75,7 +82,7 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -145,6 +152,8 @@ class Model:
     reveal_ts: int = 0
     reveal_block: int = 0
     label: str = ""
+    copy_of: str = ""                 # a vacated copy king: the private entry it copied
+
 
     @property
     def weights(self) -> Path:
@@ -172,10 +181,23 @@ def pool_from_queue(queue_path: str | Path, entries_dir: str | Path) -> list[Mod
     return out
 
 
+def vacated_from_state(state) -> dict[str, str]:
+    """``{vacated king digest: the private entry it was derived from}``: the
+    ledger's lineage vacate records (``lineage:<king>``, ``vacate`` True,
+    written by the dispatcher; :meth:`.jobs.Ledger.lineage_vacated`)."""
+    if getattr(state, "arch_jobs", None) is None:
+        return {}
+    from .jobs import Ledger
+
+    return Ledger(state).lineage_vacated()
+
+
 def kings_from_state(state) -> dict[str, int]:
     """``{king digest: first crown block}`` from a ``LaneBState`` (every
     ``arch`` win in the history plus the sitting one; the fold records the
-    crown at the win's ``merge_block``)."""
+    crown at the win's ``merge_block``). A king vacated as derived from
+    private (:func:`vacated_from_state`) is not a public king: left out."""
+    vacated = vacated_from_state(state)
     wins = [w for w in getattr(state, "history", []) if w.domain == SLOT]
     sitting = getattr(state, "wins", {}).get(SLOT)
     if sitting is not None:
@@ -183,15 +205,18 @@ def kings_from_state(state) -> dict[str, int]:
     out: dict[str, int] = {}
     for w in wins:
         d = str(w.rebased_pointer or "")
-        if d:
+        if d and d not in vacated:
             out[d] = min(int(w.merge_block), out.get(d, int(w.merge_block)))
     return out
 
 
 def kings_from_index(index: Mapping) -> dict[str, int]:
-    """``{digest: crown_block}`` from a ``champions/lane_b/index.json``."""
+    """``{digest: crown_block}`` from a ``champions/lane_b/index.json``
+    (a king marked ``vacated`` is not public: left out)."""
     out: dict[str, int] = {}
     for k in index.get("kings") or []:
+        if k.get("vacated"):
+            continue
         d, b = str(k.get("digest") or ""), k.get("crown_block")
         if d and b is not None:
             out[d] = min(int(b), out.get(d, int(b)))
@@ -215,14 +240,32 @@ def public_at(e: Model, kings: Mapping[str, int]) -> set[str]:
 
 
 def parents_and_publics(e: Model, pool: Sequence[Model], base: Sequence[Model],
-                        kings: Mapping[str, int]) -> tuple[list[Model], list[Model]]:
-    """``(the private parents P of e, the public models at e's reveal)``."""
-    pub = public_at(e, kings) - {e.digest}
+                        kings: Mapping[str, int], vacated: Mapping[str, str] | None = None
+                        ) -> tuple[list[Model], list[Model]]:
+    """``(the private parents P of e, the public models at e's reveal)``.
+    ``vacated`` = ``{vacated copy king: the private entry it copied}``
+    (:func:`vacated_from_state`): such a king is never public by its own
+    crown; it takes its victim's status at ``e``'s reveal (public only once
+    the victim is) and, as a parent, its victim's identity (``copy_of``,
+    hotkey, coldkey), so the victim may build on it and its copier may not."""
+    vac = dict(vacated or {})
+    pub = public_at(e, kings) - {e.digest} - set(vac)
+    by_digest = {m.digest: m for m in pool}
     parents, publics = [], list(base)
     seen = {m.digest for m in base}
     for m in pool:
         if m.digest == e.digest or m.digest in seen:
             continue
+        victim = vac.get(m.digest)
+        if victim:
+            if victim in pub:                 # the copied entry is public by now: so is the copy
+                publics.append(m)
+                seen.add(m.digest)
+                continue
+            v = by_digest.get(victim)
+            m = replace(m, copy_of=victim, hotkey=v.hotkey if v else "",
+                        coldkey=v.coldkey if v else "",
+                        label=m.label or f"copy:{victim[:9]}")
         if m.digest in pub:
             publics.append(m)
             seen.add(m.digest)
@@ -461,6 +504,7 @@ class Verdict:
     ratio: float
     parent: str = ""
     distance: float | None = None          # d(E, parent) (the nearest qualifying parent)
+    via: str = ""                          # the vacated copy king of ``parent`` E is near
     public: str = ""                       # the nearest comparable public model
     public_distance: float | None = None   # d(E, public); None = no comparable public model
     rows: list = field(default_factory=list)
@@ -493,13 +537,15 @@ class Verdict:
 
     def record(self) -> dict:
         """The job record's ``lineage`` field (compact; no hosts, no text)."""
-        ev = next((r for r in self.rows if r["digest"] == self.parent), {}) if self.parent else {}
+        hit = self.via or self.parent
+        ev = next((r for r in self.rows if r["digest"] == hit), {}) if hit else {}
         return {"schema": SCHEMA, "code": CODE if self.enforce else "", "flagged": self.flagged,
                 "enforce": self.enforce, "verdict": self.verdict,
                 "design_match": list(self.design_match),
                 "design_shared": list(self.design_shared),
                 "design_files": dict(self.design_files),
-                "parent": self.parent, "parent_coldkey": ev.get("coldkey", ""),
+                "parent": self.parent, "via": self.via,
+                "parent_coldkey": ev.get("coldkey", ""),
                 "parent_reveal_block": ev.get("reveal_block", 0),
                 "distance": self.distance, "public": self.public,
                 "public_distance": self.public_distance,
@@ -516,7 +562,7 @@ def _row(e: Model, m: Model, role: str, rec: dict, fp_e: tuple[str, str]) -> dic
     fp = fingerprint(m)
     return {"digest": m.digest, "role": role, "label": m.label, "hotkey": m.hotkey,
             "coldkey": m.coldkey, "reveal_block": m.reveal_block, "reveal_ts": m.reveal_ts,
-            **rec, "config_same": bool(fp[0]) and fp[0] == fp_e[0],
+            "copy_of": m.copy_of, **rec, "config_same": bool(fp[0]) and fp[0] == fp_e[0],
             "code_same": bool(fp[1]) and fp[1] == fp_e[1]}
 
 
@@ -529,7 +575,8 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
                   ratio: float = DEFAULT_RATIO, cache: PairCache | None = None,
                   ensure: Callable[[Model], bool] | None = None,
                   exact: bool = False, deadline: float | None = None,
-                  design_match: str = "all") -> Verdict:
+                  design_match: str = "all",
+                  vacated: Mapping[str, str] | None = None) -> Verdict:
     """Apply the rule to ``e``. ``pool`` = every revealed entry (the intake
     queue), ``base`` = the public base checkpoint(s), ``kings`` = ``{digest:
     crown block}``. ``ensure(m)`` makes ``m``'s files available (the
@@ -542,7 +589,11 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
     ``deadline`` (``time.monotonic``) it raises :class:`LineageTimeout`.
     ``design_match`` (rule B): ``"all"`` = refused only when EVERY design
     file (:data:`DESIGN_FILES`) is a private match of the parent, ``"any"``
-    = when one is."""
+    = when one is. ``vacated`` (:func:`vacated_from_state`): kings vacated as
+    derived from private are private to the entry they copied
+    (:func:`parents_and_publics`); a flag through one names that entry as
+    ``parent`` (``via`` = the copy) and rule B compares ``E`` with that
+    entry's design files."""
     if design_match not in DESIGN_MATCH:
         raise ValueError(f"design_match must be one of {DESIGN_MATCH}")
     cache = cache if cache is not None else PairCache()
@@ -552,7 +603,7 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
         v.unchecked.append(e.digest)
         return v
     fp_e = fingerprint(e)
-    parents, publics = parents_and_publics(e, pool, base, kings)
+    parents, publics = parents_and_publics(e, pool, base, kings, vacated)
 
     def one(m: Model, role: str, stop: float | None) -> dict | None:
         try:
@@ -597,16 +648,23 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
     if not q:
         v.distance = float(best["distance"])
         return v
-    v.flagged, v.parent, v.distance = True, q[0]["digest"], float(q[0]["distance"])
+    def name(r: dict) -> tuple[str, str]:
+        """``(parent, via)`` of a close row: a vacated copy names its victim."""
+        return (r["copy_of"], r["digest"]) if r.get("copy_of") else (r["digest"], "")
+
+    v.flagged, v.distance = True, float(q[0]["distance"])
+    v.parent, v.via = name(q[0])
     # rule B (owner 2026-12-26): refused only when E also carries the
     # parent's PRIVATE design files (equal to P's, equal to no model public at
     # E's reveal): every one of them ("all", the default) or one ("any")
     by_digest = {m.digest: m for m in parents}
+    pool_by = {m.digest: m for m in pool}
     e_files = design_files(e)
     v.design_files = dict(e_files)
     pub_files = [design_files(m) for m in publics]
     for i, r in enumerate(q):
-        p_files = design_files(by_digest[r["digest"]])
+        pm = by_digest[r["digest"]]
+        p_files = design_files(pool_by.get(pm.copy_of, pm))
         shared = [f for f in DESIGN_FILES if e_files.get(f) and e_files[f] == p_files.get(f)]
         private = [f for f in shared if all(e_files[f] != pf.get(f) for pf in pub_files)]
         if i == 0:
@@ -614,7 +672,7 @@ def check_lineage(e: Model, pool: Sequence[Model], base: Sequence[Model],
         hit = len(private) == len(DESIGN_FILES) if design_match == "all" else bool(private)
         if hit:
             v.enforce, v.design_shared, v.design_match = True, shared, private
-            v.parent, v.distance = r["digest"], float(r["distance"])
+            (v.parent, v.via), v.distance = name(r), float(r["distance"])
             break
     return v
 
@@ -654,6 +712,9 @@ def table(e: Model, v: Verdict, kings: Mapping[str, int]) -> str:
     if v.unchecked:
         lines.append("unchecked (not cached / unreadable): "
                      + ", ".join(d[:12] for d in v.unchecked))
+    if v.via:
+        lines.append(f"via: {v.via[:12]} (a king vacated as a copy of {v.parent[:12]}; "
+                     f"private to it)")
     if v.enforce:
         lines.append(f"VERDICT: REFUSE (rule B) derived from private {v.parent[:12]} (d "
                      f"{v.distance:.3f} <= {v.max_rel_l2:g}; nearest public "
@@ -720,12 +781,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{args.queue}: no revealed entries", file=sys.stderr)
         return 2
     kings: dict[str, int] = {}
+    vacated: dict[str, str] = {}
     if args.index and Path(args.index).is_file():
         kings.update(kings_from_index(json.loads(Path(args.index).read_text(encoding="utf-8"))))
     if args.lane_b_state and Path(args.lane_b_state).is_file():
         from ..shared.lane_b import LaneBState
 
         st = LaneBState.from_json(Path(args.lane_b_state).read_text(encoding="utf-8"))
+        vacated = vacated_from_state(st)
         for d, b in kings_from_state(st).items():
             kings[d] = min(b, kings.get(d, b))
     base = []
@@ -737,7 +800,8 @@ def main(argv: list[str] | None = None) -> int:
     for prefix in args.digest:
         e = _resolve(prefix, pool)
         v = check_lineage(e, pool, base, kings, max_rel_l2=mx, ratio=ratio, exact=True,
-                          design_match=args.design_match or cfg.lineage_design_match)
+                          design_match=args.design_match or cfg.lineage_design_match,
+                          vacated=vacated)
         flagged += int(v.enforce)
         if args.json:
             print(json.dumps({**v.record(), "digest": e.digest, "rows": v.rows}, sort_keys=True))
@@ -749,7 +813,7 @@ def main(argv: list[str] | None = None) -> int:
 
 __all__ = ["CODE", "MIN_COVERAGE", "Model", "PairCache", "Verdict", "check_lineage", "compare",
            "kings_from_index", "kings_from_state", "parents_and_publics", "pool_from_queue",
-           "public_at", "tensor_index"]
+           "public_at", "tensor_index", "vacated_from_state"]
 
 
 if __name__ == "__main__":

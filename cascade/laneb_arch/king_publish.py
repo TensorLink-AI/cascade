@@ -27,7 +27,12 @@ with lane B's entry layout:
   (``[manifest] validator_hotkey``, the lane D index signer), lists every
   crowned king (:data:`KING_FIELDS`) by crown block and names the sitting
   one (``sitting``: the digest in ``wins["arch"]``, ``null`` while the slot
-  is vacant). Beside it, ``champions/lane_b/<digest>/PROVENANCE.json``
+  is vacant). A king the lineage rule vacated as derived from another
+  miner's private entry (owner 2026-12-27) carries ``vacated``
+  (:data:`OPTIONAL_KING_FIELDS`, the vacate reason): it stays listed for the
+  record and is never offered as a public king (the lineage rule treats it
+  as private to the entry it copied); a vacated king not yet published is
+  never published. Beside it, ``champions/lane_b/<digest>/PROVENANCE.json``
   carries the index entry, the entry's file list (sha256 + bytes) and the
   public links.
 
@@ -88,6 +93,10 @@ HUB_CARD_FILE = "README.md"
 # Every index entry carries exactly these fields.
 KING_FIELDS = ("digest", "hotkey", "uid", "crown_block", "round_id", "target_lcb",
                "bar_digest", "format", "context", "hub_repo")
+# Index entry fields that may be present (owner 2026-12-27): ``vacated`` = why
+# the king is NOT a public king (:data:`VACATED_DERIVED`).
+OPTIONAL_KING_FIELDS = ("vacated",)
+VACATED_DERIVED = "derived_from_private"   # crown.LINEAGE_VACATE
 # The lane D king mirrors lane B serves (the HF dataset is lane D's own).
 LANE_B_MIRRORS = ("hub", "r2")
 HUB_ENDPOINT_DEFAULT = "https://hub.hippius.com"
@@ -191,6 +200,16 @@ def crowned_kings(state) -> list[dict]:
     return list(out.values())
 
 
+def vacated_kings(state) -> dict[str, str]:
+    """``{digest: vacate reason}`` of the kings the lineage rule vacated as
+    derived from private (the ledger's lineage vacate records)."""
+    if getattr(state, "arch_jobs", None) is None:
+        return {}
+    from .jobs import Ledger
+
+    return {d: VACATED_DERIVED for d in Ledger(state).lineage_vacated()}
+
+
 def sitting_digest(state) -> str | None:
     """The digest of the sitting arch king, ``None`` while the slot is vacant."""
     w = state.wins.get(SLOT)
@@ -214,13 +233,14 @@ def _invalid(detail: str) -> PublishError:
 
 def check_king(king) -> dict:
     """A deep copy of one index entry, checked (every :data:`KING_FIELDS`
-    field present and well formed, nothing else)."""
+    field present and well formed, :data:`OPTIONAL_KING_FIELDS` well formed
+    when present, nothing else)."""
     if not isinstance(king, Mapping):
         raise _invalid(f"a king entry is {type(king).__name__}")
     missing = [f for f in KING_FIELDS if f not in king]
     if missing:
         raise PublishError("index_field_missing", f"king entry lacks {missing}")
-    extra = sorted(set(king) - set(KING_FIELDS))
+    extra = sorted(set(king) - set(KING_FIELDS) - set(OPTIONAL_KING_FIELDS))
     if extra:
         raise _invalid(f"king entry has unknown fields {extra}")
     e = copy.deepcopy(dict(king))
@@ -242,6 +262,9 @@ def check_king(king) -> dict:
         raise _invalid(f"bar_digest {e['bar_digest']!r}")
     if not isinstance(e["hub_repo"], str) or not OCI_REPO_RE.match(e["hub_repo"]):
         raise _invalid(f"hub_repo {e['hub_repo']!r}")
+    if "vacated" in e and (not isinstance(e["vacated"], str)
+                           or not re.fullmatch(r"[a-z_]{1,64}", e["vacated"])):
+        raise _invalid(f"vacated {e['vacated']!r}")
     return e
 
 
@@ -483,8 +506,10 @@ def _signer(args):
     return wallet
 
 
-def plan(args) -> tuple[dict | None, list[dict], str | None]:
-    """``(local index, kings to publish, sitting digest)``. Read only."""
+def plan(args) -> tuple[dict | None, list[dict], str | None, dict[str, str]]:
+    """``(local index, kings to publish, sitting digest, {vacated king:
+    reason}``). A vacated king not yet indexed is never published. Read
+    only."""
     index = _read_index(Path(args.index), args.signer_ss58)
     have = {k["digest"]: k for k in (index or {}).get("kings") or ()}
     try:
@@ -492,35 +517,42 @@ def plan(args) -> tuple[dict | None, list[dict], str | None]:
     except (OSError, UnicodeDecodeError, ValueError, TypeError) as e:
         raise JobError(f"lane B state {args.state} is unreadable ({type(e).__name__}: {e})") \
             from None
+    vacated = vacated_kings(state)
     todo = []
     for king in crowned_kings(state):
         old = have.get(king["digest"])
         if old is None:
-            todo.append(king)
+            if king["digest"] not in vacated:
+                todo.append(king)
         elif old["crown_block"] != king["crown_block"]:
             raise JobError(f"king {king['digest'][:16]} is indexed at crown block "
                            f"{old['crown_block']}, the lane B state says {king['crown_block']}")
-    return index, todo, sitting_digest(state)
+    return index, todo, sitting_digest(state), vacated
 
 
 def king_publish(args) -> tuple[int, dict]:
     """The job: ``(exit code, JSON summary)``."""
-    index, todo, sitting = plan(args)
+    index, todo, sitting, vacated = plan(args)
     indexed = [k["digest"] for k in (index or {}).get("kings") or ()]
+    # indexed kings vacated since they were indexed: marked (never unmarked)
+    marks = sorted(k["digest"] for k in (index or {}).get("kings") or ()
+                   if k["digest"] in vacated and k.get("vacated") != vacated[k["digest"]])
     out = {"job": "laneb-king-publish", "indexed": len(indexed), "sitting": sitting,
            "planned": [{k: v for k, v in king.items() if k in ("digest", "hotkey", "uid",
                                                                 "crown_block")}
-                       for king in todo]}
+                       for king in todo],
+           "vacated": marks}
     known = set(indexed) | {k["digest"] for k in todo}
     want_sitting = sitting if sitting in known else None
-    resign = index is not None and index.get("sitting") != want_sitting
+    resign = index is not None and (index.get("sitting") != want_sitting or bool(marks))
     if not todo and not resign:
         log.info("laneb_king_publish_current every crowned lane B king is in %s (%d kings)",
                  args.index, len(indexed))
         return EXIT_OK, {**out, "action": "current"}
     if args.dry_run:
-        log.info("laneb_king_publish_planned would publish %d king(s) %s; sitting %s",
-                 len(todo), [k["digest"][:16] for k in todo], (sitting or "none")[:16])
+        log.info("laneb_king_publish_planned would publish %d king(s) %s; sitting %s; "
+                 "vacated %s", len(todo), [k["digest"][:16] for k in todo],
+                 (sitting or "none")[:16], [d[:16] for d in marks])
         return EXIT_OK, {**out, "action": "planned"}
 
     from ..lane_d.publish import publish_king
@@ -584,10 +616,11 @@ def king_publish(args) -> tuple[int, dict]:
             continue
         published.append({**res, "hub_repo": entry["hub_repo"]})
         cards.append((entry, manifest))
-    kings = [*(index or {}).get("kings", ()), *(e for e, _ in cards)]
+    kings = [{**k, "vacated": vacated[k["digest"]]} if k["digest"] in vacated else k
+             for k in (*(index or {}).get("kings", ()), *(e for e, _ in cards))]
     have = {k["digest"] for k in kings}
     new_sitting = sitting if sitting in have else None
-    if cards or (index is not None and index.get("sitting") != new_sitting):
+    if cards or (index is not None and (index.get("sitting") != new_sitting or marks)):
         for entry, manifest in cards:
             store.put(provenance_key(entry["digest"]),
                       index_bytes(provenance(entry, manifest, store_base=store_base)))
@@ -599,8 +632,9 @@ def king_publish(args) -> tuple[int, dict]:
 
         write_text_atomic(Path(args.index), index_bytes(new_index).decode("utf-8"))
         log.warning("laneb_king_published %d king(s) on %s; index re-signed with %d king(s), "
-                    "sitting %s", len(cards), list(names), len(new_index["kings"]),
-                    (new_sitting or "none")[:16])
+                    "sitting %s, newly vacated %s", len(cards), list(names),
+                    len(new_index["kings"]), (new_sitting or "none")[:16],
+                    [d[:16] for d in marks])
     out = {**out, "action": "published", "published": published, "failed": failed}
     if failed:
         log.error("laneb_king_publish_failed %d of %d king(s) not published: %s", len(failed),
@@ -666,12 +700,13 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = ["CARDS_PREFIX", "HUB_CARD_FILE", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX",
-           "KING_FIELDS", "LANE_B_MIRRORS", "LAYOUT", "PROVENANCE_FILE", "build_index",
+           "KING_FIELDS", "LANE_B_MIRRORS", "LAYOUT", "OPTIONAL_KING_FIELDS", "PROVENANCE_FILE",
+           "VACATED_DERIVED", "build_index",
            "check_king", "checked_kings", "crowned_kings", "entry_digest", "entry_files",
            "hub_file_url", "hub_repo", "hub_url", "king_entry", "king_publish",
            "lane_b_mirror_names", "links", "main", "mirror_prefix", "model_card",
            "open_mirrors", "provenance", "provenance_key", "sitting_digest", "store_base_url",
-           "verify_index"]
+           "vacated_kings", "verify_index"]
 
 
 if __name__ == "__main__":

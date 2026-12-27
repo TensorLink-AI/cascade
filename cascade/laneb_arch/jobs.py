@@ -202,6 +202,18 @@ class Ledger:
             return dict(j.get("lineage") or {})
         return None
 
+    def lineage_vacated(self) -> dict[str, str]:
+        """``{king digest: the private entry it was derived from}`` of every
+        lineage vacate record (owner 2026-12-27: such a king is not public)."""
+        out: dict[str, str] = {}
+        for j in self.jobs.values():
+            if j.get("role") == LINEAGE and j.get("vacate"):
+                king = str(j.get("entry_digest") or "")
+                parent = str((j.get("lineage") or {}).get("parent") or "")
+                if king and parent and parent != king:
+                    out[king] = parent
+        return out
+
     def record_lineage_vacate(self, king_digest: str, *, settlement: int, hotkey: str,
                               coldkey: str, uid: int, reveal_ts: int, record: Mapping) -> dict:
         """Write the vacate record (idempotent: an existing one is kept)."""

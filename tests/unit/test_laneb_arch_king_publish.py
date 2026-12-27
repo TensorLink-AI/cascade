@@ -268,6 +268,57 @@ def test_new_crown_appends_and_vacated_slot_only_resigns(world, capsys, signer):
     assert idx["sitting"] == d3 and kp.verify_index(idx, signer.ss58_address)
 
 
+def _vacate(st, digest, parent="9" * 64):
+    from cascade.laneb_arch.jobs import Ledger
+
+    Ledger(st).record_lineage_vacate(digest, settlement=1, hotkey=HK1, coldkey="ck", uid=81,
+                                     reveal_ts=1, record={"code": kp.VACATED_DERIVED,
+                                                          "parent": parent})
+
+
+def test_a_king_vacated_as_a_copy_is_marked_and_never_published(world, capsys, signer):
+    """Owner 2026-12-27: a king vacated as derived from private (3ef32578) is
+    not a public king: an indexed one is marked ``vacated`` (index re-signed,
+    still verifies), one not yet indexed is never published."""
+    from cascade.laneb_arch import crown
+
+    assert kp.VACATED_DERIVED == crown.LINEAGE_VACATE
+    run(capsys, argv(world))
+    st = kp.load_state(world["state"])
+    _vacate(st, world["d1"])
+    st.wins = {}
+    world["state"].write_text(st.to_json())
+    assert kp.vacated_kings(kp.load_state(world["state"])) == {world["d1"]: "derived_from_private"}
+    code, out = run(capsys, argv(world, "--dry-run"))
+    assert code == 0 and out["action"] == "planned" and out["vacated"] == [world["d1"]]
+    code, out = run(capsys, argv(world))
+    assert code == 0 and out["action"] == "published" and out["vacated"] == [world["d1"]]
+    idx = json.loads(world["index"].read_text())
+    assert kp.verify_index(idx, signer.ss58_address)
+    assert [k.get("vacated") for k in idx["kings"]] == ["derived_from_private", None]
+    code, out = run(capsys, argv(world))
+    assert code == 0 and out["action"] == "current"           # marked once
+    # a newly crowned king vacated before its publication is never published
+    d3, _, _ = write_entry(world["vault"], HK1, 3)
+    w3 = win(HK1, 81, 9802800, d3, bar=world["d2"])
+    st.history.append(w3)
+    _vacate(st, d3)
+    world["state"].write_text(st.to_json())
+    code, out = run(capsys, argv(world))
+    assert code == 0 and out["planned"] == [] and out["action"] == "current"
+    assert not FilesystemStorage(world["mirror"]).list(f"lane-b-kings/{d3}/")
+
+
+def test_the_vacated_field_is_checked(signer):
+    a = "a" * 64
+    idx = kp.build_index([{**_entry(a), "vacated": "derived_from_private"}], signer,
+                         sitting=None)
+    assert kp.verify_index(idx, signer.ss58_address)
+    for bad in ("", "Bad Reason", 1):
+        with pytest.raises(dpub.PublishError):
+            kp.check_king({**_entry(a), "vacated": bad})
+
+
 def test_a_corrupt_vault_entry_fails_alone(world, capsys, signer):
     w2 = f"lane-b-arch/{HK2}/{world['d2']}/weights.safetensors"
     world["vault"].put(w2, b"x" + world["f2"]["weights.safetensors"][1:])

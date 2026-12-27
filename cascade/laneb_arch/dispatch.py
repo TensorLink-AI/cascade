@@ -977,11 +977,14 @@ class Dispatcher:
     def _lineage_check(self, L, model, pool, base, kings, cache):
         """One entry's pass under the per-entry time cap; ``(verdict, "")``
         or ``(None, reason)`` on a timeout / error (logged; the entry is
-        judged as normal)."""
+        judged as normal). Kings vacated as derived from private are private
+        to the entry they copied (owner 2026-12-27, ``vacated``)."""
         cfg = self.rt.cfg
         cap = float(getattr(cfg, "lineage_entry_timeout_seconds", 300.0))
         try:
-            return L.check_lineage(model, pool, base, kings,
+            with self.access.lock:
+                vacated = L.vacated_from_state(self.access.state())
+            return L.check_lineage(model, pool, base, kings, vacated=vacated,
                                    max_rel_l2=float(cfg.lineage_max_rel_l2),
                                    ratio=float(cfg.lineage_ratio), cache=cache,
                                    ensure=self._lineage_ensure,
@@ -1016,7 +1019,7 @@ class Dispatcher:
                "digest": e.entry_digest, "hotkey": e.hotkey, "coldkey": e.coldkey,
                "verdict": verdict}
         if v is not None:
-            row.update(parent=v.parent, parent_d=v.distance, public=v.public,
+            row.update(parent=v.parent, via=v.via, parent_d=v.distance, public=v.public,
                        public_d=v.public_distance, public_finetune=v.public_finetune,
                        design_match=list(v.design_match), design_shared=list(v.design_shared),
                        init_sha=v.design_files.get("model/__init__.py", ""),
@@ -1034,9 +1037,14 @@ class Dispatcher:
         """Digests that already have a final line (any verdict, nothing
         unchecked) in the shadow log: the verdict cannot change (the earlier
         entries and the kings crowned by its reveal are fixed), so each entry
-        is checked once, not every settlement."""
+        is checked once, not every settlement. One exception (owner
+        2026-12-27): a line whose nearest public model is a king since
+        vacated as derived from private is not final (that king is no longer
+        public), so the entry is checked again."""
         from . import lineage as L
 
+        with self.access.lock:
+            vacated = L.vacated_from_state(self.access.state())
         out: set[str] = set()
         try:
             with open(self.cfg.work_dir / L.SHADOW_LOG, encoding="utf-8") as f:
@@ -1045,7 +1053,8 @@ class Dispatcher:
                         r = json.loads(ln)
                     except ValueError:
                         continue
-                    if r.get("verdict") in FINAL_VERDICTS and not r.get("unchecked"):
+                    if (r.get("verdict") in FINAL_VERDICTS and not r.get("unchecked")
+                            and str(r.get("public") or "") not in vacated):
                         out.add(str(r.get("digest")))
         except OSError:
             pass

@@ -125,6 +125,19 @@ def test_pick_king_defaults_to_sitting_then_newest(setup, signer):
         lbk.pick_king(idx, "ab")                       # too short to be unambiguous
 
 
+def test_pick_king_never_defaults_to_a_vacated_king(setup, signer):
+    """Owner 2026-12-27: a king marked vacated (a copy of a private entry) is
+    not offered: the default skips it, only an explicit digest names it."""
+    k1, k2 = setup["k1"], {**setup["k2"], "vacated": "derived_from_private"}
+    vacant = kp.build_index([k1, k2], signer, sitting=None)
+    assert lbk.pick_king(vacant)["digest"] == k1["digest"]
+    assert lbk.pick_king(vacant, k2["digest"][:10])["vacated"] == "derived_from_private"
+    only = kp.build_index([k2], signer, sitting=None)
+    with pytest.raises(PullError) as e:
+        lbk.pick_king(only)
+    assert e.value.code == "no_king"
+
+
 def test_pull_king_writes_every_verified_file(setup):
     dest = setup["tmp"] / "out"
     res = lbk.pull_king(setup["k2"], dest, api=setup["hub"], provenance={"k": 1})
