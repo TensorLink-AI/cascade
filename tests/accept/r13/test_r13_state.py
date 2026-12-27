@@ -16,6 +16,15 @@ def _store(tmp_path):
     return FsPoolStore(tmp_path / "bucket")
 
 
+def _log(store, name, prefix="pool_d"):
+    """The bucket's copy of a first-seen file: the newest manifest's segments
+    concatenated in order (segment 0 may be the legacy single object)."""
+    d = f"{prefix}/_builder/first_seen/manifest/"
+    seq = max(int(k.rsplit("/", 1)[1][:-5]) for k in store.list_keys(d) if k.endswith(".json"))
+    doc = json.loads(store.get_bytes(f"{d}{seq:012d}.json"))
+    return b"".join(store.get_bytes(s[0]) for s in doc["files"][name]["segments"])
+
+
 def _snapshot(d, name):
     d.mkdir(parents=True, exist_ok=True)
     (d / "metadata.json").write_text(json.dumps({"snapshot": name, "as_of_ts": 1}))
@@ -41,7 +50,7 @@ def test_round_trip_and_append_only(tmp_path):
     assert (tmp_path / "vm2" / "prior" / "pool_d_1" / "metadata.json").is_file()
     (b / "records.jsonl").write_text('{"r":1}\n{"r":2}\n')
     m.state_push(store, prefix="pool_d", log_dir=b, pool_d=None)
-    assert store.get_bytes("pool_d/_builder/first_seen/records.jsonl") == b'{"r":1}\n{"r":2}\n'
+    assert _log(store, "records.jsonl") == b'{"r":1}\n{"r":2}\n'
 
 
 def test_warm_builder_pull_keeps_a_log_ahead_of_head_and_skips_known_priors(tmp_path):
@@ -70,7 +79,7 @@ def test_warm_builder_pull_keeps_a_log_ahead_of_head_and_skips_known_priors(tmp_
     assert (a / "records.jsonl").read_text() == '{"r":1}\n{"r":2}\n'
     assert json.loads((prior / "pool_d_1" / "metadata.json").read_text())["snapshot"] == "pool_d_1"
     m.state_push(store, prefix="pool_d", log_dir=a, pool_d=None)
-    assert store.get_bytes("pool_d/_builder/first_seen/records.jsonl") == b'{"r":1}\n{"r":2}\n'
+    assert _log(store, "records.jsonl") == b'{"r":1}\n{"r":2}\n'
     # a local log that is NOT an extension of HEAD is still refused
     (a / "records.jsonl").write_text('{"r":"forked"}\n{"r":2}\n{"r":3}\n')
     with pytest.raises(m.ElasticError) as ei:
@@ -89,7 +98,7 @@ def test_rewritten_log_is_refused(tmp_path):
     with pytest.raises(m.ElasticError) as ei:
         m.state_push(store, prefix="pool_d", log_dir=a, pool_d=None)
     assert ei.value.code == "state_conflict"
-    assert store.get_bytes("pool_d/_builder/first_seen/records.jsonl") == b'{"r":1}\n'
+    assert _log(store, "records.jsonl") == b'{"r":1}\n'
 
 
 def test_concurrent_builder_is_refused(tmp_path):
@@ -113,7 +122,9 @@ def test_tampered_bucket_copy_is_refused_on_pull(tmp_path):
     m.state_pull(store, prefix="pool_d", log_dir=a, prior_root=tmp_path / "pa")
     (a / "records.jsonl").write_text('{"r":1}\n')
     m.state_push(store, prefix="pool_d", log_dir=a, pool_d=None)
-    store.put_bytes("pool_d/_builder/first_seen/records.jsonl", b'{"r":"x"}\n')
+    seg = json.loads(store.get_bytes("pool_d/_builder/first_seen/manifest/000000000001.json")
+                     )["files"]["records.jsonl"]["segments"][0][0]
+    store.put_bytes(seg, b'{"r":"x"}\n')             # same size, other bytes
     with pytest.raises(m.ElasticError) as ei:
         m.state_pull(store, prefix="pool_d", log_dir=tmp_path / "c" / "first_seen",
                      prior_root=tmp_path / "pc")
@@ -138,14 +149,17 @@ def test_quarantine_round_trips_and_old_head_pulls_empty(tmp_path):
     assert (a / "quarantine.jsonl").read_bytes() == b""
     (a / "quarantine.jsonl").write_text('{"q":1}\n')
     m.state_push(store, prefix="pool_d", log_dir=a, pool_d=None)
-    assert store.get_bytes("pool_d/_builder/first_seen/quarantine.jsonl") == b'{"q":1}\n'
+    assert _log(store, "quarantine.jsonl") == b'{"q":1}\n'
     b = tmp_path / "b" / "first_seen"
     m.state_pull(store, prefix="pool_d", log_dir=b, prior_root=tmp_path / "pb")
     assert (b / "quarantine.jsonl").read_text() == '{"q":1}\n'
-    # a quarantine copy the HEAD does not name
+    # legacy layout (HEAD.json rewritten by an older release): a quarantine
+    # copy the HEAD does not name
+    store.put_bytes("pool_d/_builder/first_seen/quarantine.jsonl", b'{"q":1}\n')
     store.put_bytes("pool_d/_builder/first_seen/HEAD.json", json.dumps({
         "records.jsonl": hashlib.sha256(b'{"r":1}\n').hexdigest(),
-        "roots.jsonl": hashlib.sha256(b"").hexdigest()}, sort_keys=True).encode())
+        "roots.jsonl": hashlib.sha256(b"").hexdigest(),
+        "sizes": {"records.jsonl": 8, "roots.jsonl": 0}}, sort_keys=True).encode())
     with pytest.raises(m.ElasticError) as ei:
         m.state_pull(store, prefix="pool_d", log_dir=tmp_path / "c" / "first_seen",
                      prior_root=tmp_path / "pc")

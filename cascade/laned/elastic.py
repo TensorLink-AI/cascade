@@ -28,17 +28,18 @@ deletes the instance (``try/finally``) and the delete is verified.
 
 Builder state lives in the private ``pool_d`` bucket (``[lane_d_ops]
 pool_d_bucket``) under ``<pool_d_prefix>/_builder/``: the W6fs first-seen log
-(``records.jsonl``, ``roots.jsonl``) and each published snapshot's
-``metadata.json`` (the next build's ``--prior-dir`` frontier input). A
-Shadeform volume would pin every build to one cloud and region, defeating the
-cheapest-available pick, so object storage it is. ``state-push`` refuses
-unless the bucket copy is a byte prefix of the local log (append-only) and
-the bucket head is still the one ``state-pull`` saw (no concurrent builder).
-Both stream (the log is 20 GB and growing; a single PUT that large is refused
-``EntityTooLarge``): uploads go multipart above one part, the prefix check
-hashes the local file against HEAD's sha256 instead of downloading the bucket
-copy, unchanged files are not re-uploaded, and ``HEAD.json`` records each
-file's sha256 and size so a restore verifies what it streamed down.
+(``records.jsonl``, ``roots.jsonl``, ``quarantine.jsonl``) and each published
+snapshot's ``metadata.json`` (the next build's ``--prior-dir`` frontier
+input). A Shadeform volume would pin every build to one cloud and region,
+defeating the cheapest-available pick, so object storage it is. The log is
+stored INCREMENTALLY (2026-12-27; it is 26.8 GB and every push used to
+re-upload all of it): immutable content-addressed segments plus one
+sequence-numbered manifest per push (the only commit point; layout notes at
+the state section below). ``state-push`` refuses unless the newest manifest is
+a byte prefix of the local log (append-only) and is still the one
+``state-pull`` saw (no concurrent builder); it uploads only the new bytes.
+``state-pull`` fetches only the segments the local copy lacks, each checked
+against its sha256.
 
 Multi-host scoring (owner 2026-11-24): :func:`assign_shards` splits a
 cohort's entries over the hosts deterministically from the boundary block
@@ -61,6 +62,7 @@ import argparse
 import calendar
 import contextlib
 import hashlib
+import io
 import json
 import math
 import os
@@ -1325,27 +1327,89 @@ def eval_shard_plan(cfg: ElasticConfig, *, block_hash: str, entry_ids: Sequence[
 
 
 # ── builder-side state on object storage (runs ON the builder) ─────────────
+#
+# The first-seen log (records / roots / quarantine) is append-only, so the
+# bucket holds it as immutable, content-addressed SEGMENTS plus a sequence of
+# MANIFESTS (owner 2026-12-27 "fix the build for the log file so it's more
+# efficient": every push re-uploaded the whole 26.8 GB records.jsonl).
+#
+#   first_seen/seg/<file>/<offset:015d>-<sha256>   write-once segment bytes
+#   first_seen/manifest/<seq:012d>.json            the ONLY commit point
+#   first_seen/<file>, first_seen/HEAD.json        the legacy single objects
+#
+# A manifest lists, per file, ``segments`` = [[key, offset, size, sha256], ...]
+# (contiguous from 0, in log order), the total ``size`` and ``chain``, a hash
+# chained over every segment's (offset, size, sha256), so a reordered, missing,
+# swapped or duplicated segment is refused (the Merkle roots do not catch a
+# reorder across periods). The three files commit together in ONE manifest
+# (quarantine never lands behind records). A push uploads only the bytes past
+# the newest manifest (one segment per <= MULTIPART_CHUNK_BYTES, one PUT each)
+# and creates manifest seq+1 with If-None-Match (a racing builder is refused);
+# a pull downloads only the segments the local copy lacks, each checked
+# against its sha256. Orphan segments (a push that died before its manifest)
+# are ignored and reused by content address.
+#
+# Migration: the first push on a legacy HEAD.json writes manifest 1 whose
+# segment 0 of each file IS the legacy object, referenced in place with the
+# HEAD sha256 and size (nothing re-uploaded); HEAD.json and the legacy objects
+# are left untouched, and the manifest records HEAD.json's sha256. When
+# HEAD.json changes later (an older release pushed: a rollback) the legacy
+# layout is newer and the next push migrates again. ``state-materialise``
+# (rollback) rewrites the single objects + HEAD.json from the local log.
 
-
-# quarantine.jsonl (W6fs unreadable partitions) is newer than the first HEADs:
-# a HEAD that does not name it restores it as empty (append-only from there).
 FIRST_SEEN_FILES = ("records.jsonl", "roots.jsonl", "quarantine.jsonl")
+# quarantine first: a partial restore never leaves quarantine behind records
+RESTORE_ORDER = ("quarantine.jsonl", "roots.jsonl", "records.jsonl")
 PULLED_MARK = ".elastic_pulled.json"
+PULLED_SCHEMA = "laned_elastic_pulled/2"          # the legacy mark (older releases read it)
+MARK_SCHEMA = "laned_elastic_pulled/3"
+MANIFEST_SCHEMA = "laned_first_seen_manifest/1"
+MANIFEST_KEEP = 24                  # manifests kept behind the newest (older pruned, not 1)
+STATE_FULL_VERIFY_SECONDS = 86_400  # a pull re-hashes the whole local log once a day
+_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
+_SCAN_CHUNK = 1 << 20
+_FP_BYTES = 1 << 16
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_MANIFEST_RE = re.compile(r".*/(\d{12})\.json")
 
 
 def _state_key(prefix: str, *parts: str) -> str:
     return "/".join([prefix.strip("/"), STATE_SUBDIR, *parts])
 
 
+def _legacy_key(prefix: str, name: str) -> str:
+    return _state_key(prefix, "first_seen", name)
+
+
+def _head_key(prefix: str) -> str:
+    return _state_key(prefix, "first_seen", "HEAD.json")
+
+
+def _seg_key(prefix: str, name: str, offset: int, sha: str) -> str:
+    return _state_key(prefix, "first_seen", "seg", name, f"{int(offset):015d}-{sha}")
+
+
+def _manifest_dir(prefix: str) -> str:
+    return _state_key(prefix, "first_seen", "manifest") + "/"
+
+
+def _manifest_key(prefix: str, seq: int) -> str:
+    return f"{_manifest_dir(prefix)}{int(seq):012d}.json"
+
+
+def _get_or_none(store, key: str) -> bytes | None:
+    from ..shared.hippius import ObjectNotFound
+
+    try:
+        return store.get_bytes(key)
+    except ObjectNotFound:
+        return None
+
+
 def _head(store, prefix: str) -> dict | None:
     from ..pool.pool_d_publish import _get_json
 
-    return _get_json(store, _state_key(prefix, "first_seen", "HEAD.json"))
-
-
-PULLED_SCHEMA = "laned_elastic_pulled/2"
-_EMPTY_SHA = hashlib.sha256(b"").hexdigest()
-_SCAN_CHUNK = 1 << 20
+    return _get_json(store, _head_key(prefix))
 
 
 def _scan(path: Path, prefix_len: int = 0) -> tuple[str | None, str, int]:
@@ -1371,19 +1435,47 @@ def _scan(path: Path, prefix_len: int = 0) -> tuple[str | None, str, int]:
     return pre, h.hexdigest(), n
 
 
+def _range_sha(f, offset: int, length: int) -> tuple[str, int]:
+    """sha256 and byte count of ``f[offset:offset + length]`` (an open file)."""
+    h = hashlib.sha256()
+    f.seek(int(offset))
+    left, n = int(length), 0
+    while left > 0:
+        chunk = f.read(min(_SCAN_CHUNK, left))
+        if not chunk:
+            break
+        h.update(chunk)
+        n += len(chunk)
+        left -= len(chunk)
+    return h.hexdigest(), n
+
+
+def _fingerprint(path: Path, size: int) -> str:
+    """sha256 over the size and the first / last 64 KiB of ``path[:size]``
+    (the W6fs scan cache's rule: an append keeps both, a rewrite or a
+    truncation changes them)."""
+    h = hashlib.sha256(str(int(size)).encode())
+    if size and path.is_file():
+        with open(path, "rb") as f:
+            h.update(f.read(min(_FP_BYTES, size)))
+            f.seek(max(0, size - _FP_BYTES))
+            h.update(f.read(size - max(0, size - _FP_BYTES)))
+    return h.hexdigest()
+
+
+def _chain(segs: Sequence) -> str:
+    """The cumulative hash over segments in order: h_i = sha256(h_{i-1} ||
+    offset || size || sha256_i), h_0 = 32 zero bytes."""
+    h = bytes(32)
+    for _key, off, size, sha in segs:
+        h = hashlib.sha256(h + int(off).to_bytes(8, "big") + int(size).to_bytes(8, "big")
+                           + bytes.fromhex(sha)).digest()
+    return h.hex()
+
+
 def _head_sizes(head: Mapping | None) -> Mapping:
     sizes = (head or {}).get("sizes")
     return sizes if isinstance(sizes, Mapping) else {}
-
-
-def _read_mark(mark: Path) -> tuple[dict | None, dict]:
-    """The HEAD ``state-pull`` saw and the byte sizes it restored. A mark
-    written before ``PULLED_SCHEMA`` is the bare HEAD (sizes unknown)."""
-    doc = json.loads(mark.read_text(encoding="utf-8"))
-    if isinstance(doc, dict) and doc.get("schema") == PULLED_SCHEMA:
-        sizes = doc.get("sizes")
-        return (doc.get("head") or None), (dict(sizes) if isinstance(sizes, Mapping) else {})
-    return (doc or None), {}
 
 
 def _object_size_or_none(store, key: str) -> int | None:
@@ -1395,24 +1487,277 @@ def _object_size_or_none(store, key: str) -> int | None:
         return None
 
 
-def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path) -> dict:
-    """Restore the first-seen log and every indexed snapshot's metadata.
+def _seg_bytes() -> int:
+    from ..pool import pool_d_publish
 
-    Each log file streams to a temp file next to it, is checked against the
-    sha256 (and, when HEAD records it, the size) in ``HEAD.json``, is checked
-    to extend any local copy (append-only), and only then replaces it. A
-    local copy already equal to HEAD (a warm builder) is kept as is."""
+    return int(pool_d_publish.MULTIPART_CHUNK_BYTES)   # one PUT per segment
+
+
+def _check_manifest(doc, *, prefix: str, seq: int) -> dict:
+    """A manifest exactly as :func:`state_push` writes it, or ``state_conflict``."""
+    def bad(why: str) -> ElasticError:
+        return ElasticError("state_conflict", f"first_seen manifest {seq}: {why}")
+
+    if not isinstance(doc, dict) or doc.get("schema") != MANIFEST_SCHEMA:
+        raise bad("not a manifest")
+    if doc.get("seq") != seq:
+        raise bad(f"names seq {doc.get('seq')!r}")
+    files = doc.get("files")
+    if not isinstance(files, dict) or set(files) != set(FIRST_SEEN_FILES):
+        raise bad("must list exactly the first-seen files")
+    for name in FIRST_SEEN_FILES:
+        f = files[name]
+        segs = f.get("segments") if isinstance(f, dict) else None
+        if not isinstance(segs, list):
+            raise bad(f"{name}: no segment list")
+        off = 0
+        for i, s in enumerate(segs):
+            if not (isinstance(s, list) and len(s) == 4 and isinstance(s[0], str)
+                    and type(s[1]) is int and type(s[2]) is int and isinstance(s[3], str)
+                    and _HEX64.fullmatch(s[3])):
+                raise bad(f"{name}: segment {i} is malformed")
+            key, o, n, sha = s
+            if o != off or n <= 0:
+                raise bad(f"{name}: segment {i} is not contiguous (offset {o}, expected {off})")
+            if key != _seg_key(prefix, name, o, sha) and not (i == 0 and
+                                                               key == _legacy_key(prefix, name)):
+                raise bad(f"{name}: segment {i} key {key!r} is not its content address")
+            off += n
+        if f.get("size") != off:
+            raise bad(f"{name}: size {f.get('size')!r} is not the segments' {off}")
+        if f.get("chain") != _chain(segs):
+            raise bad(f"{name}: the chained hash does not match its segments")
+    return doc
+
+
+@dataclass
+class _Layout:
+    mode: str                     # "segmented" | "legacy"
+    head: dict | None             # the legacy HEAD.json (parsed)
+    head_sha: str | None          # sha256 of HEAD.json's bytes
+    seq: int | None               # the newest manifest's seq (either mode)
+    manifest: dict | None
+    manifest_sha: str | None
+
+
+def _latest_key(prefix: str) -> str:
+    return f"{_manifest_dir(prefix)}LATEST"
+
+
+def _latest_manifest(store, prefix: str, hint) -> tuple[int | None, bytes | None]:
+    """The newest manifest. Start from the pull mark's seq, else the
+    ``manifest/LATEST`` hint (written after each commit, never trusted
+    alone), and probe upward one GET past the newest. With neither, manifest
+    1 (never pruned) decides: absent = no manifest yet (no LIST before the
+    migration); present = list ``manifest/`` (a lost hint, rare)."""
+    def get(seq):
+        return _get_or_none(store, _manifest_key(prefix, seq))
+
+    seq = raw = None
+    starts = [hint] if isinstance(hint, int) and hint > 0 else []
+    with contextlib.suppress(ValueError):
+        starts.append(int(_get_or_none(store, _latest_key(prefix)) or b"0"))
+    for s in starts:
+        if s > 0 and (raw := get(s)) is not None:
+            seq = s
+            break
+    if seq is None:
+        if (raw := get(1)) is None:
+            return None, None
+        seq = 1
+        seqs = sorted({int(mt.group(1)) for k in store.list_keys(_manifest_dir(prefix))
+                       if (mt := _MANIFEST_RE.fullmatch(k))})
+        for s in reversed(seqs):
+            if s > 1 and (got := get(s)) is not None:
+                seq, raw = s, got
+                break
+    while (nxt := get(seq + 1)) is not None:
+        seq, raw = seq + 1, nxt
+    return seq, raw
+
+
+def _layout(store, prefix: str, *, hint=None) -> _Layout:
+    raw_head = _get_or_none(store, _head_key(prefix))
+    head = head_sha = None
+    if raw_head is not None:
+        head_sha = hashlib.sha256(raw_head).hexdigest()
+        try:
+            head = json.loads(raw_head) or None
+        except ValueError:
+            raise ElasticError("state_conflict", "HEAD.json is not JSON") from None
+    seq, raw = _latest_manifest(store, prefix, hint)
+    doc = msha = None
+    if seq is not None:
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            raise ElasticError("state_conflict", f"first_seen manifest {seq} is not JSON") \
+                from None
+        _check_manifest(doc, prefix=prefix, seq=seq)
+        msha = hashlib.sha256(raw).hexdigest()
+    segmented = (doc is not None and not doc.get("retired")
+                 and doc.get("legacy_head_sha256") == head_sha)
+    return _Layout("segmented" if segmented else "legacy", head, head_sha, seq, doc, msha)
+
+
+def _read_mark(mark: Path) -> dict:
+    """The layout ``state-pull`` saw. A ``/2`` mark (or the bare HEAD before
+    it) is a legacy mark with no manifest and no verified prefix."""
+    doc = json.loads(mark.read_text(encoding="utf-8"))
+    if isinstance(doc, dict) and doc.get("schema") == MARK_SCHEMA:
+        return doc
+    if isinstance(doc, dict) and doc.get("schema") == PULLED_SCHEMA:
+        sizes = doc.get("sizes")
+        return {"layout": "legacy", "head": doc.get("head") or None, "seq": None,
+                "sizes": dict(sizes) if isinstance(sizes, Mapping) else {}}
+    return {"layout": "legacy", "head": doc or None, "seq": None, "sizes": {}}
+
+
+def _write_mark(mark: Path, doc: Mapping) -> None:
+    tmp = mark.with_name(mark.name + ".tmp")
+    tmp.write_text(json.dumps({"schema": MARK_SCHEMA, **doc}, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, mark)
+
+
+def _segs_of(lay: _Layout, name: str) -> list:
+    return [list(s) for s in lay.manifest["files"][name]["segments"]]
+
+
+def _verified(path: Path, segs: Sequence) -> dict:
+    size = sum(int(s[2]) for s in segs)
+    return {"size": size, "fp": _fingerprint(path, size), "nseg": len(segs),
+            "chain": _chain(segs)}
+
+
+def _trusted_segments(path: Path, segs: Sequence, prev) -> int:
+    """How many leading segments the local file is known to hold without
+    re-hashing them: the ones a previous pull/push verified, when the
+    manifest still starts with exactly them and the local file's size and
+    first/last 64 KiB of that prefix are unchanged. 0 = verify everything."""
+    if not isinstance(prev, Mapping):
+        return 0
+    k, size = prev.get("nseg"), prev.get("size")
+    if not (type(k) is int and type(size) is int and 0 <= k <= len(segs)):
+        return 0
+    if sum(int(s[2]) for s in segs[:k]) != size or _chain(segs[:k]) != prev.get("chain"):
+        return 0
+    have = path.stat().st_size if path.is_file() else 0
+    if have < size or _fingerprint(path, size) != prev.get("fp"):
+        return 0
+    return k
+
+
+def _verify_local(path: Path, segs: Sequence, start: int) -> int:
+    """Check every segment from ``start`` that the local file fully holds
+    against its sha256; the index of the first segment it does not hold
+    (``len(segs)``: it holds them all). A mismatch is ``state_conflict``."""
+    have = path.stat().st_size if path.is_file() else 0
+    i = start
+    if i >= len(segs) or not path.is_file():
+        return i
+    with open(path, "rb") as f:
+        while i < len(segs) and segs[i][1] + segs[i][2] <= have:
+            _key, off, n, sha = segs[i]
+            if _range_sha(f, off, n)[0] != sha:
+                raise ElasticError("state_conflict", f"local {path.name} is not a prefix of "
+                                                     f"the bucket copy (append-only; segment "
+                                                     f"{i} at {off} differs)")
+            i += 1
+    return i
+
+
+def _drop_scan_cache(log_dir: Path) -> None:
+    """A reassembled ``records.jsonl`` invalidates the W6fs scan cache (its
+    fingerprint check would force a full scan anyway): drop it."""
+    from ..pool import first_seen as fs
+
+    (fs.default_cache_dir(log_dir) / fs.CACHE_META_FILE).unlink(missing_ok=True)
+
+
+def _restore_segments(store, *, path: Path, segs: Sequence, first: int) -> int:
+    """Fetch segments ``first..`` (each checked against its sha256 and size),
+    then put them in place: a missing / empty local file is replaced by the
+    reassembled file (``os.replace``), a shorter verified prefix is extended
+    by an append of verified bytes only. Returns the bytes downloaded."""
     from ..shared.hippius import ObjectNotFound
 
-    log_dir.mkdir(parents=True, exist_ok=True)
-    head = _head(store, prefix)
+    name = path.name
+    have = path.stat().st_size if path.is_file() else 0
+    tail = path.with_name(f".{name}.pull.tmp")
+    part = path.with_name(f".{name}.seg.tmp")
+    got_bytes = 0
+    try:
+        tail.unlink(missing_ok=True)
+        for j in range(first, len(segs)):
+            key, off, n, sha = segs[j]
+            skip = have - off if (j == first and have > off) else 0
+            direct = j == first and have == 0 and off == 0
+            dest = tail if direct else part
+            try:
+                got = store.get_file_sha(key, dest)
+            except ObjectNotFound:
+                raise ElasticError("state_conflict", f"{name}: segment {key} named by the "
+                                                     f"manifest is missing") from None
+            got_bytes += int(got["size"])
+            if got["sha256"] != sha or int(got["size"]) != n:
+                raise ElasticError("state_conflict", f"{name}: segment {key} does not match "
+                                                     f"the manifest")
+            if direct:
+                continue
+            with open(part, "rb") as src:
+                if skip:
+                    with open(path, "rb") as f:
+                        local = _range_sha(f, off, skip)[0]
+                    if local != _range_sha(src, 0, skip)[0]:
+                        raise ElasticError("state_conflict", f"local {name} is not a prefix "
+                                                             f"of the bucket copy (append-only)")
+                src.seek(skip)
+                with open(tail, "ab") as out:
+                    for chunk in iter(lambda: src.read(_SCAN_CHUNK), b""):
+                        out.write(chunk)
+            part.unlink(missing_ok=True)
+        if not tail.exists():
+            tail.write_bytes(b"")
+        with open(tail, "rb+") as f:
+            os.fsync(f.fileno())
+        want = sum(int(s[2]) for s in segs)
+        if have + tail.stat().st_size != want:
+            raise ElasticError("state_conflict", f"{name}: reassembled "
+                                                 f"{have + tail.stat().st_size} bytes, the "
+                                                 f"manifest names {want}")
+        if have == 0:
+            os.replace(tail, path)
+            if name == "records.jsonl":
+                _drop_scan_cache(path.parent)
+        else:
+            if (path.stat().st_size if path.is_file() else 0) != have:
+                raise ElasticError("state_conflict", f"local {name} changed during state-pull")
+            with open(tail, "rb") as src, open(path, "ab") as out:
+                for chunk in iter(lambda: src.read(_SCAN_CHUNK), b""):
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+    finally:
+        tail.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
+    return got_bytes
+
+
+def _legacy_pull_logs(store, *, prefix: str, head: dict | None, log_dir: Path
+                      ) -> tuple[dict, list, list]:
+    """The pre-segment restore of the single legacy objects (unchanged): each
+    file streams to a temp file, is checked against HEAD.json's sha256 (and
+    size), must extend any local copy, and only then replaces it; a local
+    copy equal to HEAD, or ahead of it with HEAD its byte prefix, is kept."""
+    from ..shared.hippius import ObjectNotFound
+
     hsizes = _head_sizes(head)
     sizes: dict[str, int] = {}
     restored: list[str] = []
     kept: list[str] = []
     for name in FIRST_SEEN_FILES:
         local = log_dir / name
-        key = _state_key(prefix, "first_seen", name)
+        key = _legacy_key(prefix, name)
         named = head is not None and name in head
         local_sha = local_size = local_pre = None
         hsize = hsizes.get(name) if named else None
@@ -1426,8 +1771,7 @@ def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path) -> dict:
             continue
         # A warm builder whose last build failed between `first_seen record`
         # and state-push holds a log AHEAD of HEAD (HEAD is its byte prefix):
-        # keep it, the next state-push uploads the extension (state-pull now
-        # runs before every build, 2026-11-27).
+        # keep it, the next state-push uploads the extension.
         if (hsize is not None and local_size is not None and local_size > int(hsize)
                 and local_pre == head.get(name)
                 and _object_size_or_none(store, key) == int(hsize)):
@@ -1445,7 +1789,6 @@ def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path) -> dict:
                 tmp.write_bytes(b"")
                 got = {"sha256": _EMPTY_SHA, "size": 0}
             if head is not None and not named:
-                # A HEAD older than this file: only an empty copy is consistent.
                 if got["size"]:
                     raise ElasticError("state_conflict", f"{name} is in the bucket but "
                                                          f"HEAD.json does not name it")
@@ -1458,14 +1801,66 @@ def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path) -> dict:
                     raise ElasticError("state_conflict", f"local {name} is not a prefix of "
                                                          f"the bucket copy (append-only)")
             os.replace(tmp, local)
+            if name == "records.jsonl":
+                _drop_scan_cache(log_dir)
         finally:
             tmp.unlink(missing_ok=True)
         sizes[name] = int(got["size"])
         restored.append(name)
-    (log_dir / PULLED_MARK).write_text(
-        json.dumps({"schema": PULLED_SCHEMA, "head": head, "sizes": sizes}, sort_keys=True),
-        encoding="utf-8")
+    return sizes, restored, kept
+
+
+def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path,
+               now: float | None = None) -> dict:
+    """Restore the first-seen log and every indexed snapshot's metadata.
+
+    Segmented layout: per file, the leading segments a previous pull/push
+    verified are trusted while the local prefix's size and first/last 64 KiB
+    are unchanged (a full re-hash once every ``STATE_FULL_VERIFY_SECONDS``);
+    every other segment the local copy holds is re-hashed against the
+    manifest; the segments it lacks are fetched, each checked against its
+    sha256 and size, and appended (or reassembled, then ``os.replace``). A
+    local copy ahead of the manifest (a build that recorded but never pushed)
+    is kept. Legacy layout (no manifest yet, or HEAD.json newer than it): the
+    single-object restore, unchanged."""
+    now = time.time() if now is None else float(now)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    mark = log_dir / PULLED_MARK
+    prev = _read_mark(mark) if mark.is_file() else {}
+    lay = _layout(store, prefix, hint=prev.get("seq"))
+    out: dict = {"layout": lay.mode, "head": lay.head, "manifest": lay.seq}
+    if lay.mode == "legacy":
+        sizes, restored, kept = _legacy_pull_logs(store, prefix=prefix, head=lay.head,
+                                                  log_dir=log_dir)
+        _write_mark(mark, {"layout": "legacy", "head": lay.head, "head_sha": lay.head_sha,
+                           "sizes": sizes, "seq": lay.seq, "manifest_sha": lay.manifest_sha})
+    else:
+        full_ts = prev.get("full_verify_ts") if prev.get("layout") == "segmented" else None
+        full = not isinstance(full_ts, (int, float)) or now - full_ts >= STATE_FULL_VERIFY_SECONDS
+        pverified = {} if full else (prev.get("verified") or {})
+        restored, kept, verified = [], [], {}
+        downloaded = 0
+        for name in RESTORE_ORDER:
+            path = log_dir / name
+            segs = _segs_of(lay, name)
+            first = _verify_local(path, segs, _trusted_segments(path, segs,
+                                                                pverified.get(name)))
+            if first == len(segs):
+                if not path.is_file():
+                    path.write_bytes(b"")
+                kept.append(name)
+            else:
+                downloaded += _restore_segments(store, path=path, segs=segs, first=first)
+                restored.append(name)
+            verified[name] = _verified(path, segs)
+        _write_mark(mark, {"layout": "segmented", "seq": lay.seq,
+                           "manifest_sha": lay.manifest_sha, "head_sha": lay.head_sha,
+                           "verified": verified,
+                           "full_verify_ts": now if full else full_ts})
+        out["bytes_downloaded"] = downloaded
+        out["full_verify"] = full
     from ..pool.pool_d_publish import _get_json, _index_key
+    from ..shared.hippius import ObjectNotFound
 
     index = _get_json(store, _index_key(prefix)) or {"snapshots": []}
     got = []
@@ -1485,107 +1880,240 @@ def state_pull(store, *, prefix: str, log_dir: Path, prior_root: Path) -> dict:
         tmp.write_bytes(data)
         os.replace(tmp, dest)       # never a torn file that a later pull would keep
         got.append(snap)
-    return {"head": head, "prior": got, "restored": restored, "kept": kept}
+    out.update({"prior": got, "restored": restored, "kept": kept})
+    return out
 
 
-def _bucket_copy(store, *, key: str, name: str, head: Mapping | None, pulled: Mapping,
-                 log_dir: Path) -> tuple[str, int]:
-    """``(sha256, size)`` of the bucket copy ``state-push`` must extend.
+def _legacy_base(store, *, prefix: str, name: str, lay: _Layout, mark: Mapping,
+                 path: Path) -> list:
+    """Migration: the legacy object as segment 0, referenced in place. Its
+    sha256 is HEAD.json's; the local log must start with exactly those bytes
+    (one local pass) and the object must hold that many bytes."""
+    head = lay.head
+    if head is None or name not in head:
+        size = _object_size_or_none(store, _legacy_key(prefix, name))
+        if size:
+            raise ElasticError("state_conflict", f"{name} is in the bucket but HEAD.json "
+                                                 f"does not name it")
+        return []
+    sha = str(head[name])
+    size = (mark.get("sizes") or {}).get(name, _head_sizes(head).get(name))
+    stored = _object_size_or_none(store, _legacy_key(prefix, name))
+    if size is None:
+        size = stored
+    if size is None or stored != int(size):
+        raise ElasticError("state_conflict", f"HEAD names {name} ({size} bytes) but the "
+                                             f"bucket holds {stored}")
+    pre, _, _ = _scan(path, int(size))
+    if pre != sha:
+        raise ElasticError("state_conflict", f"{name}: the bucket copy is not a prefix of "
+                                             f"the local log (append-only)")
+    if int(size) == 0:
+        return []
+    return [[_legacy_key(prefix, name), 0, int(size), sha]]
 
-    Named in HEAD: HEAD's sha256 (``state-pull`` verified the bytes against
-    it) and the size it restored (else HEAD's, else ``HeadObject``) -- no
-    download. Not named (no HEAD yet, or a file newer than HEAD): an absent or
-    empty object is empty; anything else streams down once to hash it."""
-    from ..shared.hippius import ObjectNotFound
 
-    if head is not None and name in head:
-        size = pulled.get(name, _head_sizes(head).get(name))
-        if size is None:
-            size = _object_size_or_none(store, key)
-            if size is None:
-                raise ElasticError("state_conflict", f"HEAD names {name} but it is missing")
-        return str(head[name]), int(size)
-    size = _object_size_or_none(store, key)
-    if not size:
-        return _EMPTY_SHA, 0
-    tmp = log_dir / f".{name}.remote.tmp"
-    try:
-        try:
-            got = store.get_file_sha(key, tmp)
-        except ObjectNotFound:
-            return _EMPTY_SHA, 0
-        return str(got["sha256"]), int(got["size"])
-    finally:
-        tmp.unlink(missing_ok=True)
+def _tail_chunks(path: Path, start: int, end: int, seg: int) -> list[tuple[int, int, str]]:
+    """``[(offset, size, sha256)]`` of ``path[start:end]`` cut every ``seg`` bytes."""
+    out: list[tuple[int, int, str]] = []
+    if end <= start:
+        return out
+    with open(path, "rb") as f:
+        off = start
+        while off < end:
+            n = min(seg, end - off)
+            sha, got = _range_sha(f, off, n)
+            if got != n:
+                raise ElasticError("state_conflict", f"{path.name} shrank during state-push")
+            out.append((off, n, sha))
+            off += n
+    return out
+
+
+def _cas(lay: _Layout, mark: Mapping) -> None:
+    if mark.get("layout") == "segmented":
+        ok = (lay.mode == "segmented" and lay.seq == mark.get("seq")
+              and lay.manifest_sha == mark.get("manifest_sha"))
+    else:
+        ok = (lay.mode == "legacy" and (lay.head or None) == (mark.get("head") or None)
+              and lay.seq == mark.get("seq"))
+    if not ok:
+        raise ElasticError("state_conflict", "the bucket state moved since state-pull "
+                                             "(another builder?)")
+
+
+def _create_manifest(store, *, prefix: str, seq: int, doc: Mapping) -> str:
+    """Write manifest ``seq`` once (If-None-Match) and read it back."""
+    raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+    key = _manifest_key(prefix, seq)
+    if not store.put_bytes_if_absent(key, raw):
+        raise ElasticError("state_conflict", f"first_seen manifest {seq} already exists "
+                                             f"(another builder pushed first)")
+    if _get_or_none(store, key) != raw:
+        raise ElasticError("state_conflict", f"first_seen manifest {seq} read back different "
+                                             f"bytes (a racing builder?)")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def state_push(store, *, prefix: str, log_dir: Path, pool_d: Path | None) -> dict:
-    """Upload the grown first-seen log (append-only, compare-and-swap on HEAD)
-    and the new snapshot's metadata.json.
+    """Upload the grown first-seen log and the new snapshot's metadata.json.
 
-    Streaming throughout (the log is 20 GB and growing): one local pass per
-    file proves the bucket copy is a byte prefix (its sha256 from HEAD against
-    the sha256 of the local file's first ``size`` bytes) and hashes the whole
-    file; the upload goes through the store's ``put_file_sha`` (multipart above
-    one part) and must report the same sha256 and size, and the stored object
-    must have that size. A file whose sha256 and size equal the bucket copy's
-    is not re-uploaded. ``HEAD.json`` keeps ``{name: sha256}`` and gains
-    ``sizes`` ({name: bytes}); it is written last, so a failed push leaves the
-    previous HEAD and the next push retries."""
-    mark = log_dir / PULLED_MARK
-    if not mark.is_file():
+    Append-only: the local log must start with exactly the newest manifest's
+    bytes (the prefix ``state-pull`` verified, re-checked by size and first /
+    last 64 KiB; else re-hashed segment by segment). Only the bytes past it go
+    up, as new content-addressed segments of <= ``MULTIPART_CHUNK_BYTES`` (one
+    PUT each, sha256 and stored size checked; a segment already in the bucket
+    is reused). Then manifest seq+1 is created once (If-None-Match: a racing
+    builder is refused) and read back; it is the only commit point, so a push
+    that dies earlier leaves the previous manifest and orphan segments that
+    the retry reuses. Nothing new: no manifest is written. The first push on
+    a legacy HEAD.json is the migration (:func:`_legacy_base`)."""
+    mark_path = log_dir / PULLED_MARK
+    if not mark_path.is_file():
         raise ElasticError("state_conflict", "state-pull never ran on this builder")
-    seen, pulled = _read_mark(mark)
-    head = _head(store, prefix)
-    if (head or None) != seen:
-        raise ElasticError("state_conflict", "the bucket HEAD moved since state-pull "
-                                             "(another builder?)")
-    plan = []
-    for name in FIRST_SEEN_FILES:
-        key = _state_key(prefix, "first_seen", name)
-        path = log_dir / name
-        prev_sha, prev_size = _bucket_copy(store, key=key, name=name, head=head,
-                                           pulled=pulled, log_dir=log_dir)
-        pre, sha, size = _scan(path, prev_size)
-        if pre != prev_sha:
-            raise ElasticError("state_conflict", f"{name}: the bucket copy is not a prefix "
-                                                 f"of the local log (append-only)")
-        plan.append((name, key, path, sha, size, sha == prev_sha and size == prev_size))
+    mark = _read_mark(mark_path)
+    lay = _layout(store, prefix, hint=mark.get("seq"))
+    _cas(lay, mark)
+    seg = _seg_bytes()
+    files: dict = {}
+    new: list[tuple[str, str, int, int, str]] = []
     uploaded, skipped = [], []
-    new_head: dict = {}
-    sizes: dict[str, int] = {}
-    for name, key, path, sha, size, same in plan:
-        new_head[name], sizes[name] = sha, size
-        if same and _object_size_or_none(store, key) == size:
-            skipped.append(name)
-            continue
-        if path.is_file():
-            got = store.put_file_sha(key, path)
+    for name in RESTORE_ORDER:
+        path = log_dir / name
+        if lay.mode == "segmented":
+            base = _segs_of(lay, name)
+            held = _verify_local(path, base, _trusted_segments(
+                path, base, (mark.get("verified") or {}).get(name)))
+            if held != len(base):
+                raise ElasticError("state_conflict", f"{name}: the local log is shorter than "
+                                                     f"the bucket copy (append-only)")
         else:
-            store.put_bytes(key, b"")
-            got = {"sha256": _EMPTY_SHA, "size": 0}
-        if got["sha256"] != sha or int(got["size"]) != size:
+            base = _legacy_base(store, prefix=prefix, name=name, lay=lay, mark=mark, path=path)
+        start = sum(int(s[2]) for s in base)
+        end = path.stat().st_size if path.is_file() else 0
+        if end < start:
+            raise ElasticError("state_conflict", f"{name}: the local log is shorter than the "
+                                                 f"bucket copy (append-only)")
+        segs = list(base)
+        for off, n, sha in _tail_chunks(path, start, end, seg):
+            key = _seg_key(prefix, name, off, sha)
+            segs.append([key, off, n, sha])
+            new.append((name, key, off, n, sha))
+        (uploaded if end > start else skipped).append(name)
+        files[name] = {"size": end, "chain": _chain(segs), "segments": segs}
+    sent = reused = nbytes = 0
+    for name, key, off, n, sha in new:
+        if _object_size_or_none(store, key) == n:       # an orphan of a failed push
+            reused += 1
+            continue
+        got = store.put_file_sha(key, log_dir / name, offset=off, length=n)
+        if got["sha256"] != sha or int(got["size"]) != n:
             raise ElasticError("state_conflict", f"{name} changed during state-push "
-                                                 f"(scanned {size} bytes, uploaded "
-                                                 f"{got['size']})")
+                                                 f"(segment at {off}: scanned {n} bytes, "
+                                                 f"uploaded {got['size']})")
         stored = _object_size_or_none(store, key)
-        if stored != size:
-            raise ElasticError("state_conflict", f"{name}: the bucket holds {stored} bytes "
-                                                 f"after uploading {size}")
-        uploaded.append(name)
-    new_head["sizes"] = sizes
-    out = {"head": new_head, "uploaded": uploaded, "skipped": skipped}
+        if stored != n:
+            raise ElasticError("state_conflict", f"{key}: the bucket holds {stored} bytes "
+                                                 f"after uploading {n}")
+        sent += 1
+        nbytes += n
+    out = {"layout": "segmented", "migrated": lay.mode == "legacy",
+           "uploaded": [n for n in FIRST_SEEN_FILES if n in uploaded],
+           "skipped": [n for n in FIRST_SEEN_FILES if n in skipped],
+           "segments_uploaded": sent, "segments_reused": reused, "bytes_uploaded": nbytes,
+           "sizes": {n: files[n]["size"] for n in FIRST_SEEN_FILES}}
     if pool_d is not None:
         meta = json.loads((pool_d / "metadata.json").read_text(encoding="utf-8"))
         snap = str(meta["snapshot"])
         store.put_bytes(_state_key(prefix, "prior", snap, "metadata.json"),
                         (pool_d / "metadata.json").read_bytes())
         out["prior"] = snap
-    store.put_bytes(_state_key(prefix, "first_seen", "HEAD.json"),
-                    json.dumps(new_head, sort_keys=True).encode())
-    mark.write_text(json.dumps({"schema": PULLED_SCHEMA, "head": new_head, "sizes": sizes},
-                               sort_keys=True), encoding="utf-8")
+    seq, msha = lay.seq, lay.manifest_sha
+    if new or lay.mode == "legacy":
+        seq = (lay.seq or 0) + 1
+        doc = {"schema": MANIFEST_SCHEMA, "seq": seq, "prev_seq": lay.seq,
+               "prev_sha256": lay.manifest_sha, "legacy_head_sha256": lay.head_sha,
+               "created_ts": int(time.time()), "files": files}
+        msha = _create_manifest(store, prefix=prefix, seq=seq, doc=doc)
+        from ..shared.hippius import StorageError
+
+        with contextlib.suppress(StorageError):         # hints / pruning: best effort
+            store.put_bytes(_latest_key(prefix), str(seq).encode())
+            old = seq - MANIFEST_KEEP
+            if old > 1:                                 # manifest 1 is never pruned
+                store.delete(_manifest_key(prefix, old))
+    out["manifest"] = seq
+    verified = {n: _verified(log_dir / n, files[n]["segments"]) for n in FIRST_SEEN_FILES}
+    _write_mark(mark_path, {"layout": "segmented", "seq": seq, "manifest_sha": msha,
+                            "head_sha": lay.head_sha, "verified": verified,
+                            "full_verify_ts": mark.get("full_verify_ts")
+                            if mark.get("layout") == "segmented" else None})
     return out
+
+
+def state_materialise(store, *, prefix: str, log_dir: Path) -> dict:
+    """ROLLBACK to a release without segments: rewrite the single legacy
+    objects and HEAD.json from the local log, after checking it against the
+    newest manifest byte for byte (one full local pass). First a ``retired``
+    copy of that manifest is committed, so a crash part-way leaves the legacy
+    layout in charge (re-run to finish) and never a half-overwritten segment 0
+    under a live manifest. Uploads the whole log once (multipart)."""
+    mark_path = log_dir / PULLED_MARK
+    mark = _read_mark(mark_path) if mark_path.is_file() else {}
+    lay = _layout(store, prefix, hint=mark.get("seq"))
+    doc = lay.manifest
+    resume = (doc is not None and bool(doc.get("retired"))
+              and doc.get("legacy_head_sha256") == lay.head_sha)
+    if lay.mode != "segmented" and not resume:
+        raise ElasticError("usage", "state-materialise: the bucket is not in the segmented "
+                                    "layout (nothing to materialise)")
+    if not resume:
+        _cas(lay, mark)
+    shas: dict[str, str] = {}
+    sizes: dict[str, int] = {}
+    for name in FIRST_SEEN_FILES:
+        path = log_dir / name
+        segs = doc["files"][name]["segments"]
+        h = hashlib.sha256()
+        if segs and not path.is_file():
+            raise ElasticError("state_conflict", f"local {name} is missing")
+        with open(path, "rb") if path.is_file() else contextlib.nullcontext(io.BytesIO()) as f:
+            for i, (_key, off, n, sha) in enumerate(segs):
+                f.seek(off)
+                seg_h = hashlib.sha256()
+                left = n
+                while left > 0:
+                    chunk = f.read(min(_SCAN_CHUNK, left))
+                    if not chunk:
+                        break
+                    seg_h.update(chunk)
+                    h.update(chunk)
+                    left -= len(chunk)
+                if left or seg_h.hexdigest() != sha:
+                    raise ElasticError("state_conflict", f"local {name} does not hold "
+                                                         f"segment {i} of the manifest")
+        shas[name], sizes[name] = h.hexdigest(), int(doc["files"][name]["size"])
+    if not resume:
+        seq = int(lay.seq) + 1
+        _create_manifest(store, prefix=prefix, seq=seq, doc={
+            **doc, "seq": seq, "prev_seq": lay.seq, "prev_sha256": lay.manifest_sha,
+            "retired": True, "created_ts": int(time.time())})
+    for name in FIRST_SEEN_FILES:
+        key = _legacy_key(prefix, name)
+        if sizes[name]:
+            got = store.put_file_sha(key, log_dir / name, offset=0, length=sizes[name])
+            if got["sha256"] != shas[name] or int(got["size"]) != sizes[name]:
+                raise ElasticError("state_conflict", f"{name} changed during materialise")
+        else:
+            store.put_bytes(key, b"")
+        if _object_size_or_none(store, key) != sizes[name]:
+            raise ElasticError("state_conflict", f"{key}: wrong size after materialise")
+    head = {**shas, "sizes": sizes}
+    store.put_bytes(_head_key(prefix), json.dumps(head, sort_keys=True).encode())
+    # the /2 mark older releases read (their state-pull rewrites it anyway)
+    mark_path.write_text(json.dumps({"schema": PULLED_SCHEMA, "head": head, "sizes": sizes},
+                                    sort_keys=True), encoding="utf-8")
+    return {"materialised": list(FIRST_SEEN_FILES), "head": head, "resumed": resume}
 
 
 MIRROR_SYNC_WORKERS = 16
@@ -1751,6 +2279,10 @@ def _dispatch(args) -> int:
         _emit(state_push(store, prefix=prefix, log_dir=args.forge_dir / "first_seen",
                          pool_d=args.pool_d))
         return 0
+    if act == "state-materialise":
+        store, prefix = _pool_d_store(args.chain_toml)
+        _emit(state_materialise(store, prefix=prefix, log_dir=args.forge_dir / "first_seen"))
+        return 0
     if act == "mirror-sync":
         client, bucket = _forge_client()
         _emit(mirror_sync(client, bucket=bucket, forge_dir=args.forge_dir))
@@ -1853,10 +2385,16 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
     a.add_argument("--chain-toml", type=Path, required=True)
     a.add_argument("--forge-dir", type=Path, required=True)
     a.add_argument("--prior-root", type=Path, required=True)
-    a = acts.add_parser("state-push", help="(on the builder) append-only upload")
+    a = acts.add_parser("state-push", help="(on the builder) append-only upload of the new "
+                                           "first_seen segments + one manifest")
     a.add_argument("--chain-toml", type=Path, required=True)
     a.add_argument("--forge-dir", type=Path, required=True)
     a.add_argument("--pool-d", type=Path, default=None)
+    a = acts.add_parser("state-materialise",
+                        help="(on the builder, ROLLBACK only) rewrite the single first_seen "
+                             "objects + HEAD.json from the local log for an older release")
+    a.add_argument("--chain-toml", type=Path, required=True)
+    a.add_argument("--forge-dir", type=Path, required=True)
     a = acts.add_parser("mirror-sync", help="(on the builder) forge delta pull, no first_seen/")
     a.add_argument("--chain-toml", type=Path, required=True)
     a.add_argument("--forge-dir", type=Path, required=True)
@@ -1875,6 +2413,6 @@ __all__ = [
     "add_parser", "assign_shards", "builder_run_script", "builder_up", "check_spend",
     "cycle", "down", "eval_shard_plan", "eval_up", "hosts_needed", "lium_gpu_offers",
     "load_config", "merge_shard_scores", "mirror_sync", "qualified_candidates",
-    "qualified_gpu_models", "shadeform_cpu_offers", "standing_builder", "state_pull",
-    "state_push",
+    "qualified_gpu_models", "shadeform_cpu_offers", "standing_builder",
+    "state_materialise", "state_pull", "state_push",
 ]

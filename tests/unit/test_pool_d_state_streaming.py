@@ -57,9 +57,14 @@ class FakeS3:
         self.on_part = None
         self.cut: int | None = None
 
-    def put_object(self, Bucket, Key, Body, ContentType=None):
+    def put_object(self, Bucket, Key, Body, ContentType=None, IfNoneMatch=None):
         data = Body if isinstance(Body, bytes) else Body.read()
         self.calls.append(("put_object", Key))
+        if IfNoneMatch == "*" and Key in self.objects:
+            e = RuntimeError("PreconditionFailed")
+            e.response = {"Error": {"Code": "PreconditionFailed"},
+                          "ResponseMetadata": {"HTTPStatusCode": 412}}
+            raise e
         self.bodies.append(len(data))
         if self.max_put is not None and len(data) > self.max_put:
             raise RuntimeError("An error occurred (EntityTooLarge) when calling the PutObject "
@@ -250,3 +255,58 @@ def test_fs_store_streams_the_same_contract(tmp_path, small_parts):
         store.object_size("a/c")
     with pytest.raises(ObjectNotFound):
         store.get_file_sha("a/c", tmp_path / "x")
+
+
+# ── 2026-12-27: what the segmented first-seen state needs from the store ─────
+
+
+def test_range_upload_sends_exactly_the_window(tmp_path, small_parts):
+    fake = FakeS3(max_put=CHUNK)
+    p = _file(tmp_path, 5 * CHUNK)
+    data = p.read_bytes()
+    s = _store(fake)
+    got = s.put_file_sha("seg", p, offset=CHUNK + 7, length=CHUNK - 9)
+    assert fake.objects["seg"] == data[CHUNK + 7:2 * CHUNK - 2]
+    assert got == {"sha256": hashlib.sha256(fake.objects["seg"]).hexdigest(),
+                   "size": CHUNK - 9, "parts": 0}
+    got = s.put_file_sha("big", p, offset=10, length=3 * CHUNK)     # multipart window
+    assert fake.objects["big"] == data[10:10 + 3 * CHUNK] and got["parts"] == 3
+    fs = pub.FsPoolStore(tmp_path / "fs")
+    assert fs.put_file_sha("w", p, offset=5, length=100)["size"] == 100
+    assert (tmp_path / "fs" / "w").read_bytes() == data[5:105]
+
+
+def test_create_once_delete_and_list(tmp_path):
+    fake = FakeS3()
+    s = _store(fake)
+    assert s.put_bytes_if_absent("m/000000000001.json", b"a") is True
+    assert s.put_bytes_if_absent("m/000000000001.json", b"b") is False    # HEAD sees it
+    assert fake.objects["m/000000000001.json"] == b"a"
+    fake.head_object = lambda Bucket, Key: (_ for _ in ()).throw(_Missing(Key))
+    assert s.put_bytes_if_absent("m/000000000001.json", b"c") is False    # 412 refuses it
+    assert fake.objects["m/000000000001.json"] == b"a"
+    real_put = fake.put_object
+
+    def no_conditional(Bucket, Key, Body, ContentType=None, IfNoneMatch=None):
+        if IfNoneMatch is not None:
+            e = RuntimeError("NotImplemented")
+            e.response = {"Error": {"Code": "NotImplemented"},
+                          "ResponseMetadata": {"HTTPStatusCode": 501}}
+            raise e
+        return real_put(Bucket, Key, Body, ContentType)
+
+    fake.put_object = no_conditional                  # a store without If-None-Match
+    del fake.head_object                              # back to the class's real HEAD
+    s2 = _store(fake)
+    assert s2.put_bytes_if_absent("m/000000000002.json", b"z") is True
+    assert fake.objects["m/000000000002.json"] == b"z"
+    assert s2.put_bytes_if_absent("m/000000000002.json", b"y") is False
+    fs = pub.FsPoolStore(tmp_path / "fs")
+    assert fs.put_bytes_if_absent("p/m/1.json", b"a") is True
+    assert fs.put_bytes_if_absent("p/m/1.json", b"b") is False
+    assert fs.get_bytes("p/m/1.json") == b"a"
+    fs.put_bytes("p/m/2.json", b"x")
+    assert fs.list_keys("p/m/") == ["p/m/1.json", "p/m/2.json"]
+    fs.delete("p/m/1.json")
+    fs.delete("p/m/1.json")                           # absent: no error
+    assert fs.list_keys("p/m/") == ["p/m/2.json"] and fs.list_keys("p/none/") == []

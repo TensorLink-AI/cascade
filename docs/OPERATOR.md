@@ -4339,18 +4339,45 @@ then the merge refuses `host_mismatch` when hosts disagree on the king.
 (the next build's `--prior-dir`) live in the private `pool_d` bucket under
 `<pool_d_prefix>/_builder/`. Object storage, not a Shadeform volume: a volume
 is tied to one cloud and region, which would defeat the cheapest-available
-pick. `state-push` refuses (`state_conflict`) unless the bucket copy is a
-byte prefix of the local log and the bucket `HEAD.json` is the one
-`state-pull` saw.
-Both stream, because `records.jsonl` is 20 GB and growing. `state-push` proves
-the prefix by hashing the local file's first `size` bytes against HEAD's
-sha256, without downloading the bucket copy. It uploads above 256 MiB as a
-multipart upload (at most 10,000 parts, aborted on failure) and does not
-upload a file equal to the bucket copy again. `HEAD.json` records each file's
-sha256 and `sizes`. `state-pull` streams each file to a temp file, verifies
-it against HEAD, and only then replaces the local copy. A failed push leaves
-the previous HEAD, so the next cycle retries. `mirror-sync` never touches
-`first_seen/`.
+pick.
+
+The log is stored **incrementally** (2026-12-27; before, every push
+re-uploaded the whole 26.8 GB `records.jsonl`):
+
+- `first_seen/seg/<file>/<offset>-<sha256>`: immutable, content-addressed
+  segments, at most 256 MiB each (one PUT).
+- `first_seen/manifest/<seq>.json`: the only commit point. It lists, for
+  `records.jsonl`, `roots.jsonl` and `quarantine.jsonl` together, the
+  segments in log order with offset, size and sha256, the total size and a
+  hash chained over the segments (a reordered, missing, swapped or duplicated
+  segment is refused). Created once with `If-None-Match` and read back; the
+  newest 24 are kept.
+- `state-push` checks that the local log starts with exactly the newest
+  manifest's bytes, uploads only the bytes past it, then creates manifest
+  seq+1. It refuses (`state_conflict`) a rewritten prefix or a manifest that
+  moved since `state-pull` (another builder). A push that dies before its
+  manifest commits nothing; the retry reuses the segments already uploaded.
+  Nothing new: no upload and no manifest.
+- `state-pull` fetches only the segments the local copy lacks, checks each
+  against its sha256 and size, and appends them (a cold builder reassembles
+  the file and `os.replace`s it in). A local copy ahead of the manifest (a
+  stale-data skip) is kept. Prefix segments verified by an earlier pull are
+  trusted while the size and the first and last 64 KiB are unchanged; the
+  whole local log is re-hashed once a day.
+- **Migration** (the first push on new code): manifest 1 takes each legacy
+  object `first_seen/<file>` as segment 0 in place, with HEAD.json's sha256
+  and size, so nothing is re-uploaded. HEAD.json and the legacy objects are
+  never written by the new code. The manifest records HEAD.json's sha256: if
+  HEAD.json changes (an older release pushed after a rollback), the legacy
+  layout is in charge again and the next push migrates again.
+- **Rollback** to a release without segments: first run
+  `cascade-laned elastic state-materialise` on the builder, with the same
+  arguments as `state-push` minus the pool_d dir. It uploads the whole log
+  once and rewrites the legacy objects and HEAD.json. Without it, a warm builder
+  keeps working on the old release, but a fresh one restores the frozen
+  legacy object (missing everything since the migration).
+
+`mirror-sync` never touches `first_seen/`.
 
 **Keys the owner fills (names only).**
 
