@@ -325,11 +325,23 @@ def public_suite_problems(c: ArchConfig) -> list[str]:
     return out
 
 
+def aug_from_other_suites(c: ArchConfig) -> bool:
+    """Owner 2026-12-27: with the guard on and two or more ``public_suites``,
+    the aug parents come from the suites the settlement did NOT draw
+    (:func:`.bench_public.aug_windows_from_suites`); the drawn suite is
+    judged whole, so it has no series left to withhold."""
+    return c.aug_guard_mode != "off" and len(set(c.public_suites or ())) >= 2
+
+
 def public_keep(c: ArchConfig) -> int:
     """The public candidates the eval host is asked for: the public half,
-    plus (augmentation guard on) the series its aug twins come from, which
-    the half never holds (owner 2026-12-26 red team: twins withheld)."""
-    return int(c.public_windows) + (int(c.aug_windows) if c.aug_guard_mode != "off" else 0)
+    plus (augmentation guard on, parents NOT from other suites) the series
+    its aug twins come from, which the half never holds (owner 2026-12-26
+    red team: twins withheld). With :func:`aug_from_other_suites` the half's
+    request is exactly the guard-off one."""
+    if c.aug_guard_mode == "off" or aug_from_other_suites(c):
+        return int(c.public_windows)
+    return int(c.public_windows) + int(c.aug_windows)
 
 
 def aug_config_problems(c: ArchConfig) -> list[str]:

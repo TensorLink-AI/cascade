@@ -785,3 +785,43 @@ def test_load_dispatch_config(tmp_path):
 def test_dispatcher_never_imports_torch():
     src = Path(D.__file__).read_text()
     assert "pyramid_model as" not in src and "import torch" not in src
+
+
+def test_run_boundary_hands_the_aug_parents_to_every_job(tmp_path):
+    """Owner 2026-12-27: the eval host's ``aug_public`` (the suites the
+    settlement did not draw) reaches every job's context; a host without it
+    hands none."""
+    seen = {}
+
+    class AugHost(FakeHost):
+        def windows(self, req):
+            reply, arrays = super().windows(req)
+            aug = [{"window_id": f"time:x#{i}:100:h8", "source": "time",
+                    "series_id": f"x#{i}", "pool_series_id": f"time:x#{i}",
+                    "history": np.arange(200.0) + i, "target": np.arange(8.0)}
+                   for i in range(3)]
+            reply["aug_public"] = [H.split_record(w, f"a.{i}", arrays)
+                                   for i, w in enumerate(aug)]
+            reply["aug_revisions"] = {"time": "c" * 40}
+            return reply, arrays
+
+    def run_job(ctx, key):
+        led = Ledger(ctx.state)
+        assert led.start(key, max_attempts=2)
+        seen[key] = ctx.aug_public
+        led.judged(key, {"verdict": "x"})
+        return "judged"
+
+    for host, want in ((AugHost(_cands()), 3), (FakeHost(_cands()), 0)):
+        seen.clear()
+        (tmp_path / str(want)).mkdir()
+        v, d = _dispatcher(tmp_path / str(want), [_entry(tmp_path, "a"), _entry(tmp_path, "b")],
+                           run_job=run_job)
+        d.host = host
+        d.job_context = lambda p_, state, live, public, entry_dir: SimpleNamespace(
+            state=state, live=live, public=public, persist=None,
+            aug_public=tuple(p_.extra.get("aug_public") or ()))
+        assert d.run_boundary(900) == ["judged", "judged"]
+        assert len(seen) == 2 and all(len(a) == want for a in seen.values())
+        for a in seen.values():
+            assert all(np.shape(w["history"]) == (200,) and w["source"] == "time" for w in a)

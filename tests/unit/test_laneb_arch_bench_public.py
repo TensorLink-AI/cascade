@@ -327,3 +327,118 @@ def test_every_configured_suite_is_checked_even_when_not_drawn(tmp_path):
     with pytest.raises((ValueError, OSError)):
         BP.public_windows_from_suites(root, suites, block_hash=BH, lane_d_cfg=_cfg(),
                                       max_channels=32, n_keep=24)
+
+
+# ── the augmentation guard's parents (owner 2026-12-27) ─────────────────────
+
+
+def test_aug_suites_are_the_configured_suites_not_drawn():
+    for suites in (["boom", "time"], ["gift", "boom", "time", "fev"]):
+        for i in range(20):
+            bh = f"0x{i:064x}"
+            pick = BP.drawn_suite(bh, suites)
+            assert BP.aug_suites(bh, suites) == sorted(s for s in suites if s != pick)
+    assert BP.aug_suites(BH, ["time"]) == [] and BP.aug_suites(BH, []) == []
+    assert BP.aug_block_seed(BH) == f"{BH}:laneb-arch-bench-aug/1"
+
+
+@pytest.fixture
+def fake_bench(monkeypatch, tmp_path):
+    """The suite data of :func:`_index` behind bench_public's reader (no
+    pyarrow needed): ``(root, index)``."""
+    index = _index()
+    read = _reader(index)
+    monkeypatch.setattr(BP, "suite_revisions",
+                        lambda root, suites: {s: s[0] * 40 for s in sorted(set(suites))})
+    monkeypatch.setattr(BP, "suite_units", lambda root, suite: ())
+    monkeypatch.setattr(BP, "scan_suite", lambda root, suite, units=None: index[suite])
+    monkeypatch.setattr(BP, "read_rows",
+                        lambda root, suite, dataset, rows, units=None: read(suite, dataset, rows))
+    return tmp_path / "bench", index
+
+
+def test_aug_parents_come_from_the_suites_the_settlement_did_not_draw(fake_bench):
+    root, _index_ = fake_bench
+    kw = {"block_hash": BH, "lane_d_cfg": _cfg(), "max_channels": 32}
+    for suites in (["boom", "time"], ["gift", "boom", "time", "fev"]):
+        pick = BP.drawn_suite(BH, suites)
+        others = BP.aug_suites(BH, suites)
+        pub, prev = BP.public_windows_from_suites(root, suites, n_keep=24, **kw)
+        aug, revs = BP.aug_windows_from_suites(root, suites, n_keep=30, **kw)
+        assert len(aug) == 30 and {w["source"] for w in aug} <= set(others)
+        assert pick not in {w["source"] for w in aug} and set(revs) == set(others)
+        assert not {w["pool_series_id"] for w in aug} & {w["pool_series_id"] for w in pub}
+        again, _ = BP.aug_windows_from_suites(root, list(reversed(suites)), n_keep=30, **kw)
+        assert [w["window_id"] for w in again] == [w["window_id"] for w in aug]
+        # the scored half is exactly what it was without the guard
+        assert [w["window_id"] for w in pub] == [w["window_id"] for w in
+                                                 BP.public_windows_from_suites(
+                                                     root, suites, n_keep=24, **kw)[0]]
+        for w in aug:
+            assert np.shape(w["target"])[-1] == w["h"]
+    assert BP.aug_windows_from_suites(root, ["time"], n_keep=8, **kw) == ([], {})
+    assert BP.aug_windows_from_suites(root, ["boom", "time"], n_keep=0, **kw) == ([], {})
+
+
+def test_the_eval_host_serves_the_aug_parents(tmp_path, monkeypatch, fake_bench):
+    from cascade.laneb_arch import host_windows as H
+    from cascade.laneb_arch import windows as W
+    from cascade.laneb_arch.dispatch import aug_public_windows, public_windows
+    from cascade.validator.lane_d import lane_d_config_record
+
+    root, _index_ = fake_bench
+    monkeypatch.setattr(W, "load_live_pool", lambda *a, **k: ({"sha256": "f" * 64}, {}))
+    monkeypatch.setattr(W, "series_meta", lambda d: {})
+    monkeypatch.setattr(H, "cut_jobs", lambda *a, **k: {})
+    suites = ["boom", "time"]
+
+    def serve(**pub):
+        req = {"schema": H.REQUEST_SCHEMA, "snapshot": "pool_d-x", "pool_sha256": "f" * 64,
+               "lane_d": lane_d_config_record(_cfg()), "max_channels": 32, "block_hash": BH,
+               "live_windows": 4, "jobs": [],
+               "public": {"suites": suites, "root": str(root), "n_keep": 24, **pub}}
+        out = tmp_path / "o.npz"
+        reply = json.loads(json.dumps(H.serve(json.dumps(req).encode(), pool_root=tmp_path,
+                                              out=out)))
+        with np.load(out, allow_pickle=False) as z:
+            arrays = {k: z[k] for k in z.files}
+        assert len(arrays) == reply["arrays"]
+        return reply, arrays
+
+    reply, arrays = serve(aug_n_keep=8)
+    pick, other = BP.drawn_suite(BH, suites), BP.aug_suites(BH, suites)
+    pub, aug = public_windows(reply, arrays), aug_public_windows(reply, arrays)
+    assert {w["source"] for w in pub} == {pick} and len(pub) == 24
+    assert {w["source"] for w in aug} == set(other) and len(aug) == 8
+    assert set(reply["aug_revisions"]) == set(other) and set(reply["public_revisions"]) == {pick}
+    plain, parr = serve()
+    assert "aug_public" not in plain and aug_public_windows(plain, parr) == []
+    assert [w["window_id"] for w in public_windows(plain, parr)] == [w["window_id"] for w in pub]
+
+
+def test_dispatcher_asks_for_aug_parents_from_the_other_suites():
+    from dataclasses import replace
+
+    import cascade.laneb_arch.config as C
+    from cascade.laneb_arch.dispatch import Dispatcher
+
+    p = SimpleNamespace(lane_d_cfg=_cfg(), block_hash=BH, pin={"snapshot": "pool_d-x",
+                                                               "sha256": "f" * 64},
+                        extra={"max_channels": 32})
+    jobs = [{"key": "k1", "entry_digest": "e" * 64}]
+    old = C.AUG_MIN_PUBLIC
+    try:
+        C.AUG_MIN_PUBLIC = 16
+        cfg = replace(ArchConfig(public_suites=("time", "boom")), aug_guard_mode="shadow")
+        one = replace(cfg, public_suites=("time",))
+    finally:
+        C.AUG_MIN_PUBLIC = old
+    fake = SimpleNamespace(cfg=SimpleNamespace(public_indexes={}),
+                           rt=SimpleNamespace(cfg=cfg))
+    assert Dispatcher.host_request(fake, p, jobs)["public"] == {
+        "suites": ["boom", "time"], "root": "/data/bench", "n_keep": cfg.public_windows,
+        "aug_n_keep": cfg.aug_windows}
+    fake.rt.cfg = one
+    assert Dispatcher.host_request(fake, p, jobs)["public"] == {
+        "suites": ["time"], "root": "/data/bench",
+        "n_keep": cfg.public_windows + cfg.aug_windows}

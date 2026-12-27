@@ -69,12 +69,13 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 
-from .config import public_keep
+from .config import aug_from_other_suites, public_keep
 from .events import emit
 from .pod import PodHandle, PodInfraError
 
@@ -465,6 +466,14 @@ def public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     from .host_windows import join_record
 
     return [join_record(r, arrays) for r in reply.get("public") or []]
+
+
+def aug_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
+    """The augmentation guard's parent candidates (owner 2026-12-27: from
+    the suites the settlement did not draw); [] from a host without them."""
+    from .host_windows import join_record
+
+    return [join_record(r, arrays) for r in reply.get("aug_public") or []]
 
 
 # ── vault fetches (streamed, re-hashed) ─────────────────────────────────────
@@ -1288,6 +1297,9 @@ class Dispatcher:
             # the eval host from its pinned copy at the settlement block hash
             pub = {"suites": sorted(suites), "root": str(self.rt.cfg.public_bench_root),
                    "n_keep": public_keep(self.rt.cfg)}
+            if aug_from_other_suites(self.rt.cfg):
+                # owner 2026-12-27: the aug parents from the suites not drawn
+                pub["aug_n_keep"] = int(self.rt.cfg.aug_windows)
         elif self.cfg.public_indexes and want_public:
             from ..validator.lane_d import public_draws
             from ..validator.lane_d_public import draw_series
@@ -1337,6 +1349,14 @@ class Dispatcher:
                  revisions="+".join(f"{k}:{str(v)[:8]}" for k, v in
                                     sorted(dict(reply["public_revisions"]).items())),
                  windows=len(public))
+        aug_public = aug_public_windows(reply, arrays)
+        if reply.get("aug_public") is not None:
+            emit("dispatch", "info", "", boundary=boundary, public="aug",
+                 revisions="+".join(f"{k}:{str(v)[:8]}" for k, v in
+                                    sorted(dict(reply.get("aug_revisions") or {}).items())),
+                 windows=len(aug_public))
+        if aug_public:
+            p = dc_replace(p, extra={**p.extra, "aug_public": aug_public})
         live = {j["key"]: job_windows(reply, arrays, j["key"]) for j in jobs}
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
@@ -1454,6 +1474,7 @@ class Dispatcher:
             expected_package_hash=hello["package_hash"], provider=self.provider,
             transport=lambda pod: Transport(pod),
             code_bundle=bundle, live=live, public=public,
+            aug_public=tuple(p.extra.get("aug_public") or ()),
             block_hash=p.block_hash, work=self.cfg.work_dir,
             extra={"entry_dir": entry_dir}, pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
@@ -1553,6 +1574,6 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
 
 
 __all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
-           "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "build_dispatcher",
-           "fetch_lane_d_checkpoint", "fetch_reference", "job_windows", "latest_pin",
-           "load_dispatch_config", "public_windows", "reference_context"]
+           "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "aug_public_windows",
+           "build_dispatcher", "fetch_lane_d_checkpoint", "fetch_reference", "job_windows",
+           "latest_pin", "load_dispatch_config", "public_windows", "reference_context"]

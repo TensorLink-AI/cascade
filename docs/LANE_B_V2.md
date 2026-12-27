@@ -202,13 +202,31 @@ in `shadow` for 24 h (8 settlements) first. `aug_credit_div` and
 Timestral and Toto 2 keep their edge under each transform (the shadow rows
 log retention per transform).
 
-- **Twins withheld.** With the guard on, the eval host is asked for
-  `public_windows + aug_windows` public candidates (`config.public_keep`).
-  The public half draws its `public_windows` first. The aug parents are
-  `aug_windows` (800) further series that the half did not take. A parent
-  appears ONLY as its aug copy, never next to its original. The half must
-  keep at least 2,000 windows (`public_windows >= 2000` whenever the guard
-  is on).
+- **Twins withheld.** A parent appears ONLY as its aug copy, never next to
+  its original. The half must keep at least 2,000 windows
+  (`public_windows >= 2000` whenever the guard is on).
+  - **Two or more `public_suites`** (live: `["boom", "time"]`, owner
+    2026-12-27). The public half takes the WHOLE drawn suite
+    (`public_windows = 3000` is above BOOM's 2,722 and TIME's 2,204
+    windows), so that suite has no series left to withhold. The aug parents
+    therefore come from OUTSIDE the scored suite. The eval host is asked for
+    the guard-off public half (`n_keep = public_windows`, unchanged) plus
+    `aug_n_keep = aug_windows` candidates from the configured suites the
+    settlement did NOT draw (`bench_public.aug_windows_from_suites`). That
+    draw uses the same rule as the public half (split equally between those
+    suites, a short suite filled from the others), seeded by
+    `"<block hash>:laneb-arch-bench-aug/1"`. With BOOM and TIME, a BOOM
+    settlement gets its 800 parents from TIME and a TIME settlement gets
+    them from BOOM. The reply carries them as `aug_public` (with
+    `aug_revisions`), and the box draws `aug_windows` parents from them with
+    the job's `aug_parents` seed. The parents share no dataset cluster with
+    the half, so `d_paired` is `None` on these rows.
+  - **One suite, or lane D's public draw.** The eval host is asked for
+    `public_windows + aug_windows` public candidates (`config.public_keep`).
+    The public half draws its `public_windows` first. The aug parents are
+    `aug_windows` (800) further series that the half did not take. A host
+    that predates `aug_n_keep` also lands here, because it returns no
+    `aug_public`.
 - **Aug copies** (`cascade/laneb_arch/augment.py`, tag `laneb-arch-aug/1`).
   Each parent gets one copy. Its seed is `sha256("laneb-arch-aug/1:<boundary
   block hash>:<settlement>:<parent window id>")`, so the copy is the same for
@@ -288,6 +306,12 @@ log retention per transform).
   windows is `aug_short`. That is our fault: it is retried and never
   charged. Under `enforce` it fails before any rental, and in `shadow` it
   is only recorded.
+- **Shadow is log-only** (owner 2026-12-27). In `shadow` no guard failure
+  ever fails a job: `aug_short`, `aug_unscorable` or any other error in the
+  aug draw, the entry's guard or the king's guard is recorded as that
+  guard's `{"ok": null, "reason": ...}` and the job is judged as if the
+  guard were off. `aug_combined_lcb` is the smallest finite guard LCB, or
+  `None` when any guard's LCB is not finite. It is never NaN.
 - **Modes and row fields.** `shadow` writes `aug_guard`, `aug_guard_lane_d`
   (both-kings rule only), `aug_combined_lcb`, `aug_n`, `aug_decoys` and
   `king_aug_guard` (the sitting arch king's own numbers against the

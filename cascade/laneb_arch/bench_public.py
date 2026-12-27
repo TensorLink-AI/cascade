@@ -47,6 +47,11 @@ hash; :func:`draw_bench`):
    ``sha256("<block hash>:laneb-arch-bench/1:keep:<window_id>")`` and the
    first share kept; a suite short of its share is filled from the other
    suites' next windows in the same order.
+5. **Aug parents** (owner 2026-12-27). The public half takes the whole
+   drawn suite, so the augmentation guard's parents come from OUTSIDE it:
+   :func:`aug_windows_from_suites` runs the same rule over the configured
+   suites the settlement did not draw (:func:`aug_suites`), seeded by
+   ``"<block hash>:laneb-arch-bench-aug/1"``. The scored half is unchanged.
 
 The files are read with ``pyarrow`` only (GIFT-Eval / BOOM / TIME: the
 Hugging Face ``save_to_disk`` Arrow files; fev: the parquet files of
@@ -64,6 +69,8 @@ from pathlib import Path
 import numpy as np
 
 SEED_TAG = "laneb-arch-bench/1"
+# the augmentation guard's parents (owner 2026-12-27, :func:`aug_windows_from_suites`)
+AUG_SEED_TAG = "laneb-arch-bench-aug/1"
 # suite name in laneb_arch.toml -> its directory under public_bench_root
 SUITES: dict[str, str] = {"boom": "boom", "fev": "fev", "gift": "gift-eval", "time": "time"}
 DEFAULT_BENCH_ROOT = "/data/bench"
@@ -497,6 +504,51 @@ def public_windows_from_suites(root, suites: Sequence[str], *, block_hash: str, 
     return ws, {pick: revs[pick]}
 
 
-__all__ = ["DEFAULT_BENCH_ROOT", "SEED_TAG", "SUITES", "bench_windows", "draw_bench", "drawn_suite",
-           "keep_bench", "public_windows_from_suites", "read_rows", "scan_suite",
+# ── the augmentation guard's parents (owner 2026-12-27) ─────────────────────
+
+
+def aug_suites(block_hash: str, suites: Sequence[str]) -> list[str]:
+    """The configured suites the settlement did NOT draw for its public half
+    (name order): where the augmentation guard's parents come from. Empty
+    with fewer than two suites configured."""
+    names = sorted(set(str(s) for s in suites))
+    if len(names) < 2:
+        return []
+    pick = drawn_suite(str(block_hash), names)
+    return [s for s in names if s != pick]
+
+
+def aug_block_seed(block_hash: str) -> str:
+    """The seed string the aug parents' draw uses in place of the block hash
+    (its own stream, so the parents never correlate with a public-half draw
+    of the same suite under the same hash)."""
+    return f"{block_hash}:{AUG_SEED_TAG}"
+
+
+def aug_windows_from_suites(root, suites: Sequence[str], *, block_hash: str, lane_d_cfg,
+                            max_channels: int, n_keep: int) -> tuple[list[dict], dict]:
+    """The eval host's aug-parent candidates (owner 2026-12-27; the guard of
+    #1134 had none: the public half takes the WHOLE drawn suite): ``n_keep``
+    windows from the configured suites the settlement did not draw
+    (:func:`aug_suites`), through the same :func:`bench_windows` rule (split
+    equally between them, a short suite filled from the others), seeded by
+    :func:`aug_block_seed` of the boundary block hash. ``(candidates,
+    revisions of those suites)``; empty when there is no other suite or
+    ``n_keep <= 0``. The scored public half is untouched."""
+    others = aug_suites(str(block_hash), suites)
+    if not others or int(n_keep) <= 0:
+        return [], {}
+    revs = suite_revisions(root, others)
+    units = {s: suite_units(root, s) for s in others}
+    index = {s: scan_suite(root, s, units[s]) for s in others}
+    ws = bench_windows(index, lambda s, d, r: read_rows(root, s, d, r, units[s]),
+                       block_hash=aug_block_seed(str(block_hash)), suites=others,
+                       n_keep=int(n_keep), lane_d_cfg=lane_d_cfg,
+                       max_channels=int(max_channels))
+    return ws, {s: revs[s] for s in others}
+
+
+__all__ = ["AUG_SEED_TAG", "DEFAULT_BENCH_ROOT", "SEED_TAG", "SUITES", "aug_block_seed",
+           "aug_suites", "aug_windows_from_suites", "bench_windows", "draw_bench",
+           "drawn_suite", "keep_bench", "public_windows_from_suites", "read_rows", "scan_suite",
            "suite_revisions", "suite_shares", "suite_units"]
