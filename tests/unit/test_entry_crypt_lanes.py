@@ -462,3 +462,23 @@ def test_cli_seal_entry_stages_sealed_copies(tmp_path, ekey):
     finally:
         drop_staging(staging)
     assert not staging.exists()
+
+
+
+# ── before the switch-over: no key pinned → the CLI uploads plaintext ───────
+
+
+def test_cli_key_is_none_while_no_entry_key_is_pinned(ekey, monkeypatch):
+    import dataclasses
+
+    from cascade.miner import entry_key
+    from cascade.shared.config import lane_d_ops as ops_mod
+    from cascade.shared.config import load_chain_config
+
+    cfg = load_chain_config(Path(__file__).resolve().parents[2] / "chain.toml")
+    real = ops_mod.lane_d_ops_config
+    k, _ = ekey
+    for pinned, want in (("", None), (k.public.hex(), k.public)):
+        monkeypatch.setattr(ops_mod, "lane_d_ops_config",
+                            lambda c, p=pinned: dataclasses.replace(real(c), entry_pubkey=p))
+        assert entry_key.pinned_public_key_or_none(cfg) == want
