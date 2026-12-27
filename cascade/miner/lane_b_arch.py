@@ -111,7 +111,7 @@ def cmd_arch_submit(args: argparse.Namespace) -> int:
 def _arch_submit(args, out, ld) -> int:
     from ..shared import entry_crypt as crypt
     from ..shared.config import load_chain_config
-    from .entry_key import EntryKeyFailure, drop_staging, pinned_public_key, seal_entry
+    from .entry_key import EntryKeyFailure, drop_staging, pinned_public_key_or_none, seal_entry
 
     m, body, digest = read_entry(args.entry_dir)
     context = m.get("context")
@@ -120,10 +120,22 @@ def _arch_submit(args, out, ld) -> int:
     cfg = load_chain_config(args.chain_toml)
     base = ld._base(args.intake_url)
     try:
-        public = pinned_public_key(cfg)
+        public = pinned_public_key_or_none(cfg)
     except EntryKeyFailure as f:
         raise ld.LaneDFailure(f.code, f.message, f.exit_code) from None
     hotkey = ld._hotkey(ld._chain_client(cfg, args))
+    if public is None:
+        # no key pinned yet (before the switch-over): a plaintext upload
+        headers = signed_headers(hotkey, digest, context, body)
+        answer = ld.intake_call(base + SUBMIT_ROUTE, method="POST", headers=headers, body=body)
+        plan = ld.check_grants(answer.get("grants"), m["files"])
+        sent = ld.upload(Path(args.entry_dir), plan)
+        out.result(digest=digest, hotkey=hotkey.ss58_address, context=context, uploaded_bytes=sent,
+                   encrypted_to=None)
+        out.info(f"uploaded {sent} bytes (unencrypted: this chain.toml pins no entry key yet) "
+                 f"for entry {digest}; next: the signed ready (POST {base}/v1/lane-b-arch/ready) "
+                 f"and the reveal commitment of cascade-laneb-arch:v1:{digest} (docs/LANE_B_V2.md)")
+        return OK
     staging, sizes = seal_entry(Path(args.entry_dir), m["files"], public)
     try:
         headers = {**signed_headers(hotkey, digest, context, body),
