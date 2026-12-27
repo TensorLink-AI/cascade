@@ -84,11 +84,14 @@ def sealed_chain_toml() -> Path:
     if not _SEALED_TOML:
         import tempfile
 
+        import re
+
         src = CHAIN_TOML.read_text(encoding="utf-8")
-        assert src.count('entry_pubkey            = ""') == 1, "chain.toml entry_pubkey line"
+        line = re.compile(r'^entry_pubkey( +)= "[0-9a-f]*"', re.M)
+        assert len(line.findall(src)) == 1, "chain.toml entry_pubkey line"
         out = Path(tempfile.mkdtemp(prefix="w10-chain-")) / "chain.toml"
-        out.write_text(src.replace('entry_pubkey            = ""',
-                                   f'entry_pubkey            = "{entry_key().public.hex()}"'),
+        out.write_text(line.sub(lambda m: f'entry_pubkey{m.group(1)}= "{entry_key().public.hex()}"',
+                                src),
                        encoding="utf-8")
         _SEALED_TOML.append(out)
     return _SEALED_TOML[0]
