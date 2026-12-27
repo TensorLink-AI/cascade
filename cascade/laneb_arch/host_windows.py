@@ -33,7 +33,14 @@ Request (JSON on stdin)::
                "t_king" (int|null), "forward_margin_hours", "per_source_cap"}],
      "public": null | {"draws": [...], "series": {...}, "n_keep": int}
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
-                  "n_keep": int}}
+                  "n_keep": int, "aug_n_keep": int (optional)}}
+
+With ``aug_n_keep`` (augmentation guard on, owner 2026-12-27) the reply also
+carries ``aug_public``: that many candidates from the configured suites the
+settlement did NOT draw (:func:`.bench_public.aug_windows_from_suites`), the
+guard's parents, plus their ``aug_revisions``. A host without this code
+ignores the key; the box then finds no ``aug_public`` and falls back to the
+public candidates the half did not take.
 
 Reply: one JSON line on stdout (``REPLY_SCHEMA``: the records without their
 arrays, each array named by its key in the npz) and the arrays in the npz at
@@ -159,6 +166,8 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
                     block_hash=str(req["block_hash"]), arrays=arrays)
     public = []
     revisions = None
+    aug_public = None
+    aug_revisions = None
     pub = req.get("public")
     if pub and pub.get("suites"):
         # owner 2026-12-23: the benchmark suites (bench_public), read from
@@ -170,6 +179,17 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
             lane_d_cfg=lane_d_cfg, max_channels=int(req["max_channels"]),
             n_keep=int(pub["n_keep"]))
         public = [split_record(w, f"p.{i}", arrays) for i, w in enumerate(ws)]
+        if int(pub.get("aug_n_keep") or 0) > 0:
+            # owner 2026-12-27: the augmentation guard's parents, from the
+            # configured suites this settlement did NOT draw (the public
+            # half takes the whole drawn suite)
+            from .bench_public import aug_windows_from_suites
+
+            aws, aug_revisions = aug_windows_from_suites(
+                Path(str(pub["root"])), list(pub["suites"]),
+                block_hash=str(req["block_hash"]), lane_d_cfg=lane_d_cfg,
+                max_channels=int(req["max_channels"]), n_keep=int(pub["aug_n_keep"]))
+            aug_public = [split_record(w, f"a.{i}", arrays) for i, w in enumerate(aws)]
     elif pub:
         from ..eval.lane_d_forecasts import _cut_public_windows
 
@@ -189,6 +209,9 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
              "jobs": jobs, "public": public, "arrays": len(arrays)}
     if revisions is not None:
         reply["public_revisions"] = dict(revisions)
+    if aug_public is not None:
+        reply["aug_public"] = aug_public
+        reply["aug_revisions"] = dict(aug_revisions or {})
     return reply
 
 

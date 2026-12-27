@@ -950,3 +950,135 @@ def test_dispatch_asks_the_host_for_the_withheld_twins_too():
     finally:
         C.AUG_MIN_PUBLIC = old
     assert public_keep(c) == CFG.public_windows + 40
+
+
+# ── aug parents from outside the scored suite; shadow is log-only (2026-12-27) ──
+
+
+def _outside(ctx):
+    """The whole-suite case: the public half takes EVERY public candidate
+    (24 of 24), the 60 extra ones arrive as ``aug_public`` (another suite)."""
+    extra = list(ctx.public[24:])
+    for w in extra:
+        w["window_id"] = "q" + w["window_id"]
+    ctx.public, ctx.aug_public = list(ctx.public[:24]), extra
+    return extra
+
+
+def test_aug_parents_come_from_outside_the_whole_scored_suite(tmp_path, monkeypatch):
+    ctx, key, _, seen = _aug_ctx(tmp_path, monkeypatch, mode="shadow")
+    extra = _outside(ctx)
+    _spy_request(ctx, seen)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is True and row["aug_n"] == 40 == row["aug_guard"]["n_aug"]
+    assert row["aug_guard"]["ok"] in (True, False)          # a real guard, not aug_short
+    assert set(seen["parents"]) <= {w["window_id"] for w in extra}
+    # the scored public half is the whole suite, unchanged
+    req = {_hk(h) for h in seen["hists"]}
+    assert {_hk(w["history"]) for w in ctx.public} <= req
+    assert not {_hk(w["history"]) for w in extra} & req       # twins still withheld
+    json.dumps(row, allow_nan=False)
+    # without aug_public (an old eval host) the whole-suite half leaves no parent
+    ctx, key, _, _ = _aug_ctx(tmp_path / "old", monkeypatch, mode="shadow")
+    ctx.public = ctx.public[:24]
+    assert run_job(ctx, key) == "judged"
+    assert Ledger(ctx.state).get(key)["row"]["aug_guard"]["reason"].startswith("aug_short")
+
+
+def test_the_aug_draw_is_deterministic_per_job(tmp_path, monkeypatch):
+    got = []
+    for sub in ("a", "b"):
+        ctx, key, _, seen = _aug_ctx(tmp_path / sub, monkeypatch, mode="shadow")
+        _outside(ctx)
+        assert run_job(ctx, key) == "judged"
+        got.append(list(seen["parents"]))
+    assert got[0] == got[1] and len(got[0]) == 40
+
+
+@pytest.mark.parametrize("err", ["aug_unscorable", "runtime"])
+def test_shadow_never_fails_a_job_on_a_guard_error(tmp_path, monkeypatch, err):
+    import cascade.laneb_arch.service as S
+    from cascade.laneb_arch.stats import JobFailed, frozen_row_problem
+
+    def boom(*a, **k):
+        if err == "runtime":
+            raise RuntimeError("bootstrap blew up")
+        raise JobFailed("aug_unscorable", "3 aug windows without scale")
+
+    ctx, key, _, _ = _aug_ctx(tmp_path / "s", monkeypatch, mode="shadow", king_kind="arch")
+    monkeypatch.setattr(S, "aug_guard", boom)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    want = "aug_unscorable" if err != "runtime" else "RuntimeError"
+    assert row["aug_guard"]["ok"] is None and row["aug_guard"]["reason"].startswith(want)
+    assert row["king_aug_guard"]["reason"].startswith(want)
+    assert "aug_combined_lcb" not in row and "aug" not in row["guard_reason"]
+    assert frozen_row_problem(row, TERMS) is None
+    json.dumps(row, allow_nan=False)
+    # enforce still refuses to judge without its guard
+    ctx, key, _, _ = _aug_ctx(tmp_path / "e", monkeypatch, mode="enforce")
+    monkeypatch.setattr(S, "aug_guard", boom)
+    assert run_job(ctx, key) != "judged"
+
+
+def test_shadow_never_fails_a_job_on_an_aug_draw_error(tmp_path, monkeypatch):
+    import cascade.laneb_arch.service as S
+
+    ctx, key, prov, _ = _aug_ctx(tmp_path, monkeypatch, mode="shadow")
+
+    def boom(*a, **k):
+        raise ValueError("no transform fits")
+
+    monkeypatch.setattr(S, "augment_windows", boom)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is True and row["aug_guard"]["reason"].startswith("aug_short")
+    assert prov.terminated == ["pod0"]
+
+
+def test_aug_combined_lcb_is_never_nan(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace as NS
+
+    import cascade.laneb_arch.service as S
+    from cascade.laneb_arch.service import combined_lcb
+
+    nan = float("nan")
+    assert combined_lcb([NS(aug_combined_lcb=0.1), NS(aug_combined_lcb=0.05)]) == 0.05
+    for vals in ([0.1, nan], [nan, 0.1], [nan], [0.1, None], [0.1, float("inf")]):
+        assert combined_lcb([NS(aug_combined_lcb=v) for v in vals]) is None
+    assert combined_lcb([]) is None
+    # both kings: a NaN bound on the lane D guard never reaches the row
+    real = S.aug_guard
+
+    def lane_d_nan(*a, **k):
+        g = real(*a, **k)
+        return replace(g, aug_combined_lcb=nan) if k["seed"].endswith("|lane_d") else g
+
+    ctx, key, _, _ = _aug_ctx(tmp_path, monkeypatch, mode="shadow", king_kind="arch")
+    monkeypatch.setattr(S, "aug_guard", lane_d_nan)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert "aug_guard_lane_d" in row and row["aug_guard_lane_d"]["aug_combined_lcb"] is None
+    assert row["aug_combined_lcb"] is None
+    json.dumps(row, allow_nan=False)
+
+
+def test_two_suites_ask_the_host_for_parents_from_the_suite_not_drawn():
+    from dataclasses import replace
+
+    import cascade.laneb_arch.config as C
+    from cascade.laneb_arch.config import aug_from_other_suites, public_keep
+
+    old = C.AUG_MIN_PUBLIC
+    try:
+        C.AUG_MIN_PUBLIC = 16
+        two = replace(CFG, aug_guard_mode="shadow", aug_windows=40, aug_min_windows=20,
+                      public_suites=("boom", "time"))
+        one = replace(two, public_suites=("boom",))
+    finally:
+        C.AUG_MIN_PUBLIC = old
+    assert aug_from_other_suites(two) and public_keep(two) == CFG.public_windows
+    assert not aug_from_other_suites(one) and public_keep(one) == CFG.public_windows + 40
+    assert not aug_from_other_suites(replace(two, aug_guard_mode="off"))
