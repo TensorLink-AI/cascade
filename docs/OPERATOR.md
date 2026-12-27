@@ -4280,6 +4280,17 @@ configured by `deploy/laned/elastic.toml` (operator-only, never consensus).
 | `pool-d-builder` | Shadeform CPU VM (VM mode, user `shadeform`); any type with `num_gpus > 0` is refused | every 3 h (`cascade-laned-pool-d.timer`, 00/03/…/21:05 UTC) | right after `pool_d_publish` and `state-push`, unless `keep_warm = true`; always on failure |
 | `lane-d-eval-host` | Lium, through the existing adapter (digest-pinned worker image, host quarantine, lemon recording) | for a settlement with lane D work: `ceil(entries / per_host_entries)` hosts, at most `max_hosts` | when that settlement's scoring has decided (`down --cohort-done`) |
 
+**Standing Lium builder** (owner 2026-12-27, after the Shadeform VM was
+reclaimed and its IP reused). `[pool_d_builder] provider = "lium"` with
+`host`, `port`, `host_name` (and optionally `known_hosts`) points the builder
+at a pod the operator rented with `lium up` and keeps up. `up`, `cycle`,
+`down` and `quote` refuse (renting and deleting it are operator actions);
+`bootstrap` and `run` take exactly the Shadeform steps. The host key is
+pinned on first contact into `known_hosts` (default
+`<state_dir>/known_hosts/<host_name>`) and a changed key refuses
+`host_key_changed`. Use `ssh_user = "root"` and paths under `/root` (Lium pods
+mount their large disk there) and the key the Lium ssh watchdog installs.
+
 **Builder speed.** `pool_d_build --jobs N` (through `[pool_d_builder]
 build_args`) builds feeds in N worker processes and merges them in feed
 order, so the snapshot sha256 is the same for every N. The default is 1.

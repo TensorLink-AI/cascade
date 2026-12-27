@@ -6,7 +6,11 @@ Two roles, each rented only while it has work:
   W6d: one snapshot every 3 h, each build < 3 h). **Shadeform, CPU only**:
   the client refuses any instance type with ``num_gpus > 0`` (owner
   2026-11-24: "GPU is ALWAYS Lium; Shadeform is CPU ONLY"). One VM comes up
-  per 3-h build and is deleted after publish unless ``keep_warm``.
+  per 3-h build and is deleted after publish unless ``keep_warm``. Or
+  (``provider = "lium"``, owner 2026-12-27) a STANDING Lium pod at a fixed
+  ``host`` / ``port``: never rented or deleted here (``up`` / ``cycle`` /
+  ``down`` refuse), ``bootstrap`` / ``run`` take the same steps, and its host
+  key is pinned on first contact and refused if it changes.
 * ``lane-d-eval-host`` -- the lane D scoring GPU(s), **Lium only**, through
   the existing Lium adapter (:class:`cascade.provision.core.LiumProvider`:
   the digest-pinned worker image, quarantine of known-bad hosts, lemon
@@ -76,6 +80,11 @@ PLAN_SCHEMA = "laned_eval_shards/1"
 ROLES = ("pool-d-builder", "lane-d-eval-host")
 BUILDER, EVAL_HOST = ROLES
 BUILDER_PROVIDER = "shadeform"
+# A STANDING pool_d builder on a Lium pod (owner 2026-12-27 "Run it on a cheap
+# Lium pod instead", after the Shadeform VM was reclaimed and its IP reused):
+# fixed host/port/user, rented and deleted by the operator, never by this tool.
+STANDING_BUILDER_PROVIDER = "lium"
+BUILDER_PROVIDERS = (BUILDER_PROVIDER, STANDING_BUILDER_PROVIDER)
 EVAL_PROVIDER = "lium"
 NAME_PREFIX = {BUILDER: "cascade-laned-pool-d", EVAL_HOST: "cascade-laned-eval"}
 STATE_SUBDIR = "_builder"
@@ -133,6 +142,13 @@ class BuilderConfig:
     remote_env_file: str = "/home/shadeform/.cascade-pool-d.env"
     release_dir: str = "/root/cascade"                    # the release the box runs
     chain_toml: str = "/root/cascade/chain.toml"          # the DEPLOYED chain.toml
+    # provider = "lium" (standing host) only: where the builder is. No rent and
+    # no delete; the host key is pinned on first contact into ``known_hosts``
+    # (default <state_dir>/known_hosts/<host_name>) and refused when it changes.
+    host: str = ""
+    port: int = 22
+    host_name: str = ""
+    known_hosts: str = ""
     build_args: tuple[str, ...] = ()                       # extra pool_d_build flags
 
 
@@ -218,9 +234,11 @@ def _builder_from(t: Mapping) -> BuilderConfig:
     unknown = sorted(set(t) - known)
     if unknown:
         raise ElasticError("usage", f"[pool_d_builder] unknown key(s): {unknown}")
-    if t.get("provider", d.provider) != BUILDER_PROVIDER:
-        raise ElasticError("usage", "[pool_d_builder] provider must be 'shadeform' "
-                                    "(Shadeform is CPU only; Lium has no CPU pods)")
+    provider = t.get("provider", d.provider)
+    if provider not in BUILDER_PROVIDERS:
+        raise ElasticError("usage", "[pool_d_builder] provider must be 'shadeform' (a "
+                                    "rented CPU VM) or 'lium' (a standing pod: host, "
+                                    "port, host_name)")
     types = t.get("types")
     if types is None:
         types_t = d.types
@@ -240,11 +258,23 @@ def _builder_from(t: Mapping) -> BuilderConfig:
         keep_warm=bool(t.get("keep_warm", d.keep_warm)),
         types=types_t,
         build_args=tuple(str(x) for x in t.get("build_args", d.build_args)),
+        provider=str(provider),
+        port=_num(t, "port", d.port, lo=1, integer=True),
         **{k: str(t.get(k, getattr(d, k))) for k in (
             "api_key_env", "ssh_key_id_env", "ssh_user", "ssh_key_path", "workdir",
             "forge_dir", "work_root", "env_file", "remote_env_file", "release_dir",
-            "chain_toml")},
+            "chain_toml", "host", "host_name", "known_hosts")},
     )
+    standing = out.provider == STANDING_BUILDER_PROVIDER
+    if standing and not (out.host and out.host_name):
+        raise ElasticError("usage", "[pool_d_builder] provider = 'lium' is a standing pod: "
+                                    "host and host_name are required")
+    if standing and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", out.host_name):
+        raise ElasticError("usage", f"[pool_d_builder] host_name {out.host_name!r} must be "
+                                    "a plain name (it names the known_hosts file)")
+    if not standing and (out.host or out.host_name or out.known_hosts):
+        raise ElasticError("usage", "[pool_d_builder] host / host_name / known_hosts are "
+                                    "for provider = 'lium' only (Shadeform VMs are rented)")
     if out.max_price_per_hour <= 0 or out.monthly_cap_usd <= 0:
         raise ElasticError("usage", "[pool_d_builder] max_price_per_hour and monthly_cap_usd "
                                     "must be > 0 (a spend cap is never off)")
@@ -988,7 +1018,23 @@ def scp_argv(inst: Mapping, *, key_path: str, known_hosts: str, src: str, dest: 
 
 
 def known_hosts_for(cfg: ElasticConfig, inst: Mapping) -> str:
+    if inst.get("known_hosts"):                       # a standing builder's own file
+        return str(Path(str(inst["known_hosts"])).expanduser())
     return str(Path(cfg.state_dir).expanduser() / "known_hosts" / f"{inst['id']}")
+
+
+def standing_builder(cfg: ElasticConfig) -> dict:
+    """The fixed instance of a ``provider = "lium"`` builder (no rent state):
+    the same dict shape ``builder_up`` records, so bootstrap / run take the
+    same steps (pin on first contact, release sync, env file, build, publish)."""
+    b = cfg.builder
+    if b.provider != STANDING_BUILDER_PROVIDER:
+        raise ElasticError("usage", "standing_builder needs [pool_d_builder] provider = 'lium'")
+    inst = {"id": b.host_name, "ip": b.host, "port": int(b.port), "user": b.ssh_user,
+            "provider": STANDING_BUILDER_PROVIDER, "standing": True}
+    if b.known_hosts:
+        inst["known_hosts"] = b.known_hosts
+    return inst
 
 
 def _evalhost_tool(release_dir: str) -> list[str]:
@@ -1721,6 +1767,16 @@ def _dispatch(args) -> int:
     if role == BUILDER:
         if act in ("up", "cycle", "bootstrap") and not dry:
             check_env_file(Path(cfg.builder.env_file))
+        if cfg.builder.provider == STANDING_BUILDER_PROVIDER:
+            if act not in ("bootstrap", "run"):
+                raise ElasticError("usage", f"{act}: the lium pool_d builder is a standing "
+                                            "pod; renting and deleting it is an operator "
+                                            "action (only bootstrap / run here)")
+            inst = standing_builder(cfg)
+            steps = (builder_bootstrap_steps(cfg, inst) if act == "bootstrap"
+                     else builder_run_steps(cfg, inst, now_ts=int(time.time())))
+            _emit(run_steps(steps, dry_run=dry))
+            return 0
         client = ShadeformCpuOnly(cfg.builder)
         if act in ("quote", "up"):
             _emit(builder_up(cfg, client, dry_run=dry))
@@ -1819,5 +1875,6 @@ __all__ = [
     "add_parser", "assign_shards", "builder_run_script", "builder_up", "check_spend",
     "cycle", "down", "eval_shard_plan", "eval_up", "hosts_needed", "lium_gpu_offers",
     "load_config", "merge_shard_scores", "mirror_sync", "qualified_candidates",
-    "qualified_gpu_models", "shadeform_cpu_offers", "state_pull", "state_push",
+    "qualified_gpu_models", "shadeform_cpu_offers", "standing_builder", "state_pull",
+    "state_push",
 ]
