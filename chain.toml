@@ -1670,7 +1670,7 @@ queue_poll_seconds = 60                       # ready-queue poll interval
 # X25519 PUBLIC key (cascade/shared/entry_crypt.py; the CLI reads it from here and
 # `cascade entry-key` prints it). The private half is $CASCADE_ENTRY_KEY_FILE on
 # the box only. "" = not configured: the intakes then take no new upload.
-entry_pubkey            = ""
+entry_pubkey            = "55ec706ba28486fd0c6e30397774e1c908d443d253a0082b99ec03c1fcc14934"   # key_id b8527c55… (owner keygen 2026-12-27)
 allow_plaintext_uploads = false               # main-only emergency knob: also take unsealed new uploads
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
