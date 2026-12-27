@@ -27,6 +27,17 @@ class EntryKeyFailure(Exception):
         self.code, self.message, self.exit_code = code, message, exit_code
 
 
+def pinned_public_key_or_none(cfg) -> bytes | None:
+    """The pinned key, or ``None`` while chain.toml pins none (owner 2026-12-27:
+    until the switch-over the intakes still take plaintext, so the CLI uploads
+    unencrypted instead of refusing; once a key is pinned it always seals)."""
+    from ..shared.config.lane_d_ops import lane_d_ops_config
+
+    if not lane_d_ops_config(cfg).entry_pubkey:
+        return None
+    return pinned_public_key(cfg)
+
+
 def pinned_public_key(cfg) -> bytes:
     """``[lane_d_ops] entry_pubkey`` of the loaded chain.toml (refused when
     unset: this CLI never uploads a plaintext entry)."""

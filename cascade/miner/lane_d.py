@@ -615,10 +615,29 @@ def _submit(args, out) -> int:
     entry_key = importlib.import_module("cascade.miner.entry_key")
     crypt = importlib.import_module("cascade.shared.entry_crypt")
     try:
-        public = entry_key.pinned_public_key(cfg)
+        public = entry_key.pinned_public_key_or_none(cfg)
     except entry_key.EntryKeyFailure as f:
         raise LaneDFailure(f.code, f.message, f.exit_code) from None
     hotkey = _hotkey(_chain_client(cfg, args))
+    if public is None:
+        # no key pinned yet (before the switch-over): a plaintext upload
+        headers = {**signed_headers("submit", hotkey, digest, context, body),
+                   "X-Upload-Path": chosen}
+        answer = intake_call(base + SUBMIT_ROUTE, method="POST", headers=headers, body=body)
+        if answer.get("upload_path") != chosen:
+            raise LaneDFailure("upload_path_not_offered",
+                               f"the intake answered for upload path "
+                               f"{str(answer.get('upload_path'))[:40]!r}; this CLI uploads only "
+                               f"{chosen!r} (decisions/STORAGE-LANE-D.md); nothing uploaded")
+        plan = check_grants(answer.get("grants"), manifest["files"])
+        sent = upload(d, plan)
+        out.result(digest=digest, hotkey=hotkey.ss58_address, context=context,
+                   upload_path=chosen, uploaded_bytes=sent, encrypted_to=None)
+        out.info(f"uploaded {sent} bytes (unencrypted: this chain.toml pins no entry key yet) "
+                 f"for entry {digest}; next, attest the licence and commit:\n"
+                 f"  cascade lane-d ready {base} --digest {digest} --context {context} "
+                 "--licence MIT --attest ...")
+        return OK
     # owner 2026-12-26: every file is sealed to the validator's entry key
     # before a byte leaves this machine (staged beside the entry, removed after)
     staging, sealed_sizes = entry_key.seal_entry(d, manifest["files"], public)
