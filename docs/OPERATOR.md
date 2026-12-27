@@ -4371,9 +4371,9 @@ re-uploaded the whole 26.8 GB `records.jsonl`):
   HEAD.json changes (an older release pushed after a rollback), the legacy
   layout is in charge again and the next push migrates again.
 - **Rollback** to a release without segments: first run
-  `cascade-laned elastic state-materialise --chain-toml chain.toml
-  --forge-dir <forge>` on the builder (it uploads the whole log once and
-  rewrites the legacy objects and HEAD.json). Without it, a warm builder
+  `cascade-laned elastic state-materialise` on the builder, with the same
+  arguments as `state-push` minus the pool_d dir. It uploads the whole log
+  once and rewrites the legacy objects and HEAD.json. Without it, a warm builder
   keeps working on the old release, but a fresh one restores the frozen
   legacy object (missing everything since the migration).
 
