@@ -173,6 +173,7 @@ class _RollingMixin:
     def _dispatcher(self):
         from pathlib import Path
 
+        from .marketcast_runner import mkt_init_stager
         from .remote import RemoteDispatcher
 
         if not self.trainer_spec:
@@ -202,6 +203,8 @@ class _RollingMixin:
                if self.cfg.round.ops_continuation_interval_seconds else {}),
             **self._leg_pins_hook(),
             prefetch_shards=bool(getattr(self.cfg.round, "funded_prefetch_shards", True)),
+            # lane C warm-start inits travel with the leg (credential-free pods)
+            stage_init=mkt_init_stager(self),
             **self._dispatch_mode(),
         )
 
