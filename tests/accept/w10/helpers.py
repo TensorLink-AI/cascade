@@ -82,9 +82,8 @@ def sealed_chain_toml() -> Path:
     """The repo chain.toml with ``[lane_d_ops] entry_pubkey`` set to the test
     key (written once per process to a private temp dir)."""
     if not _SEALED_TOML:
-        import tempfile
-
         import re
+        import tempfile
 
         src = CHAIN_TOML.read_text(encoding="utf-8")
         line = re.compile(r'^entry_pubkey( +)= "[0-9a-f]*"', re.M)
