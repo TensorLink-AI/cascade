@@ -465,13 +465,17 @@ TERMS = ConsensusTerms(gain_margin=0.03, alpha=0.05, tau_domain=0.01, tau_public
 
 
 class FakeHost:
-    def __init__(self, cands):
-        self.cands, self.requests = cands, []
+    """The eval host: ``stubs_only`` plan requests answered with stubs only
+    (``old=True``: a host one release behind, which ignores the key)."""
+
+    def __init__(self, cands, *, old=False):
+        self.cands, self.requests, self.old = cands, [], old
 
     def windows(self, req):
         self.requests.append(req)
         arrays: dict = {}
         jobs = {}
+        stubs_only = req.get("stubs_only") is True and not self.old
         for j in req["jobs"]:
             tm = Timing(j["forward_margin_hours"], 0.0, j["per_source_cap"], "h")
             drawn = live_draw(self.cands, SimpleNamespace(live_windows=req["live_windows"]),
@@ -479,10 +483,13 @@ class FakeHost:
                               entry_digest=j["entry_digest"], king_digest=j["king_digest"],
                               timing=tm)
             jobs[j["key"]] = {"stubs": [H.stub(c) for c in self.cands],
-                              "drawn": [H.split_record(w, f"{j['key']}.{i}", arrays)
-                                        for i, w in enumerate(drawn)]}
-        return json.loads(json.dumps({"ok": True, "pool_sha256": req["pool_sha256"],
-                                      "jobs": jobs, "public": []})), arrays
+                              "drawn": [] if stubs_only else
+                              [H.split_record(w, f"{j['key']}.{i}", arrays)
+                               for i, w in enumerate(drawn)]}
+        reply = {"ok": True, "pool_sha256": req["pool_sha256"], "jobs": jobs, "public": []}
+        if stubs_only:
+            reply["stubs_only"] = True
+        return json.loads(json.dumps(reply)), arrays
 
 
 def _dispatcher(tmp_path, entries, *, run_job):
@@ -499,7 +506,8 @@ def _dispatcher(tmp_path, entries, *, run_job):
                    param_cap=2, extra={"kind": "lane_d", "bar_digest": KD, "max_channels": 4})
     d.prepare = lambda boundary, chain: p
     d.host_request = lambda p_, jobs: {"pool_sha256": p_.pin["sha256"], "block_hash": "0xab",
-                                       "live_windows": 60, "jobs": jobs}
+                                       "live_windows": 60, "jobs": jobs, "public": {"x": 1},
+                                       "stubs_only": True}
     d.job_context = lambda p_, state, live, public, entry_dir: SimpleNamespace(
         state=state, live=live, public=public, persist=None)
     return v, d
@@ -825,3 +833,103 @@ def test_run_boundary_hands_the_aug_parents_to_every_job(tmp_path):
         assert len(seen) == 2 and all(len(a) == want for a in seen.values())
         for a in seen.values():
             assert all(np.shape(w["history"]) == (200,) and w["source"] == "time" for w in a)
+
+
+# ── per-job window fetch (2026-12-28, box memory) ───────────────────────────
+
+
+def test_cut_jobs_stubs_only_writes_no_array(monkeypatch):
+    from cascade.laneb_arch import windows as W
+
+    cands = _cands()
+    monkeypatch.setattr(W, "eligible_live", lambda pool, **kw: cands)
+    job = {"key": "k", "settlement": 900, "entry_digest": "e" * 64, "king_digest": KD,
+           "t_entry": 1, "t_king": 2, "forward_margin_hours": 1.0, "per_source_cap": 0.10}
+    arrays: dict = {}
+    out = H.cut_jobs({}, {}, {}, [job], lane_d_cfg=None, live_windows=60, block_hash="0xab",
+                     arrays=arrays, stubs_only=True)
+    assert arrays == {} and out["k"]["drawn"] == [] and out["k"]["drawn_n"] == len(_draw(cands))
+    assert out["k"]["stubs"] == [H.stub(c) for c in cands]
+    full = H.cut_jobs({}, {}, {}, [job], lane_d_cfg=None, live_windows=60, block_hash="0xab",
+                      arrays=arrays)
+    assert full["k"]["stubs"] == out["k"]["stubs"] and len(full["k"]["drawn"]) == 60
+
+
+def test_job_fetch_request_narrows_the_plan_request_to_one_job():
+    req = {"schema": H.REQUEST_SCHEMA, "snapshot": "pool_d-1", "pool_sha256": "f" * 64,
+           "block_hash": "0xab", "live_windows": 60, "stubs_only": True,
+           "live_rules": {"schema": "laneb-live-rules/1"}, "public": {"suites": ["gift"]},
+           "jobs": [{"key": "a", "t_entry": 1}, {"key": "b", "t_entry": 2}]}
+    one = D.job_fetch_request(req, "b")
+    assert one["jobs"] == [{"key": "b", "t_entry": 2}] and one["public"] is None
+    assert "stubs_only" not in one and one["live_rules"] == req["live_rules"]
+    assert {k: v for k, v in one.items() if k not in ("jobs", "public")} == \
+        {k: v for k, v in req.items() if k not in ("jobs", "public", "stubs_only")}
+    with pytest.raises(D.DispatchError, match="not in this boundary"):
+        D.job_fetch_request(req, "zz")
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_planning_holds_stubs_and_each_job_fetches_its_own_windows(tmp_path, caplog, old):
+    """The plan request asks for stubs only; every job sees stubs in
+    ``ctx.live`` and fetches its OWN drawn windows (one host request per job,
+    that job only, no public half). A host one release behind (``old``)
+    sends every drawn window anyway: they are dropped, and the jobs still
+    fetch their own."""
+    import logging
+
+    from cascade.laneb_arch.windows import window_ids_sha256
+
+    got = {}
+
+    def run_job(ctx, key):
+        led = Ledger(ctx.state)
+        assert led.start(key, max_attempts=2)
+        assert ctx.live and all("history" not in w for w in ctx.live)
+        full = ctx.fetch_live()
+        live = live_draw(full, SimpleNamespace(live_windows=60), settlement=900,
+                         block_hash="0xab", entry_digest=key.split(":")[1], king_digest=KD,
+                         timing=TM)
+        assert all("history" in w and "target" in w for w in live)
+        assert window_ids_sha256(live) == led.get(key)["pins"]["window_ids_sha256"]
+        got[key] = len(live)
+        led.judged(key, {"verdict": "x"})
+        return "judged"
+
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, c) for c in "abc"], run_job=run_job)
+    d.host = FakeHost(_cands(), old=old)
+    with caplog.at_level(logging.INFO, logger="cascade.laneb_arch"):
+        assert d.run_boundary(900) == ["judged"] * 3
+    assert sorted(got.values()) == [60] * 3
+    plan, *fetches = d.host.requests
+    assert plan["stubs_only"] is True and len(plan["jobs"]) == 3
+    assert sorted(f["jobs"][0]["key"] for f in fetches) == sorted(got)
+    assert all(len(f["jobs"]) == 1 and f["public"] is None and "stubs_only" not in f
+               for f in fetches)
+    assert any("host_sent_drawn" in r.getMessage() for r in caplog.records) is old
+
+
+def test_a_fetch_from_another_snapshot_or_without_the_job_is_refused(tmp_path):
+    v, d = _dispatcher(tmp_path, [_entry(tmp_path, "a")], run_job=None)
+    p = d.prepare(900, None)
+    req = {"pool_sha256": "f" * 64, "block_hash": "0xab", "live_windows": 60,
+           "jobs": [{"key": "k", "settlement": 900, "entry_digest": "a" * 64,
+                     "king_digest": KD, "forward_margin_hours": 1.0, "per_source_cap": 0.1}]}
+
+    class Other(FakeHost):
+        def windows(self, r):
+            reply, arrays = super().windows(r)
+            return {**reply, **self.patch}, arrays
+
+    d.host = Other(_cands())
+    d.host.patch = {"pool_sha256": "0" * 64}
+    with pytest.raises(D.DispatchError, match="another pool snapshot"):
+        d.fetch_job_windows(p, req, "k")
+    d.host.patch = {"jobs": {}}
+    with pytest.raises(D.DispatchError, match="no job"):
+        d.fetch_job_windows(p, req, "k")
+    d.host.patch = {}
+    with pytest.raises(D.DispatchError, match="live rules"):
+        d.fetch_job_windows(p, {**req, "live_rules": {"schema": "laneb-live-rules/1"}}, "k")
+    ws = d.fetch_job_windows(p, req, "k")
+    assert sum("history" in w for w in ws) == 60 and len(ws) == len(_cands())

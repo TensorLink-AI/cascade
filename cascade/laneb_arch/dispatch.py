@@ -14,16 +14,22 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    D vault or a Hub repo at a pinned revision, every file sha256-checked)
    and never reads the lane D king;
 3. asks the lane D eval host for the windows (:mod:`.host_windows`): every
-   candidate job's lane B live draw from the latest pinned ``pool_d``
-   snapshot and the public half: with ``[lane_b_arch] public_suites`` the
+   candidate job's lane B live candidates as STUBS only (``stubs_only``: the
+   draw keys, no histories or targets) from the latest pinned ``pool_d``
+   snapshot, and the public half: with ``[lane_b_arch] public_suites`` the
    benchmark suites' rotating draw (:mod:`.bench_public`, owner 2026-12-23),
    else lane D's public draw read from the host's mirror. The box never
    loads a snapshot (W-OFFBOX);
 4. plans the jobs (:func:`.service.plan_jobs`: eval delay, one open job per
-   hotkey / coldkey, floors, the arch king's defence) and runs them IN
-   PARALLEL (``max_parallel_pods`` at once), each on its OWN on-demand Lium
-   judge pod (:func:`.service.run_job`) rented from the pinned image only
-   when an entry is due, ALWAYS terminated after its job. Owner 2026-12-23:
+   hotkey / coldkey, floors, the arch king's defence) from the stubs and runs
+   them IN PARALLEL (``max_parallel_pods`` at once), each on its OWN
+   on-demand Lium judge pod (:func:`.service.run_job`) rented from the pinned
+   image only when an entry is due, ALWAYS terminated after its job. Each job
+   fetches its OWN drawn windows from the eval host right before it runs
+   (:meth:`Dispatcher.fetch_job_windows`, under the box lock) and drops them
+   when it ends, so box memory holds one job's windows (~46 KB a window, up
+   to ``live_windows`` a job), never every waiting entry's (2026-12-28, after
+   #1147 raised ``live_windows`` to 2000; the box is 7.9 GB). Owner 2026-12-23:
    at 9785700 three jobs ran one after another; only the first finished
    before the fold, the other two folded stale and had to be re-judged.
    Parallel jobs finish together, so the fold sees every verdict.
@@ -458,6 +464,28 @@ def check_live_rules_echo(request: Mapping, reply: Mapping) -> None:
     if "live_rules" in request and reply.get("live_rules") != request["live_rules"]:
         raise DispatchError("eval host did not apply lane B's live rules "
                             f"(echo {reply.get('live_rules')!r}): sync its code")
+
+
+def job_stubs(reply: Mapping, key: str) -> list[dict]:
+    """A job's live candidates as stubs only (the draw keys): what planning
+    needs (floors, the draw). The drawn windows' arrays are fetched per job
+    (:meth:`Dispatcher.fetch_job_windows`)."""
+    from .host_windows import stub
+
+    j = (reply.get("jobs") or {}).get(key)
+    return [] if j is None else [stub(s) for s in j["stubs"]]
+
+
+def job_fetch_request(request: Mapping, key: str) -> dict:
+    """The plan request narrowed to ONE job's drawn windows: the same
+    snapshot, pins, block hash and live rules, ``jobs`` = that job, no public
+    half, no ``stubs_only`` (a host one release behind answers it the same)."""
+    one = [dict(j) for j in request.get("jobs") or [] if str(j.get("key")) == str(key)]
+    if not one:
+        raise DispatchError(f"job {key} is not in this boundary's host request")
+    out = {k: v for k, v in request.items() if k != "stubs_only"}
+    out.update(jobs=one, public=None)
+    return out
 
 
 def job_windows(reply: Mapping, arrays: Mapping, key: str) -> list[dict]:
@@ -1341,7 +1369,10 @@ class Dispatcher:
                "max_channels": int(p.extra["max_channels"]), "block_hash": p.block_hash,
                "live_windows": int(self.rt.cfg.live_windows),
                "jobs": [{k: v for k, v in j.items() if k != "defence"} for j in jobs],
-               "public": pub}
+               "public": pub,
+               # 2026-12-28 (box memory): stubs only; each job fetches its
+               # own drawn windows right before it runs (fetch_job_windows)
+               "stubs_only": True}
         # owner 2026-12-28: lane B's own live rules, sent only when they differ
         # from lane D's (so lane D's rules need no eval-host update)
         rules = live_rules_record(self.rt.cfg, p.lane_d_cfg)
@@ -1396,7 +1427,15 @@ class Dispatcher:
                  windows=len(aug_public))
         if aug_public:
             p = dc_replace(p, extra={**p.extra, "aug_public": aug_public})
-        live = {j["key"]: job_windows(reply, arrays, j["key"]) for j in jobs}
+        if reply.get("stubs_only") is not True and any(
+                (j or {}).get("drawn") for j in (reply.get("jobs") or {}).values()):
+            # a host one release behind sends every job's drawn windows: they
+            # are dropped here; each job still fetches its own before it runs
+            emit("dispatch", "info", "", boundary=boundary, reason="host_sent_drawn")
+        # planning needs the stubs only (box memory, 2026-12-28): the drawn
+        # arrays are not kept past this point
+        live = {j["key"]: job_stubs(reply, j["key"]) for j in jobs}
+        del reply, arrays
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
         with self.access.lock:
@@ -1414,7 +1453,25 @@ class Dispatcher:
                 king_hotkey=p.king_hotkey, king_uid=p.king_uid)
             self.v._persist_lane_b()
         entries = {e.entry_digest: e for e in p.entries}
-        return self._run_parallel(p, keys, live, public, entries)
+        return self._run_parallel(p, keys, live, public, entries,
+                                  fetch=lambda key: self.fetch_job_windows(p, req, key))
+
+    def fetch_job_windows(self, p: Prepared, request: Mapping, key: str) -> list[dict]:
+        """ONE job's live candidates with its drawn windows in full, from the
+        eval host, right before the job runs (2026-12-28: box memory is one
+        job's windows, not every waiting entry's). The host re-derives the
+        candidates and the draw from the same snapshot, pins and rules;
+        :func:`.service.run_job` then re-draws from this list and checks the
+        plan-time pins (``window_ids_sha256``), so these are the planned
+        windows. Any failure here is infra (retried, never charged)."""
+        one = job_fetch_request(request, key)
+        reply, arrays = self.host.windows(one)
+        if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
+            raise DispatchError("eval host answered another pool snapshot")
+        check_live_rules_echo(one, reply)
+        if key not in (reply.get("jobs") or {}):
+            raise DispatchError(f"eval host reply has no job {key}")
+        return job_windows(reply, arrays, key)
 
     def _width(self, n: int) -> int:
         cap = getattr(self.rt.cfg, "max_parallel_pods", 1)
@@ -1425,7 +1482,7 @@ class Dispatcher:
         return max(1, min(int(n), cap))
 
     def _run_parallel(self, p: Prepared, keys: Sequence[str], live, public,
-                      entries) -> list[str]:
+                      entries, *, fetch: Callable[[str], list] | None = None) -> list[str]:
         """Every planned job of the boundary at once (``max_parallel_pods``
         workers), each on its own pod; statuses in plan order. A job that
         raises never stops its siblings: every job runs to its end, every pod
@@ -1443,7 +1500,7 @@ class Dispatcher:
             with ThreadPoolExecutor(max_workers=width,
                                     thread_name_prefix=f"laneb-arch-{p.boundary}") as pool:
                 futs = {pool.submit(self._run_one, p, k, live.get(k, []), public, entries,
-                                    shadows=shadows): k for k in keys}
+                                    shadows=shadows, fetch=fetch): k for k in keys}
                 for f in as_completed(futs):
                     k = futs[f]
                     try:
@@ -1553,11 +1610,15 @@ class Dispatcher:
         return {"git_head": i.git_head, "package_hash": i.package_hash}
 
     def _run_one(self, p: Prepared, key: str, live, public, entries, *,
-                 shadows: dict | None = None) -> str:
+                 shadows: dict | None = None,
+                 fetch: Callable[[str], list] | None = None) -> str:
         """Run ``key`` on a SHADOW of its ledger record (merged back at every
         transition) until it is judged or terminal (``max_attempts``). Runs
         on a pool worker beside its sibling jobs; ``shadows`` lets the
-        boundary's pod sweep see a pod the real ledger never got."""
+        boundary's pod sweep see a pod the real ledger never got. ``live``
+        is the job's planning stubs; ``fetch(key)`` gives its drawn windows
+        in full (``run_job`` calls it after the attempt starts, so a failed
+        fetch is an infra attempt, and drops them when it returns)."""
         from ..shared.lane_b import LaneBState
         from .jobs import TERMINAL
 
@@ -1573,6 +1634,8 @@ class Dispatcher:
         ctx = self.job_context(p, shadow, live, public,
                                None if entry is None else entry.entry_dir)
         ctx.persist = lambda: self.access.merge_job(key, shadow.arch_jobs[key])
+        if fetch is not None:
+            ctx.fetch_live = lambda: fetch(key)
         status = "skip"
         for _ in range(max(1, int(self.rt.cfg.max_attempts))):
             status = self._run_job(ctx, key)
@@ -1629,5 +1692,6 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
 
 __all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
            "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "aug_public_windows",
-           "build_dispatcher", "check_live_rules_echo", "fetch_lane_d_checkpoint", "fetch_reference", "job_windows",
+           "build_dispatcher", "check_live_rules_echo", "fetch_lane_d_checkpoint", "fetch_reference",
+           "job_fetch_request", "job_stubs", "job_windows",
            "latest_pin", "load_dispatch_config", "public_windows", "reference_context"]
