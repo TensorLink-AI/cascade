@@ -4491,13 +4491,22 @@ def _mkt_train_time(r: dict, m: dict, cfg: ChainConfig, manifests: dict | None,
 
 
 def _mkt_init_lineage(init: str, train_time: float, cfg: ChainConfig, manifests: dict | None,
-                      cache: dict) -> str | None:
+                      cache: dict, *, complete: bool = False) -> str | None:
     """Owner 2026-11-19: a warm-started MarketCast entry's lineage — its
     ``init_pointer`` must be the trained pointer of a MarketCast entry in an
     EARLIER trainer-signed lane-C manifest (``train_time`` strictly before
     this entry's): the trainer's own lineage check, re-derived from signed
     records. ``""`` = verified, a reason = the lineage is broken, None = no
-    signed manifest the auditor holds settles it (reported as missing)."""
+    signed manifest the auditor holds settles it (reported as missing).
+
+    2026-12-28: an init found in NO held manifest is a broken lineage only
+    when ``complete`` — the auditor holds every lane-C manifest the init
+    could have come from (:func:`~cascade.audit.main.fetch_mkt_lineage`
+    walked back to the competition's activation). Absent from a partial
+    window is missing: round 3517812698573484770 failed every PR's
+    receipt-replay on u191's own 2026-12-17 king checkpoint, which the
+    trainer legitimately accepted, because only the entry's 12-27 manifest
+    was held."""
     from ..shared.config.lane_c import is_mkt_family
     from ..shared.lane_c_manifest import load_lane_c_manifest, verify_lane_c_manifest
 
@@ -4520,8 +4529,9 @@ def _mkt_init_lineage(init: str, train_time: float, cfg: ChainConfig, manifests:
                 if t is not None and float(t) < float(train_time):
                     return ""
                 return f"warm-start {init[:48]} was dispatched at {t}, not before {train_time}"
-    return None if not seen else (f"warm-start {init[:48]} is in no trainer-signed MarketCast "
-                                  f"manifest the auditor holds")
+    return None if not (seen and complete) else (
+        f"warm-start {init[:48]} is in no trainer-signed MarketCast manifest since the "
+        f"competition's activation")
 
 
 class _AuditEntry:
@@ -4537,7 +4547,8 @@ class _AuditEntry:
 def check_marketcast(receipt: RoundReceipt, cfg: ChainConfig,
                      reports: dict | None = None, *, lane_c_manifests: dict | None = None,
                      quantiles: dict | None = None, snapshots: dict | None = None,
-                     block_hashes: dict | None = None, kind: str = "mkt") -> CheckResult:
+                     block_hashes: dict | None = None, kind: str = "mkt",
+                     lane_c_lineage_complete: bool = False) -> CheckResult:
     """DEC-CA-0064 MarketCast replay (joins :func:`run_tier0` ONLY at a
     settlement where ``[marketcast]`` is active, so earlier audit output is
     byte-identical). Nothing here trusts the main validator's arithmetic.
@@ -4551,6 +4562,10 @@ def check_marketcast(receipt: RoundReceipt, cfg: ChainConfig,
       (``train_time`` from the trainer-signed lane-C manifest that carried
       the entry, ``lane_c_manifests``: ``{round: text}``; and on a confirm,
       ≥ the recorded ``fresh_after``) — never the snapshot anchor;
+    * a warm-started entry's ``init_pointer`` is the trained pointer of an
+      EARLIER trainer-signed MarketCast entry (``lane_c_manifests`` also
+      holds the manifests that produced the inits; absent from all of them
+      FAILs only with ``lane_c_lineage_complete``, else WARNs as missing);
     * DEC-CA-0074: the entry's signed draw is the rule's (re-derived from
       ``train_time``, the round block, the phase and ``fresh_after``), its
       block hash the chain's (``block_hashes``: ``{block: hash}``; WARN
@@ -4681,7 +4696,8 @@ def check_marketcast(receipt: RoundReceipt, cfg: ChainConfig,
             _miss("lane-C manifest (train_time)")
         init = mcache.get(("init", str(r.get("hotkey")), str(r.get("trained_pointer"))), "")
         if init and tt is not None:
-            why = _mkt_init_lineage(init, tt, cfg, lane_c_manifests, mcache)
+            why = _mkt_init_lineage(init, tt, cfg, lane_c_manifests, mcache,
+                                    complete=lane_c_lineage_complete)
             if why is None:
                 _miss("lane-C manifest (warm-start lineage)")
             elif why:
