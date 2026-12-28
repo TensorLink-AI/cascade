@@ -277,7 +277,7 @@ def test_a_window_with_any_target_point_first_seen_before_the_bound_is_refused(t
 # ── the eval host applies and echoes the rules; the box checks the echo ─────
 
 
-def _serve(tmp_path, d, cfg, *, rules, jobs):
+def _serve(tmp_path, d, cfg, *, rules, jobs, extra=None):
     from cascade.laneb_arch import host_windows as H
     from cascade.validator.lane_d import lane_d_config_record, load_pool_for
 
@@ -287,6 +287,7 @@ def _serve(tmp_path, d, cfg, *, rules, jobs):
            "live_windows": 2000, "jobs": jobs, "public": None}
     if rules is not None:
         req["live_rules"] = rules
+    req.update(extra or {})
     root = tmp_path / "root"
     root.mkdir(exist_ok=True)
     link = root / "pool_d-1"
@@ -470,3 +471,52 @@ def test_builder_lane_b_knobs_are_parsed(tmp_path):
         ("pool_b", ("--mv-pack", "--jobs", "8"), 12)
     d = m.BuilderConfig()
     assert (d.laneb_pool_prefix, d.laneb_build_args, d.laneb_prior_keep) == ("", (), 56)
+
+
+def test_the_eval_host_plans_on_stubs_and_serves_one_jobs_windows(tmp_path):
+    """2026-12-28 (box memory): a ``stubs_only`` plan request gets the stubs,
+    ``drawn_n`` and the echo, and no drawn array; the per-job fetch (the same
+    request, that job only) gets that job's drawn windows in full, and the
+    box's re-draw from them is the plan's."""
+    from cascade.laneb_arch.dispatch import job_fetch_request, job_stubs, job_windows
+    from cascade.laneb_arch.service import live_draw
+    from cascade.laneb_arch.windows import window_ids_sha256
+
+    d, cfg, bound = _pool(tmp_path, lag=50.0)
+    jobs = [{"key": k, "settlement": 900, "entry_digest": c * 64, "king_digest": "k" * 64,
+             "t_entry": bound - 3600, "t_king": None, "forward_margin_hours": 1.0,
+             "per_source_cap": 1.0} for k, c in (("k1", "e"), ("k2", "f"))]
+    rules = live_rules_record(ArchConfig(), cfg)
+    req, plan = _serve(tmp_path, d, cfg, rules=rules, jobs=jobs, extra={"stubs_only": True})
+    assert plan["ok"] and plan["stubs_only"] is True and plan["arrays"] == 0
+    assert all(plan["jobs"][k]["drawn"] == [] and plan["jobs"][k]["drawn_n"] == 6
+               for k in ("k1", "k2"))
+    stubs = job_stubs(plan, "k1")
+    assert len(stubs) >= 6 and all(set(s) == {"window_id", "source", "series_id",
+                                              "pool_series_id"} for s in stubs)
+    tm = SimpleNamespace(live_windows=2000)
+
+    def ids(ws):
+        from cascade.laneb_arch.config import Timing
+
+        return window_ids_sha256(live_draw(ws, tm, settlement=900, block_hash=BH,
+                                           entry_digest="e" * 64, king_digest="k" * 64,
+                                           timing=Timing(1.0, 0.0, 1.0, "t")))
+
+    one = job_fetch_request(req, "k1")
+    root = tmp_path / "root"
+    reply = json.loads(json.dumps(H_serve(one, root, tmp_path / "one.npz")))
+    assert reply["ok"] and "stubs_only" not in reply and list(reply["jobs"]) == ["k1"]
+    assert reply["live_rules"] == rules and reply["public"] == []
+    with np.load(tmp_path / "one.npz", allow_pickle=False) as z:
+        arrays = {k: z[k] for k in z.files}
+    full = job_windows(reply, arrays, "k1")
+    assert [s["window_id"] for s in full] == [s["window_id"] for s in stubs]
+    assert ids(full) == ids(stubs)
+    assert sum("history" in w for w in full) == 6
+
+
+def H_serve(req, root, out):
+    from cascade.laneb_arch import host_windows as H
+
+    return H.serve(json.dumps(req).encode(), pool_root=root, out=out)

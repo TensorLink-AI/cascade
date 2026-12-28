@@ -175,6 +175,11 @@ class JobContext:
     # public suites the settlement did NOT draw (bench_public.
     # aug_windows_from_suites); () = the public candidates the half left
     aug_public: Sequence[Mapping] = ()
+    # 2026-12-28 (box memory): the job's live candidates with its drawn
+    # windows in full, fetched from the eval host when the attempt starts
+    # (Dispatcher.fetch_job_windows); ``live`` then holds the planning stubs
+    # only. None = ``live`` is already the full list
+    fetch_live: Callable[[], Sequence[Mapping]] | None = None
 
 
 def _box(ctx) -> contextlib.AbstractContextManager:
@@ -655,6 +660,34 @@ def _base_digest(cfg) -> str | None:
                           .encode()).hexdigest()
 
 
+def job_candidates(ctx: JobContext, key: str) -> list:
+    """The job's live candidates for its draw: ``ctx.live``, or (with
+    ``fetch_live``, 2026-12-28) this job's own windows fetched from the eval
+    host now, under the box lock (one job's windows in box memory at a time).
+    A failed fetch is ours: :class:`PodInfraError` (retried, never charged)."""
+    fetch = getattr(ctx, "fetch_live", None)
+    if fetch is None:
+        return list(ctx.live)
+    try:
+        with _box(ctx):
+            got = list(fetch())
+    except (PodInfraError, JobFailed):
+        raise
+    except Exception as e:  # noqa: BLE001 — the eval host / ssh: ours, retried
+        raise PodInfraError(f"windows fetch: {type(e).__name__}: {e}"[:200]) from e
+    emit("windows", "info", key, fetched=sum("target" in w for w in got), stubs=len(got))
+    return got
+
+
+def _check_full(live: Sequence[Mapping]) -> None:
+    """A fetched draw must carry every drawn window's arrays (a host reply
+    missing one is ours, never the entry's)."""
+    bad = [str(w.get("window_id")) for w in live if "history" not in w or "target" not in w]
+    if bad:
+        raise PodInfraError(f"windows fetch: {len(bad)} drawn window(s) without arrays "
+                            f"(first {bad[0]})")
+
+
 def _check_pins(ctx: JobContext, job: dict, live: list) -> None:
     """Refuse a draw that drifted since plan time (REVIEW lesson 5)."""
     pins = job.get("pins") or {}
@@ -741,10 +774,17 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("artifact", "ok", key, code_hash=art.code_hash[:12])
         tm = _timing(ctx.cfg, ctx.timing)
         taken: set = set()
-        live = live_draw(ctx.live, ctx.cfg, settlement=job["settlement"],
+        # 2026-12-28: fetched now (one job's windows in box memory), dropped
+        # when this job returns; the re-draw + plan-time pins prove they are
+        # the planned windows
+        cands = job_candidates(ctx, key)
+        live = live_draw(cands, ctx.cfg, settlement=job["settlement"],
                          block_hash=ctx.block_hash, entry_digest=job["entry_digest"],
                          king_digest=job["king_digest"], timing=tm, taken=taken)
         _check_pins(ctx, job, live)
+        if getattr(ctx, "fetch_live", None) is not None:
+            _check_full(live)
+        del cands                                   # the drawn ones live on in ``live``
         public = [] if defence else draw(
             list(ctx.public), ctx.cfg.public_windows,
             seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,

@@ -15,6 +15,15 @@ mirror for lane D's public half, so the dispatcher
   box re-draws exactly the same windows from the same list
   (:func:`.service.run_job` re-derives the draw and checks its plan-time
   pins) without ever holding the pool.
+* **plan, then fetch per job** (2026-12-28, box memory): with ``"stubs_only":
+  true`` the reply carries the stubs and ``drawn_n`` only (no drawn arrays)
+  and echoes ``stubs_only``. The box plans from the stubs (floors, the draw),
+  then fetches ONE job's drawn windows right before that job runs (the same
+  request with ``"jobs": [that job]`` and ``"public": null``) and drops them
+  after scoring, so its memory is one job's windows, not every waiting
+  entry's (~46 KB a window, up to ``live_windows`` 2000 a job). A host
+  without this code ignores the key and sends every drawn window as before;
+  the box then drops them after planning and still fetches per job.
 * **public**: with ``[lane_b_arch] public_suites`` (owner 2026-12-23) the
   benchmark suites' rotating draw at the boundary block hash, read from this
   host's pinned copy under ``public_bench_root`` (:mod:`.bench_public`; the
@@ -31,6 +40,7 @@ Request (JSON on stdin)::
      "block_hash": "0x...", "live_windows": int,
      "jobs": [{"key", "settlement", "entry_digest", "king_digest", "t_entry",
                "t_king" (int|null), "forward_margin_hours", "per_source_cap"}],
+     "stubs_only": bool (optional; true = no drawn arrays, see above),
      "public": null | {"draws": [...], "series": {...}, "n_keep": int}
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
                   "n_keep": int, "aug_n_keep": int (optional)}}
@@ -112,9 +122,11 @@ def stub(rec: Mapping) -> dict:
 
 def cut_jobs(pool: Mapping, picks: Mapping, meta: Mapping, jobs: Sequence[Mapping], *,
              lane_d_cfg, live_windows: int, block_hash: str, arrays: dict,
-             max_mirror_lag_hours: float | None = None) -> dict:
-    """``{key: {"stubs": [...], "drawn": [...]}}`` for every job
-    (``max_mirror_lag_hours``: lane B's over-lag limit, ``None`` = lane D's)."""
+             max_mirror_lag_hours: float | None = None, stubs_only: bool = False) -> dict:
+    """``{key: {"stubs": [...], "drawn": [...], "drawn_n": int}}`` for every
+    job (``max_mirror_lag_hours``: lane B's over-lag limit, ``None`` = lane
+    D's; ``stubs_only``: the plan request, ``drawn`` is empty and no array is
+    written)."""
     from types import SimpleNamespace
 
     from .config import Timing
@@ -135,8 +147,9 @@ def cut_jobs(pool: Mapping, picks: Mapping, meta: Mapping, jobs: Sequence[Mappin
                           entry_digest=str(job["entry_digest"]),
                           king_digest=str(job["king_digest"]), timing=tm)
         out[str(job["key"])] = {
-            "stubs": [stub(c) for c in cands],
-            "drawn": [split_record(w, f"j{j}.{i}", arrays) for i, w in enumerate(drawn)]}
+            "stubs": [stub(c) for c in cands], "drawn_n": len(drawn),
+            "drawn": [] if stubs_only else [split_record(w, f"j{j}.{i}", arrays)
+                                            for i, w in enumerate(drawn)]}
     return out
 
 
@@ -175,11 +188,14 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     if str(pool.get("sha256")) != str(req["pool_sha256"]):
         raise ValueError(f"{snap}: sha256 {pool.get('sha256')} is not the pinned "
                          f"{req['pool_sha256']}")
+    # 2026-12-28 (box memory): the plan request wants the stubs only; each
+    # job's drawn windows are fetched on their own right before it runs
+    stubs_only = req.get("stubs_only") is True
     arrays: dict = {}
     jobs = cut_jobs(pool, picks, series_meta(pool_dir), req.get("jobs") or [],
                     lane_d_cfg=lane_d_cfg, live_windows=int(req["live_windows"]),
                     block_hash=str(req["block_hash"]), arrays=arrays,
-                    max_mirror_lag_hours=lag)
+                    max_mirror_lag_hours=lag, stubs_only=stubs_only)
     public = []
     revisions = None
     aug_public = None
@@ -223,6 +239,8 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     tmp.replace(out)
     reply = {"schema": REPLY_SCHEMA, "ok": True, "pool_sha256": str(pool.get("sha256")),
              "jobs": jobs, "public": public, "arrays": len(arrays)}
+    if stubs_only:
+        reply["stubs_only"] = True
     if rules is not None:
         reply["live_rules"] = {"schema": rules["schema"], "short_horizons": short,
                                "max_mirror_lag_hours": lag}

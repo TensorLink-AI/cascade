@@ -674,6 +674,20 @@ sit there as a commented block (the template stays unarmed).
      suites' draw from the host's copy under `public_bench_root` when
      `public_suites` is set, else lane D's public draw read from the host's
      mirror. The box never loads a snapshot or a suite;
+   - box memory (2026-12-28): the plan request (`stubs_only`) returns each
+     job's candidates as stubs only (`window_id`, `source`, `series_id`,
+     `pool_series_id`) and the drawn count, which is all the floors and the
+     draw need. Each job fetches its own drawn windows (histories + targets)
+     from the eval host when its attempt starts, under the box lock, and
+     drops them when it returns. The host re-derives the candidates and the
+     draw from the same snapshot, pins and live rules; `run_job` re-draws
+     from the fetched list and checks the plan-time `window_ids_sha256`, so
+     the fetched windows are the planned ones. A failed or short fetch is
+     infra (retried, never charged). Box memory is one job's windows (~46 KB
+     a window, ~190 MB transient at 2000), not one per waiting entry
+     (`scripts/laneb_window_memory.py` measures it). An eval host one release
+     behind ignores `stubs_only` and still sends every drawn window: the box
+     drops them after planning and fetches per job as usual;
    - `service.plan_jobs` plans the jobs and `service.run_job` runs each on an
      on-demand Lium judge pod (any type on the ladder L40S / L40 / RTX 6000
      Ada / A6000 / A40 / A100 / H100, never Blackwell, cheapest $/h first;

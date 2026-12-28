@@ -1087,3 +1087,127 @@ def test_two_suites_ask_the_host_for_parents_from_the_suite_not_drawn():
     assert aug_from_other_suites(two) and public_keep(two) == CFG.public_windows
     assert not aug_from_other_suites(one) and public_keep(one) == CFG.public_windows + 40
     assert not aug_from_other_suites(replace(two, aug_guard_mode="off"))
+
+
+# ── per-job window fetch (2026-12-28, box memory) ───────────────────────────
+
+
+def _stubbed(ctx, *, fetch=None):
+    """``ctx`` as the dispatcher builds it now: ``live`` = the planning stubs
+    only, the full list fetched by the job itself (counted in ``calls``)."""
+    from cascade.laneb_arch.host_windows import stub
+
+    full = list(ctx.live)
+    calls = []
+
+    def fetch_live():
+        calls.append(1)
+        return fetch(full) if fetch is not None else full
+
+    ctx.live = [stub(w) for w in full]
+    ctx.fetch_live = fetch_live
+    return calls
+
+
+def _no_times(row):
+    return {k: v for k, v in row.items() if not str(k).endswith(("_s", "_ts", "_at"))}
+
+
+def test_a_fetched_job_judges_exactly_as_the_full_list_did(tmp_path):
+    """The verdict row from per-job fetched windows is the row from the full
+    candidate list (nothing a signed row carries changes); the job fetches
+    once per attempt, and planning held stubs only."""
+    ctx0, key0, _ = _ctx(tmp_path / "full")
+    assert run_job(ctx0, key0) == "judged"
+    ctx, key, prov = _ctx(tmp_path / "fetch")
+    calls = _stubbed(ctx)
+    assert all("history" not in w and "target" not in w for w in ctx.live)
+    assert run_job(ctx, key) == "judged"
+    assert calls == [1] and prov.terminated == ["pod0"]
+    r0, r1 = Ledger(ctx0.state).get(key0)["row"], Ledger(ctx.state).get(key)["row"]
+    assert json.dumps(_no_times(r0), sort_keys=True, default=str) == \
+        json.dumps(_no_times(r1), sort_keys=True, default=str)
+
+
+def test_a_fetched_job_keeps_its_aug_windows(tmp_path, monkeypatch):
+    """The aug guard's parents, partners and copies are the ones the full
+    list gave."""
+    ctx0, key0, _, seen0 = _aug_ctx(tmp_path / "full", monkeypatch, mode="shadow")
+    assert run_job(ctx0, key0) == "judged"
+    # snapshot first: the second _aug_ctx's spy wraps the first one
+    want = (list(seen0["partners"]), list(seen0["parents"]),
+            [m["id"] for m in seen0["made"]])
+    assert want[0] and want[2]
+    ctx, key, _, seen = _aug_ctx(tmp_path / "fetch", monkeypatch, mode="shadow")
+    _stubbed(ctx)
+    assert run_job(ctx, key) == "judged"
+    assert (seen["partners"], seen["parents"], [m["id"] for m in seen["made"]]) == want
+    g0 = Ledger(ctx0.state).get(key0)["row"]["aug_guard"]
+    g1 = Ledger(ctx.state).get(key)["row"]["aug_guard"]
+    assert json.dumps(g0, sort_keys=True, default=str) == json.dumps(g1, sort_keys=True,
+                                                                     default=str)
+
+
+def test_a_failed_fetch_is_infra_retried_never_charged(tmp_path):
+    def boom(full):
+        raise RuntimeError("eval host windows: rc=255")
+
+    ctx, key, prov = _ctx(tmp_path)
+    calls = _stubbed(ctx, fetch=boom)
+    assert run_job(ctx, key) == "failed"
+    assert Ledger(ctx.state).get(key)["error"].startswith("infra: windows fetch")
+    assert run_job(ctx, key) == "abandoned"
+    assert calls == [1, 1] and prov.rented == []                # nothing rented
+    assert Ledger(ctx.state).to_fold(10 ** 9) == []
+
+
+def test_a_fetch_missing_a_drawn_windows_arrays_is_infra(tmp_path):
+    from cascade.laneb_arch.host_windows import stub
+
+    ctx, key, prov = _ctx(tmp_path)
+    _stubbed(ctx, fetch=lambda full: [stub(full[0])] + full[1:])
+    assert run_job(ctx, key) == "failed"
+    assert "without arrays" in Ledger(ctx.state).get(key)["error"]
+    assert prov.rented == []
+
+
+def test_a_fetched_draw_that_differs_from_the_plan_is_refused(tmp_path):
+    """The fetched windows must be the PLANNED ones: the box re-draws from
+    the fetched list and checks the plan-time window_ids_sha256."""
+    from cascade.laneb_arch.service import draw_pins, live_draw
+
+    ctx, key, prov = _ctx(tmp_path)
+    job = Ledger(ctx.state).get(key)
+    planned = live_draw(ctx.live, ctx.cfg, settlement=job["settlement"],
+                        block_hash=ctx.block_hash, entry_digest=job["entry_digest"],
+                        king_digest=job["king_digest"])
+    job["pins"] = draw_pins(planned, settlement=job["settlement"], block_hash=ctx.block_hash,
+                            entry_digest=job["entry_digest"], king_digest=job["king_digest"],
+                            pool_sha256=ctx.pool_sha256)
+    _stubbed(ctx, fetch=lambda full: full[1:])                # one candidate gone
+    assert run_job(ctx, key) == "failed"
+    assert Ledger(ctx.state).get(key)["error"].startswith("draw_drift")
+    assert prov.rented == []
+
+
+def test_a_jobs_fetched_arrays_are_dropped_when_it_returns(tmp_path):
+    """Box memory: nothing keeps a job's fetched windows once it is judged."""
+    import gc
+    import weakref
+
+    refs = []
+
+    def fresh(full):
+        out = []
+        for w in full:
+            w = {**w, "history": np.array(w["history"], copy=True),
+                 "target": np.array(w["target"], copy=True)}
+            refs.extend((weakref.ref(w["history"]), weakref.ref(w["target"])))
+            out.append(w)
+        return out
+
+    ctx, key, _ = _ctx(tmp_path)
+    _stubbed(ctx, fetch=fresh)
+    assert run_job(ctx, key) == "judged"
+    gc.collect()
+    assert refs and all(r() is None for r in refs)
