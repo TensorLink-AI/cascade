@@ -1123,8 +1123,8 @@ class LaneDInputsSource:
             replies[dg] = got
             sec = got.get("seconds") or {}
             log.info("lane_d_aug_scored digest=%s windows=%s build_s=%s forecast_s=%s "
-                     "partners=%s", dg[:16], got.get("windows"), sec.get("build"),
-                     sec.get("forecast"), (got.get("info") or {}).get("partners"))
+                     "families=%s", dg[:16], got.get("windows"), sec.get("build"),
+                     sec.get("forecast"), (got.get("info") or {}).get("families"))
         for dg, why in sorted(errors.items()):
             log.warning("lane_d_aug_unscored digest=%s %s", dg[:16], why)
         return {"spec": dict(spec), "replies": replies, "errors": errors}
@@ -1158,9 +1158,7 @@ class LaneDInputsSource:
         # owner 2026-12-26: the augmentation guard's spec (None when off)
         from .lane_d_aug import aug_request
 
-        aug = aug_request(self.cfg.lane_d, pin={"snapshot": Path(pins[-1]["dir"]).name,
-                                                "sha256": str(pins[-1]["sha256"])},
-                          boundary_ts=boundary_ts, contexts=ctxs) if pins else None
+        aug = aug_request(self.cfg.lane_d, contexts=ctxs)
         public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs, aug=aug)
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
@@ -1869,8 +1867,8 @@ class SSHEvalHost:
         ``digest``'s scores on the settlement's aug copies of the public half,
         one ``aug`` request after its ``public`` one (the same draws, context
         and keep rule; the host builds the copies once per settlement from
-        its cut public windows and the pinned snapshot under
-        ``eval_pool_root``). Returns the host's ``lane-d-aug-reply/1``
+        its cut public windows alone, owner 2026-12-28). Returns the host's
+        ``lane-d-aug-reply/1``
         record, ``ok`` or not; raises only on a transport failure."""
         from .lane_d_aug import AUG_COMMAND_SCHEMA, AUG_REPLY_SCHEMA
 

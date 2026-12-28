@@ -335,9 +335,23 @@ def _aug_rows():
         return HalfScores(z - z.mean() + m, [f"gift|d{i % 30}" for i in range(n)], 0, 0,
                           "base_skill")
 
+    # owner 2026-12-28: the labels of REAL copies (augment_windows, the 12-26
+    # families, one per copy) on 800 synthetic withheld public windows
+    from cascade.laneb_arch.augment import augment_windows
+
+    rng = np.random.default_rng(5)
+    pub = [{"window_id": f"time:d{i % 4}#{i}:300:h24", "source": "time", "family": f"d{i % 4}",
+            "pool_series_id": f"time:d{i % 4}#{i}", "seasonal_period": 1, "h": 24,
+            "history": 5 + rng.normal(0, 1, (2, 300) if i % 5 == 0 else 300),
+            "target": 5 + rng.normal(0, 1, (2, 24) if i % 5 == 0 else 24)} for i in range(800)]
+    made = augment_windows(pub, pub, block_hash="0x" + "11" * 32, settlement=1,
+                           families=("tsmix", "tirex", "mvmix"))
+    fams = [w["aug_family"] for w in made]
+    assert len(fams) == 800 and set(fams) == {"tsmix", "tirex", "mvmix"}
+
     def guard(live, pub, aug, mode):
         return aug_guard(half(2000, live, 1), half(2000, pub, 2), half(800, aug, 3),
-                         ["mix_live+tirex"] * 800, TERMS, w=0.8, div=0.85, seed="g2",
+                         fams, TERMS, w=0.8, div=0.85, seed="g2",
                          min_windows=300, mode=mode)
 
     def row(hotkey, lcb, g, mode, king=None):
@@ -369,6 +383,8 @@ def test_g2_frozen_passes_aug_guarded_rows(tmp_path):
     ov = read_overrides(DRAFT)
     cfg = _current_cfg(ov)
     r = _aug_rows()
+    for x in r.values():                                  # the 2026-12-28 family labels
+        assert set(x["aug_guard"]["by_family"]) == {"tsmix", "tirex", "mvmix"}
     assert r["shadow_pass"]["passed"] and not r["enforce_blocked"]["passed"]
     assert "aug combined LCB" in r["enforce_blocked"]["guard_reason"]
     for x in r.values():

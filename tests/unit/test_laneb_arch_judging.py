@@ -652,7 +652,7 @@ def test_aug_credit_lcb_is_the_min_credit_combined_statistic():
 def _guard(live, pub, aug, fams=None, **kw):
     from cascade.laneb_arch.stats import aug_guard
 
-    fams = fams or ["mix_live+tirex"] * len(aug[0])
+    fams = fams or ["tirex"] * len(aug[0])
     return aug_guard(_half(*live), _half(*pub), _half(*aug), fams, TERMS,
                      **{"w": 0.8, "div": 0.85, "seed": "g", "min_windows": 300, **kw})
 
@@ -668,14 +668,15 @@ def test_memtest_pairs_get_the_credit_they_retain(name, orig, aug, live):
     rng = np.random.default_rng(4)
     xa = np.concatenate([_xs(rng, 267, m)[0] for m in aug])
     cl = [f"gift|d{i % 30}" for i in range(xa.size)]
-    fams = [f for f in ("mix_live", "mix_live+tirex", "tirex+spikes") for _ in range(267)]
+    fams = [f for f in ("tsmix", "tirex", "mvmix") for _ in range(267)]   # the 12-26 families
     g = _guard(_xs(rng, 2000, live), _xs(rng, 2000, orig), (xa, cl), fams)
     assert g.credit == pytest.approx(min(orig, float(np.mean(aug)) / 0.85))
     if name.endswith("memoriser"):
         assert g.credit < 0.25 * orig                     # its public credit collapses
     else:
         assert g.credit >= 0.8 * orig and g.ok            # honest: (nearly) full credit
-    assert g.by_transform["mix_live"][0] == 534 and set(g.by_family) == set(fams)
+    assert g.by_family["tsmix"][0] == 267 and set(g.by_family) == set(fams)
+    assert g.by_transform == g.by_family                  # one family per copy
     import json
     json.dumps(g.row(), allow_nan=False)
 
@@ -726,7 +727,7 @@ def test_the_median_memoriser_with_wide_quantiles_is_caught():
     assert crps_only < 0.02 < float(ph.x.mean())          # CRPS alone misses it
     v = judge(lh, ph, TERMS, seed="s", public_expected=60, public_weight=0.8)
     assert v.passed                                       # the frozen verdict passes it
-    g = aug_guard(lh, ph, ah, ["mix_live"] * 300, TERMS, w=0.8, div=0.85, seed="m",
+    g = aug_guard(lh, ph, ah, ["tsmix"] * 300, TERMS, w=0.8, div=0.85, seed="m",
                   min_windows=300)
     assert not g.ok and g.aug_combined_lcb < TERMS.gain_margin and g.credit < 0
 
@@ -808,22 +809,23 @@ def test_aug_knobs_round_trip_and_validate(tmp_path, monkeypatch):
 
     d = ArchConfig()
     assert d.aug_guard_mode == "off" and d.aug_windows == 800 and d.aug_credit_div == 0.85
-    assert d.aug_families == ("mix_live", "tirex", "spikes")
+    assert d.aug_families == ("tsmix", "tirex", "mvmix")
     assert d.aug_min_windows == 300 and d.aug_audit_fraction == 0.2
-    want = {"aug_guard_mode": "enforce", "aug_windows": 640, "aug_families": ("tirex", "spikes"),
+    want = {"aug_guard_mode": "enforce", "aug_windows": 640, "aug_families": ("tirex", "mvmix"),
             "aug_credit_div": 0.9, "aug_min_windows": 200, "aug_audit_fraction": 0.25,
             "public_windows": 2400}
     p = tmp_path / "laneb_arch.toml"
     p.write_text("[lane_b_arch]\npublic_suites = [\"gift\"]\npublic_windows = 2400\n"
                  "aug_guard_mode = \"enforce\"\naug_windows = 640\n"
-                 "aug_families = [\"tirex\", \"spikes\"]\naug_credit_div = 0.9\n"
+                 "aug_families = [\"tirex\", \"mvmix\"]\naug_credit_div = 0.9\n"
                  "aug_min_windows = 200\naug_audit_fraction = 0.25\n", encoding="utf-8")
     c = load_arch_config(p)
     assert {k: getattr(c, k) for k in want} == want
     assert isinstance(c.aug_families, tuple)
     base = ArchConfig(public_suites=("gift",), public_windows=2000)
     bad = [({"aug_guard_mode": "on"}, "aug_guard_mode"),
-           ({"aug_families": ("tirex", "mvmix")}, "unknown families"),
+           ({"aug_families": ("tirex", "mix_live")}, "unknown families"),
+           ({"aug_families": ("spikes",)}, "unknown families"),
            ({"aug_families": ()}, "aug_families"),
            ({"aug_credit_div": 0.0}, "aug_credit_div"), ({"aug_credit_div": 1.2}, "aug_credit_div"),
            ({"aug_min_windows": 900}, "aug_min_windows must be <= aug_windows"),

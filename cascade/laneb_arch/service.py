@@ -411,8 +411,10 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
     suites the settlement did NOT draw, since the half takes the whole drawn
     suite), else public candidates the job's public half did NOT take (twins
     withheld, red team 2026-12-26); never a series the job already holds.
-    The ``mix_live`` partners are live-pool candidates whose series the job
-    does not use as live windows (none = no ``mix_live``). Under ``enforce``
+    The ``tsmix`` partners (owner 2026-12-28, the 12-26 design) are the
+    other withheld public candidates of the parent's dataset: the same
+    candidate pool minus every series the job scores, never live pool data.
+    At most ``aug_windows`` copies, one family each. Under ``enforce``
     too few is ``aug_short`` before any rental (ours: retried, never
     charged); ``shadow`` never fails the job here (a draw error = no aug
     windows, recorded as ``aug_short`` at the verdict)."""
@@ -423,16 +425,17 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
     try:
         outside = list(getattr(ctx, "aug_public", ()) or ())
         taken = {series_key(w) for w in list(live) + list(public)}
-        parents = draw(outside or list(ctx.public), int(cfg.aug_windows),
+        pool = outside or list(ctx.public)
+        partners = [w for w in pool if series_key(w) not in taken]
+        parents = draw(pool, int(cfg.aug_windows),
                        seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                                       entry_digest=job["entry_digest"],
                                       king_digest=job["king_digest"], half="aug_parents"),
                        per_source_cap=1.0, taken=taken)
-        used = {series_key(w) for w in live}
-        partners = [w for w in ctx.live if series_key(w) not in used]
         out = augment_windows(parents, partners, block_hash=ctx.block_hash,
                               settlement=int(job["settlement"]),
-                              families=tuple(cfg.aug_families), horizon=ctx.horizon)
+                              families=tuple(cfg.aug_families), horizon=ctx.horizon,
+                              limit=int(cfg.aug_windows))
     except Exception as e:  # noqa: BLE001 — shadow is log-only (owner 2026-12-27)
         if mode == "enforce":
             raise

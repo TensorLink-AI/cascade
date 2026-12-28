@@ -280,7 +280,8 @@ and off by default (`aug_guard_mode = "off"`). When it is deployed it runs
 in `shadow` for 24 h (8 settlements) first. `aug_credit_div` and
 `aug_families` are provisional: they are to be calibrated on how Chronos-3,
 Timestral and Toto 2 keep their edge under each transform (the shadow rows
-log retention per transform).
+log retention per transform). Since 2026-12-28 the transforms are the
+owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
 
 - **Twins withheld.** A parent appears ONLY as its aug copy, never next to
   its original. The half must keep at least 2,000 windows
@@ -307,50 +308,91 @@ log retention per transform).
     `aug_windows` (800) further series that the half did not take. A host
     that predates `aug_n_keep` also lands here, because it returns no
     `aug_public`.
-- **Aug copies** (`cascade/laneb_arch/augment.py`, tag `laneb-arch-aug/1`).
-  Each parent gets one copy. Its seed is `sha256("laneb-arch-aug/1:<boundary
-  block hash>:<settlement>:<parent window id>")`, so the copy is the same for
-  every job of a settlement and different under another block hash. Every
-  parameter is continuous and drawn from that seed. A copy is:
-  1. a random affine map `a x + b`: `log a ~ U(-1.5, 1.5)`, `b ~ U(-2, 2) x`
-     the history mean `|x|`. It is never undone. The statistic is
-     affine-invariant: the base-skill CRPS term is a ratio of pinball losses
-     over the same `sum |y|`, and MASE does not depend on scale or shift. A
-     test checks this;
-  2. then a stack of 1-3 transforms in a random order. `mix_live` is always
-     in the stack when its partner pool is non-empty, and `tirex` and
-     `spikes` join it as a random subset:
-     - `mix_live` (TSMixup) mixes the series with 1-2 fresh live-pool
-       partners. A partner is a series the job does NOT use as a live
-       window, with `h' >= h`. It is aligned at the cut: its history ends at
-       the cut and its first `h` target points fill the target span, so no
-       partner target point is ever in the history. If the pool is empty,
-       there is no `mix_live`; it never falls back to in-job partners.
-       Components are mean-scaled. The public series gets
-       `lambda ~ U(0.2, 0.5)`, so the partners always hold at least half,
-       split `U(0, 1)` between two. The mix is rescaled to the public
-       history's mean `|x|`. The partners' futures are post-reveal data that
-       nobody could have trained on;
-     - `tirex` is a piecewise-linear amplitude envelope with at least 3 knots
-       inside the target span (plus 0-6 more anywhere, at continuous
-       positions and levels in `[0.4, 1.6]`). With p = 0.5 it also censors
-       at a continuous history quantile, so at most 25 % of the history
-       points are clipped;
-     - `spikes` adds 1-6 Gaussian bumps with a continuous centre, height
-       (2-8 history standard deviations, either sign) and width (0.3-4
-       steps).
+- **Aug copies** (`cascade/laneb_arch/augment.py`, tag `laneb-arch-aug/2`;
+  owner 2026-12-28: "implement the original augmentation design"). The
+  copies use the transforms of the owner-approved 2026-12-26 memorisation
+  test v2 (OPSLOG 2026-12-26 13:58 UTC). The code is
+  `cascade/shared/aug_transforms.py`, which is that test's builder
+  (`disguise2.py`, sha256 `c74c7e5d…`) verbatim; lane D uses the same
+  module. Each transform is applied ON ITS OWN to the WHOLE parent window,
+  its history and target concatenated, so the truth is the transformed
+  series. Each transform is its own family and is reported per family. The
+  parameters, as the 12-26 manifests record them (`aug_transforms.PARAMS`),
+  are:
+  - `tsmix`: TSMixup (Ansari et al. 2024, Chronos, Algorithm 1). It draws
+    `k ~ U{1..3}` and weights `Dirichlet(1.5)`. Every component is
+    mean-scaled (`x / mean|x|`), the components are END-aligned, and the mix
+    is mapped back to the parent's `mean|x|`. A point is NaN where any
+    component is NaN or does not reach back that far. The partners are
+    OTHER PUBLIC series of the parent's SAME dataset (`source` and `family`)
+    and channel count, drawn from the same withheld candidates. They never
+    include a series the job scores, the parent's own series, or live pool
+    data. A parent with no such partner gets no `tsmix` copy.
+  - `tirex`: the TiRex pre-training augmentations (Auer et al. 2025, arXiv
+    2505.23719), drawn per variate in this order:
+    - amplitude modulation (`p = 0.5`): a piecewise-linear trend with
+      `U{0..5}` change points at uniform positions and `N(1, 1)` knot
+      amplitudes;
+    - censoring (`p = 0.5`): clipping above or below (50/50) at the
+      `U(0, 1)` quantile of the observed values;
+    - spike injection (`p = 0.05`): periodic spikes with period
+      `U{10..min(512, T)}`, a tophat / RBF / linear kernel, width
+      `U(0.05 pi, 0.2 pi)` and height `U(0.5, 3)` x std.
+  - `mvmix`: the Chronos-2 cotemporaneous multivariatizer (Ansari et al.
+    2025, arXiv 2510.15821), on multivariate parents only. Each variate is
+    z-scored, then `Y = A X` with `A ~ N(0, 1)` and unit-L2 rows. With
+    `p = 0.5` a nonlinearity `y + 0.1 (y^2 - 1)` is added. Each variate is
+    then mapped back to its own mean and std.
 
-  `mvmix` (the Chronos-2 multivariatizer) was dropped: a regression on the
-  history identifies it completely.
+  There is no stacking and no affine map, because the 12-26 manifests have
+  neither (the pre-2026-12-28 guard stacked an always-on affine map,
+  `mix_live` and a random subset of `tirex` / `spikes`). Each parent tries
+  its families in a seeded order and gets ONE copy, from the first family
+  that applies and yields a scorable, changed copy. The families therefore
+  share the parents at random, and no parent appears under two disguises in
+  one launch. The seeds are `sha256("laneb-arch-aug/2:<boundary block
+  hash>:<settlement>:<parent window id>:<family>")`, and the order seed
+  ends in `:order`. A copy is therefore the same for every job of a
+  settlement and different under another block hash, so it cannot be
+  precomputed. Every data-dependent level (mean scale, censor quantile,
+  spike std, z-score) is taken over the whole window, as on 12-26. A level
+  can therefore depend on the target, but it is a global scalar of a series
+  that is itself transformed, and that series is what gets scored.
 
-  History and target are transformed together, then split at the cut. Every
-  level comes from the history only. NaN stays NaN, and a mix is NaN
-  wherever any component is. Leading all-NaN columns are trimmed as
-  `build_window` trims them. The pod builds its observed mask from the NaNs.
-  A copy is redrawn when it fails lane D's scorability (a target with a
-  finite point and scale, no dead target channel, a finite history suffix
-  of at least 128 points), when it is unchanged, or when its target is
-  constant.
+  A copy is redrawn from the same stream (up to 16 draws) in two cases:
+  - it is unchanged, i.e. `tsmix` drew `k = 1` or a `tirex` draw had no
+    op. A copy equal to its parent is not a disguise;
+  - it fails lane D's scorability: it needs a target with a finite point
+    and scale, no dead target channel, and a finite history suffix of at
+    least 128 points.
+
+  Leading all-NaN columns are trimmed as `build_window` trims them. At most
+  `aug_windows` copies are made per job. `tests/unit/test_aug_transforms.py`
+  replays the 12-26 manifests bit for bit, and the lane B tests check that
+  each copy is exactly that transform with the copy's own stream.
+- **Live partners dropped (trade-off, owner 2026-12-28).** The
+  pre-2026-12-28 guard mixed in 1-2 FRESH live-pool partners holding at
+  least half of the weight, on the argument that "nobody could have trained
+  on them". The owner's design does not need that: a memoriser recalls the
+  PARENT, and mixing it with other public series of its dataset still
+  disguises it. The 12-26 numbers show this: the lane B memoriser 3ef32578
+  went from CRPS .285 to .320 (tsmix), .516 (tirex) and .425 (mvmix), while
+  the honest models barely moved (d71f .484 / .472 / .486 / .521; the
+  69.02M reference .542 / .525 / .541 / .575). A dry-run of the
+  live-partner guard on 2026-12-28 flattened every lane D model to about
+  .52 geomean, so it could not separate a memoriser from an honest model.
+
+  What is given up is the bound against an ADAPTIVE memoriser, one trained
+  to undo the transforms. Such a model could in principle:
+  - identify public partners it also memorised and solve for the `tsmix`
+    weights from the history;
+  - regress a `mvmix` copy's history on the remembered original to recover
+    `A` (the reason the red team dropped `mvmix` on 2026-12-26);
+  - extend an amplitude envelope into the target when no knot falls there.
+
+  The 12-26 test measures a model that recalls the series without undoing
+  the transforms. The ideas that targeted the adaptive case (live partners,
+  forced in-target envelope knots, the affine map) are not used.
 - **Fresh launch** (pod, `pod_job.split_orders` / `_fresh_pass`). With the
   guard on, the request's main batches hold every window except the aug
   copies. A request `fresh` section holds the aug copies mixed with decoys
@@ -364,7 +406,7 @@ log retention per transform).
   so is every decoy. A difference above `singleton_tol` is `batch_coupled`
   (a charged loss). The trusted reference forecasts the main batches and
   then the fresh ones, so the wall caps line up batch for batch. Ids are
-  `aug|<parent id>|<stack>` on the box. The pod sees only per-job opaque ids
+  `aug|<parent id>|<family>` on the box. The pod sees only per-job opaque ids
   in the shuffled order. Aug copies are never smoke windows. Targets never
   leave the box.
 - **Statistic and rule** (`stats.aug_guard`). The aug windows are scored
@@ -399,7 +441,12 @@ log retention per transform).
   Each guard records the full public x (`x_public`), `x_aug`, `credit`,
   `retention`, `d` (`x_aug - x_public`), `d_paired` (the same, paired by
   dataset cluster, because the twins are withheld), `aug_combined_lcb`, and
-  the mean x per stack (`by_family`) and per transform (`by_transform`).
+  the mean x per family (`by_family`) and per transform (`by_transform`).
+  Since 2026-12-28 both tables are keyed by `tsmix` / `tirex` / `mvmix`
+  and are equal, because each copy has one family. Before that, the keys
+  were stack labels such as `mix_live+tirex`, and the transforms
+  `mix_live`, `tirex` and `spikes`. Only the key values changed; the row's
+  shape did not. The pass math is unchanged.
   `enforce` turns a pass with a failing guard into a fail and appends the
   reason to `guard_reason`. This release never vacates a king on the guard.
 - **Frozen-safe.** The signed row's existing fields and its
@@ -407,39 +454,13 @@ log retention per transform).
   into a fail and only adds fields, so every guarded row is still a
   frozen-format single-target row. G2 runs the frozen 890fe6d1 checker on
   guarded receipts.
-- **Memorisation capacity** (`augment.memorisation_bits`). This is a lower
-  bound on the seed-driven entropy of ONE copy. Each continuous parameter
-  is read only at a 1 % resolution (6.6 bits), and a position at one step.
-  - The affine map gives 13 bits.
-  - `mix_live` gives about 24 bits with one partner from a pool of 2,000
-    (11 bits for the pick, 13 for the weights), and more with two.
-  - `tirex` gives about 50 bits at `h = 48` from its three forced
-    in-target knots and the two end levels.
-  - `spikes` gives about 25 bits for a single spike in a 4,096-point
-    series.
-
-  The smallest possible stack (the affine map + `mix_live`) carries at least
-  37 bits per copy, about 2 x 10^11 versions. A typical stack carries 60-100
-  bits. Pre-training on 10^9 augmented copies of every public series covers
-  at most 0.5 % of the smallest stack's space, and far less of a typical
-  60-100-bit stack. Every settlement draws a new block hash, so that
-  training covers none of the next settlement's copies.
-
-  Entropy is not the binding limit, though. A model can be trained to be
-  INVARIANT to the transforms. It cannot know the live partners' futures:
-  they did not exist at training time, and they hold at least half of every
-  `mix_live` copy. The best an invariance-trained memoriser can do on a
-  copy is its honest skill on the partners' share plus its memory of the
-  public share. Its edge from memory is therefore bounded by the public
-  component's weight (`lambda <= 0.5`, as the red team noted). Under the
-  min-credit rule, that is all the public credit it can get.
 - **Gaming.** Twins are withheld and the decoys are mixed in, so a model
   cannot pair a copy with its original. Opaque, shuffled ids hide which
   windows are copies. The fresh launch defeats hash caching. The higher
   audit rate on aug windows defeats batch-coupled detection. The min-credit
   rule makes sandbagging worthless. The verdict statistic defeats
-  median-only memorisation. The families are pooled rather than given a
-  minimum each.
+  median-only memorisation. The families are pooled in the pass math rather
+  than given a minimum each, and the row reports each family's mean.
 - **Pod cost.** With `public_windows = 2000`, the main pass holds 4,000
   windows (2,000 live + 2,000 public). The fresh launch adds 1,200 batched
   windows (800 aug + 400 decoys), 30 % more batched forecasts per model.

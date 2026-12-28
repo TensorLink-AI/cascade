@@ -50,8 +50,9 @@ Modes (``[lane_d] aug_guard_mode``, main validator only):
   retention numbers land.
 
 Retention (calibration; every model with aug scores: challengers, KING_D,
-the house): per transform family (``all``, ``mix_live``, ``tirex``,
-``spikes``) the model's mean CRPS and geomean score on the parents and on
+the house): per transform family (``all``, ``tsmix``, ``tirex``, ``mvmix``;
+owner 2026-12-28, one family per copy) the model's mean CRPS and geomean
+score on the parents and on
 their copies, ``retention_crps = crps_parent / crps_aug`` (the evidence's
 CRPS retention), and for every model but KING_D its edge over KING_D on the
 parents and on the copies (``edge_retention = mean x_aug / mean x_parent``).

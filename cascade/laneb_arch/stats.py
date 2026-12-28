@@ -602,8 +602,8 @@ class AugGuard:
     n_aug: int
     n_public: int
     div: float
-    by_family: dict                  # {stack label: [n, mean x]}
-    by_transform: dict               # {transform: [n, mean x]} over the stacks holding it
+    by_family: dict                  # {family label: [n, mean x]}
+    by_transform: dict               # {transform: [n, mean x]} (= by_family, one per copy)
     reason: str = ""
 
     def row(self) -> dict:
@@ -641,7 +641,9 @@ def aug_guard(live: HalfScores, public: HalfScores, aug: HalfScores, families: S
               terms: ConsensusTerms, *, w: float, div: float, seed: str, min_windows: int,
               mode: str = "shadow") -> AugGuard:
     """The guard (module comment above). ``families``: each aug window's
-    stack label (``"tirex+mix_live"``), aligned with ``aug.x``. Fewer than
+    family label (``"tsmix"``, ``"tirex"``, ``"mvmix"``; a ``+``-joined
+    label counts once per transform in ``by_transform``), aligned with
+    ``aug.x``. Fewer than
     ``min_windows`` aug windows is :class:`JobFailed` ``aug_short`` (ours:
     retried, never charged)."""
     if aug.x.size < int(min_windows):
