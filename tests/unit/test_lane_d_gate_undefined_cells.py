@@ -2,10 +2,10 @@
 alike, never a hold (2026-12-28).
 
 Settlement 9817200 drew BOOM. The candidate, KING_D and the house each swept
-7413 rows and the SAME 42 cells were null: BOOM series whose target (CRPS
+7413 rows and the SAME 42 rows were null: BOOM series whose target (CRPS
 denominator) or seasonal-error scale (MASE) is zero, e.g. ds-162-5T/Short/short
 (both null) or ds-183-T/Short/short (CRPS null, MASE finite). DataDog's own
-Seasonal-Naive baseline is null on exactly those 42 cells. The gate read the
+Seasonal-Naive baseline is null on exactly those 42 rows. The gate read the
 references' nulls as a defect and held, so every BOOM draw held every
 candidate (9649800, 9792900, 9817200, 9819900).
 

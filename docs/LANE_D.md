@@ -441,7 +441,7 @@ sweep that errors, returns partial results or NaN is the miner's
 `checkpoint_fault`. A metric that has no value on an item for EVERY model
 (candidate, KING_D and the house alike) is undefined on that window, not a
 model's fault, and is left out of that metric's pairing for all three
-(2026-12-28): BOOM has 42 such cells (all-zero or constant series, zero CRPS
+(2026-12-28): BOOM has 42 such rows (all-zero or constant series, zero CRPS
 or MASE denominator; DataDog's own Seasonal-Naive baseline is null on the same
 42), and before this rule every BOOM draw held every candidate. A null on
 only some of the models still counts against them. A bench host outage, or a sweep past its time limit
