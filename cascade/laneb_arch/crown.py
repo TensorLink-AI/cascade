@@ -38,6 +38,17 @@ on plain KOTH. A row judged under another reference (``reference_digest``
 on the row) is folded ``stale``. Without a reference (``reference_digest =
 ""``) every rule above is unchanged.
 
+Aug re-test (owner 2026-12-27, :mod:`.retest`): once ``aug_guard_mode`` is
+``enforce`` the dispatcher re-tests the king earning then against the model
+it beat and records the outcome in the run record. A failed king is vacated
+here like any other (a ``stale`` row, ``vacated = "aug_retest_failed"``, the
+numbers under ``aug_retest``); the newest earlier king that passed its own
+re-test is put back with its ORIGINAL crown (``merge_block``), so the frozen
+checker sees a held slot; none = the slot burns until the next crown. A
+passed re-test leaves the throne alone and its numbers ride a ``stale`` info
+row (``stale_reason = "aug_retest"``). While the outcome is decided but not
+yet folded, :func:`sitting_bar` already names the king to be put back.
+
 Track kings live ONLY in ``LaneBState.wins`` (a ``DomainWin``, single
 target); the settlement state digest therefore carries the arch king exactly
 as it carries any lane B slot.
@@ -47,6 +58,7 @@ from __future__ import annotations
 
 from ..shared.lane_b import DomainWin
 from . import SLOT
+from . import retest as R
 from .config import ConsensusTerms
 from .jobs import Ledger
 from .stats import frozen_row_problem
@@ -84,7 +96,23 @@ def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
         # only reads it (cheap, deterministic). The frozen checker reads no
         # vacate reason: a stale row with any ``vacated`` string passes it.
         return LINEAGE_VACATE
+    if R.vacates(state, str(w.rebased_pointer)):
+        # owner 2026-12-27: the king failed its aug re-test (retest.decide)
+        return R.VACATE
     return None
+
+
+def effective_win(state, *, strikes: int, reference_digest: str = ""):
+    """The arch king the next jobs are paired against as a ``DomainWin``:
+    the sitting win, or (its aug re-test failed, the outcome not yet
+    folded) the earlier king the fold puts back, else None (vacant)."""
+    w = state.wins.get(SLOT)
+    if w is None or not w.rebased_pointer:
+        return None
+    why = vacate_reason(state, strikes=strikes, recheck=not reference_digest)
+    if why is None:
+        return w
+    return R.reinstate_win(state) if why == R.VACATE else None
 
 
 VOIDED = "bar_vacated_derived_from_private"
@@ -119,13 +147,47 @@ def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3,
     pinned reference when ``reference_digest`` is set, else the lane D
     king."""
     ref = str(reference_digest or "")
-    w = state.wins.get(SLOT)
-    if w is not None and w.rebased_pointer and vacate_reason(
-            state, strikes=strikes, recheck=not ref) is None:
+    w = effective_win(state, strikes=strikes, reference_digest=ref)
+    if w is not None:
         return str(w.rebased_pointer), ARCH_KING
     if ref:
         return ref, REFERENCE
     return str(lane_d_king_digest), LANE_D_KING
+
+
+def _apply_retest(state, boundary: int) -> dict:
+    """The failed start king was just popped: put back the earlier king the
+    run chose (its original win, crown block unchanged) and close the run."""
+    rec = R.pending(state)
+    back = R.reinstate_win(state)
+    if back is not None:
+        state.wins[SLOT] = back
+    out = R.row_record(rec)
+    R.mark(state, R.APPLIED, boundary=boundary)
+    R.close_jobs(state, boundary)
+    return out
+
+
+def _retest_bookkeeping(state, boundary: int, rows: list) -> None:
+    """A decided run that does not vacate: a passed start king gets its
+    numbers on a ``stale`` info row (the throne is untouched); a failed one
+    no longer sitting (a crown or another vacate came first) is ``moot``."""
+    rec = R.pending(state)
+    if rec is None:
+        return
+    if rec.get("outcome") == "passed":
+        w = state.wins.get(SLOT)
+        rows.append({"domain": SLOT, "stage": "stale", "passed": False,
+                     "hotkey": str(rec.get("hotkey") or (w.hotkey if w else "")),
+                     "track": "arch", "stale_reason": "aug_retest",
+                     "king_digest": str(rec.get("king")), "aug_retest": R.row_record(rec)})
+        R.mark(state, R.APPLIED, boundary=boundary)
+        R.close_jobs(state, boundary)
+        return
+    w = state.wins.get(SLOT)
+    if w is None or str(w.rebased_pointer) != str(rec.get("king")):
+        R.mark(state, R.MOOT, boundary=boundary)
+        R.close_jobs(state, boundary)
 
 
 def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
@@ -149,6 +211,9 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
         if rec is not None:
             void_victim(state, king_digest=str(old.rebased_pointer),
                         parent=str(rec.get("parent") or ""), boundary=boundary)
+        if why == R.VACATE:
+            rows[-1]["aug_retest"] = _apply_retest(state, boundary)
+    _retest_bookkeeping(state, boundary, rows)
     for key in led.defences_to_close(boundary):       # read by vacate_reason above
         led.folded(key, boundary)
     todo = led.to_fold(boundary)
@@ -189,7 +254,7 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
             target_lcb=float(row["target_lcb"]), rebased_pointer=str(job["entry_digest"]),
             king_pointer=str(job["king_digest"]), targets=(SLOT,)))
         for r in rows:
-            r["crowned"] = r["job_key"] == key
+            r["crowned"] = r.get("job_key") == key      # a vacate / info row has none
     stale = {r["job_key"]: r.get("stale_reason") for r in rows
              if r.get("job_key") and r.get("stage") == "stale"}
     for key, _job in todo:

@@ -330,7 +330,8 @@ log retention per transform).
   dataset cluster, because the twins are withheld), `aug_combined_lcb`, and
   the mean x per stack (`by_family`) and per transform (`by_transform`).
   `enforce` turns a pass with a failing guard into a fail and appends the
-  reason to `guard_reason`. This release never vacates a king on the guard.
+  reason to `guard_reason`. A king crowned before the flip is re-tested once
+  at the flip (next section).
 - **Frozen-safe.** The signed row's existing fields and its
   frozen-derivable verdict are untouched. The guard only ever turns a pass
   into a fail and only adds fields, so every guarded row is still a
@@ -377,6 +378,66 @@ log retention per transform).
   one more time. The reference forecasts the 1,200 fresh windows too, and
   the base model forecasts the 800 copies. Size `job_timeout_seconds` from
   a shadow run's walls before enforcing.
+
+## Retrospective aug re-test of the kings (owner 2026-12-27)
+
+When `[lane_b_arch] aug_guard_mode` is first `enforce`, the king earning at
+that settlement is re-tested once. A king that fails is burned
+(`cascade/laneb_arch/retest.py`, `Dispatcher.aug_retest`, `crown.fold`).
+While the mode is `off` or `shadow` nothing runs and nothing changes. There
+is no extra knob and no activation block: the re-test arms with the mode.
+
+- **What is re-tested.** Lane B pays one slot (pure KOTH), so only the
+  sitting king earns. It is judged against the model it beat (its win's
+  `king_pointer`, the index's `bar_digest`): the pinned reference, an earlier
+  arch king, or the lane D king under the pre-reference rule. The job is an
+  ordinary judge-pod job with the aug windows: the king in the entry slot,
+  its bar in the bar slot, a fresh draw at that settlement. It passes when
+  the augmentation guard's combined LCB reaches `gain_margin`: the public
+  half credited at `min(public, aug / aug_credit_div)` (live
+  `aug_credit_div = 0.3`), the same rule a challenger meets under
+  `enforce`. The frozen verdict is not re-run.
+- **Fail.** The king is vacated at the next fold through the existing vacate
+  path: a `stale` receipt row with `vacated = "aug_retest_failed"` and the
+  numbers under `aug_retest`. Its share goes to `burn_uid` (the empty
+  slot's remainder burns). Nothing is redistributed.
+- **The throne.** When the sitting king fails, the earlier arch kings are
+  re-tested one at a time, newest crown first, each against the model IT
+  beat, until one passes. That king goes back on the throne with its
+  original crown block, so the frozen checker sees a held slot. If none
+  passes, the slot reopens against the pinned reference, as with the
+  3ef32578 lineage vacate. An earlier king vacated for a cause of its own is
+  never a candidate: it could not run, it faulted in `bar_fault_strikes`
+  jobs, it lost a re-check, or it was vacated as derived from private.
+  Rows judged against the failed king fold `stale`. Once the outcome is
+  recorded, new challengers pair against the king that goes back.
+- **Pass.** Nothing changes. The numbers ride a `stale` info row
+  (`stale_reason = "aug_retest"`, `passed = false`).
+- **Once, restart-safe.** The run record `aug_retest:run` lives in lane B's
+  state file beside the job ledger. It holds the king at the flip, the state
+  (`testing`, `decided`, `applied`, `no_king` or `moot`) and the per-king
+  results. It is never written twice. Each re-test job is
+  `<settlement>:<king>:<bar>:aug_retest`. It is never folded, rate-limited
+  or counted as a bar strike. A crown or another vacate during the walk
+  makes the run `moot`: the new king was judged under `enforce`.
+- **Retried, never failed.** A re-test that cannot be computed is planned
+  again at the next settlement and is never counted as a fail. That covers
+  a pod, eval-host or vault failure, floors short, too few aug windows,
+  the bar's own fault, missing forecasts and a bar that is not available.
+  The king's OWN fault is a fail, as it is for a challenger (a charged loss)
+  and for a defence: it cannot run, or its forecasts are non-finite or
+  malformed. While the walk is open the sitting king keeps the slot.
+- **Cost.** One judge pod job per king tested, one at a time, before any
+  challenger job of that settlement. It is about one challenger job's pod
+  time (the same windows, the aug pass included). That is normally one job
+  at the flip. Earlier kings cost one more job each, only after every newer
+  king failed.
+- **Logs.** Per king: `laneb_arch_event stage=aug_retest status=ok|fail`
+  with the LCB, `x_public`, `x_aug`, `credit` and `n_aug`, plus a
+  `lane B arch: aug re-test of king ...` line. The outcome has its own
+  `key=aug_retest:run` event.
+- **Frozen-safe.** G2 runs the frozen 890fe6d1 checker on the
+  reinstate, reopen and pass receipts (`test_g2_frozen_passes_the_aug_retest_outcomes`).
 
 ## Pinned reference (`[lane_b_arch.reference]`)
 

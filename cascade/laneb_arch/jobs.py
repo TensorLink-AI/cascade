@@ -22,6 +22,13 @@ the CURRENT lane D king on that settlement's fresh lane B draw. Its row is
 challenger fold; a lost or faulted defence vacates the king at the next fold
 (:func:`cascade.laneb_arch.crown.vacate_reason`).
 
+AUG RE-TEST jobs (owner 2026-12-27, :mod:`.retest`): ``role = "aug_retest"``,
+keyed ``<settlement>:<king>:<the model it beat>:aug_retest``; a king judged
+ONCE against its own bar on the augmentation guard's rule when the guard
+goes to ``enforce``. Like a defence it never reaches a receipt or the
+challenger fold; the one run record (``aug_retest:run``, ``role =
+"aug_retest_run"``, status ``refused``) holds the decision the fold applies.
+
 With a pinned reference (owner 2026-12-21, ``[lane_b_arch.reference]``) no
 defence job is planned, and a job paired against the vacant slot is keyed
 ``<settlement>:<entry>:<reference digest>`` (``king_kind = "reference"``);
@@ -55,6 +62,10 @@ DEFENCE = "defence"
 LINEAGE = "lineage"
 
 
+# the retrospective aug re-test (owner 2026-12-27, :mod:`.retest`)
+AUG_RETEST = "aug_retest"
+
+
 def lineage_key(king_digest: str) -> str:
     if not _HEX.fullmatch(str(king_digest)):
         raise LedgerError("job digests must be 64 lowercase hex")
@@ -71,6 +82,22 @@ def defence_key(settlement: int, king_digest: str, lane_d_digest: str) -> str:
 
 def is_defence(job: Mapping) -> bool:
     return job.get("role") == DEFENCE
+
+
+def retest_key(settlement: int, king_digest: str, bar_digest: str) -> str:
+    """A king's aug re-test against the model it beat (owner 2026-12-27)."""
+    return job_key(settlement, king_digest, bar_digest) + ":" + AUG_RETEST
+
+
+def is_retest(job: Mapping) -> bool:
+    return job.get("role") == AUG_RETEST
+
+
+def is_side(job: Mapping) -> bool:
+    """Any ledger record that is not a challenger job (a defence, an aug
+    re-test, the lineage / re-test records): never folded, never a verdict
+    of an entry, never rate-limited."""
+    return bool(job.get("role"))
 
 
 def subject_of(job: Mapping) -> str:
@@ -106,8 +133,8 @@ class Ledger:
             return job
         parts = key.split(":")
         role = ""
-        if len(parts) == 4 and parts[3] == DEFENCE:
-            role = DEFENCE
+        if len(parts) == 4 and parts[3] in (DEFENCE, AUG_RETEST):
+            role = parts[3]
             parts = parts[:3]
         settlement, entry, king = parts
         job = {"settlement": int(settlement), "entry_digest": entry, "king_digest": king,
@@ -176,6 +203,8 @@ class Ledger:
         on >= 1 window)`` against ``king_digest``."""
         hard = soft = 0
         for j in self.jobs.values():
+            if j.get("role") not in (None, "", DEFENCE):
+                continue                      # an aug re-test's bar fault is retried, never a strike
             if subject_of(j) != king_digest:
                 continue
             if j["status"] == "bar_fault":
@@ -239,7 +268,7 @@ class Ledger:
         rental rate limit (audit item 7)."""
         n = 0
         for j in self.jobs.values():
-            if j["status"] not in ("queued", "running", "failed") or is_defence(j):
+            if j["status"] not in ("queued", "running", "failed") or is_side(j):
                 continue
             if (hotkey and j["hotkey"] == hotkey) or (coldkey and j.get("coldkey") == coldkey):
                 n += 1
@@ -262,7 +291,7 @@ class Ledger:
         ``boundary``, in key order (deterministic)."""
         return [(k, j) for k, j in sorted(self.jobs.items())
                 if j["status"] == "judged" and int(j["settlement"]) <= int(boundary)
-                and not is_defence(j)]
+                and not is_side(j)]
 
     def defences_to_close(self, boundary: int) -> list[str]:
         """Judged defence jobs at or before ``boundary`` (closed by the fold
@@ -298,13 +327,13 @@ class Ledger:
         if int(hold_blocks) <= 0:
             return out
         for j in self.jobs.values():
-            if is_defence(j) or not j.get("voided"):
+            if is_side(j) or not j.get("voided"):
                 continue
             at = int(j.get("voided_at") or 0)
             if int(boundary) > at + int(hold_blocks):
                 continue
             p = str(j["entry_digest"])
-            since = any(k["entry_digest"] == p and not k.get("voided") and not is_defence(k)
+            since = any(k["entry_digest"] == p and not k.get("voided") and not is_side(k)
                         and int(k.get("folded_at") or k.get("settlement") or 0) > at
                         and (k["status"] == "refused"
                              or (k["status"] == "folded" and not k.get("stale")
@@ -319,8 +348,10 @@ class Ledger:
         was refused (it is not queued again). An inconclusive verdict
         (floors) or an abandoned job leaves it open for a later settlement."""
         for j in self.jobs.values():
-            if j["entry_digest"] != entry_digest or is_defence(j):
+            if j["entry_digest"] != entry_digest or is_defence(j) or is_retest(j):
                 continue
+            if j.get("role") == "aug_retest_run":
+                continue                      # the re-test's run record, never a verdict
             if j.get("voided"):
                 continue                      # its bar was vacated as derived from it
             if j["status"] == "refused":

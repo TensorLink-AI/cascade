@@ -53,3 +53,6 @@ tests/unit/test_laneb_arch_bench_public.py
 # Augmentation guard ("edge retention", owner 2026-12-26): aug windows (cascade/laneb_arch/augment.py)
 # and stats.aug_guard; off / shadow / enforce in [lane_b_arch].
 tests/unit/test_laneb_arch_augment.py
+# Retrospective aug re-test (owner 2026-12-27): at the enforce flip the earning king is re-tested
+# once vs the model it beat; a fail vacates it, the newest passing earlier king returns.
+tests/unit/test_laneb_arch_aug_retest.py

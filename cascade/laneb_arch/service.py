@@ -22,6 +22,11 @@ geometry base, the parameter-cap base, the wall reference (the pod's
 ``ref/``) and the bar while the slot is vacant; no defence is planned and a
 challenger to a sitting arch king only has to beat that king.
 
+Aug re-test (owner 2026-12-27, :mod:`.retest`): :func:`plan_retest` creates a
+king's re-test job against the model it beat (an ordinary request with the
+aug windows: the pod cannot tell it from a challenger job) and
+:func:`_decide_retest` judges it on the augmentation guard's rule alone.
+
 ``run_job`` drives one job through the ledger stages, emitting one
 cascade-ops event per stage, and ALWAYS terminates the pod it rented
 (``finally``); a restart re-attaches to a running job's recorded pod.
@@ -58,7 +63,7 @@ from .config import (
 from .crown import sitting_bar
 from .events import emit
 from .handshake import HandshakeRefused, check_hello
-from .jobs import Ledger, defence_key, is_defence, job_key
+from .jobs import Ledger, defence_key, is_defence, is_retest, job_key, retest_key
 from .pod import PodHandle, PodInfraError, PodProvider, Transport
 from .pod_job import REPLY_SCHEMA, REQUEST_SCHEMA
 from .side import SIDE_SCHEMA, SideLeak, side_request
@@ -289,6 +294,40 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
         emit("plan", "ok", key, kind=kind)
         out.append(key)
     return out
+
+
+def plan_retest(state, *, settlement: int, block_hash: str, king, bar_digest: str,
+                king_kind: str, reveal_ts: int, live: Sequence[Mapping], bar: Bar,
+                cfg: ArchConfig, terms: ConsensusTerms, timing: Timing | None = None,
+                pool_sha256: str = "", param_cap: int = 0, lane_d_params: int = 0
+                ) -> str | None:
+    """The aug re-test job of ``king`` (a ``DomainWin``) against
+    ``bar_digest`` at this settlement (owner 2026-12-27, :mod:`.retest`):
+    its key, or None when lane B's own draw for it misses the floors (no
+    pod; the re-test waits for the next settlement, never a fail). Pins
+    exactly as a challenger job's (the run re-checks them)."""
+    led = Ledger(state)
+    tm = _timing(cfg, timing)
+    kd = str(king.rebased_pointer)
+    key = retest_key(settlement, kd, bar_digest)
+    if led.get(key) is not None:
+        return key
+    ws = live_draw(live, cfg, settlement=settlement, block_hash=block_hash, entry_digest=kd,
+                   king_digest=bar_digest, timing=tm)
+    if not floors_met(ws, terms):
+        emit("aug_retest", "info", key, reason="floors_wait", n=len(ws))
+        return None
+    led.ensure(key, hotkey=str(king.hotkey), uid=int(king.uid), reveal_ts=int(reveal_ts),
+               king_kind=str(king_kind),
+               pins={**_base_pins(bar, param_cap=param_cap, base_params=lane_d_params),
+                     "forward_margin_hours": tm.forward_margin_hours,
+                     "eval_delay_hours": tm.eval_delay_hours,
+                     "per_source_cap": tm.per_source_cap,
+                     **draw_pins(ws, settlement=settlement, block_hash=block_hash,
+                                 entry_digest=kd, king_digest=bar_digest,
+                                 pool_sha256=pool_sha256)})
+    emit("plan", "ok", key, kind="aug_retest", vs=king_kind)
+    return key
 
 
 # ── one job ─────────────────────────────────────────────────────────────────
@@ -630,6 +669,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("reattach", "info", key)
     tmp = Path(tempfile.mkdtemp(prefix="laneb_arch_job_", dir=str(ctx.work)))
     defence = is_defence(job)
+    retest = is_retest(job)
     try:
         if defence and ctx.bar.arch_dir is None:
             raise JobFailed("no_arch_king_dir", "defence job without the arch king's files")
@@ -639,7 +679,9 @@ def run_job(ctx: JobContext, key: str) -> str:
             art = check_entry(_entry_dir(ctx, job), ctx.cfg, param_cap=ctx.param_cap,
                               contexts=ctx.contexts)
         except ArtifactRefused as e:
-            if defence:
+            if defence or retest:
+                # a sitting / re-tested king passed this check when crowned:
+                # a refusal now is ours (a rule changed), never its fault
                 raise JobFailed("arch_king_refused", e.code) from e
             led.refuse(key, e.code)
             emit("artifact", "fail", key, code=e.code)
@@ -708,6 +750,9 @@ def run_job(ctx: JobContext, key: str) -> str:
             emit("pull", "ok", key)
             if defence:
                 return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx)
+            if retest:
+                return _decide_retest(ctx, led, key, job, tmp / "out", ordered, live_idx,
+                                      pub_idx)
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
                            pub_idx, facts)
     except (PodInfraError, JobFailed) as e:
@@ -903,18 +948,8 @@ def _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
     aug_idx = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
 
     def retention(lh, ph, bq, eq, tag, keep=None):
-        ix = [i for i in aug_idx if keep is None or keep[i]]
-        aw = [ordered[i][1] for i in ix]
-        if not aw:
-            raise JobFailed("aug_short", "0 aug windows")
-        ah = score_half(aw, _at(bq, ix), _at(eq, ix), horizon=ctx.horizon, public=True,
-                        floor=cfg.window_ratio_floor, **_base_kw(ctx, base_q, ix))
-        if ah.dropped:
-            raise JobFailed("aug_unscorable", f"{ah.dropped} aug windows without scale")
-        return aug_guard(lh, ph, ah, [str(w.get("aug_family", "")) for w in aw], ctx.terms,
-                         w=cfg.public_weight, div=cfg.aug_credit_div,
-                         seed=f"laneb-arch-aug|{key}|{tag}", min_windows=cfg.aug_min_windows,
-                         mode=mode)
+        return _retention(ctx, key, ordered, aug_idx, lh, ph, bq, eq, base_q, tag, mode,
+                          keep=keep)
 
     def short(e: Exception) -> dict:
         code = getattr(e, "code", None) or type(e).__name__
@@ -967,6 +1002,107 @@ def _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
     return out, fields
 
 
+def _retention(ctx, key, ordered, aug_idx, lh, ph, bq, eq, base_q, tag, mode, *, keep=None):
+    """One model's guard (:func:`.stats.aug_guard`) against one bar: the aug
+    windows (``keep``: those the model did not fault on) scored with the
+    verdict's own statistic beside the live / public halves ``lh`` / ``ph``.
+    Too few or unscorable aug windows are :class:`JobFailed` (ours)."""
+    cfg = ctx.cfg
+    ix = [i for i in aug_idx if keep is None or keep[i]]
+    aw = [ordered[i][1] for i in ix]
+    if not aw:
+        raise JobFailed("aug_short", "0 aug windows")
+    ah = score_half(aw, _at(bq, ix), _at(eq, ix), horizon=ctx.horizon, public=True,
+                    floor=cfg.window_ratio_floor, **_base_kw(ctx, base_q, ix))
+    if ah.dropped:
+        raise JobFailed("aug_unscorable", f"{ah.dropped} aug windows without scale")
+    return aug_guard(lh, ph, ah, [str(w.get("aug_family", "")) for w in aw], ctx.terms,
+                     w=cfg.public_weight, div=cfg.aug_credit_div,
+                     seed=f"laneb-arch-aug|{key}|{tag}", min_windows=cfg.aug_min_windows,
+                     mode=mode)
+
+
+def _retest_row(job, *, passed: bool, reason: str, guard=None, n_live: int = 0,
+                n_public: int = 0, live_gain=None, audit_max_rel=None) -> dict:
+    """An aug re-test's ledger row (never a receipt row: :mod:`.retest`
+    carries its summary to the fold's ``aug_retest`` field)."""
+    pins = job.get("pins") or {}
+    return {"aug_retest": True, "passed": bool(passed), "reason": str(reason)[:200],
+            "king_digest": str(job["entry_digest"]), "bar_digest": str(job["king_digest"]),
+            "king_kind": str(job["king_kind"]), "settlement": int(job["settlement"]),
+            "guard": guard, "n_live": int(n_live), "n_public": int(n_public),
+            "live_gain": live_gain, "audit_max_rel": audit_max_rel,
+            "pool_sha256": pins.get("pool_sha256"), "draw_seed": pins.get("draw_seed"),
+            "window_ids_sha256": pins.get("window_ids_sha256")}
+
+
+def _retest_log(key: str, row: Mapping) -> None:
+    g = row.get("guard") or {}
+    emit("aug_retest", "ok" if row["passed"] else "fail", key,
+         king=row["king_digest"][:16], bar=row["bar_digest"][:16], passed=row["passed"],
+         lcb=g.get("aug_combined_lcb"), x_public=g.get("x_public"), x_aug=g.get("x_aug"),
+         credit=g.get("credit"), n_aug=g.get("n_aug"))
+    (_log.info if row["passed"] else _log.warning)(
+        "lane B arch: aug re-test of king %s vs %s %s: aug_combined_lcb %s (x_public %s, "
+        "x_aug %s, credit %s, div %s, n_aug %s, n_live %s) %s", row["king_digest"][:12],
+        row["bar_digest"][:12], "PASSED" if row["passed"] else "FAILED",
+        g.get("aug_combined_lcb"), g.get("x_public"), g.get("x_aug"), g.get("credit"),
+        g.get("credit_div"), g.get("n_aug"), row.get("n_live"), row.get("reason") or "")
+
+
+def _decide_retest(ctx, led, key, job, out: Path, ordered, live_idx, pub_idx) -> str:
+    """A king's aug re-test (owner 2026-12-27): the king sat in the entry
+    slot, the model it beat in the bar slot. It passes iff the augmentation
+    guard's combined LCB (:func:`.stats.aug_guard`, ``enforce``) reaches
+    ``gain_margin``. The king's own fault (cannot run, non-finite / malformed
+    forecasts) is a fail; anything else that leaves no number (the bar's
+    fault, missing forecasts, too few aug windows) raises: retried, never a
+    fail."""
+    reply = _reply(out, key)
+    bar = reply.get("king")
+    if job["king_kind"] == "arch" and isinstance(bar, dict) and not bar.get("ok"):
+        raise PodInfraError(f"aug re-test: the bar could not run ({bar.get('code')})")
+    ent = reply.get("entry") or {}
+    if not ent.get("ok"):
+        row = _retest_row(job, passed=False,
+                          reason=f"king_fault:{ent.get('code') or 'entry_fault'}")
+        led.judged(key, row)
+        _retest_log(key, row)
+        return "judged"
+    shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
+    bar_q, ent_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "base_q")
+    if base_q is False:
+        raise PodInfraError("base model forecast shape")
+    if ent_q is None:
+        raise PodInfraError("king forecasts (entry_q) missing")
+    why = "forecast_malformed" if ent_q is False else entry_forecast_problem(ent_q, shapes)
+    if why is not None:
+        row = _retest_row(job, passed=False, reason=f"king_fault:{why}")
+        led.judged(key, row)
+        _retest_log(key, row)
+        return "judged"
+    if not bar_q:
+        raise PodInfraError("bar forecast shape")
+    live_w = [ordered[i][1] for i in live_idx]
+    pub_w = [ordered[i][1] for i in pub_idx]
+    floor = ctx.cfg.window_ratio_floor
+    lh = score_half(live_w, _at(bar_q, live_idx), _at(ent_q, live_idx), horizon=ctx.horizon,
+                    public=False, floor=floor, **_base_kw(ctx, base_q, live_idx))
+    ph = score_half(pub_w, _at(bar_q, pub_idx), _at(ent_q, pub_idx), horizon=ctx.horizon,
+                    public=True, floor=floor, **_base_kw(ctx, base_q, pub_idx))
+    if lh.x.size == 0 or ph.x.size == 0:
+        raise JobFailed("no_windows", f"aug re-test: live {lh.x.size} public {ph.x.size}")
+    aug_idx = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
+    g = _retention(ctx, key, ordered, aug_idx, lh, ph, bar_q, ent_q, base_q, "retest",
+                   "enforce")
+    row = _retest_row(job, passed=g.ok, reason=g.reason, guard=g.row(), n_live=int(lh.x.size),
+                      n_public=int(ph.x.size), live_gain=float(np.mean(lh.x)),
+                      audit_max_rel=ent.get("audit_max_rel"))
+    led.judged(key, row)
+    _retest_log(key, row)
+    return "judged"
+
+
 def combined_lcb(guards) -> float | None:
     """``aug_combined_lcb`` over every guard (one per bar): the smallest, or
     None when any guard's LCB is not a finite number (a row never carries
@@ -996,5 +1132,5 @@ def terminate_leftovers(state, provider: PodProvider, persist: Callable[[], None
     return n
 
 
-__all__ = ["SLOT", "ArchEntry", "Bar", "JobContext", "plan_jobs", "run_job",
+__all__ = ["SLOT", "ArchEntry", "Bar", "JobContext", "plan_jobs", "plan_retest", "run_job",
            "terminate_leftovers"]

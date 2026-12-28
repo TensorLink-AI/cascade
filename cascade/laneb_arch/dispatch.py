@@ -28,6 +28,14 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    before the fold, the other two folded stale and had to be re-judged.
    Parallel jobs finish together, so the fold sees every verdict.
 
+Aug re-test (owner 2026-12-27, :meth:`Dispatcher.aug_retest`, :mod:`.retest`):
+at the first boundary with ``aug_guard_mode = "enforce"`` the king earning
+then is re-tested against the model it beat, alone and before any
+challenger job, and (only when it fails) the earlier kings newest first
+until one passes. One judge pod per king tested, one at a time; a re-test
+that cannot be computed is planned again at the next boundary. The outcome
+is recorded in the ledger and applied by the next fold.
+
 Verdicts land in the job ledger inside lane B's state file; the validator
 folds them at the next settlement commit (``LaneBMixin._laneb_arch_fold``).
 
@@ -826,11 +834,15 @@ class Dispatcher:
             if not kd or not khk:
                 raise DispatchError("lane D king unreadable")
         entries = self._arch_entries(chain)
+        from .crown import effective_win
+
         with self.access.lock:
             lb = self.access.state()
             bar_digest, kind = sitting_bar(lb, kd, strikes=self.rt.cfg.bar_fault_strikes,
                                            reference_digest=kd if pinned else "")
-            win = lb.wins.get("arch")
+            # the sitting win, or the king a decided aug re-test puts back
+            win = effective_win(lb, strikes=self.rt.cfg.bar_fault_strikes,
+                                reference_digest=kd if pinned else "")
         if not entries and kind != "arch":
             return None                       # nothing to judge: no pod, no host call
         if pinned:
@@ -1304,6 +1316,178 @@ class Dispatcher:
         t.start()
         return t
 
+    # ── the retrospective aug re-test (owner 2026-12-27) ──
+
+    def _reference_digest(self) -> str:
+        from .config import reference_digest
+
+        pinned = getattr(self.rt.cfg, "reference", None)
+        return reference_digest(pinned) if pinned else ""
+
+    def aug_retest_begin(self, boundary: int) -> None:
+        """At the first boundary in ``enforce``: write the run record with
+        the king earning now (None = nothing earns: the run is done). Never
+        again once written (restarts read it back). Not ``enforce``:
+        nothing (the feature is dormant)."""
+        if getattr(self.rt.cfg, "aug_guard_mode", "off") != "enforce":
+            return
+        from . import retest as R
+        from .crown import effective_win
+
+        with self.access.lock:
+            st = self.access.state()
+            if R.run_record(st) is not None:
+                return
+            w = effective_win(st, strikes=self.rt.cfg.bar_fault_strikes,
+                              reference_digest=self._reference_digest())
+            rec = R.start(st, settlement=int(boundary), king=w)
+            self.v._persist_lane_b()
+        emit("aug_retest", "info", R.RUN_KEY, state=rec["state"], king=rec["king"][:16])
+        log.warning("lane B arch: aug guard is enforce: re-testing the king earning now "
+                    "(%s) once against the model it beat", rec["king"][:12] or "none")
+
+    def aug_retest(self, p: Prepared) -> bool:
+        """Run the re-test walk (:func:`.retest.next_step`) at this boundary:
+        each king alone on its own judge pod, sitting king first, an earlier
+        one only after every newer one failed. Returns True when an outcome
+        that changes the bar was recorded now (the caller re-prepares).
+        Stops (False) at the first re-test that cannot be computed: it is
+        planned again at the next boundary. Never raises."""
+        if getattr(self.rt.cfg, "aug_guard_mode", "off") != "enforce":
+            return False
+        from . import retest as R
+
+        strikes = int(self.rt.cfg.bar_fault_strikes)
+        try:
+            with self.access.lock:
+                st = self.access.state()
+                rec = R.run_record(st)
+                if rec is None or rec.get("state") != R.TESTING:
+                    return False
+                w = st.wins.get("arch")
+                if w is None or str(w.rebased_pointer) != str(rec["king"]):
+                    # a crown (judged under enforce) or another vacate came first
+                    R.mark(st, R.MOOT, boundary=p.boundary)
+                    self.v._persist_lane_b()
+                    emit("aug_retest", "info", R.RUN_KEY, state=R.MOOT)
+                    return False
+                from .crown import vacate_reason
+
+                if vacate_reason(st, strikes=strikes,
+                                 recheck=not self._reference_digest()) is not None:
+                    return False                     # another vacate is pending: no pod
+            for _ in range(64):                      # bounded: the history is bounded
+                with self.access.lock:
+                    step, what = R.next_step(self.access.state(), strikes=strikes)
+                if step == "done":
+                    return False
+                if step == "decided":
+                    with self.access.lock:
+                        rec = R.decide(self.access.state(), settlement=p.boundary,
+                                       decision=what)
+                        self.v._persist_lane_b()
+                    emit("aug_retest", "fail" if rec["outcome"] == "failed" else "ok",
+                         R.RUN_KEY, outcome=rec["outcome"], king=rec["king"][:16],
+                         reinstate=(rec["reinstate"] or "none")[:16],
+                         failed=len(rec["failed"]))
+                    log.warning("lane B arch: aug re-test of king %s %s%s", rec["king"][:12],
+                                rec["outcome"].upper(),
+                                "" if rec["outcome"] == "passed" else
+                                f"; the throne goes to {rec['reinstate'][:12]}"
+                                if rec["reinstate"] else "; the slot reopens vs the reference")
+                    return rec["outcome"] == "failed"
+                if not self._retest_one(p, what):
+                    return False
+        except Exception as e:  # noqa: BLE001 — retried at the next boundary
+            log.error("lane B arch: aug re-test step failed (%s: %s); retried at the next "
+                      "boundary", type(e).__name__, e)
+        return False
+
+    def _retest_bar(self, p: Prepared, king) -> tuple[object, str, int] | None:
+        """``(bar, king_kind, t_bar)`` for a re-test of ``king`` against the
+        model it beat, or None (that model is not available here)."""
+        from .intake import fetch_entry
+
+        b = str(king.king_pointer or "")
+        ref = str(getattr(p.bar, "reference_digest", "") or "")
+        if ref and b == ref:
+            return dc_replace(p.bar, arch_dir=None, arch_context=0, arch_reveal_ts=0),                 "reference", 0
+        with self.access.lock:
+            st = self.access.state()
+            wins = [w for w in list(st.history) + [st.wins.get("arch")]
+                    if w is not None and w.domain == "arch" and str(w.rebased_pointer) == b]
+        if wins:
+            bw = wins[0]
+            bdir = fetch_entry(self.arch_vault, bw.hotkey, b, self.cfg.work_dir / "entries" / b)
+            ej = json.loads((bdir / "entry.json").read_text(encoding="utf-8"))
+            t_bar = int(ej.get("reveal_ts") or 0) or self._arch_reveal(b)
+            return dc_replace(p.bar, arch_dir=bdir, arch_context=int(ej.get("context") or 0),
+                              arch_reveal_ts=t_bar), "arch", t_bar
+        if not ref and b and b == str(p.bar.lane_d_digest):
+            return dc_replace(p.bar, arch_dir=None, arch_context=0, arch_reveal_ts=0),                 "lane_d", int(p.bar.lane_d_reveal_ts)
+        return None
+
+    def _retest_one(self, p: Prepared, king) -> bool:
+        """Plan and run ONE king's re-test at this boundary; True when it
+        was judged (pass or fail), False when it could not be computed."""
+        from .intake import fetch_entry
+        from .jobs import Ledger, retest_key
+        from .service import ArchEntry, plan_retest
+        from .windows import judging_open
+
+        kd, bd = str(king.rebased_pointer), str(king.king_pointer or "")
+        key = retest_key(p.boundary, kd, bd) if bd else f"aug_retest:{kd}"
+        got = self._retest_bar(p, king) if bd else None
+        if got is None:
+            emit("aug_retest", "info", key, reason="bar_unavailable", bar=bd[:16])
+            log.warning("lane B arch: aug re-test of %s: the model it beat (%s) is not "
+                        "available; retried at the next boundary", kd[:12], bd[:12])
+            return False
+        bar, kind, t_bar = got
+        with self.access.lock:
+            job = Ledger(self.access.state()).get(key)
+        if job is not None and job["status"] in ("judged", "folded"):
+            return True
+        if job is not None and job["status"] in ("abandoned", "refused", "bar_fault"):
+            return False                              # this boundary's attempts are spent
+        kdir = fetch_entry(self.arch_vault, king.hotkey, kd, self.cfg.work_dir / "entries" / kd)
+        ej = json.loads((kdir / "entry.json").read_text(encoding="utf-8"))
+        t_king = int(ej.get("reveal_ts") or 0) or self._arch_reveal(kd)
+        if not judging_open(p.boundary_ts, t_king, t_bar, p.timing.eval_delay_hours):
+            emit("aug_retest", "info", key, reason="eval_delay")
+            return False
+        tm = p.timing
+        cand = {"key": key, "settlement": p.boundary, "entry_digest": kd, "king_digest": bd,
+                "t_entry": int(t_king), "t_king": int(t_bar),
+                "forward_margin_hours": tm.forward_margin_hours,
+                "per_source_cap": tm.per_source_cap}
+        reply, arrays = self.host.windows(self.host_request(p, [cand]))
+        if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
+            raise DispatchError("eval host answered another pool snapshot")
+        public = public_windows(reply, arrays)
+        aug_public = aug_public_windows(reply, arrays)
+        live = job_windows(reply, arrays, key)
+        with self.access.lock:
+            planned = plan_retest(self.access.state(), settlement=p.boundary,
+                                  block_hash=p.block_hash, king=king, bar_digest=bd,
+                                  king_kind=kind, reveal_ts=t_king, live=live, bar=bar,
+                                  cfg=self.rt.cfg, terms=p.terms, timing=p.timing,
+                                  pool_sha256=str(p.pin["sha256"]), param_cap=p.param_cap,
+                                  lane_d_params=p.lane_d_params)
+            self.v._persist_lane_b()
+        if planned is None:
+            return False
+        p2 = dc_replace(p, bar=bar, extra={**p.extra, "aug_public": aug_public})
+        ent = ArchEntry(hotkey=str(king.hotkey), coldkey="", uid=int(king.uid),
+                        reveal_ts=int(t_king), entry_dir=kdir, entry_digest=kd)
+        try:
+            status = self._run_one(p2, key, live, public, {kd: ent})
+        finally:
+            self._sweep_pods([key], {})
+            with self._bundle_lock:
+                self._bundle_cache.clear()
+        return status == "judged"
+
     def host_request(self, p: Prepared, jobs: Sequence[Mapping]) -> dict:
         from ..validator.lane_d import lane_d_config_record
 
@@ -1338,6 +1522,7 @@ class Dispatcher:
         from .service import plan_jobs
 
         self.abandon_stale(boundary)
+        self.aug_retest_begin(boundary)
         chain = self.chain_factory()
         p = self.prepare(boundary, chain)
         if p is None:
@@ -1345,6 +1530,13 @@ class Dispatcher:
             return []
         if self.lineage_king(p):
             # the king's vacate is recorded: the bar is now the reference
+            p = self.prepare(boundary, chain)
+            if p is None:
+                emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
+                return []
+        if self.aug_retest(p):
+            # owner 2026-12-27: the king failed its aug re-test; the bar is now
+            # the earlier king the fold puts back, or the reference
             p = self.prepare(boundary, chain)
             if p is None:
                 emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")

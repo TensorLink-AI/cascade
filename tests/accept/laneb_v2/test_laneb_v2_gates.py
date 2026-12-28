@@ -397,6 +397,84 @@ def test_g2_frozen_passes_aug_guarded_rows(tmp_path):
     assert by["aug_dethrone"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
 
 
+def _retested(st, king, bar, passed, settlement):
+    """A judged aug re-test of ``king`` against ``bar`` (retest.py)."""
+    from cascade.laneb_arch.jobs import retest_key
+
+    led = Ledger(st)
+    k = retest_key(settlement, king, bar)
+    led.ensure(k, hotkey="hk", uid=1, reveal_ts=1, king_kind="arch")
+    led.start(k, max_attempts=3)
+    led.judged(k, {"aug_retest": True, "passed": passed, "reason": "", "king_digest": king,
+                   "bar_digest": bar, "settlement": settlement,
+                   "guard": {"aug_combined_lcb": 0.05 if passed else -0.01, "x_public": 0.1,
+                             "x_aug": 0.01, "credit": 0.033, "credit_div": 0.3,
+                             "n_aug": 800}})
+
+
+@pytest.mark.parametrize("outcome", ["reinstate", "reopen", "passed"])
+def test_g2_frozen_passes_the_aug_retest_outcomes(tmp_path, outcome):
+    """Owner 2026-12-27: at the enforce flip the sitting king K2 is re-tested
+    against the king it beat (K1). Failed: K2 is vacated (``aug_retest_failed``)
+    and K1, re-tested against the reference and passing, goes back on the
+    throne with its ORIGINAL crown block (``reinstate``), or, K1 failing too,
+    the slot burns (``reopen``); a challenger row judged against K2 folds
+    stale. Passed: an info row, K2 still paid. Every receipt PASSes the frozen
+    checker and pays exactly that."""
+    from cascade.laneb_arch import retest as R
+
+    ref = "9" * 64
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e1, e2, ec = "1" * 64, "2" * 64, "3" * 64
+    kw = {"reference_digest": ref}
+    _judge(st, B1, e1, ref, _row("hk_win", True, 0.05, **kw), "reference")
+    fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+         reference_digest=ref)
+    _judge(st, B2, e2, e1, _row("hk_lose", True, 0.06, **kw), "arch")
+    recs = [_receipt("k2_crowned", st, cfg, B2,
+                     fold(st, boundary=B2, round_id="r2", lane_d_king_digest="", terms=TERMS,
+                          reference_digest=ref), "r2")]
+    flip = B2 + 900
+    R.start(st, settlement=flip, king=st.wins[SLOT])
+    _retested(st, e2, e1, outcome == "passed", flip)
+    if outcome != "passed":
+        _retested(st, e1, ref, outcome == "reinstate", flip)
+    step, what = R.next_step(st, strikes=3)
+    assert step == "decided"
+    R.decide(st, settlement=flip, decision=what)
+    # a challenger judged against K2 before the outcome was folded
+    _judge(st, flip, ec, e2, _row("hk_inc", True, 0.07, **kw), "arch")
+    rows = fold(st, boundary=B3, round_id="r3", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref)
+    json.dumps(rows, allow_nan=False)
+    recs.append(_receipt(outcome, st, cfg, B3, rows, "r3"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["k2_crowned"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+    retest = [r for r in rows if "aug_retest" in r]
+    assert len(retest) == 1 and retest[0]["stage"] == "stale" and not retest[0]["passed"]
+    if outcome == "passed":
+        assert "vacated" not in retest[0] and retest[0]["stale_reason"] == "aug_retest"
+        assert by["passed"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]   # it crowned
+        return
+    assert retest[0]["vacated"] == R.VACATE and retest[0]["king_digest"] == e2
+    chal = next(r for r in rows if r.get("job_key", "").split(":")[1:2] == [ec])
+    assert chal["stage"] == "stale" and chal["passed"] is False
+    if outcome == "reinstate":
+        assert retest[0]["aug_retest"]["reinstated"] == e1
+        assert st.wins[SLOT].rebased_pointer == e1 and st.wins[SLOT].merge_block == B1
+        assert by["reinstate"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    else:
+        assert SLOT not in st.wins
+        assert by["reopen"]["paid_wins"] == []
+    assert R.run_record(st)["state"] == R.APPLIED
+
+
 # ── G1 invariants ───────────────────────────────────────────────────────────
 
 
