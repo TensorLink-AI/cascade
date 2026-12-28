@@ -78,6 +78,7 @@ import numpy as np
 from .config import aug_from_other_suites, public_keep
 from .events import emit
 from .pod import PodHandle, PodInfraError
+from .windows import live_rules_needed, live_rules_record
 
 log = logging.getLogger("cascade.laneb_arch.dispatch")
 
@@ -448,6 +449,15 @@ class HostWindows:
         if len(arrays) != int(reply.get("arrays", -1)):
             raise DispatchError("eval host windows: npz does not match the reply")
         return reply, arrays
+
+
+def check_live_rules_echo(request: Mapping, reply: Mapping) -> None:
+    """Owner 2026-12-28: a request carrying lane B's live rules needs the
+    eval host to echo exactly them; a host whose release predates them
+    ignores the key (and would cut lane D's windows), so it is refused."""
+    if "live_rules" in request and reply.get("live_rules") != request["live_rules"]:
+        raise DispatchError("eval host did not apply lane B's live rules "
+                            f"(echo {reply.get('live_rules')!r}): sync its code")
 
 
 def job_windows(reply: Mapping, arrays: Mapping, key: str) -> list[dict]:
@@ -1325,13 +1335,19 @@ class Dispatcher:
             draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
             pub = {"draws": draws, "series": draw_series(draws),
                    "n_keep": public_keep(self.rt.cfg)}
-        return {"schema": "laneb-arch-host-windows-request/1",
-                "snapshot": str(p.pin["snapshot"]), "pool_sha256": str(p.pin["sha256"]),
-                "lane_d": lane_d_config_record(p.lane_d_cfg),
-                "max_channels": int(p.extra["max_channels"]), "block_hash": p.block_hash,
-                "live_windows": int(self.rt.cfg.live_windows),
-                "jobs": [{k: v for k, v in j.items() if k != "defence"} for j in jobs],
-                "public": pub}
+        req = {"schema": "laneb-arch-host-windows-request/1",
+               "snapshot": str(p.pin["snapshot"]), "pool_sha256": str(p.pin["sha256"]),
+               "lane_d": lane_d_config_record(p.lane_d_cfg),
+               "max_channels": int(p.extra["max_channels"]), "block_hash": p.block_hash,
+               "live_windows": int(self.rt.cfg.live_windows),
+               "jobs": [{k: v for k, v in j.items() if k != "defence"} for j in jobs],
+               "public": pub}
+        # owner 2026-12-28: lane B's own live rules, sent only when they differ
+        # from lane D's (so lane D's rules need no eval-host update)
+        rules = live_rules_record(self.rt.cfg, p.lane_d_cfg)
+        if live_rules_needed(rules, p.lane_d_cfg):
+            req["live_rules"] = rules
+        return req
 
     def run_boundary(self, boundary: int) -> list[str]:
         """Plan and run this boundary's jobs; returns their final statuses."""
@@ -1358,9 +1374,14 @@ class Dispatcher:
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
             return []
-        reply, arrays = self.host.windows(self.host_request(p, jobs))
+        req = self.host_request(p, jobs)
+        reply, arrays = self.host.windows(req)
         if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
             raise DispatchError("eval host answered another pool snapshot")
+        check_live_rules_echo(req, reply)
+        rec = {**live_rules_record(self.rt.cfg, p.lane_d_cfg),
+               "pool": "lane_b" if getattr(self.rt.cfg, "live_pool_pins", "") else "lane_d"}
+        p = dc_replace(p, extra={**p.extra, "live_rules": rec})
         public = public_windows(reply, arrays)
         if reply.get("public_revisions"):
             emit("dispatch", "info", "", boundary=boundary, public="bench",
@@ -1494,7 +1515,10 @@ class Dispatcher:
             code_bundle=bundle, live=live, public=public,
             aug_public=tuple(p.extra.get("aug_public") or ()),
             block_hash=p.block_hash, work=self.cfg.work_dir,
-            extra={"entry_dir": entry_dir}, pool_sha256=str(p.pin["sha256"]),
+            extra={"entry_dir": entry_dir,
+                   **({"live_rules": p.extra["live_rules"]}
+                      if p.extra.get("live_rules") else {})},
+            pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
 
     def _bundle_once(self, root: Path) -> Callable[[], tuple[bytes, str]]:
@@ -1574,8 +1598,15 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
         from ..shared.config.lane_d_ops import lane_d_ops_config
         from .handshake import POD_MEM_HEADROOM_MB
 
-        cfg =load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir, overrides={
-            "min_host_ram_mb": int(rt.cfg.host_mem_cap_mb) + POD_MEM_HEADROOM_MB})
+        over = {"min_host_ram_mb": int(rt.cfg.host_mem_cap_mb) + POD_MEM_HEADROOM_MB}
+        if getattr(rt.cfg, "live_pool_pins", ""):
+            # owner 2026-12-28: lane B's own unfiltered pool (its pins on the
+            # box, its snapshots on the lane D eval host); lane D's untouched
+            over.update(pool_pins=Path(rt.cfg.live_pool_pins),
+                        eval_pool_root=str(rt.cfg.live_pool_root))
+            log.info("lane B arch: live pool = lane B's own (%s on the eval host)",
+                     rt.cfg.live_pool_root)
+        cfg = load_dispatch_config(lane_d_inputs, state_dir=rt.state_dir, overrides=over)
         ops = lane_d_ops_config(validator.cfg)
         vault = S3VaultStorage(VaultClient(VaultEndpoint.from_storage(
             validator.cfg.storage, bucket=ops.vault_bucket)))
@@ -1593,5 +1624,5 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
 
 __all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
            "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "aug_public_windows",
-           "build_dispatcher", "fetch_lane_d_checkpoint", "fetch_reference", "job_windows",
+           "build_dispatcher", "check_live_rules_echo", "fetch_lane_d_checkpoint", "fetch_reference", "job_windows",
            "latest_pin", "load_dispatch_config", "public_windows", "reference_context"]

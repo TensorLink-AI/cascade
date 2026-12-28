@@ -68,8 +68,11 @@ tree). Miner code only runs inside the sandbox (namespaces, chroot, nobody,
 seccomp, cgroup caps).
 
 - **Windows like lane D.** Lane B draws its own fresh live windows from the
-  lane D live pool (one window per series per job), each at its own GIFT band
-  horizon, plus a public half (below). A multichannel
+  lane D live pool, or from lane B's own pool when one is configured (one
+  window per series per job). Each window has its own GIFT band horizon,
+  except that lane B's short band is shorter (see
+  [Live windows](#live-windows-owner-2026-12-28)). A public half is drawn as
+  well (below). A multichannel
   live-pool panel is one `(C, L)` window: one joint forecast over the channels,
   scored per channel, then averaged (`cascade.shared.lane_d_panels`).
 - **Public half from the benchmark suites (owner 2026-12-23).** With
@@ -196,6 +199,74 @@ seccomp, cgroup caps).
   has no verdict row, so satellites never see it. Operators can print the
   table with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest
   <d>` (read only).
+
+## Live windows (owner 2026-12-28)
+
+Lane B's live windows used lane D's rules unchanged, so few were eligible.
+At snapshot `pool_d-1798437600` a waiting entry had about 150 to 195 of the
+400 it needs. There were three causes:
+
+- lane D's short band is 64 points, so an hourly series only qualified about
+  67 h after the bound;
+- the 6 h over-lag limit removed about 1,174 of the 2,515 series;
+- lane D's pool holds only part of what the forge selects.
+
+Three `[lane_b_arch]` knobs in `laneb_arch.toml` change this for lane B only.
+They are main-only (the frozen satellites never read them). Lane D's pool,
+its pins and its `[lane_d]` terms do not change.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `live_short_horizons` | `{ subdaily = 32, daily = 32 }` | The short band's horizon per frequency class (`subdaily`, `daily`, `weekly`, `monthly`, `quarterly`, `yearly`). A short-band window whose class is listed with a smaller `h` becomes its newest `h` points: the window lane D's band rule would cut at that horizon, with its history ending at the new cut. It only ever shortens. Values are multiples of 32 in [32, 2048]. `{}` keeps lane D's GIFT bands. |
+| `live_max_mirror_lag_hours` | `168.0` | Lane B's `over_lag` limit (lane D's is 6 h). |
+| `live_pool_pins`, `live_pool_root` | `""`, `""` | Lane B's own pool: its pins file on the box and its snapshot root on the lane D eval host. Set both or neither. Neither means lane D's `pool_pins` and `eval_pool_root`. |
+
+Sub-daily series get 32 points. Daily stays at 32, which is already GIFT's
+daily short band: 32 points (one model patch) is the shortest horizon any
+lane B or lane D window has been scored at, and every band is a whole number
+of patches, so an entry is never asked for a partial patch. Daily series
+therefore still need about 32 days after the bound, so they add almost
+nothing to the live half.
+
+The looser lag limit is safe because every other window rule stays lane D's
+(`lane_d_forward.window_reason`): missing clocks, unlisted feed, forecast
+product, the per-point clock rule, S0 presence and backfill. Under the
+per-point rule, every target point must have both its data time and its
+first-seen time strictly after `max(T_E, T_K) + forward_margin`. A window
+with any target point first seen at or before the bound is refused at any lag
+limit (`tests/unit/test_laneb_arch_live_windows.py`). One window per series
+per job (REVIEW lesson 1), the per-source cap and `live_windows` (2000) also
+stay as they are.
+
+The box sends the rules to the eval host in the windows request as a
+`laneb-live-rules/1` record, but only when they differ from lane D's. The
+eval host applies them and echoes the record. The box refuses a reply
+without the echo (`check_live_rules_echo`), because an eval host on an older
+release would silently cut lane D's windows. Every verdict row carries the
+record, plus `pool` (`lane_b` or `lane_d`), as the additive field
+`live_rules`. The frozen 890fe6d1 checker reads only a row's verdict fields,
+so these rows pass it (`test_g2_frozen_passes_rows_judged_on_lane_b_s_own_live_rules`).
+
+**Lane B's own pool.** With `[pool_d_builder] laneb_pool_prefix` set (for
+example `"pool_b"`; see `deploy/laned/elastic.toml`), each builder run does
+a second build once lane D's snapshot is published and its state pushed. That
+build is a `pool_d/1` snapshot of every series the forge selected, built with
+`laneb_build_args` only and never lane D's `build_args`. Refused and
+quarantined series are still left out, because the builder never writes
+them. It is published under that prefix in the same private bucket.
+
+The second build keeps its own frontier priors in
+`<work_root>/prior_<prefix>`, the newest `laneb_prior_keep` (56) on the
+builder. A builder replaced without them starts with empty frontiers, so
+windows fail closed as `absent_from_s0` until new priors accrue. Dropping old
+priors only makes S0 later, which is stricter. If the lane B build fails, the
+run only logs a warning; lane D's snapshot is already out.
+
+The box pins the second build with `python -P -m cascade.pool.pool_d_publish
+sync --prefix pool_b --pins <live_pool_pins> --local-root <dir> --from-block
+<head>` and mirrors it to the eval host under `live_pool_root`, the same way
+as lane D's pins. The host cuts lane B's windows from it through
+`cascade.laneb_arch.host_windows`, given `--pool-root` = `live_pool_root`.
 
 ## Augmentation guard (edge retention, owner 2026-12-26)
 
@@ -552,7 +623,8 @@ sit there as a commented block (the template stays unarmed).
      the current lane D king (and a sitting arch king) the same way;
    - the lane D eval host cuts the windows (`cascade.laneb_arch.host_windows`,
      under the host's request lock): each job's lane B live draw from the
-     newest pinned `pool_d` snapshot, and the public half: the benchmark
+     newest pinned `pool_d` snapshot (lane B's own pool with `live_pool_pins`
+     / `live_pool_root`), cut by lane B's live rules, and the public half: the benchmark
      suites' draw from the host's copy under `public_bench_root` when
      `public_suites` is set, else lane D's public draw read from the host's
      mirror. The box never loads a snapshot or a suite;

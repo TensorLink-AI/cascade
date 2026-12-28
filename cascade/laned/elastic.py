@@ -152,6 +152,18 @@ class BuilderConfig:
     host_name: str = ""
     known_hosts: str = ""
     build_args: tuple[str, ...] = ()                       # extra pool_d_build flags
+    # Owner 2026-12-28 (lane B: more live target windows): after lane D's build
+    # is published and its state pushed, the same run builds a SECOND pool_d/1
+    # snapshot for lane B only, with ``laneb_build_args`` and NONE of
+    # ``build_args`` (lane D's own build flags, whatever selection or caps
+    # they carry: every series the forge selected, still without refused
+    # and quarantined series), published under ``laneb_pool_prefix`` in the same private
+    # bucket. Its frontier priors are its own (``<work_root>/prior_<prefix>``,
+    # the newest ``laneb_prior_keep`` kept on the builder). A lane B failure
+    # only warns: lane D's snapshot is already out. "" = off.
+    laneb_pool_prefix: str = ""
+    laneb_build_args: tuple[str, ...] = ()
+    laneb_prior_keep: int = 56
 
 
 @dataclass(frozen=True)
@@ -260,13 +272,20 @@ def _builder_from(t: Mapping) -> BuilderConfig:
         keep_warm=bool(t.get("keep_warm", d.keep_warm)),
         types=types_t,
         build_args=tuple(str(x) for x in t.get("build_args", d.build_args)),
+        laneb_build_args=tuple(str(x) for x in t.get("laneb_build_args", d.laneb_build_args)),
+        laneb_prior_keep=_num(t, "laneb_prior_keep", d.laneb_prior_keep, lo=1, integer=True),
         provider=str(provider),
         port=_num(t, "port", d.port, lo=1, integer=True),
         **{k: str(t.get(k, getattr(d, k))) for k in (
             "api_key_env", "ssh_key_id_env", "ssh_user", "ssh_key_path", "workdir",
             "forge_dir", "work_root", "env_file", "remote_env_file", "release_dir",
-            "chain_toml", "host", "host_name", "known_hosts")},
+            "chain_toml", "host", "host_name", "known_hosts", "laneb_pool_prefix")},
     )
+    if out.laneb_pool_prefix and (
+            not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", out.laneb_pool_prefix)
+            or out.laneb_pool_prefix == "pool_d"):
+        raise ElasticError("usage", "[pool_d_builder] laneb_pool_prefix must be a plain "
+                                    "lowercase name other than lane D's 'pool_d'")
     standing = out.provider == STANDING_BUILDER_PROVIDER
     if standing and not (out.host and out.host_name):
         raise ElasticError("usage", "[pool_d_builder] provider = 'lium' is a standing pod: "
@@ -1195,8 +1214,47 @@ def builder_run_script(b: BuilderConfig, *, as_of_ts: int, now_ts: int, started_
         "step state_push",
         f".venv/bin/cascade-laned elastic state-push --chain-toml chain.toml "
         f"--forge-dir {q(b.forge_dir)} --pool-d {q(out)}",
+        *laneb_pool_lines(b, as_of_ts=as_of_ts, fs=fs, lanea=lanea, py=py),
         "step done",
     ])
+
+
+def laneb_pool_lines(b: BuilderConfig, *, as_of_ts: int, fs: str, lanea: str,
+                     py: str) -> list[str]:
+    """Owner 2026-12-28: lane B's own unfiltered pool (``laneb_pool_prefix``;
+    [] when off). Runs after lane D's publish and state-push, with
+    ``laneb_build_args`` only (never lane D's ``build_args``), its own priors, and never fails the run (lane D is already out)."""
+    if not b.laneb_pool_prefix:
+        return []
+    q = shlex.quote
+    pre = b.laneb_pool_prefix
+    out = f"{b.work_root}/out_{pre}/{as_of_ts}"
+    prior = f"{b.work_root}/prior_{pre}"
+    snap = f"{prior}/pool_d-{int(as_of_ts)}"
+    keep = int(b.laneb_prior_keep)
+    extra = " ".join(q(x) for x in b.laneb_build_args)
+    build = " ".join(x for x in (
+        f"{py} cascade.pool.pool_d_build --forge-dir {q(b.forge_dir)} --first-seen-dir {q(fs)}",
+        f"--lane-a-pool {q(lanea)} --out {q(out)} --as-of-ts {int(as_of_ts)}",
+        "--chain-toml chain.toml", extra, "\"${bprior[@]}\"") if x)
+    publish = (f"{py} cascade.pool.pool_d_publish publish --pool-d {q(out)} "
+               f"--chain-toml chain.toml --prefix {q(pre)} "
+               "--started-ts \"$lb_started\" --finished-ts \"$lb_finished\"")
+    return [
+        "step laneb_pool",
+        "lb_started=\"$(date +%s)\"",
+        f"rm -rf -- {q(out)}",
+        f"mkdir -p {q(prior)}",
+        "bprior=()",
+        f"for d in {q(prior)}/*/; do [ -f \"$d/metadata.json\" ] && "
+        "bprior+=(--prior-dir \"$d\"); done",
+        f"if {build} && lb_finished=\"$(date +%s)\" && {publish}; then "
+        f"mkdir -p {q(snap)} && cp {q(out + '/metadata.json')} {q(snap + '/metadata.json')}; "
+        f"ls -1d {q(prior)}/pool_d-*/ | sort -r | tail -n +{keep + 1} | xargs -r rm -rf --; "
+        f"echo \"pool_b: lane B pool pool_d-{int(as_of_ts)} published under {pre}\" >&2; "
+        "else echo \"pool_b: WARN lane B pool build/publish failed; lane D's snapshot is "
+        "unaffected\" >&2; fi",
+    ]
 
 
 def builder_run_steps(cfg: ElasticConfig, inst: Mapping, *, now_ts: int

@@ -3,6 +3,11 @@
 PLAN §5 / §12 hardening: lane D's live targets become public within its
 48 h lag, so lane B NEVER reuses lane D's draw or lane D's eligibility clock.
 
+* **Lane B's own live rules** (owner 2026-12-28, ``[lane_b_arch]
+  live_short_horizons`` / ``live_max_mirror_lag_hours``): the short band is
+  cut shorter per frequency class (:func:`shorten_short_band`; sub-daily 32
+  points, lane D's 64) and the ``over_lag`` limit is lane B's own
+  (:func:`eligible_live`); every other rule below is lane D's, unchanged.
 * **Eligibility** is lane D's full window rule (``lane_d_forward.
   window_reason`` with ``embargo=False``) evaluated at LANE B's own bound
   ``max(T_E, T_K) + forward_margin``, keyed by the lane B entry's own reveal
@@ -92,22 +97,112 @@ def lane_b_bound(*, t_entry: int, t_king: int | None, forward_margin_hours: floa
 
 def eligible_live(pool: Mapping, *, t_entry: int, t_king: int | None,
                   forward_margin_hours: float, lane_d_cfg,
-                  meta: Mapping | None = None, picks: Mapping | None = None) -> list[dict]:
+                  meta: Mapping | None = None, picks: Mapping | None = None,
+                  max_mirror_lag_hours: float | None = None) -> list[dict]:
     """The candidates of a loaded lane D ``pool_d/1`` snapshot that pass
     lane D's FULL §1.3 window rule (``window_reason(..., embargo=False)``:
     missing clocks, unlisted feed, ``forecast_product``, ``over_lag``,
     before-margin / publish-ahead / late-mirror, absent-from-S0 and
     backfill) at LANE B's own bound (security audit 2026-12-08, item 4).
-    Lane D's draw and its embargo are not used."""
+    Lane D's draw and its embargo are not used.
+
+    ``max_mirror_lag_hours`` (owner 2026-12-28, ``[lane_b_arch]
+    live_max_mirror_lag_hours``; ``None`` = lane D's ``max_mirror_lag_hours``)
+    is the ONLY rule lane B may loosen: the ``over_lag`` limit. Every other
+    rule is lane D's, unchanged, above all the per-point clocks: every target
+    point's data time AND first-seen time strictly after the bound."""
     from ..validator.lane_d_forward import window_reason
 
+    cfg = lane_d_cfg
+    if max_mirror_lag_hours is not None:
+        import dataclasses
+
+        cfg = dataclasses.replace(lane_d_cfg, max_mirror_lag_hours=float(max_mirror_lag_hours))
     bound = lane_b_bound(t_entry=t_entry, t_king=t_king,
                          forward_margin_hours=forward_margin_hours)
     feeds = pool.get("feeds") or {}
     keep = [w for w in pool.get("windows", ())
-            if w.get("window_id") and window_reason(w, feeds, bound, lane_d_cfg,
+            if w.get("window_id") and window_reason(w, feeds, bound, cfg,
                                                      embargo=False) is None]
     return live_candidates_from_pool({"windows": keep}, meta, picks)
+
+
+# ── lane B's own live rules (owner 2026-12-28 "lane B: more live target windows") ──
+
+def live_rules_record(arch_cfg, lane_d_cfg) -> dict:
+    """Lane B's live window rules in force, as the plain record the eval host
+    applies and every verdict row carries: the short band's horizon per
+    frequency class (``live_short_horizons``) and the over-lag limit
+    (``live_max_mirror_lag_hours``)."""
+    from .config import DEFAULT_LIVE_SHORT_HORIZONS, LIVE_RULES_SCHEMA
+
+    short = getattr(arch_cfg, "live_short_horizons", DEFAULT_LIVE_SHORT_HORIZONS)
+    lag = getattr(arch_cfg, "live_max_mirror_lag_hours", None)
+    if lag is None:
+        lag = float(lane_d_cfg.max_mirror_lag_hours)
+    return {"schema": LIVE_RULES_SCHEMA,
+            "short_horizons": {str(k): int(short[k]) for k in sorted(short)},
+            "max_mirror_lag_hours": float(lag)}
+
+
+def live_rules_needed(rec: Mapping, lane_d_cfg) -> bool:
+    """Whether ``rec`` differs from lane D's own rules (no short-band
+    override, lane D's lag limit); only then is it sent to the eval host, so
+    the lane D rules need no eval-host update."""
+    return bool(rec.get("short_horizons")) or \
+        float(rec["max_mirror_lag_hours"]) != float(lane_d_cfg.max_mirror_lag_hours)
+
+
+def parse_live_rules(rec) -> tuple[dict, float]:
+    """``(short_horizons, max_mirror_lag_hours)`` of a :func:`live_rules_record`
+    (eval-host side); ``ValueError`` on anything else (fail closed)."""
+    from .config import LIVE_RULES_SCHEMA, live_short_horizon_problems
+
+    if not isinstance(rec, Mapping) or rec.get("schema") != LIVE_RULES_SCHEMA \
+            or set(rec) != {"schema", "short_horizons", "max_mirror_lag_hours"}:
+        raise ValueError(f"live_rules is not a {LIVE_RULES_SCHEMA} record")
+    short = rec["short_horizons"]
+    problems = live_short_horizon_problems(short)
+    lag = rec["max_mirror_lag_hours"]
+    if isinstance(lag, bool) or not isinstance(lag, (int, float)) or not math.isfinite(lag) \
+            or lag <= 0:
+        problems.append("live_rules.max_mirror_lag_hours must be a finite number > 0")
+    if problems:
+        raise ValueError("; ".join(problems))
+    return {str(k): int(v) for k, v in short.items()}, float(lag)
+
+
+def _shortened(w: dict, h: int, history_length: int) -> dict:
+    """The newest ``h`` points of a short-band window as their own window:
+    exactly the window lane D's band rule cuts at horizon ``h``
+    (``band_slots``' newest slot, history every point before the cut, at most
+    ``history_length``), its clocks the tail of the window's clocks."""
+    from ..validator.lane_d import window_id
+
+    k = int(w["h"]) - int(h)
+    hist = np.concatenate([np.asarray(w["history"]), np.asarray(w["target"])[..., :k]],
+                          axis=-1)[..., -int(history_length):]
+    t_ts, t_seen = w["target_ts"][k:], w["first_seen_ts"][k:]
+    return {**w, "window_id": window_id(str(w["series_id"]), t_ts, int(h)), "h": int(h),
+            "target_ts": t_ts, "first_seen_ts": t_seen, "end_ts": int(t_ts[-1]),
+            "history": hist, "target": np.asarray(w["target"])[..., k:]}
+
+
+def shorten_short_band(windows, short_horizons: Mapping, *, history_length: int) -> list[dict]:
+    """Owner 2026-12-28 (lane B only): every SHORT-band window whose frequency
+    class has a ``short_horizons`` entry below its band horizon is replaced by
+    its newest ``short_horizons[class]`` points (:func:`_shortened`). Other
+    bands, other classes and the fixed-horizon rule (no ``band``) are left as
+    they are: the override only ever shortens."""
+    from ..shared.lane_d_horizons import cell_class
+
+    out = []
+    for w in windows:
+        h = short_horizons.get(cell_class(w.get("freq"))) if w.get("band") == "short" else None
+        if h is not None and w.get("h") is not None and int(h) < int(w["h"]):
+            w = _shortened(w, int(h), history_length)
+        out.append(w)
+    return out
 
 
 def series_key(w: Mapping) -> str:
@@ -217,17 +312,31 @@ def _dead_target_channels_out(w: dict) -> dict:
 
 
 def load_live_pool(pool_dir, lane_d_cfg, *, block_hash: str | None,
-                   max_channels: int) -> tuple[dict, dict]:
+                   max_channels: int, short_horizons: Mapping | None = None
+                   ) -> tuple[dict, dict]:
     """One ``pool_d/1`` snapshot loaded exactly as lane D judges it:
     ``load_pool_for`` (the ``[lane_d]`` band rule: every window its own
     ``h`` / ``band``; bands off = the fixed horizon) and lane D's channel
     pick (``_pick_channels`` at the boundary ``block_hash`` and ``[generator]
     max_channels``), after a dead-target channel was moved to the empty ones
     (:func:`_dead_target_channels_out`). Returns ``(pool, picks)``; feed it
-    to :func:`eligible_live` (lane B's own bound and draw are unchanged)."""
+    to :func:`eligible_live` (lane B's own bound and draw are unchanged).
+
+    ``short_horizons`` (owner 2026-12-28, ``[lane_b_arch]
+    live_short_horizons``; ``None`` / empty = lane D's bands, byte for byte):
+    lane B's shorter short-band targets (:func:`shorten_short_band`), cut
+    before the dead-channel move and the channel pick."""
     from ..validator.lane_d import _pick_channels, load_pool_for
 
     pool = load_pool_for(pool_dir, lane_d_cfg)
+    if short_horizons:
+        import json
+        from pathlib import Path
+
+        meta = json.loads((Path(pool_dir) / "metadata.json").read_text(encoding="utf-8"))
+        pool["windows"] = shorten_short_band(
+            pool["windows"], short_horizons,
+            history_length=int(meta.get("history_length") or 16384))
     pool["windows"] = [_dead_target_channels_out(w) for w in pool["windows"]]
     picks = _pick_channels([pool], block_hash, int(max_channels))
     return pool, picks

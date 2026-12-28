@@ -35,6 +35,13 @@ Request (JSON on stdin)::
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
                   "n_keep": int, "aug_n_keep": int (optional)}}
 
+With ``live_rules`` (owner 2026-12-28, a ``laneb-live-rules/1`` record:
+``{"schema", "short_horizons": {frequency class: h}, "max_mirror_lag_hours"}``)
+the live candidates are cut by lane B's own rules (:func:`.windows.
+shorten_short_band`, :func:`.windows.eligible_live`'s lag limit) and the reply
+echoes the record it applied (``live_rules``); a host without this code
+ignores the key, and the box then refuses the reply.
+
 With ``aug_n_keep`` (augmentation guard on, owner 2026-12-27) the reply also
 carries ``aug_public``: that many candidates from the configured suites the
 settlement did NOT draw (:func:`.bench_public.aug_windows_from_suites`), the
@@ -104,8 +111,10 @@ def stub(rec: Mapping) -> dict:
 
 
 def cut_jobs(pool: Mapping, picks: Mapping, meta: Mapping, jobs: Sequence[Mapping], *,
-             lane_d_cfg, live_windows: int, block_hash: str, arrays: dict) -> dict:
-    """``{key: {"stubs": [...], "drawn": [...]}}`` for every job."""
+             lane_d_cfg, live_windows: int, block_hash: str, arrays: dict,
+             max_mirror_lag_hours: float | None = None) -> dict:
+    """``{key: {"stubs": [...], "drawn": [...]}}`` for every job
+    (``max_mirror_lag_hours``: lane B's over-lag limit, ``None`` = lane D's)."""
     from types import SimpleNamespace
 
     from .config import Timing
@@ -117,7 +126,8 @@ def cut_jobs(pool: Mapping, picks: Mapping, meta: Mapping, jobs: Sequence[Mappin
         cands = eligible_live(pool, t_entry=int(job["t_entry"]),
                               t_king=None if job.get("t_king") is None else int(job["t_king"]),
                               forward_margin_hours=float(job["forward_margin_hours"]),
-                              lane_d_cfg=lane_d_cfg, meta=meta, picks=picks)
+                              lane_d_cfg=lane_d_cfg, meta=meta, picks=picks,
+                              max_mirror_lag_hours=max_mirror_lag_hours)
         tm = Timing(float(job["forward_margin_hours"]), 0.0, float(job["per_source_cap"]),
                     "host")
         drawn = live_draw(cands, SimpleNamespace(live_windows=int(live_windows)),
@@ -145,7 +155,7 @@ def annotate_public(windows: Sequence[Mapping], draws: Sequence[Mapping]) -> lis
 
 def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=None) -> dict:
     from ..validator.lane_d import lane_d_config_from_record
-    from .windows import load_live_pool, series_meta
+    from .windows import load_live_pool, parse_live_rules, series_meta
 
     req = json.loads(raw.decode("utf-8"))
     if not isinstance(req, dict) or req.get("schema") != REQUEST_SCHEMA:
@@ -154,16 +164,22 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     if "/" in snap or not snap.startswith("pool_d-"):
         raise ValueError(f"bad snapshot name {snap!r}")
     lane_d_cfg = lane_d_config_from_record(req["lane_d"])
+    # owner 2026-12-28: lane B's own live rules (shorter short band, looser
+    # over-lag limit); absent = lane D's rules. Echoed in the reply, so the box
+    # refuses a host that ignored them.
+    rules = req.get("live_rules")
+    short, lag = parse_live_rules(rules) if rules is not None else ({}, None)
     pool_dir = Path(pool_root) / snap
     pool, picks = load_live_pool(pool_dir, lane_d_cfg, block_hash=str(req["block_hash"]),
-                                 max_channels=int(req["max_channels"]))
+                                 max_channels=int(req["max_channels"]), short_horizons=short)
     if str(pool.get("sha256")) != str(req["pool_sha256"]):
         raise ValueError(f"{snap}: sha256 {pool.get('sha256')} is not the pinned "
                          f"{req['pool_sha256']}")
     arrays: dict = {}
     jobs = cut_jobs(pool, picks, series_meta(pool_dir), req.get("jobs") or [],
                     lane_d_cfg=lane_d_cfg, live_windows=int(req["live_windows"]),
-                    block_hash=str(req["block_hash"]), arrays=arrays)
+                    block_hash=str(req["block_hash"]), arrays=arrays,
+                    max_mirror_lag_hours=lag)
     public = []
     revisions = None
     aug_public = None
@@ -207,6 +223,9 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     tmp.replace(out)
     reply = {"schema": REPLY_SCHEMA, "ok": True, "pool_sha256": str(pool.get("sha256")),
              "jobs": jobs, "public": public, "arrays": len(arrays)}
+    if rules is not None:
+        reply["live_rules"] = {"schema": rules["schema"], "short_horizons": short,
+                               "max_mirror_lag_hours": lag}
     if revisions is not None:
         reply["public_revisions"] = dict(revisions)
     if aug_public is not None:

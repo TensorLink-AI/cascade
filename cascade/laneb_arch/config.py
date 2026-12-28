@@ -62,6 +62,44 @@ _REF_HEX40 = re.compile(r"[0-9a-f]{40}")
 _REF_HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
+LIVE_RULES_SCHEMA = "laneb-live-rules/1"
+# the frequency classes of lane D's equal-weight cells (lane_d_horizons.CELL_CLASS)
+LIVE_HORIZON_CLASSES = ("subdaily", "daily", "weekly", "monthly", "quarterly", "yearly")
+# Owner 2026-12-28: 32 points for sub-daily series (lane D's short band is 64,
+# so an hourly series qualified only ~67 h after the bound). Daily stays 32:
+# one 32-point patch is the shortest horizon every scored window has ever had
+# (every lane B / lane D band is a whole number of patches, so an entry is
+# never asked for a partial patch); GIFT's daily short band is already 32.
+DEFAULT_LIVE_SHORT_HORIZONS = {"subdaily": 32, "daily": 32}
+# Owner 2026-12-28: lane B's over_lag limit (lane D: 6 h; ~1,174 of 2,515
+# series were over it). The per-point first-seen > bound rule is what keeps a
+# window unseen, so this only drops feeds a week or more behind their source.
+DEFAULT_LIVE_MAX_MIRROR_LAG_HOURS = 168.0
+
+
+def live_short_horizon_problems(table) -> list[str]:
+    """Why ``table`` (``[lane_b_arch] live_short_horizons``) is not ``{frequency
+    class: h}`` with every ``h`` a whole number of 32-point patches in
+    ``[32, 2048]``."""
+    from collections.abc import Mapping
+
+    from ..shared.lane_d_horizons import MAX_HORIZON_CAP, PATCH_POINTS
+
+    if not isinstance(table, Mapping):
+        return ["live_short_horizons must be a table {frequency class: points}"]
+    out = []
+    bad = sorted(set(map(str, table)) - set(LIVE_HORIZON_CLASSES))
+    if bad:
+        out.append(f"live_short_horizons: unknown frequency classes {bad} "
+                   f"(known {list(LIVE_HORIZON_CLASSES)})")
+    for k, v in table.items():
+        if isinstance(v, bool) or not isinstance(v, int) or v < PATCH_POINTS \
+                or v > MAX_HORIZON_CAP or v % PATCH_POINTS:
+            out.append(f"live_short_horizons.{k} must be a multiple of {PATCH_POINTS} "
+                       f"in [{PATCH_POINTS}, {MAX_HORIZON_CAP}]")
+    return out
+
+
 @dataclass(frozen=True)
 class ArchConfig:
     enabled: bool = False
@@ -133,6 +171,24 @@ class ArchConfig:
     public_suites: tuple = ()
     public_bench_root: str = "/data/bench"
     forward_margin_hours: float = 1.0   # every target point after reveal + margin
+    # owner 2026-12-28 ("lane B: more live target windows"), lane B ONLY (lane
+    # D's pool, pins and [lane_d] terms are untouched; main-only, the frozen
+    # satellites never read these):
+    # * live_short_horizons: the short band's horizon per frequency class of
+    #   lane B's LIVE windows ({} = lane D's GIFT bands; only ever shortens;
+    #   multiples of 32). Sub-daily 32 (lane D 64), daily 32 (= GIFT's).
+    # * live_max_mirror_lag_hours: lane B's over_lag limit (lane D's [lane_d]
+    #   max_mirror_lag_hours is 6). Every other window rule stays lane D's,
+    #   above all every target point first seen AND dated after the bound.
+    # * live_pool_pins / live_pool_root: lane B's OWN pool (the builder's
+    #   unfiltered build, [pool_d_builder] laneb_pool_prefix): its pins file on
+    #   the box and its snapshot root on the lane D eval host. Both empty =
+    #   lane D's pool_d pins and eval_pool_root (the rule before 2026-12-28).
+    live_short_horizons: dict = field(
+        default_factory=lambda: dict(DEFAULT_LIVE_SHORT_HORIZONS))
+    live_max_mirror_lag_hours: float = DEFAULT_LIVE_MAX_MIRROR_LAG_HOURS
+    live_pool_pins: str = ""
+    live_pool_root: str = ""
     eval_delay_hours: float = 24.0      # first judged >= this after the entry's reveal
     window_ratio_floor: float = 0.5     # lane D's per-window clamp (clamped_log_ratios)
     batch_windows: int = 64             # windows per forecast batch (every batch is timed)
@@ -280,6 +336,7 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("singleton_audit_fraction must be in (0, 1]")
     if not 0.0 < c.singleton_tol <= 1e-2:
         out.append("singleton_tol must be in (0, 0.01]")
+    out += live_rule_problems(c)
     out += public_suite_problems(c)
     out += aug_config_problems(c)
     out += side_config_problems(c)
@@ -305,6 +362,24 @@ def lineage_mode_in_force(c) -> str:
         return "off"
     mode = getattr(c, "lineage_mode", "off")
     return mode if mode in ("off", "shadow", "enforce") else "off"
+
+
+def live_rule_problems(c: ArchConfig) -> list[str]:
+    """Lane B's own live window knobs (owner 2026-12-28)."""
+    out = list(live_short_horizon_problems(c.live_short_horizons))
+    v = c.live_max_mirror_lag_hours
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v <= 0:
+        out.append("live_max_mirror_lag_hours must be a finite number > 0")
+    pins, root = c.live_pool_pins, c.live_pool_root
+    if not isinstance(pins, str) or not isinstance(root, str):
+        return out + ["live_pool_pins / live_pool_root must be strings"]
+    if bool(pins) != bool(root):
+        out.append("live_pool_pins and live_pool_root are set together (lane B's own pool: "
+                   "its pins on the box, its snapshots on the eval host) or not at all")
+    for k, v in (("live_pool_pins", pins), ("live_pool_root", root)):
+        if v and (not v.startswith("/") or ".." in v.split("/")):
+            out.append(f"{k} must be an absolute path without '..'")
+    return out
 
 
 def public_suite_problems(c: ArchConfig) -> list[str]:
@@ -556,6 +631,9 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "aug_families" in table and isinstance(table["aug_families"], list):
         # owner 2026-12-26: the augmentation guard's families (a TOML array)
         table = {**table, "aug_families": tuple(table["aug_families"])}
+    if "live_short_horizons" in table and isinstance(table["live_short_horizons"], dict):
+        # owner 2026-12-28: a TOML table {frequency class: points}
+        table = {**table, "live_short_horizons": dict(table["live_short_horizons"])}
     if "reference" in table:
         # [lane_b_arch.reference] (owner 2026-12-21): a sub-table; anything
         # else is refused by config_problems ("reference must be a table")

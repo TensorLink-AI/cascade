@@ -539,6 +539,9 @@ def _provenance(ctx: JobContext, key: str, job: dict, art, ident: dict, reply: d
             "audit_max_rel": ent.get("audit_max_rel"),
             "statistic": ctx.cfg.statistic,
             "base_model_sha256": _base_digest(ctx.cfg),
+            # owner 2026-12-28: lane B's live window rules + pool in force
+            **({"live_rules": dict(ctx.extra["live_rules"])}
+               if (ctx.extra or {}).get("live_rules") else {}),
             **facts,
             "moe_verify": {"consistency": ver.get("consistency"),
                            "ablate_all": abl.get("all_experts_zero"),

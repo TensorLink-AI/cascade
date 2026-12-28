@@ -53,3 +53,7 @@ tests/unit/test_laneb_arch_bench_public.py
 # Augmentation guard ("edge retention", owner 2026-12-26): aug windows (cascade/laneb_arch/augment.py)
 # and stats.aug_guard; off / shadow / enforce in [lane_b_arch].
 tests/unit/test_laneb_arch_augment.py
+# Lane B live windows (owner 2026-12-28): lane B's own short band (32 points sub-daily), its own
+# over-lag limit and its own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build).
+tests/unit/test_laneb_arch_live_windows.py
+docs/EVAL_POOL.md
