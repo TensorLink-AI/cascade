@@ -1,0 +1,463 @@
+"""The adaptive augmentation guard's transform registry (owner 2026-12-28,
+"Build this": the adaptive augmentation guard, layer 1). Numpy only.
+
+The 12-26 guard (:mod:`.aug_transforms`) uses three PUBLIC transform
+families. A miner can read them and train a model to undo them. The adaptive
+guard adds a PRIVATE pool of transforms that miners cannot read or predict:
+
+* the transform CODE lives in a private directory on the main validator box
+  and the lane D eval host (``[lane_d]`` / ``[lane_b_arch]``
+  ``aug_private_dir``), never in this repository. This module is only the
+  framework: the registry, the plugin loader, the salted draw and the copy
+  builder. With no private directory configured nothing here is used and the
+  guard is exactly the 12-26 one;
+* which transforms a settlement uses and their settings come from
+  ``HMAC(private salt, block hash)``. The salt is read from the environment
+  (:data:`SALT_ENV`, set from a root-only env file); it is never logged,
+  written or sent anywhere. Only seeds derived from it (HMAC outputs) leave
+  the box, to our own eval host.
+
+A private directory holds ``*.py`` plugin modules and a ``manifest.json``.
+Each module defines ``TRANSFORMS``, a list of dicts::
+
+    {"name": "jitter",                      # [a-z][a-z0-9_]*, not a public name
+     "fn": fn,                              # fn(S, rng, pool) -> (X, rec)
+     "needs_pool": False,                   # True: needs same-dataset partners
+     "min_channels": 1, "min_length": 0}
+
+``fn`` receives the WHOLE window as one ``(C, N)`` float64 series (history
+and target concatenated) and never the cut point, so every transform is one
+map over the whole series and the truth is the transformed series (the
+level_shift bug class, history shifted but target not, OPSLOG 2026-12-05,
+cannot be written against this interface). ``rng`` is the copy's own seeded
+generator: every setting must be drawn from it (continuous ranges), so a copy
+is deterministic in its seed. ``pool`` holds the same-dataset partner series
+(``needs_pool`` transforms only). The framework then enforces the NaN rule of
+:mod:`.aug_transforms`: a point missing in the input stays missing (a
+transform never invents a value the data does not have), a non-finite output
+is a failed draw, and the copy must pass :func:`.aug_transforms.aug_problem`.
+
+``manifest.json`` (schema :data:`MANIFEST_SCHEMA`) records, per transform,
+its citation, its parameter ranges and its entry test: the honest reference
+models' CRPS on the copies relative to the parents (:func:`entry_passes`).
+Only a transform whose recorded entry test passes the configured bar may
+enter the held-back or main pool (:func:`admitted`).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import importlib.util
+import os
+import re
+import stat
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from . import aug_transforms as T
+
+REGISTRY_SCHEMA = "cascade-aug-registry/1"
+MANIFEST_SCHEMA = "cascade-aug-private-manifest/1"
+MANIFEST_NAME = "manifest.json"
+SALT_ENV = "CASCADE_AUG_SALT"
+MIN_SALT_BYTES = 32
+NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+ORIGINS = ("public", "private")
+
+
+class PrivateDirError(ValueError):
+    """The private transform directory cannot be used (missing, writable by
+    others, a bad plugin, a bad manifest)."""
+
+
+class SaltError(ValueError):
+    """The salt is missing or too short. The message never holds the salt."""
+
+
+@dataclass(frozen=True)
+class Transform:
+    """One augmentation transform (module docstring)."""
+
+    name: str
+    origin: str
+    fn: Callable = field(repr=False, compare=False)
+    needs_pool: bool = False
+    min_channels: int = 1
+    min_length: int = 0
+
+    def applies(self, S: np.ndarray, n_pool: int) -> bool:
+        """Whether this transform can disguise the ``(C, N)`` series ``S``."""
+        if self.needs_pool and n_pool <= 0:
+            return False
+        return int(S.shape[0]) >= int(self.min_channels) and int(S.shape[1]) >= int(
+            self.min_length)
+
+
+def _public(name: str) -> Transform:
+    def fn(S, rng, pool=(), _n=name):
+        return T.apply(_n, S, rng, pool)
+
+    return Transform(name=name, origin="public", fn=fn, needs_pool=(name == "tsmix"),
+                     min_channels=2 if name == "mvmix" else 1)
+
+
+PUBLIC: dict[str, Transform] = {n: _public(n) for n in T.FAMILIES}
+
+
+# ── the private directory ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class PrivateRegistry:
+    """A loaded private directory: its transforms, its manifest and the
+    sha256 of its files (box and eval host compare it, so both run the same
+    transform code)."""
+
+    root: str
+    sha256: str
+    transforms: Mapping[str, Transform]
+    manifest: Mapping
+
+
+_CACHE: dict[tuple[str, str], PrivateRegistry] = {}
+_LOCK = threading.Lock()
+
+
+def _check_private_path(p: Path, *, is_dir: bool) -> None:
+    try:
+        st = p.lstat()
+    except OSError as e:
+        raise PrivateDirError(f"{p.name}: not readable ({type(e).__name__})") from e
+    if stat.S_ISLNK(st.st_mode):
+        raise PrivateDirError(f"{p.name}: a symlink (refused)")
+    if is_dir and not stat.S_ISDIR(st.st_mode):
+        raise PrivateDirError("aug_private_dir is not a directory")
+    if not is_dir and not stat.S_ISREG(st.st_mode):
+        raise PrivateDirError(f"{p.name}: not a regular file")
+    if st.st_uid != os.geteuid():
+        raise PrivateDirError(f"{p.name}: not owned by this user (refused: plugin code)")
+    if st.st_mode & 0o022:
+        raise PrivateDirError(f"{p.name}: writable by group/others (refused: plugin code)")
+
+
+def _files(root: Path) -> list[Path]:
+    out = [p for p in sorted(root.iterdir()) if p.suffix == ".py" and not p.name.startswith("_")]
+    man = root / MANIFEST_NAME
+    return out + ([man] if man.exists() else [])
+
+
+def dir_sha256(root: str | Path) -> str:
+    """sha256 over the private directory's plugin files and manifest (name
+    and bytes, sorted): what the box and the eval host compare."""
+    h = hashlib.sha256(REGISTRY_SCHEMA.encode())
+    for p in _files(Path(root)):
+        h.update(b"\0" + p.name.encode() + b"\0")
+        h.update(hashlib.sha256(p.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def _load_module(path: Path, tag: str):
+    spec = importlib.util.spec_from_file_location(f"_cascade_aug_private_{tag}_{path.stem}",
+                                                  str(path))
+    if spec is None or spec.loader is None:
+        raise PrivateDirError(f"{path.name}: not importable")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _transform_of(d, src: str) -> Transform:
+    if not isinstance(d, Mapping):
+        raise PrivateDirError(f"{src}: a TRANSFORMS entry is not a dict")
+    name = d.get("name")
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise PrivateDirError(f"{src}: bad transform name {name!r}")
+    if name in PUBLIC:
+        raise PrivateDirError(f"{src}: {name!r} is a public family name")
+    fn = d.get("fn")
+    if not callable(fn):
+        raise PrivateDirError(f"{src}: {name}: fn is not callable")
+    mc, ml = d.get("min_channels", 1), d.get("min_length", 0)
+    if type(mc) is not int or type(ml) is not int or mc < 1 or ml < 0:
+        raise PrivateDirError(f"{src}: {name}: min_channels / min_length must be ints")
+    return Transform(name=name, origin="private", fn=fn, needs_pool=bool(d.get("needs_pool")),
+                     min_channels=mc, min_length=ml)
+
+
+def load_private(root: str | Path) -> PrivateRegistry:
+    """Load (once per directory content) the private transforms at ``root``
+    (module docstring). Raises :class:`PrivateDirError`; never returns a
+    partial registry."""
+    import json
+
+    p = Path(root)
+    _check_private_path(p, is_dir=True)
+    files = _files(p)
+    for f in files:
+        _check_private_path(f, is_dir=False)
+    sha = dir_sha256(p)
+    key = (str(p.resolve()), sha)
+    with _LOCK:
+        if key in _CACHE:
+            return _CACHE[key]
+        man_path = p / MANIFEST_NAME
+        try:
+            manifest = json.loads(man_path.read_text(encoding="utf-8")) \
+                if man_path.exists() else {"schema": MANIFEST_SCHEMA, "transforms": {}}
+        except (OSError, ValueError) as e:
+            raise PrivateDirError(f"{MANIFEST_NAME}: unreadable ({type(e).__name__})") from e
+        if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA \
+                or not isinstance(manifest.get("transforms"), dict):
+            raise PrivateDirError(f"{MANIFEST_NAME}: not a {MANIFEST_SCHEMA}")
+        out: dict[str, Transform] = {}
+        for f in files:
+            if f.suffix != ".py":
+                continue
+            try:
+                mod = _load_module(f, sha[:12])
+            except PrivateDirError:
+                raise
+            except Exception as e:  # noqa: BLE001 — a broken plugin refuses the dir
+                raise PrivateDirError(f"{f.name}: import failed ({type(e).__name__}: "
+                                      f"{str(e)[:120]})") from e
+            items = getattr(mod, "TRANSFORMS", None)
+            if not isinstance(items, (list, tuple)):
+                raise PrivateDirError(f"{f.name}: no TRANSFORMS list")
+            for d in items:
+                t = _transform_of(d, f.name)
+                if t.name in out:
+                    raise PrivateDirError(f"{f.name}: {t.name!r} defined twice")
+                out[t.name] = t
+        reg = PrivateRegistry(root=str(p), sha256=sha, transforms=dict(sorted(out.items())),
+                              manifest=manifest)
+        _CACHE[key] = reg
+        return reg
+
+
+def registry(private_dir: str | None) -> dict[str, Transform]:
+    """Every known transform: the public families, plus the private ones
+    when ``private_dir`` is set."""
+    out = dict(PUBLIC)
+    if private_dir:
+        out.update(load_private(private_dir).transforms)
+    return out
+
+
+def entry_moves(entry: Mapping | None) -> dict[str, float] | None:
+    """``{model: |crps_aug / crps_parent - 1|}`` of a manifest entry's test,
+    or None when it has no usable result."""
+    test = (entry or {}).get("entry_test") if isinstance(entry, Mapping) else None
+    models = (test or {}).get("models") if isinstance(test, Mapping) else None
+    if not isinstance(models, Mapping) or not models:
+        return None
+    out = {}
+    for m, r in sorted(models.items()):
+        try:
+            cp, ca = float(r["crps_parent"]), float(r["crps_aug"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not (np.isfinite(cp) and np.isfinite(ca)) or cp <= 0.0:
+            return None
+        out[str(m)] = abs(ca / cp - 1.0)
+    return out
+
+
+def entry_passes(entry: Mapping | None, bar: float, min_copies: int = 50) -> bool:
+    """The entry test (the 12-26 standard): EVERY honest reference model's
+    mean CRPS on the copies is within ``bar`` (relative) of its mean CRPS on
+    the same parents, on at least ``min_copies`` copies per model."""
+    moves = entry_moves(entry)
+    if moves is None:
+        return False
+    models = entry["entry_test"]["models"]
+    if any(int((models[m] or {}).get("n", 0)) < int(min_copies) for m in moves):
+        return False
+    return all(v < float(bar) for v in moves.values())
+
+
+def admitted(reg: PrivateRegistry, bar: float) -> list[str]:
+    """The private transforms that may enter the held-back / main pool: in
+    the directory AND their manifest entry test passes ``bar``."""
+    man = reg.manifest.get("transforms") or {}
+    return [n for n in sorted(reg.transforms) if entry_passes(man.get(n), bar)]
+
+
+# ── the salt and the salted draw ────────────────────────────────────────────
+
+
+def load_salt(env: Mapping[str, str] | None = None) -> bytes:
+    """The private salt from :data:`SALT_ENV` (hex of at least
+    :data:`MIN_SALT_BYTES` bytes, or a raw string of at least that many
+    bytes). :class:`SaltError` (without the value) when missing or short."""
+    raw = (os.environ if env is None else env).get(SALT_ENV) or ""
+    raw = raw.strip()
+    if not raw:
+        raise SaltError(f"{SALT_ENV} is not set")
+    try:
+        b = bytes.fromhex(raw)
+    except ValueError:
+        b = raw.encode()
+    if len(b) < MIN_SALT_BYTES:
+        raise SaltError(f"{SALT_ENV} is shorter than {MIN_SALT_BYTES} bytes")
+    return b
+
+
+def salt_id(salt: bytes) -> str:
+    """A short one-way id of the salt (which salt a record was drawn with)."""
+    return hashlib.sha256(b"cascade-aug-salt-id/1\0" + bytes(salt)).hexdigest()[:12]
+
+
+def hmac_hex(salt: bytes, *parts) -> str:
+    return hmac.new(bytes(salt), ":".join(str(p) for p in parts).encode(),
+                    hashlib.sha256).hexdigest()
+
+
+def _rng_of_hex(h: str) -> np.random.Generator:
+    return np.random.default_rng(int(h[:16], 16))
+
+
+def draw_transforms(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str], k: int
+                    ) -> list[str]:
+    """The settlement's ``k`` transforms from ``pool`` (sorted first), drawn
+    without replacement from ``HMAC(salt, tag:block_hash:draw)``."""
+    names = sorted(set(str(n) for n in pool))
+    k = min(int(k), len(names))
+    if k <= 0:
+        return []
+    rng = _rng_of_hex(hmac_hex(salt, tag, block_hash, "draw"))
+    return [names[int(i)] for i in rng.choice(len(names), size=k, replace=False)]
+
+
+def transform_seed(salt: bytes, *, tag: str, block_hash: str, name: str) -> str:
+    """The settlement's seed of one transform (hex), ``HMAC(salt,
+    tag:block_hash:seed:name)``: the copies' settings come from it."""
+    return hmac_hex(salt, tag, block_hash, "seed", name)
+
+
+def settlement_seed(salt: bytes, *, tag: str, block_hash: str) -> str:
+    """The settlement's parent-order seed (hex)."""
+    return hmac_hex(salt, tag, block_hash, "parents")
+
+
+def copy_rng(seed_hex: str, parent_id: str, name: str) -> np.random.Generator:
+    """One copy's generator: ``sha256(seed:parent:name)`` (no salt needed:
+    the seed is already salted)."""
+    h = hashlib.sha256(f"{seed_hex}:{parent_id}:{name}".encode()).hexdigest()
+    return _rng_of_hex(h)
+
+
+# ── one copy, and a settlement's copies ─────────────────────────────────────
+
+
+def apply_checked(t: Transform, S: np.ndarray, rng: np.random.Generator,
+                  pool: Sequence[np.ndarray] = ()) -> tuple[np.ndarray | None, object]:
+    """One draw of ``t`` on the whole series ``S``, with the framework's NaN
+    rule (module docstring). ``(None, why)`` when the draw is unusable."""
+    try:
+        X, rec = t.fn(np.array(S, dtype=np.float64, copy=True), rng, pool)
+    except Exception as e:  # noqa: BLE001 — a plugin fault is a failed draw
+        return None, f"raised {type(e).__name__}"
+    X = np.asarray(X, dtype=np.float64)
+    if X.shape != S.shape:
+        return None, "shape"
+    if not t.needs_pool:
+        X = np.where(np.isfinite(S), X, np.nan)
+    if np.isinf(X).any():
+        return None, "nonfinite"
+    return X, rec
+
+
+def make_copy(t: Transform, S: np.ndarray, L: int, rng: np.random.Generator,
+              pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int
+              ) -> tuple[np.ndarray, np.ndarray, object] | None:
+    """:func:`.aug_transforms.make_copy` for any registered transform:
+    ``(history, target, rec)`` or None after ``max_draws`` failed draws."""
+    if not t.applies(S, len(pool)):
+        return None
+    for _ in range(int(max_draws)):
+        X, rec = apply_checked(t, S, rng, pool)
+        if X is None or T.aug_problem(X, S, L, min_finite_history) is not None:
+            continue
+        hist = X[:, :L]
+        return hist[:, T._first_observed(hist):].copy(), X[:, L:].copy(), rec
+    return None
+
+
+def parent_rank(seed_hex: str, window_id: str) -> str:
+    return hashlib.sha256(f"{seed_hex}:parent:{window_id}".encode()).hexdigest()
+
+
+def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
+                 registry_of: Mapping[str, Transform], seed: str, n_per: int,
+                 horizon_of: Callable[[Mapping], int | None], max_history: int | None,
+                 min_finite_history: int, max_draws: int, dataset_key: Callable,
+                 series_id: Callable, partners: Sequence[Mapping] | None = None,
+                 label: str = "augx") -> list[dict]:
+    """A settlement's adaptive copies. ``transforms``: ``[{"name", "seed",
+    "set"}]`` (the salted draw, :func:`draw_transforms` /
+    :func:`transform_seed`). Every parent gives at most ONE copy (no parent
+    is shown under two disguises); the parents are taken in
+    :func:`parent_rank` order and each goes to the transform with the
+    fewest copies so far that can copy it (ties in ``transforms`` order),
+    until every transform has ``n_per`` or the parents run out. Pool
+    transforms take their partners from ``partners`` (default the parents):
+    other series of the same dataset and channel count, never the parent's
+    own series. Deterministic in its inputs. Window id
+    ``<label>|<parent id>|<name>``."""
+    ts = [(str(d["name"]), str(d["seed"]), str(d.get("set") or "main")) for d in transforms]
+    for n, _s, _set in ts:
+        if n not in registry_of:
+            raise ValueError(f"unknown augmentation transform {n!r}")
+    groups: dict[tuple, list[Mapping]] = {}
+    for w in sorted(partners if partners is not None else parents,
+                    key=lambda w: str(w["window_id"])):
+        c = T.channels(w)
+        if c is not None:
+            groups.setdefault((*dataset_key(w), c), []).append(w)
+    count = {n: 0 for n, _s, _set in ts}
+    out: list[dict] = []
+    for p in sorted(parents, key=lambda w: parent_rank(seed, str(w["window_id"]))):
+        if all(count[n] >= int(n_per) for n in count):
+            break
+        pid = str(p["window_id"])
+        got = T.window_series(p, horizon_of(p), max_history)
+        if got is None:
+            continue
+        S, L = got
+        sid = series_id(p)
+        pool = T.WindowPool([q for q in groups.get((*dataset_key(p), int(S.shape[0])), ())
+                             if series_id(q) != sid], max_history)
+        order = sorted(range(len(ts)), key=lambda i: (count[ts[i][0]], i))
+        for i in order:
+            name, tseed, tset = ts[i]
+            if count[name] >= int(n_per):
+                continue
+            t = registry_of[name]
+            made = make_copy(t, S, L, copy_rng(tseed, pid, name),
+                             pool if t.needs_pool else (),
+                             min_finite_history=min_finite_history, max_draws=max_draws)
+            if made is None:
+                continue
+            hist, tgt, _rec = made
+            if np.ndim(p["history"]) == 1:
+                hist, tgt = hist[0], tgt[0]
+            keep = {k: v for k, v in p.items() if k not in ("window_id", "history", "target")}
+            out.append({**keep, "window_id": f"{label}|{pid}|{name}", "parent": pid,
+                        "aug_family": name, "aug_set": tset, "history": hist, "target": tgt})
+            count[name] += 1
+            break
+    out.sort(key=lambda w: w["window_id"])
+    return out
+
+
+__all__ = ["MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC", "REGISTRY_SCHEMA",
+           "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError", "Transform",
+           "admitted", "apply_checked", "build_copies", "copy_rng", "dir_sha256",
+           "draw_transforms", "entry_moves", "entry_passes", "hmac_hex", "load_private",
+           "load_salt", "make_copy", "parent_rank", "registry", "salt_id", "settlement_seed",
+           "transform_seed"]

@@ -182,6 +182,30 @@ class LaneDConfig:
     aug_families: tuple[str, ...] = ("tsmix", "tirex", "mvmix")
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
+    # Owner 2026-12-28 ("Build this": the adaptive augmentation guard;
+    # cascade/shared/aug_registry.py, aug_lifecycle.py,
+    # cascade/validator/lane_d_aug_adaptive.py). SHADOW ONLY: it never
+    # changes a verdict, a gate, a weight or a signed number. "off" (the
+    # default) changes nothing; "shadow" (needs aug_private_dir, the PRIVATE
+    # transform directory, the same path on the box and the eval host, and
+    # the salt in env CASCADE_AUG_SALT) asks the eval host for copies under
+    # aug_adaptive_draw transforms drawn from the main pool with HMAC(salt,
+    # block hash) settings (aug_adaptive_windows copies in all), plus the
+    # held-back set once per new king (surprise check), and runs the
+    # adaptation monitor. aug_heldback_size: the held-back set's size;
+    # aug_entry_bar: the entry test's bar (honest models' |CRPS move|);
+    # aug_learned_rise / aug_broken_move / aug_gaming_alert: the monitor's
+    # PROVISIONAL thresholds. Main validator only: not signed parameters,
+    # not overlay keys, left out of the judge request.
+    aug_adaptive_mode: str = "off"
+    aug_private_dir: str = ""
+    aug_adaptive_draw: int = 4
+    aug_adaptive_windows: int = 600
+    aug_heldback_size: int = 3
+    aug_entry_bar: float = 0.08
+    aug_learned_rise: float = 0.25
+    aug_broken_move: float = 0.15
+    aug_gaming_alert: float = 0.05
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -398,6 +422,41 @@ def _aug_guard(ld: dict) -> dict:
             "aug_min_windows": floor}
 
 
+LANE_D_AUG_ADAPTIVE_MODES = ("off", "shadow")
+
+
+def _aug_adaptive(ld: dict) -> dict:
+    """The adaptive augmentation guard's keys (owner 2026-12-28), parsed and
+    range-checked; absent keys take the field defaults. ``shadow`` without
+    ``aug_private_dir`` is accepted and runs nothing (logged at request time):
+    a config typo never stops the validator."""
+    mode = ld.get("aug_adaptive_mode", "off")
+    if mode not in LANE_D_AUG_ADAPTIVE_MODES:
+        raise ValueError(f"[lane_d] aug_adaptive_mode must be one of "
+                         f"{LANE_D_AUG_ADAPTIVE_MODES}; got {mode!r}")
+    d = ld.get("aug_private_dir", "")
+    if not isinstance(d, str) or (d and not d.startswith("/")):
+        raise ValueError(f"[lane_d] aug_private_dir must be an absolute path or \"\"; got {d!r}")
+
+    def unit(name: str, default: float, hi: float) -> float:
+        v = _float(ld.get(name, default), name)
+        if not 0.0 < v <= hi:
+            raise ValueError(f"[lane_d] {name} must be in (0, {hi}]; got {v!r}")
+        return v
+
+    return {"aug_adaptive_mode": str(mode), "aug_private_dir": d,
+            "aug_adaptive_draw": _int(ld.get("aug_adaptive_draw", 4), "aug_adaptive_draw",
+                                      lo=1, hi=10),
+            "aug_adaptive_windows": _int(ld.get("aug_adaptive_windows", 600),
+                                         "aug_adaptive_windows", lo=1, hi=5000),
+            "aug_heldback_size": _int(ld.get("aug_heldback_size", 3), "aug_heldback_size",
+                                      lo=0, hi=20),
+            "aug_entry_bar": unit("aug_entry_bar", 0.08, 1.0),
+            "aug_learned_rise": unit("aug_learned_rise", 0.25, 10.0),
+            "aug_broken_move": unit("aug_broken_move", 0.15, 10.0),
+            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0)}
+
+
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None
                  ) -> LaneDConfig:
     """Parse + guard ``[lane_d]`` (absent table ⇒ the defaults, never active).
@@ -525,6 +584,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
                                   "guard_pool_max_block", lo=0),
         guard_per_feed=_int(ld.get("guard_per_feed", 12), "guard_per_feed", lo=1),
         **_aug_guard(ld),
+        **_aug_adaptive(ld),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

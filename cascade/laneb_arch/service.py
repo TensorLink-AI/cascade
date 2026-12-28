@@ -45,6 +45,7 @@ import numpy as np
 
 from . import SLOT
 from .artifact import ArtifactRefused, check_entry
+from .aug_adaptive import AUGX
 from .augment import DECOY_FRACTION, augment_windows
 from .augment import HALF as AUG
 from .config import (
@@ -301,7 +302,12 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     public idx, request facts for the row)."""
     defence = is_defence(job)
     windows = [("live", w) for w in live] + [("public", w) for w in public]
-    windows += [(AUG, w) for w in _aug_windows(ctx, job, live, public, defence)]
+    aug_ws = _aug_windows(ctx, job, live, public, defence)
+    windows += [(AUG, w) for w in aug_ws]
+    if aug_ws:
+        # owner 2026-12-28: the adaptive guard's copies ride the aug windows'
+        # fresh launch (shadow; none unless [lane_b_arch] aug_adaptive_mode)
+        windows += [(AUGX, w) for w in _augx_windows(ctx, job, live, public, aug_ws)]
     seed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                      entry_digest=job["entry_digest"], king_digest=job["king_digest"],
                      half="order")
@@ -309,8 +315,11 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     ordered = [windows[int(i)] for i in perm]
     n = len(ordered)
     horizons = [window_h(w, ctx.horizon) for _h, w in ordered]
-    plain = [i for i, (h, _w) in enumerate(ordered) if h != AUG]
+    plain = [i for i, (h, _w) in enumerate(ordered) if h not in (AUG, AUGX)]
     augs = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
+    # the adaptive copies: in the fresh launch only (never audited, never
+    # counted in the row's aug_n / aug_decoys)
+    augx = [i for i, (h, _w) in enumerate(ordered) if h == AUGX]
     order = _sub_batches(plain, horizons, int(ctx.cfg.batch_windows))
     smoke, smoke_h = smoke_windows(ordered, horizons, context=art.context,
                                    k=ctx.cfg.smoke_windows)
@@ -341,7 +350,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
                           half="aug_decoys")
         decoys = sorted(plain[int(j)] for j in
                         np.random.default_rng(dseed).choice(len(plain), size=k, replace=False))
-        fresh = {"order": _sub_batches(sorted(augs + decoys), horizons,
+        fresh = {"order": _sub_batches(sorted(augs + augx + decoys), horizons,
                                        int(ctx.cfg.batch_windows)),
                  "decoys": decoys, "audit": audit}
         audit = []
@@ -445,6 +454,78 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
     if mode == "enforce" and len(out) < int(cfg.aug_min_windows):
         raise JobFailed("aug_short", f"{len(out)} aug windows < {cfg.aug_min_windows}")
     return out
+
+
+def _augx_windows(ctx: JobContext, job: dict, live: list, public: list,
+                  aug_ws: list) -> list[dict]:
+    """The adaptive guard's copies (owner 2026-12-28, :mod:`.aug_adaptive`;
+    shadow, none unless on): withheld public series the job holds in no
+    half and the 12-26 aug windows did not copy. Never raises."""
+    from .aug_adaptive import adaptive_on, build_windows, plan_job, state_path_of
+    from .augment import MIN_FINITE_HISTORY
+
+    sp = state_path_of(ctx)
+    if not adaptive_on(ctx.cfg) or sp is None:
+        return []
+    try:
+        king = str(job["king_digest"]) if job.get("king_kind") == "arch" else None
+        plan, _info = plan_job(ctx.cfg, state_path=sp, block_hash=ctx.block_hash, king=king,
+                               settlement=int(job["settlement"]))
+        if plan is None:
+            return []
+        pool = list(getattr(ctx, "aug_public", ()) or ()) or list(ctx.public)
+        taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
+        taken |= {f"w:{w['parent']}" for w in aug_ws}
+        cands = [w for w in pool if series_key(w) not in taken
+                 and str(w["window_id"]) not in {str(a["parent"]) for a in aug_ws}]
+        return build_windows(ctx.cfg, plan, cands, horizon=ctx.horizon,
+                             min_finite_history=MIN_FINITE_HISTORY)
+    except Exception as e:  # noqa: BLE001 — shadow: no adaptive copies, logged
+        _log.warning("lane B arch: adaptive aug windows failed (%s: %s)", type(e).__name__, e)
+        return []
+
+
+def _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, live_idx,
+                 pub_idx) -> None:
+    """The adaptive guard's per-job record and pool update (owner
+    2026-12-28, :func:`.aug_adaptive.job_record`). Shadow: reads the
+    forecasts the verdict already has, changes nothing, never raises."""
+    from .aug_adaptive import adaptive_on, job_record, state_path_of
+
+    sp = state_path_of(ctx)
+    if not adaptive_on(ctx.cfg) or sp is None or not any(h == AUGX for h, _w in ordered):
+        return
+    try:
+        cfg = ctx.cfg
+        floor = cfg.window_ratio_floor
+
+        def half(ix, bq, eq, public=True):
+            return score_half([ordered[i][1] for i in ix], _at(bq, ix), _at(eq, ix),
+                              horizon=ctx.horizon, public=public, floor=floor,
+                              **_base_kw(ctx, base_q, ix)).x
+
+        def entry_score(ix):
+            return half(ix, bar_q, ent_q)
+
+        ph = (halves.get("bar") or (None, None, None))[1]
+        king_score = king_halves = None
+        if job["king_kind"] == "arch" and ref_q and bar_q:
+            keep = [bool(np.isfinite(q).all()) for q in bar_q]
+
+            def king_score(ix):
+                return half([i for i in ix if keep[i]], ref_q, bar_q)
+
+            try:
+                king_halves = (half([i for i in live_idx if keep[i]], ref_q, bar_q, False),
+                               half([i for i in pub_idx if keep[i]], ref_q, bar_q))
+            except Exception:  # noqa: BLE001 — no king numbers this job
+                king_score = king_halves = None
+        job_record(cfg, key=key, job=job, ordered=ordered, entry_score=entry_score,
+                   king_score=king_score, x_pub_entry=None if ph is None else ph.x,
+                   king_halves=king_halves, state_path=sp)
+    except Exception as e:  # noqa: BLE001 — shadow: never fails a job
+        _log.warning("lane B arch: %s adaptive aug record failed (%s: %s)", key,
+                     type(e).__name__, e)
 
 
 def _sub_batches(idx: Sequence[int], horizons: Sequence[int], bw: int) -> list[list[int]]:
@@ -880,6 +961,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         v, extra = judge_both(v, verdict_vs(ref_q, "lane_d"))
     v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
                          bar_q, base_q, v)
+    _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, live_idx,
+                 pub_idx)
     row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
                       provenance={**prov, **extra, **aug})
     led.judged(key, row)

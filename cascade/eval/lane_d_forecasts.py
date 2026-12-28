@@ -655,6 +655,11 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
         aug_scores_entry,
         check_aug_request,
     )
+    from ..validator.lane_d_aug_adaptive import (
+        AUGX_REQUEST_SCHEMA,
+        adaptive_scores_entry,
+        check_adaptive_request,
+    )
 
     try:
         meta = json.loads(raw.decode("utf-8"))
@@ -681,7 +686,11 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     if not isinstance(block_hash, str):
         raise ValueError("an aug request needs the boundary block hash")
     keep = _keep_field(meta, draws)
-    spec = check_aug_request(meta.get("aug"))
+    # owner 2026-12-28: the adaptive guard's spec rides the same command
+    # (lane_d_aug_adaptive; its copies come from the host's private dir)
+    raw_spec = meta.get("aug")
+    adaptive = isinstance(raw_spec, dict) and raw_spec.get("schema") == AUGX_REQUEST_SCHEMA
+    spec = check_adaptive_request(raw_spec) if adaptive else check_aug_request(raw_spec)
     cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
                           king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
     key = aug_key(draws=draws, block_hash=block_hash, max_channels=max_channels,
@@ -716,8 +725,9 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                                   contexts=tuple(contexts), grant=grant, contract=contract,
                                   device=device, forecast=forecast)
 
-        body = aug_scores_entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
-                                key=key, context=context, cut_cache=cut_cache)
+        entry = adaptive_scores_entry if adaptive else aug_scores_entry
+        body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
+                     key=key, context=context, cut_cache=cut_cache)
     except LaneDForecastError as e:
         log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}

@@ -469,6 +469,31 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   one more time. The reference forecasts the 1,200 fresh windows too, and
   the base model forecasts the 800 copies. Size `job_timeout_seconds` from
   a shadow run's walls before enforcing.
+- **Adaptive guard** (owner 2026-12-28; `cascade/laneb_arch/aug_adaptive.py`,
+  the lane D design in `docs/LANE_D.md`, "The adaptive augmentation guard").
+  It is SHADOW ONLY and needs `aug_guard_mode` shadow or enforce. Set
+  `[lane_b_arch] aug_adaptive_mode = "shadow"` and `aug_private_dir` (the
+  private transform directory on the box; lane B builds its copies on the
+  box), with the salt in env `CASCADE_AUG_SALT`. Each job then adds up to
+  `aug_adaptive_windows` (400) copies of OTHER withheld public series. They
+  are drawn as on lane D under tag `laneb-arch-augx/1`, one copy per parent,
+  never a parent the job scores or the 12-26 guard copied. They join the aug
+  windows in the fresh launch, mixed with the aug windows and decoys, under
+  the same opaque ids. They are not audited and not counted in `aug_n` or
+  `aug_decoys`, and they add no row field: the row is unchanged. For an arch
+  king with no surprise check yet, the held-back transforms are copied too,
+  and the king's edge over the reference on them is set against its edge on
+  the main copies. Lane B withholds the twins, so a king's retention is its
+  edge over the reference on a transform's copies divided by its edge on the
+  public half. The `broken` flag needs paired parents and so is lane D's.
+  Records go to `<validator state dir>/laneb_arch_state_aug_adaptive/
+  <settlement>/<job>.json`, the pool to `laneb_arch_state_aug_pool.json`.
+  The same knobs as lane D apply (`aug_adaptive_draw` 4, `aug_heldback_size`
+  3, `aug_entry_bar` 0.08, `aug_learned_rise` 0.25, `aug_broken_move` 0.15,
+  `aug_gaming_alert` 0.05). Cost: each job forecasts the extra copies with
+  the entry, the bar, the reference and the base model. Shadow, but not
+  free: testnet first. The intakes refuse unknown `laneb_arch.toml` keys, so
+  move them to a release with these knobs before adding the keys.
 
 ## Pinned reference (`[lane_b_arch.reference]`)
 

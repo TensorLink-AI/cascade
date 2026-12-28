@@ -62,3 +62,9 @@ tests/fixtures/aug_1226_memtest.json.gz
 # over-lag limit and its own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build).
 tests/unit/test_laneb_arch_live_windows.py
 docs/EVAL_POOL.md
+# Owner 2026-12-28: the shadow ADAPTIVE augmentation guard (cascade/laneb_arch/aug_adaptive.py);
+# its copies ride the fresh launch and add no row field.
+cascade/shared/aug_registry.py
+cascade/shared/aug_lifecycle.py
+tests/unit/test_laneb_arch_aug_adaptive.py
+tests/unit/aug_private_fixture.py

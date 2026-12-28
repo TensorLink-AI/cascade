@@ -248,6 +248,25 @@ class ArchConfig:
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
     aug_audit_fraction: float = 0.2
+    # adaptive augmentation guard (owner 2026-12-28 "Build this"; cascade/
+    # shared/aug_registry.py, aug_lifecycle.py, laneb_arch/aug_adaptive.py).
+    # SHADOW ONLY, main-only, never a row field: "shadow" (needs
+    # aug_guard_mode shadow / enforce, aug_private_dir = the PRIVATE
+    # transform directory on the box, and env CASCADE_AUG_SALT) adds
+    # aug_adaptive_windows copies under aug_adaptive_draw transforms drawn
+    # from the main pool with HMAC(salt, block hash) settings to the aug
+    # windows' fresh launch (plus the held-back set once per new arch king:
+    # the surprise check), scores them beside the verdict and writes a
+    # record + pool file beside the state. The other knobs as [lane_d]'s.
+    aug_adaptive_mode: str = "off"
+    aug_private_dir: str = ""
+    aug_adaptive_draw: int = 4
+    aug_adaptive_windows: int = 400
+    aug_heldback_size: int = 3
+    aug_entry_bar: float = 0.08
+    aug_learned_rise: float = 0.25
+    aug_broken_move: float = 0.15
+    aug_gaming_alert: float = 0.05
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -461,6 +480,35 @@ def aug_config_problems(c: ArchConfig) -> list[str]:
     if c.aug_guard_mode == "enforce" and not c.public_suites:
         out.append("aug_guard_mode = \"enforce\" needs public_suites (the benchmark-suite "
                    "public half)")
+    out += aug_adaptive_problems(c)
+    return out
+
+
+AUG_ADAPTIVE_MODES = ("off", "shadow")
+
+
+def aug_adaptive_problems(c: ArchConfig) -> list[str]:
+    """The adaptive augmentation guard's knobs (owner 2026-12-28)."""
+    out = []
+    if c.aug_adaptive_mode not in AUG_ADAPTIVE_MODES:
+        out.append(f"aug_adaptive_mode must be one of {AUG_ADAPTIVE_MODES}")
+    d = c.aug_private_dir
+    if not isinstance(d, str) or (d and not d.startswith("/")):
+        out.append("aug_private_dir must be an absolute path or \"\"")
+    for k, lo, hi in (("aug_adaptive_draw", 1, 10), ("aug_adaptive_windows", 1, 5000),
+                      ("aug_heldback_size", 0, 20)):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            out.append(f"{k} must be an integer in [{lo}, {hi}]")
+    for k, hi in (("aug_entry_bar", 1.0), ("aug_learned_rise", 10.0),
+                  ("aug_broken_move", 10.0), ("aug_gaming_alert", 1.0)):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+                or not 0.0 < float(v) <= hi:
+            out.append(f"{k} must be in (0, {hi}]")
+    if c.aug_adaptive_mode == "shadow" and c.aug_guard_mode == "off":
+        out.append("aug_adaptive_mode = \"shadow\" needs aug_guard_mode shadow / enforce "
+                   "(the adaptive copies ride the aug windows' fresh launch)")
     return out
 
 
