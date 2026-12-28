@@ -243,6 +243,9 @@ def main(argv: list[str] | None = None) -> int:
     fails, replayed, unreachable = [], 0, 0
     pending: list[str] = []
     loaded = []
+    # one MarketCast warm-start lineage walk (lane-C manifests back to the
+    # init's producing settlement) shared by every replayed receipt
+    mkt_lineage: dict = {}
     for r in picked:
         rid = str(r["round_id"])
         try:
@@ -260,7 +263,8 @@ def main(argv: list[str] | None = None) -> int:
             fails.append(f"round {rid} load: published receipt unverifiable ({e})")
             continue
         try:
-            results = audit_receipt(rc, cfg, tier=0, client=client)
+            results = audit_receipt(rc, cfg, tier=0, client=client,
+                                    mkt_lineage=mkt_lineage)
         except Exception as e:  # noqa: BLE001
             if is_pending_read(e):
                 # e.g. the settlement's lane D receipt is still being computed
