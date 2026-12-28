@@ -609,16 +609,137 @@ def fetch_marketcast_reports(receipt: RoundReceipt, store) -> dict:
     return out
 
 
+# 2026-12-28 (receipt-replay red on every PR, round 3517812698573484770): a
+# warm-started MarketCast entry's init is the trained pointer of an entry in an
+# EARLIER lane-C manifest, often many settlements back (u191's 2026-12-17 king
+# checkpoint, warm-started from on 12-27). The audit held only the manifests
+# that carried the receipt's own entries, so a legitimate init read as "in no
+# trainer-signed manifest". Lane-C manifests carry no chain link and the
+# lane-A chain is not anonymously readable, so the settlements come from the
+# public receipt index; the check still verifies the signature and train_time
+# of whatever this adds (the index only says where to look).
+MKT_LINEAGE_WALK_LIMIT = 400          # lane-C manifest reads per walk (~0.3 s each, anonymous)
+_ABSENT_MARKERS = ("AccessDenied", "Access Denied", "NoSuchKey", "ObjectNotFound",
+                   "Entry Not Found", "Not Found", "404", "403", "Forbidden")
+
+
+def _absent_read(exc: BaseException) -> bool:
+    """True when ``exc`` (or its cause chain) is a read of an object that does
+    not exist (Hippius answers an anonymous GET of an absent key AccessDenied)
+    — not an outage. A settlement with nothing to settle publishes no lane-C
+    manifest."""
+    seen: set[int] = set()
+    e: BaseException | None = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if type(e).__name__ in ("ObjectNotFound", "NoSuchKey", "FileNotFoundError"):
+            return True
+        if any(m in str(e) for m in _ABSENT_MARKERS):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
+def receipt_index_rounds(store) -> list[tuple[int, str]]:
+    """``[(epoch_start_block, round_id)]`` of every settlement the public
+    receipt index lists (any validator); ``[]`` when it is unreadable."""
+    from ..shared.hippius import RECEIPT_INDEX_KEY
+
+    try:
+        doc = json.loads(store.get_text(RECEIPT_INDEX_KEY))
+    except (Exception, SystemExit):  # noqa: BLE001 — no index: nothing to walk
+        return []
+    out = []
+    for r in (doc.get("rounds") or ()) if isinstance(doc, dict) else ():
+        if isinstance(r, dict) and r.get("round_id") and r.get("epoch_start_block") is not None:
+            with contextlib.suppress(TypeError, ValueError):
+                out.append((int(r["epoch_start_block"]), str(r["round_id"])))
+    return out
+
+
+def fetch_mkt_lineage(manifests: dict, store, rounds, *, boundary: int, floor_block: int,
+                      epoch_blocks: int, limit: int = MKT_LINEAGE_WALK_LIMIT,
+                      cache: dict | None = None) -> bool:
+    """Add to ``manifests`` (``{round: text}``, in place) the lane-C manifest
+    that produced each warm-start ``init_pointer`` the held manifests name but
+    none of them carries, reading the settlements ``rounds`` lists
+    (``[(boundary, round_id)]`` or a zero-arg callable returning them, called
+    only when an init is unresolved) newest first, from ``boundary`` back to
+    ``floor_block`` (the competition's activation), at most ``limit`` reads.
+    ``cache`` (``{round: text | None | False}``) is shared across receipts.
+
+    Returns whether the held manifests are now the WHOLE lineage window —
+    every init found, or every settlement from ``boundary`` back to
+    ``floor_block`` read or absent, with no read error and no gap wider than
+    ``epoch_blocks`` in the listed grid. Only then may the check call an
+    unfound init a broken lineage. Discovery only (unverified parse)."""
+    from ..shared.lane_c_manifest import lane_c_manifest_key, load_lane_c_manifest
+
+    cache = {} if cache is None else cache
+
+    def _entries(text):
+        try:
+            return load_lane_c_manifest(text).entries
+        except Exception:  # noqa: BLE001 — unparseable: settles nothing
+            return ()
+
+    held = [e for t in manifests.values() for e in _entries(t)]
+    want = ({str(dict(e.marketcast or {}).get("init_pointer", "") or "") for e in held}
+            - {""} - {e.trained_pointer for e in held})
+    if not want:
+        return True
+    if callable(rounds):
+        rounds = rounds()
+    clean, prev, reached, reads = True, int(boundary), False, 0
+    for b, rid in sorted({(int(b), str(r)) for b, r in rounds or ()}, reverse=True):
+        if b > int(boundary):
+            continue
+        if b < int(floor_block):
+            break
+        if prev - b > int(epoch_blocks):
+            clean = False                 # a settlement the index does not list
+        prev, reached = b, reached or b - int(floor_block) < int(epoch_blocks)
+        if rid in manifests:
+            continue
+        if rid not in cache:
+            if reads >= int(limit):
+                return False
+            reads += 1
+            try:
+                cache[rid] = store.get_text(lane_c_manifest_key(rid))
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                cache[rid] = None if _absent_read(e) else False
+        text = cache[rid]
+        if text is False:
+            clean = False                 # unreadable, not absent: cannot rule it out
+            continue
+        if text is None:
+            continue
+        hit = want & {e.trained_pointer for e in _entries(text)}
+        if hit:
+            manifests[rid] = text
+            want -= hit
+            if not want:
+                return True
+    return clean and reached
+
+
 def fetch_marketcast_inputs(receipt: RoundReceipt, reports: dict, store, *,
                             snapshot_dir: Path | None = None, client=None,
-                            select: dict | None = None, instances: tuple = ()) -> dict:
+                            select: dict | None = None, instances: tuple = (),
+                            cfg=None, lineage: dict | None = None) -> dict:
     """DEC-CA-0064: the rest of what :func:`~cascade.audit.checks.
     check_marketcast` recomputes from — the trainer-signed lane-C manifests
     that carried each entry (``train_time``), the quantile sidecars the
     reports bind, and the verified snapshots found under ``snapshot_dir``
     (one snapshot directory per child) and — with a chain ``client`` — the
     hash of every block a signed window draw names (DEC-CA-0074). Anything
-    unreadable is left out (the check WARNs on it)."""
+    unreadable is left out (the check WARNs on it).
+
+    With ``cfg``, the lane-C manifests that produced the entries' warm-start
+    inits are fetched too (:func:`fetch_mkt_lineage`, settlements from the
+    receipt index; ``lineage`` is a cache shared across receipts) and
+    ``lane_c_lineage_complete`` says whether they are all of them."""
     from ..shared.lane_c_manifest import lane_c_manifest_key
     from ..shared.marketcast_report import load_mkt_report
 
@@ -628,6 +749,26 @@ def fetch_marketcast_inputs(receipt: RoundReceipt, reports: dict, store, *,
         if er and er not in manifests:
             with contextlib.suppress(Exception, SystemExit):
                 manifests[er] = store.get_text(lane_c_manifest_key(er))
+    complete = False
+    if cfg is not None and manifests:
+        from ..shared.config.rounds import effective_epoch_blocks
+
+        boundary = int(receipt.epoch_start_block)
+        floors = [int(m.from_block) for m in
+                  (cfg.marketcast, *(m for _k, m, _t in instances or ()))
+                  if int(getattr(m, "from_block", 0) or 0) > 0]
+        if floors:
+            lin = {} if lineage is None else lineage
+            texts = lin.setdefault("texts", {})
+
+            def _rounds():
+                if "rounds" not in lin:
+                    lin["rounds"] = receipt_index_rounds(store)
+                return lin["rounds"]
+
+            complete = fetch_mkt_lineage(
+                manifests, store, _rounds, boundary=boundary, floor_block=min(floors),
+                epoch_blocks=effective_epoch_blocks(cfg.round, boundary), cache=texts)
     quantiles: dict = {}
     block_hashes: dict = {}
     for text in reports.values():
@@ -674,6 +815,7 @@ def fetch_marketcast_inputs(receipt: RoundReceipt, reports: dict, store, *,
                 got[snap.digest] = snap
             inst_snaps[kind] = got
     return {"lane_c_manifests": manifests, "quantiles": quantiles, "snapshots": snapshots,
+            "lane_c_lineage_complete": complete,
             **({"instance_snapshots": inst_snaps} if inst_snaps else {}),
             **({"block_hashes": block_hashes} if client is not None else {})}
 
@@ -682,14 +824,17 @@ def audit_receipt(
     receipt: RoundReceipt, cfg, *, tier: int, client=None,
     workdir: Path = Path("./_audit_work"), full_stream: bool = False,
     device: str = "cuda", netconfig_store=None, bench_store=None,
-    mkt_snapshot_dir: Path | None = None, lane_d=_FETCH,
+    mkt_snapshot_dir: Path | None = None, lane_d=_FETCH, mkt_lineage: dict | None = None,
 ) -> list[CheckResult]:
     """Run every check up to ``tier``. Pure orchestration; each check is a small
     function in :mod:`cascade.audit.checks` / :mod:`cascade.audit.rederive`.
 
     ``lane_d`` (rev6.18 B1): the settlement's lane D record for the
     ``lane_d`` row; left unset it is fetched (:func:`fetch_lane_d_record`)
-    when lane D pays at the settlement."""
+    when lane D pays at the settlement.
+
+    ``mkt_lineage``: a cache shared across receipts for the MarketCast
+    warm-start lineage walk (:func:`fetch_mkt_lineage`); None = a fresh one."""
     from ..shared.activation import apply_receipt_activation
 
     # DEC-CA-0045: a receipt judged under a rollover the validators decided
@@ -753,7 +898,7 @@ def audit_receipt(
     mkt_inputs = (fetch_marketcast_inputs(receipt, mkt_reports, reader,
                                           snapshot_dir=mkt_snapshot_dir, client=client,
                                           select=dict(cfg.marketcast.pool_select),
-                                          instances=_insts)
+                                          instances=_insts, cfg=cfg, lineage=mkt_lineage)
                   if mkt_reports else None)
     pays_d = cfg.lane_d.active(int(receipt.epoch_start_block))
     if lane_d is _FETCH:
@@ -1005,7 +1150,8 @@ def _marketcast(args) -> int:  # pragma: no cover — network / storage glue
         cfg, args.network, getattr(args, "history_network", "archive"))
     inputs = fetch_marketcast_inputs(receipt, reports, reader, snapshot_dir=args.mkt_snapshots,
                                      client=client, select=dict(cfg.marketcast.pool_select),
-                                     instances=tuple(getattr(cfg.lane_c, "instances", ())))
+                                     instances=tuple(getattr(cfg.lane_c, "instances", ())),
+                                     cfg=cfg)
     from .checks import _instance_inputs
 
     results = [check_marketcast(receipt, cfg, reports, **_instance_inputs(inputs, None))]
