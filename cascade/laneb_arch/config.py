@@ -296,6 +296,13 @@ class ArchConfig:
     # this many at once (2026-12-23 @9785700: three jobs ran one after another,
     # only the first finished before the fold, the other two folded stale)
     max_parallel_pods: int = 4
+    # owner 2026-12-28 ~23:55 ("Pause lane B crowns" until the disguised
+    # public scoring is live): true = plan no job, abandon every open job as
+    # infra (never charged; the entry stays open and keeps its place) and
+    # terminate its judge pod, and the fold crowns nothing (judged rows stay
+    # judged, unfolded, and fold normally after unpause). A vacant slot keeps
+    # burning; a sitting king keeps its slot. Main-only (no signed field).
+    judging_paused: bool = False
 
     def __post_init__(self):
         problems = config_problems(self)
@@ -305,6 +312,8 @@ class ArchConfig:
 
 def config_problems(c: ArchConfig) -> list[str]:
     out = []
+    if not isinstance(c.judging_paused, bool):
+        out.append("judging_paused must be true or false")
     if c.slot != SLOT:
         out.append(f"slot must be {SLOT!r}")
     if not 1.0 <= c.k_arch <= 4.0:

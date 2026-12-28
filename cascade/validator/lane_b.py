@@ -491,6 +491,7 @@ class LaneBMixin:
         from ..laneb_arch.config import arch_slot_problems
         from ..laneb_arch.crown import fold
         from ..laneb_arch.events import emit
+        from ..laneb_arch.jobs import Ledger
 
         with self._settlement_cfg(block):
             problems = arch_slot_problems(self.cfg.lane_b)
@@ -499,12 +500,21 @@ class LaneBMixin:
                 log.error("lane B arch: not folding at %d: %s", block, "; ".join(problems))
                 return []
             ref_d = rt.reference_digest() if hasattr(rt, "reference_digest") else ""
+            # owner 2026-12-28: [lane_b_arch] judging_paused = no crown; judged
+            # rows stay judged and fold after unpause (crown.fold ``paused``)
+            paused = bool(getattr(rt.cfg, "judging_paused", False))
+            if paused:
+                held = len(Ledger(self._lane_b()).to_fold(int(block)))
+                emit("fold", "info", "", reason="judging_paused", held=held)
+                log.warning("lane B arch: judging_paused: no crown at %d (%d judged row(s) "
+                            "held unfolded)", block, held)
             if ref_d:
                 # owner 2026-12-21: a pinned reference ([lane_b_arch.reference])
                 # replaces the lane D king; the lane D king is not read
                 rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
                             lane_d_king_digest="", terms=rt.terms(self.cfg.lane_b),
-                            strikes=rt.cfg.bar_fault_strikes, reference_digest=ref_d)
+                            strikes=rt.cfg.bar_fault_strikes, reference_digest=ref_d,
+                            paused=paused)
             else:
                 king_d = rt.lane_d_king_digest()
                 if not king_d:
@@ -512,7 +522,7 @@ class LaneBMixin:
                     return []
                 rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
                             lane_d_king_digest=king_d, terms=rt.terms(self.cfg.lane_b),
-                            strikes=rt.cfg.bar_fault_strikes)
+                            strikes=rt.cfg.bar_fault_strikes, paused=paused)
         if rows:
             emit("fold", "ok", "", rows=len(rows),
                  crowned=sum(1 for r in rows if r.get("crowned")))
