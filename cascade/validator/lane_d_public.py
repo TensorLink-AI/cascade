@@ -71,7 +71,9 @@ A window is dropped only when it cannot be scored at all: its target has no
 finite point (``public_nonfinite_target``), its finite history suffix is
 shorter than one model patch (:data:`PUBLIC_MIN_FINITE_HISTORY` points,
 ``public_short_history``), no channel can be scored (``public_no_channel``)
-or its target is all zero (``public_no_scale``). A channel of a
+or no channel of its target has scale (``public_no_scale``: all zero, or
+since 2026-12-28 all float32 denormals, :func:`cascade.eval.lane_d_scorer.
+target_has_scale`). A channel of a
 multichannel series whose target is entirely missing leaves with the empty
 channels.
 
@@ -463,7 +465,12 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
     if hist.shape[1] - _finite_suffix(hist) < int(min_history):
         return None, "public_short_history"
     hist = hist[:, _first_observed(hist):]
-    if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
+    # owner 2026-12-28: "no scale" is lane D's one zero-target rule (all
+    # zero, or all float32 denormals: target_has_scale) on every channel.
+    from ..eval.lane_d_scorer import target_has_scale
+
+    if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any() \
+            or not target_has_scale(tgt).any():
         return None, "public_no_scale"
     uni = hist.shape[0] == 1
     return {**base, "history": hist[0].copy() if uni else hist.copy(),

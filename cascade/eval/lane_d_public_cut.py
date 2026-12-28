@@ -54,7 +54,10 @@ log = logging.getLogger("cascade.eval.lane_d_public_cut")
 # Bump when read_public_windows / build_window / keep_public change what a
 # cut window holds: old files then stop matching any key.
 # /2 (2026-12-01): a kept window's history is its whole masked history.
-CUT_SCHEMA = "lane-d-public-cut/2"
+# /3 (2026-12-28): a target with no channel of scale above float32 denormals
+# is dropped public_no_scale (lane_d_scorer.target_has_scale), so a /2 file
+# could serve a window the scorer now refuses.
+CUT_SCHEMA = "lane-d-public-cut/3"
 MAGIC = b"LANEDCUT\x01\n"
 SUFFIX = ".cut"
 DEFAULT_BUDGET_BYTES = 16 * 2**30

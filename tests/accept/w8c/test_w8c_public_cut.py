@@ -287,7 +287,8 @@ def test_masked_histories_get_a_new_cut_schema_and_round_trip_with_their_nan(tmp
     carries its whole history with its NaN (the scorer masks them), so a cut
     file of the finite-suffix era must never be served: the schema moved."""
     cut = _cutmod()
-    assert cut.CUT_SCHEMA == "lane-d-public-cut/2", (
+    # /3 (2026-12-28): the near-zero target rule moved public_no_scale again
+    assert cut.CUT_SCHEMA == "lane-d-public-cut/3", (
         "build_window changed what a cut window holds; CUT_SCHEMA must be bumped")
     wins, drops = _source_windows("rmisc", 12, 7)
     gappy = [w for w in wins if np.isnan(w["history"]).any()]

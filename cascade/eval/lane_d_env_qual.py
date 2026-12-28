@@ -109,7 +109,11 @@ def _usable(w: dict, horizon: int) -> bool:
         return False
     if h.shape[-1] < MIN_HISTORY or not (np.isfinite(h).all() and np.isfinite(y).all()):
         return False
-    return bool((np.abs(y).sum(axis=-1) > 0).any())
+    from .lane_d_scorer import target_has_scale
+
+    # the scorer's own zero-target rule (owner 2026-12-28), so a golden
+    # window is one score_window can score
+    return bool((np.abs(y).sum(axis=-1) > 0).any() and target_has_scale(y).any())
 
 
 def pick_golden(halves: Mapping[str, list[dict]], *, horizon: int, per_half: int,
