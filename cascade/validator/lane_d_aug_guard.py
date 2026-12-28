@@ -218,6 +218,20 @@ def member_record(*, verdict: Mapping, by_cohort: Mapping, windows_out: Mapping,
     xl = _xs([r["crps"] for r in kr], [r["mase"] for r in kr], [r["crps"] for r in mr],
              [r["mase"] for r in mr], floor) if kr else np.zeros(0)
     cl_live = [str((windows_out.get(r["window_id"]) or {}).get("source") or "live") for r in kr]
+    return {**base, **judge_pair(kd=kd, dg=dg, xl=xl, cl_live=cl_live, pub=pub, pub_of=pub_of,
+                                 aug_in=aug_in, cfg=cfg, crown_bar=crown_bar, seed=seed,
+                                 cleared=base["cleared"])}
+
+
+def judge_pair(*, kd: str, dg: str, xl, cl_live: Sequence, pub: Mapping, pub_of: Callable,
+               aug_in: Mapping, cfg, crown_bar: float, seed: str, cleared: bool = False) -> dict:
+    """The guard's rule for ``dg`` against the bar ``kd`` given the live
+    statistic ``xl`` (its clusters ``cl_live``): ``{"status": "judged",
+    "would_clear", ...}`` or a non-judged status (``public_unscored``,
+    ``aug_short``). One rule for a judged member (:func:`member_record`) and
+    a king's retrospective re-test (owner 2026-12-27, :mod:`.lane_d_retest`)."""
+    floor = float(cfg.window_ratio_floor)
+    base: dict = {}
     pk, pm = pub_of(kd), pub_of(dg)
     if not isinstance(pk, tuple) or not isinstance(pm, tuple):
         return {**base, "status": "public_unscored"}
@@ -249,7 +263,7 @@ def member_record(*, verdict: Mapping, by_cohort: Mapping, windows_out: Mapping,
             "credit_div": div, "edge_retention": (st["mean_aug"] / st["mean_pub"]
                                                   if st["mean_pub"] != 0.0 else None),
             "would_clear": would,
-            "would_hold": bool(base["cleared"] and not would),
+            "would_hold": bool(cleared and not would),
             "margin": float(min(margins))}
 
 

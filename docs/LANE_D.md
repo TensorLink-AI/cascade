@@ -492,6 +492,40 @@ from .484 to .486.
   the same way the eval pool guard does. A fresh clear the guard cannot judge
   is `bench_hold`. Held clears are not folded yet. The thresholds are
   provisional, so do not arm enforce until the SOTA retention numbers are in.
+- **Retrospective re-test of the court** (owner 2026-12-27 / 2026-12-28,
+  `cascade/validator/lane_d_retest.py`). At the first settlement in
+  `enforce`, every king in the court is re-tested once against the model it
+  beat. KING_D beat `prior_kings[0]`, and `prior_kings[0]` beat
+  `prior_kings[1]`. The oldest prior king's bar is not in the state, so that
+  king cannot be re-tested and keeps its pay.
+  - **The rule.** It is the guard's own: `would_clear`, with the
+    settlement's crown bar. The re-test needs live windows, so it runs on
+    the cohort windows of a settlement that duels anyone. The eval host
+    scores the extra kings live (`retest_rows`, main-only, never a report
+    row), on the public half and on the aug copies.
+  - **Retried, never failed.** A settlement with no cohort, the bar's
+    missing or non-finite scores, no public scores, or too few aug copies
+    leaves the pair untested; it is tried again at the next settlement.
+    The king's own non-finite scores are a fail.
+  - **A failed king burns.** Its court slot is `uid null` with burn reason
+    `deregistered` on every report while it sits in the court. That is the
+    only uid-less miner slot the released satellite checkers derive, so
+    every validator burns exactly that slot and the other court kings stay
+    paid. The true reason (`aug_retest_failed`) and the numbers are in
+    `extensions.aug_retest`.
+  - **A failed KING_D.** The throne goes back to the newest earlier court
+    king that passed its own re-test. That king becomes `king_after`, and
+    the failed king becomes the newest prior king, burned. Released
+    satellites refuse that one report (`ld_crown`: lane D's share burns on
+    them for that settlement only). The next report continues from the new
+    KING_D and verifies. The main validator follows its own swap report
+    after a restart (`lane_d_wiring._own_retest_swap`).
+  - **No passing earlier king.** The throne is unchanged and KING_D's slot
+    burns. The throne never goes to the house, and a crown at that
+    settlement makes the swap moot.
+  - **Run once.** The run record `aug_retest` in `lane_d_state.json` is
+    bound into every receipt's state digest, so it runs once and survives
+    restarts. Off / shadow: no record, nothing changes.
 
 **The sentinel** is the cross-lane rotating held-out suite: each era one suite
 is held out for every lane and never gates. It is swept for each new KING_D

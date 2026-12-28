@@ -842,6 +842,14 @@ class LaneDInputsSource:
         for dg, rec in sorted(records.items()):
             if rec.get("status") in OPEN_STATUSES and int(rec["context"]) in declarable:
                 put(str(dg), eff(rec["context"]))
+        # owner 2026-12-27/28: the court kings an aug re-test pairs (crowned
+        # entries, never bars: a fault of theirs is recorded, never refuses)
+        from .lane_d_retest import wanted_digests
+
+        for dg in sorted(wanted_digests(state, self.cfg.lane_d)):
+            rec = records.get(dg)
+            if isinstance(rec, Mapping) and int(rec.get("context") or 0) in declarable:
+                put(str(dg), eff(rec["context"]))
         for dg in sorted(bars):
             if dg in houses or (dg == str(king["digest"]) and king.get("house")):
                 put(dg, house_ctx, replace=True)
@@ -895,6 +903,12 @@ class LaneDInputsSource:
             return dict(need), dict(need)
         kd = got["king_d"]
         want = set(got["duel"]) | ({kd} if got["duel"] else set())
+        if got["duel"]:
+            # owner 2026-12-27/28: the aug re-test's kings ride a settlement
+            # that duels (its live half is the cohorts' windows)
+            from .lane_d_retest import wanted_digests
+
+            want |= wanted_digests(state, self.cfg.lane_d)
         live = {dg: int(need[dg]) for dg in sorted(want) if dg in need}
         public = dict(live)
         if kd in need:

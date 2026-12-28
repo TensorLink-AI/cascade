@@ -40,3 +40,10 @@ docs/README.md
 docs/MINER.md
 docs/AGENT_MINING.md
 docs/ARCHITECTURE.md
+# Lane D retrospective aug re-test of the court (owner 2026-12-27/28): the run record, the
+# re-test rows, the swap / burned slots, the main's self-follow; frozen 09f19baa checker.
+cascade/validator/lane_d_retest.py
+cascade/validator/lane_d_aug_guard.py
+cascade/validator/lane_d_wiring.py
+docs/LANE_D.md
+tests/accept/w_hz/test_lane_d_aug_retest.py
