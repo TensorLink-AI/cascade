@@ -185,6 +185,7 @@ from ..eval.lane_d_scorer import (
     SCORING_METHOD,
     effective_context,
     score_window,
+    target_has_scale,
 )
 from ..shared.lane_d_horizons import bands_on, cell_class
 from .lane_d_aug import aug_mode
@@ -1013,10 +1014,12 @@ def _pick_channels(pools: list[dict], block_hash: str | None, max_channels: int 
 
 
 def _target_usable(w: dict, horizon: int) -> bool:
-    """The stored target is a finite, non-zero ``(horizon,)`` vector."""
+    """The stored target is a finite ``(horizon,)`` vector with scale
+    (:func:`~cascade.eval.lane_d_scorer.target_has_scale`: not all zero, and
+    not all float32 denormals either, owner 2026-12-28)."""
     t = w["target"]
     return (t.shape == (horizon,) and bool(np.isfinite(t).all())
-            and float(np.abs(t).sum()) > 0.0)
+            and float(np.abs(t).sum()) > 0.0 and bool(target_has_scale(t)[0]))
 
 
 def _forecast_ok(fc: dict | None, wid: str, horizon: int) -> bool | None:
@@ -1042,12 +1045,13 @@ def _fc_ok(fc: dict | None, wid: str, h: int, picks: dict) -> bool | None:
 
 def _usable(w: dict, h: int) -> bool:
     """:func:`_target_usable`, and for a
-    ``(k, h)`` target (F2): finite, with at least one channel of scale."""
+    ``(k, h)`` target (F2): finite, with at least one channel of scale
+    (:func:`~cascade.eval.lane_d_scorer.target_has_scale`)."""
     t = w["target"]
     if np.ndim(t) != 2:
         return _target_usable(w, h)
     return (t.shape[1] == h and bool(np.isfinite(t).all())
-            and float(np.abs(t).sum()) > 0.0)
+            and float(np.abs(t).sum()) > 0.0 and bool(target_has_scale(t).any()))
 
 
 def _pool_window_ids(pools: list[dict]) -> set[str]:

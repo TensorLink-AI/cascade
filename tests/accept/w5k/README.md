@@ -52,7 +52,8 @@ before the cut (≤ 131072 points), the target the next `h` points.
   is used at its own length. Drops, identical for every model, only when
   nothing can be scored: `public_nonfinite_target` (no target point at all),
   `public_short_history` (finite history suffix < 32, one model patch),
-  `public_no_channel`, `public_no_scale` (all-zero target).
+  `public_no_channel`, `public_no_scale` (no channel of scale: all zero, or
+  since 2026-12-28 all float32 denormals, `target_has_scale`).
 - `score_public_windows(windows, {digest: {window_id: q}})` →
   `{digest: {source: [{window_id, family, crps, mase}]}}` through F2's
   `score_window`; a missing forecast is a `ValueError`.
