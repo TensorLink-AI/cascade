@@ -53,6 +53,11 @@ tests/unit/test_laneb_arch_bench_public.py
 # Augmentation guard ("edge retention", owner 2026-12-26): aug windows (cascade/laneb_arch/augment.py)
 # and stats.aug_guard; off / shadow / enforce in [lane_b_arch].
 tests/unit/test_laneb_arch_augment.py
+# Owner 2026-12-28: the copies are the 2026-12-26 memorisation test v2 transforms
+# (tsmix / tirex / mvmix, one family per copy), shared with lane D.
+cascade/shared/aug_transforms.py
+tests/unit/test_aug_transforms.py
+tests/fixtures/aug_1226_memtest.json.gz
 # Lane B live windows (owner 2026-12-28): lane B's own short band (32 points sub-daily), its own
 # over-lag limit and its own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build).
 tests/unit/test_laneb_arch_live_windows.py

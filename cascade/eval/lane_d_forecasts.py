@@ -640,9 +640,10 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     same digest, draws, context and keep rule the public half was scored on)
     under :data:`~cascade.validator.lane_d_aug.AUG_COMMAND_SCHEMA` plus the
     box's ``aug`` spec. The settlement's aug windows are built once from the
-    kept public windows (ONLY from ``cut_cache``, as the public half cut them:
-    a miss is a refusal, never a second cut) and
-    the fresh live partners of the pinned snapshot under ``pool_root``, then
+    kept public windows alone (ONLY from ``cut_cache``, as the public half cut
+    them: a miss is a refusal, never a second cut; owner 2026-12-28: the
+    ``tsmix`` partners are other kept public windows, never live pool data,
+    so ``pool_root`` is accepted and unused), then
     forecast and scored for this digest. The reply is
     :data:`~cascade.validator.lane_d_aug.AUG_REPLY_SCHEMA`: the per-window
     rows, or ``ok: false`` with the reason. Nothing here reads or writes the
@@ -716,8 +717,7 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                                   device=device, forecast=forecast)
 
         body = aug_scores_entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
-                                key=key, context=context, cut_cache=cut_cache,
-                                pool_root=pool_root)
+                                key=key, context=context, cut_cache=cut_cache)
     except LaneDForecastError as e:
         log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}
@@ -780,8 +780,8 @@ def _build_parser() -> argparse.ArgumentParser:
                        "guard's copies of the public half (request read from stdin)")
     _public_args(a)
     a.add_argument("--pool-root", type=Path, default=None,
-                   help="this host's copy of the pinned pool_d snapshots (the fresh "
-                        "live mix partners); without it no copy is mixed")
+                   help="accepted and unused since lane-d-aug/2 (owner 2026-12-28: the "
+                        "copies' mix partners are public windows, never live pool data)")
     s = sub.add_parser("settle", help="W-OFFBOX: one settlement's pool phase (pins, windows, "
                        "forecasts, scores) read as JSON from stdin")
     s.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")

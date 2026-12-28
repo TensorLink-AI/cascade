@@ -233,8 +233,10 @@ class ArchConfig:
     base_clip: float = 2.0              # each per-window term clipped to +- base_clip
     # augmentation guard ("edge retention", owner 2026-12-26 + red-team
     # revision; stats.aug_guard, augment.py): aug_windows copies of public
-    # series WITHHELD from the public half, each under a seeded stack of
-    # transforms (aug_families), forecast in a FRESH sandbox launch with
+    # series WITHHELD from the public half, each under ONE seeded transform
+    # family (aug_families: tsmix / tirex / mvmix, the owner's 2026-12-26
+    # memorisation test v2 design, owner 2026-12-28; no stacking, no affine,
+    # no live partners), forecast in a FRESH sandbox launch with
     # decoys. The public half is credited at min(public, aug / aug_credit_div)
     # in an extra combined LCB that must reach gain_margin: "enforce" blocks a
     # pass below it, "shadow" (owner: 24 h = 8 settlements) only writes the
@@ -242,7 +244,7 @@ class ArchConfig:
     # be calibrated on Chronos-3 / Timestral / Toto 2 retention). Main-only.
     aug_guard_mode: str = "off"
     aug_windows: int = 800
-    aug_families: tuple = ("mix_live", "tirex", "spikes")
+    aug_families: tuple = ("tsmix", "tirex", "mvmix")
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
     aug_audit_fraction: float = 0.2

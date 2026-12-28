@@ -451,30 +451,52 @@ default `off`, main validator only; `cascade/validator/lane_d_aug.py`,
 `lane_d_aug_guard.py`) checks whether a public-half edge survives disguise. A
 model that memorised published series of GiftEvalPretrain or RMISC has an edge
 on those exact series that collapses once they are changed, while an honest
-model keeps most of it. On GIFT-Eval the memorising lane B king 3ef32578 went
-from CRPS .285 to .516 under TiRex augmentations, while lane D king d71f went
-from .484 to .486.
+model keeps most of it. On GIFT-Eval (the owner's 2026-12-26 memorisation
+test v2) the memorising lane B king 3ef32578 went from CRPS .285 to .320 /
+.516 / .425 under tsmix / tirex / mvmix. Lane D king d71f went from .484 to
+.472 / .486 / .521.
 
-- **Copies.** After the public half, the eval host makes `aug_windows` (1000)
-  copies of kept public windows. The parents are taken in a block-hash order.
-  Each copy gets a random affine map, then a stack of 1 to 3 transforms, every
-  parameter continuous and seeded by the boundary block hash and the parent:
-  - `mix_live`: TSMixup with 1 or 2 fresh live-pool partners holding at least
-    50% of the weight, aligned at the cut. A partner is a series of the newest
-    pinned `pool_d` snapshot whose every target point has both clocks after
-    boundary − `eval_delay_hours` + `forward_margin_hours`, so no model judged
-    this settlement could have trained on it.
-  - `tirex`: amplitude modulation with at least 3 knots inside the target,
-    plus censoring with p = 0.5.
-  - `spikes`.
+- **Copies** (owner 2026-12-28: "implement the original augmentation
+  design"; tag `lane-d-aug/2`). After the public half, the eval host makes up
+  to `aug_windows` (1000) copies of kept public windows. The parents are
+  taken in a block-hash order, one copy each. The transforms are the 12-26
+  test's own (`cascade/shared/aug_transforms.py`, its builder verbatim,
+  shared with lane B; `docs/LANE_B_V2.md` lists the parameters). Each is
+  applied ON ITS OWN to the WHOLE window, history (cut to `max_history`)
+  and target together:
+  - `tsmix`: Chronos TSMixup. `K = 3`, `Dirichlet(1.5)`, mean-scaled,
+    end-aligned. The partners are OTHER kept public windows of the parent's
+    SAME dataset (`source` and `family`) and channel count. A partner is
+    never the parent's own series and never live pool data.
+  - `tirex`: TiRex amplitude modulation `p = .5`, censoring `p = .5`,
+    spikes `p = .05`, per channel.
+  - `mvmix`: the Chronos-2 multivariatizer, multichannel parents only.
 
-  Every level comes from the history, and the multivariatizer is not used.
+  There is no stacking and no affine map. Each parent tries its families in
+  an order seeded by `sha256("lane-d-aug/2:<block hash>:<parent>:order")`
+  and keeps the first copy that is changed and scorable. Each family's
+  stream is seeded by `...:<parent>:<family>`, so a new block hash gives a
+  new copy. An unchanged draw (`tsmix` `k = 1`, `tirex` with no op) is
+  redrawn. Levels are taken over the whole window, as on 12-26.
+
+  The previous guard is replaced: an always-on affine map, `mix_live` (1 or
+  2 FRESH live `pool_d` partners holding at least 50% of the weight) and a
+  random subset of `tirex` / `spikes`. A dry-run on 2026-12-28 showed it
+  flattened every lane D model to about .52 geomean. The live partners'
+  rationale ("nobody could have trained on them") is not needed by the
+  owner's design: a memoriser recalls the parent, and other public series
+  of its dataset still disguise it. The trade-off (a memoriser trained to
+  UNDO the transforms is no longer bounded) is spelled out in
+  `docs/LANE_B_V2.md`. The aug spec (`lane-d-aug-request/2`) therefore no
+  longer carries a pool pin or a freshness bound, and the `aug` command's
+  `--pool-root` is accepted and unused.
+
   Copies are built once per settlement from the public half's cached cut
-  windows (a missing cut is a refusal, never a second cut). They are forecast
-  by every public-scored model (challengers, KING_D, the house) in a separate
-  `aug` call. Targets stay on the eval host; the box gets per-window scores.
-  Lane D runs fixed weights in our scorer, so twins are not withheld: each
-  copy is compared with its own parent.
+  windows (a missing cut is a refusal, never a second cut). They are
+  forecast by every public-scored model (challengers, KING_D, the house) in
+  a separate `aug` call. Targets stay on the eval host; the box gets
+  per-window scores. Lane D runs fixed weights in our scorer, so twins are
+  not withheld: each copy is compared with its own parent.
 - **Statistic.** The verdict's own per-window statistic, against the verdict's
   bar. The public credit is `min(mean x_public, mean x_aug / aug_credit_div)`
   (0.85), inside the combined score. One joint cluster bootstrap is used: the
@@ -485,7 +507,9 @@ from .484 to .486.
 - **Shadow** (`aug_guard_mode = "shadow"`) only logs: `lane_d_aug_guard` per
   judged member (`would_clear`, `would_hold`, `lcb_check` = the verdict's LCB
   re-derived, `lcb_aug`) and `lane_d_aug_retention` per model and family
-  (`retention_crps`, `edge_retention`). It also writes
+  (`retention_crps`, `edge_retention`; families `all`, `tsmix`, `tirex`,
+  `mvmix` since 2026-12-28, until then `mix_live`, `tirex`, `spikes`; the
+  record's `tag` is `lane-d-aug/2`). It also writes
   `<state stem>_aug_guard/<boundary>.json` beside the state. `cleared`, every
   signed number, the order and the report and receipt formats are unchanged.
 - **Enforce** folds a would-hold fresh clear into the gate's `king_d` LCBs,

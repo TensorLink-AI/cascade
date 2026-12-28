@@ -1,5 +1,7 @@
 """Lane D augmentation guard (owner 2026-12-26, "add the augment test to lane D
-as well"; cascade/validator/lane_d_aug.py, lane_d_aug_guard.py).
+as well"; cascade/validator/lane_d_aug.py, lane_d_aug_guard.py; owner
+2026-12-28: the copies use the 2026-12-26 memorisation test v2 design, one
+family per copy: tsmix / tirex / mvmix, cascade/shared/aug_transforms.py).
 
 Torch-free: synthetic windows, a fake forecaster, the index-only public half
 of tests/accept/w7a and the band pool fixtures of tests/accept/w_hz."""
@@ -31,8 +33,7 @@ def test_the_code_default_is_off_and_asks_nothing():
     assert LaneDConfig().aug_guard_mode == "off"
     cfg = parse_lane_d({"public_weight": 0.8})
     assert cfg.aug_guard_mode == "off" and not A.aug_on(cfg)
-    assert A.aug_request(cfg, pin={"snapshot": "s", "sha256": "0" * 64},
-                         boundary_ts=2_000_000_000, contexts=[4096]) is None
+    assert A.aug_request(cfg, contexts=[4096]) is None
 
 
 @pytest.mark.parametrize("mode", ["off", "shadow", "enforce"])
@@ -43,14 +44,23 @@ def test_the_chain_loader_parses_every_mode_and_round_trips(mode):
 
     raw = tomllib.loads((REPO / "chain.toml").read_text(encoding="utf-8"))
     raw.setdefault("lane_d", {}).update(
-        {"aug_guard_mode": mode, "aug_windows": 800, "aug_families": ["tirex", "mix_live"],
+        {"aug_guard_mode": mode, "aug_windows": 800, "aug_families": ["tirex", "tsmix"],
          "aug_credit_div": 0.9, "aug_min_windows": 200})
     ld = load_chain_config(raw=raw).lane_d
     assert (ld.aug_guard_mode, ld.aug_windows, ld.aug_families, ld.aug_credit_div,
-            ld.aug_min_windows) == (mode, 800, ("tirex", "mix_live"), 0.9, 200)
+            ld.aug_min_windows) == (mode, 800, ("tirex", "tsmix"), 0.9, 200)
 
 
-@pytest.mark.parametrize("bad", [{"aug_guard_mode": "on"}, {"aug_families": ["mvmix"]},
+def test_the_default_families_are_the_1226_design():
+    from cascade.shared.aug_transforms import FAMILIES
+    from cascade.shared.config.lane_d import LANE_D_AUG_FAMILIES, LaneDConfig
+
+    assert LaneDConfig().aug_families == LANE_D_AUG_FAMILIES == A.FAMILIES == FAMILIES \
+        == ("tsmix", "tirex", "mvmix")
+
+
+@pytest.mark.parametrize("bad", [{"aug_guard_mode": "on"}, {"aug_families": ["mix_live"]},
+                                 {"aug_families": ["spikes"]},
                                  {"aug_families": []}, {"aug_credit_div": 0.0},
                                  {"aug_credit_div": 1.5}, {"aug_windows": 0},
                                  {"aug_min_windows": 2000, "aug_windows": 1000},
@@ -75,51 +85,48 @@ def test_the_aug_keys_stay_out_of_the_judge_request():
     assert lane_d_config_from_record(lane_d_config_record(on)) == off
 
 
-def test_the_aug_spec_bounds_freshness_by_the_judging_delay():
+def test_the_aug_spec_needs_no_pool_and_no_clock():
+    """Owner 2026-12-28: no live partners, so the spec carries no pool pin
+    and no freshness bound; the eval host refuses an old (/1) spec."""
     from cascade.shared.config.lane_d import parse_lane_d
 
-    cfg = parse_lane_d({"public_weight": 0.8, "aug_guard_mode": "shadow",
-                        "eval_delay_hours": 24.0, "forward_margin_hours": 1.0})
-    spec = A.aug_request(cfg, pin={"snapshot": "snap-1", "sha256": "a" * 64},
-                         boundary_ts=1_000_000, contexts=[4096, 65536])
-    assert spec["fresh_after_ts"] == 1_000_000 - 24 * 3600 + 3600
-    assert spec["max_history"] == A.AUG_MAX_HISTORY
+    cfg = parse_lane_d({"public_weight": 0.8, "aug_guard_mode": "shadow"})
+    spec = A.aug_request(cfg, contexts=[4096, 65536])
+    assert spec == {"schema": "lane-d-aug-request/2", "tag": "lane-d-aug/2", "windows": 1000,
+                    "families": ["tsmix", "tirex", "mvmix"], "max_history": A.AUG_MAX_HISTORY}
     assert A.check_aug_request(spec) is spec
-    with pytest.raises(ValueError):
-        A.check_aug_request({**spec, "pin": {"snapshot": "../x", "sha256": "a" * 64}})
+    for bad in ({"schema": "lane-d-aug-request/1"}, {"tag": "lane-d-aug/1"},
+                {"families": ["mix_live"]}, {"families": ["tirex", "tirex"]},
+                {"windows": 0}, {"max_history": "4096"}):
+        with pytest.raises(ValueError):
+            A.check_aug_request({**spec, **bad})
 
 
 # ── the aug windows ──────────────────────────────────────────────────────────
 
 
-def _series(i: int, n: int, h: int) -> tuple[np.ndarray, np.ndarray]:
+def _series(i: int, n: int, h: int, C: int = 1) -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(1000 + i)
     t = np.arange(n + h, dtype=np.float64)
-    y = 10.0 + 3.0 * np.sin(2 * np.pi * t / 24.0) + rng.normal(0, 0.3, n + h)
-    return y[:n], y[n:]
+    y = 10.0 + 3.0 * np.sin(2 * np.pi * t / 24.0)[None, :] * np.arange(1, C + 1)[:, None] \
+        + rng.normal(0, 0.3, (C, n + h))
+    return (y[0, :n], y[0, n:]) if C == 1 else (y[:, :n], y[:, n:])
 
 
-def _parents(k: int = 40, n: int = 600, h: int = 64) -> list[dict]:
+def _parents(k: int = 40, n: int = 600, h: int = 64, C: int = 1) -> list[dict]:
     out = []
     for i in range(k):
-        hist, tgt = _series(i, n, h)
+        hist, tgt = _series(i, n + 7 * i, h, C)
         src = "gift_eval_pretrain" if i % 3 else "rmisc"
-        out.append({"window_id": f"{src}:s{i}:c{n}", "source": src, "family": f"fam{i % 4}",
-                    "freq": "H", "seasonal_period": 24, "history": hist, "target": tgt})
+        out.append({"window_id": f"{src}:s{i}:c{n}" + (f":C{C}" if C > 1 else ""),
+                    "series_id": f"s{i}" + (f"C{C}" if C > 1 else ""), "source": src,
+                    "family": f"fam{i % 4}", "freq": "H", "seasonal_period": 24,
+                    "history": hist, "target": tgt})
     return out
 
 
-def _partners(k: int = 10, n: int = 800, h: int = 128) -> list[dict]:
-    out = []
-    for i in range(k):
-        hist, tgt = _series(500 + i, n, h)
-        out.append({"window_id": f"live:p{i}", "history": hist * (1 + i), "target": tgt * (1 + i)})
-    return out
-
-
-def _build(block_hash: str, parents=None, partners=None, n: int = 30, **kw) -> list[dict]:
+def _build(block_hash: str, parents=None, n: int = 30, **kw) -> list[dict]:
     return A.build_aug_windows(_parents() if parents is None else parents,
-                               _partners() if partners is None else partners,
                                block_hash=block_hash, n=n,
                                families=list(kw.get("families", A.FAMILIES)),
                                max_history=kw.get("max_history", 4096))
@@ -146,66 +153,56 @@ def test_a_different_block_hash_gives_different_aug_windows():
     assert all(not np.allclose(w["target"], pa[w["parent"]]["target"]) for w in common)
 
 
-def test_every_copy_is_changed_scorable_and_mixed_when_partners_exist():
-    wins = _build(HASH_1, n=40)
-    by_id = {p["window_id"]: p for p in _parents()}
+def test_every_copy_is_one_family_changed_and_scorable():
+    wins = _build(HASH_1, n=40) + _build(HASH_1, parents=_parents(12, C=3), n=12)
+    by_id = {p["window_id"]: p for p in _parents() + _parents(12, C=3)}
     for w in wins:
         assert w["window_id"] == f"aug|{w['parent']}|{w['aug_family']}"
-        assert "mix_live" in w["aug_family"].split("+")
-        assert w["target"].shape == by_id[w["parent"]]["target"].shape
+        assert w["aug_family"] in A.FAMILIES
+        assert np.shape(w["target"]) == np.shape(by_id[w["parent"]]["target"])
         assert np.isfinite(w["target"]).any()
-        assert not np.allclose(w["target"], by_id[w["parent"]]["target"])
-    assert {f for w in wins for f in w["aug_family"].split("+")} == set(A.FAMILIES)
+        # changed as the 12-26 manifests count it: the whole series (a tirex
+        # censor or spike may touch the history only)
+        p = by_id[w["parent"]]
+        n = np.shape(w["history"])[-1]
+        assert not (np.allclose(w["target"], p["target"])
+                    and np.allclose(w["history"], np.asarray(p["history"])[..., -n:]))
+    assert {w["aug_family"] for w in wins} == set(A.FAMILIES)
+    assert all(np.ndim(w["history"]) == 2 for w in wins if w["aug_family"] == "mvmix")
 
 
-def test_without_partners_no_copy_is_mixed():
-    wins = _build(HASH_1, partners=[])
-    assert wins and all("mix_live" not in w["aug_family"] for w in wins)
+@pytest.mark.parametrize("fam", ["tsmix", "tirex", "mvmix"])
+def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam):
+    """Parameter- and bit-identical: a copy is the shared 12-26 function on
+    concat(history[-max_history:], target) with the copy's own seeded
+    stream, the partners the other parents of its dataset."""
+    from cascade.shared import aug_transforms as T
+
+    parents = _parents(16, C=3 if fam == "mvmix" else 1)
+    wins = _build(HASH_1, parents=parents, n=16, families=[fam], max_history=500)
+    assert wins
+    by = {p["window_id"]: p for p in parents}
+    for w in wins:
+        p = by[w["parent"]]
+        S, L = T.window_series(p, 64, 500)
+        pool = [T.window_series(q, None, 500)[0]
+                for q in sorted(parents, key=lambda q: q["window_id"])
+                if A.dataset_key(q) == A.dataset_key(p) and q["series_id"] != p["series_id"]]
+        rng = np.random.default_rng(A._seed(HASH_1, p["window_id"], fam))
+        for _ in range(A.MAX_DRAWS):
+            X, _r = T.apply(fam, S, rng, pool)
+            if T.aug_problem(X, S, L, A.MIN_FINITE_HISTORY) is None:
+                break
+        hist, tgt = np.atleast_2d(w["history"]), np.atleast_2d(w["target"])
+        assert np.array_equal(tgt, X[:, L:], equal_nan=True)
+        assert np.array_equal(hist, X[:, L - hist.shape[1]:L], equal_nan=True)
 
 
-def test_a_partner_shorter_than_the_target_is_never_used():
-    short = [{**p, "target": p["target"][:32]} for p in _partners()]
-    wins = _build(HASH_1, partners=short)
-    assert wins and all("mix_live" not in w["aug_family"] for w in wins)
-
-
-def test_the_aug_history_never_reads_the_parent_target():
-    """Every level comes from the history: one draw of a copy gives the same
-    history whatever the parent's target holds (no target leaks into the
-    model input; only whether a draw is scorable can depend on it)."""
-    parts = _partners()
-    n_ok = 0
-    for i, p in enumerate(_parents()):
-        other = {**p, "target": p["target"] * 1.5 + 3.0}
-        for fams in (["mix_live"], ["tirex"], ["spikes"], ["spikes", "mix_live", "tirex"]):
-            got = [A.transform(fams, w, 64, np.random.default_rng(i), parts, 4096)
-                   for w in (p, other)]
-            if got[0] is None or got[1] is None:
-                continue
-            n_ok += 1
-            assert np.array_equal(got[0][0], got[1][0], equal_nan=True)
-            assert not np.allclose(got[0][1], got[1][1])
-    assert n_ok > 100
-
-
-def test_the_partners_always_hold_at_least_half_the_mix():
-    rng = np.random.default_rng(5)
-    for _ in range(2000):
-        k = int(rng.integers(1, 3))
-        lam, ws = A.mix_weights(k, rng)
-        assert 0.2 <= lam < 0.5 and len(ws) == k
-        assert sum(ws) >= 0.5 - 1e-12 and abs(lam + sum(ws) - 1.0) < 1e-12
-
-
-def test_the_tirex_envelope_has_three_knots_inside_the_target():
-    rng = np.random.default_rng(9)
-    for _ in range(500):
-        N, L = 700, 600
-        pos, vals = A.envelope_knots(N, L, rng)
-        assert int(((pos >= L) & (pos <= N - 1)).sum()) >= A.ENV_TARGET_KNOTS
-        assert np.all(np.diff(pos) >= 0) and np.all((vals >= 0.4) & (vals <= 1.6))
-        # continuous: no two settlements share a knot position by construction
-        assert len(set(np.round(pos[2:], 9))) == pos.size - 2
+def test_tsmix_needs_a_partner_in_the_same_dataset():
+    one_each = [{**p, "family": f"own{i}"} for i, p in enumerate(_parents(6))]
+    wins = _build(HASH_1, parents=one_each, n=6)
+    assert wins and all(w["aug_family"] != "tsmix" for w in wins)
+    assert not _build(HASH_1, parents=one_each, n=6, families=["tsmix"])
 
 
 def test_the_history_is_cut_to_max_history():
@@ -222,37 +219,13 @@ def test_a_multichannel_parent_keeps_its_shape():
     assert wins[0]["target"].shape == (2, 64)
 
 
-def test_fresh_partners_keep_only_targets_after_the_bound(tmp_path):
-    from cascade.validator.lane_d import load_pool
-    from tests.accept.w_hz.helpers import HOUR, MINUTE, band_series, feeds_for, write_band_pool
-
-    bound = 1_790_000_000
-    old = [band_series(f"old-{i}", "src0", freq="min", step=MINUTE, region=736,
-                       start=bound - 20 * HOUR + i, bound=bound) for i in range(3)]
-    new = [band_series(f"new-{i}", "src1", freq="min", step=MINUTE, region=736,
-                       start=bound + HOUR + i, bound=bound) for i in range(3)]
-    d = write_band_pool(tmp_path / "pool", old + new, feeds=feeds_for(old + new),
-                        snapshot="snap-x")
-    pool = {"horizon": 64, "bands": ["short", "medium", "long"], "max_horizon": 2048,
-            "band_slots": 1}
-    sha = load_pool(d, 64, ("short", "medium", "long"))["sha256"]
-    spec = {"pin": {"snapshot": "snap-x", "sha256": sha}, "pool": pool,
-            "fresh_after_ts": bound, "max_history": 4096}
-    got, info = A.fresh_partners(d, spec)
-    assert got and all(w["window_id"].startswith("new-") for w in got)
-    assert info["partners"] == len(got) and info["sha256"] == sha
-    with pytest.raises(ValueError, match="pinned"):
-        A.fresh_partners(d, {**spec, "pin": {"snapshot": "snap-x", "sha256": "0" * 64}})
-
-
 def test_the_eval_host_builds_once_and_scores_each_digest(tmp_path):
     """aug_scores_entry with a fake forecaster: the copies are cut once into
     the cut cache and reused (the parents are not read again)."""
     from cascade.eval.lane_d_public_cut import CutCache
 
     cache = CutCache(tmp_path / "cut", budget_bytes=2**30, min_free_bytes=0)
-    spec = {"windows": 12, "families": list(A.FAMILIES), "max_history": 512,
-            "pin": {"snapshot": "s", "sha256": "0" * 64}}
+    spec = {"windows": 12, "families": list(A.FAMILIES), "max_history": 512}
     calls = []
 
     def parents():
@@ -265,11 +238,13 @@ def test_the_eval_host_builds_once_and_scores_each_digest(tmp_path):
                                    axis=1) + np.linspace(-1, 1, 9)[None, :] for w in cut])
 
     one = A.aug_scores_entry(fc, parents_of=parents, spec=spec, block_hash=HASH_1, key="k" * 64,
-                             context=256, cut_cache=cache, pool_root=None)
+                             context=256, cut_cache=cache)
     two = A.aug_scores_entry(fc, parents_of=parents, spec=spec, block_hash=HASH_1, key="k" * 64,
-                             context=256, cut_cache=cache, pool_root=None)
+                             context=256, cut_cache=cache)
     assert calls == [1], "the second digest re-read the parents"
     assert one["ok"] and one["windows"] == 12 and two["info"]["cached"] is True
+    assert sum(one["info"]["families"].values()) == 12 and one["info"]["parents"] == 40
+    assert set(one["info"]["families"]) <= set(A.FAMILIES)
     assert [r["window_id"] for r in one["rows"]] == [r["window_id"] for r in two["rows"]]
     assert all(r["crps"] is not None and r["crps"] >= 0 for r in one["rows"])
     assert json.loads(json.dumps(one)) == one
@@ -311,7 +286,7 @@ def test_an_honest_edge_is_credited_and_a_memorised_one_is_not():
 # ── the settlement: shadow changes nothing signed, enforce folds ────────────
 
 
-def _aug_record(public_scores: dict, factor: dict, *, fam: str = "affine+tirex") -> dict:
+def _aug_record(public_scores: dict, factor: dict, *, fam: str = "tirex") -> dict:
     """Every scored digest's aug rows: one copy per kept public window, its
     scores the parent's times ``factor[digest]`` (default 1)."""
     replies = {}
@@ -442,9 +417,7 @@ def test_the_aug_command_refuses_without_the_public_cut_and_never_recuts(tmp_pat
     from cascade.eval.lane_d_public_cut import CutCache
 
     spec = {"schema": A.AUG_REQUEST_SCHEMA, "tag": A.AUG_TAG, "windows": 5,
-            "families": ["tirex"], "pin": {"snapshot": "s", "sha256": "0" * 64},
-            "fresh_after_ts": 0, "max_history": 512,
-            "pool": {"horizon": 64, "bands": [], "max_horizon": 2048, "band_slots": 1}}
+            "families": ["tirex"], "max_history": 512}
     meta = {"schema": A.AUG_COMMAND_SCHEMA, "digest": "d" * 64, "context": 4096,
             "horizon": 64, "contexts": [4096], "max_channels": 4, "block_hash": HASH_1,
             "draws": [{"source": "rmisc", "windows": []}], "pinned": {}, "grant": None,
@@ -455,7 +428,7 @@ def test_the_aug_command_refuses_without_the_public_cut_and_never_recuts(tmp_pat
     assert got["schema"] == A.AUG_REPLY_SCHEMA and got["ok"] is False
     assert "aug_no_cut" in got["detail"]
     with pytest.raises(ValueError):
-        serve_aug(json.dumps({**meta, "aug": {**spec, "families": ["mvmix"]}}).encode(),
+        serve_aug(json.dumps({**meta, "aug": {**spec, "families": ["mix_live"]}}).encode(),
                   cache_dir=tmp_path / "ckpt", budget_bytes=2**30, device="cpu")
 
 

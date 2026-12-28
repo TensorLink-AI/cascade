@@ -40,3 +40,9 @@ docs/README.md
 docs/MINER.md
 docs/AGENT_MINING.md
 docs/ARCHITECTURE.md
+# Owner 2026-12-26 / 2026-12-28: the shadow augmentation guard (the 2026-12-26
+# memorisation test v2 transforms) never changes a signed band report; the
+# old checker passes a guarded report as it passes an unguarded one.
+cascade/shared/aug_transforms.py
+cascade/validator/lane_d_aug.py
+cascade/validator/lane_d_aug_guard.py

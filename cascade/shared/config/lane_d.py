@@ -175,9 +175,11 @@ class LaneDConfig:
     # guard). Public credit = min(mean x_public, mean x_aug / aug_credit_div).
     # Thresholds are PROVISIONAL. Main validator only: not signed
     # parameters, not overlay keys, left out of the judge request.
+    # aug_families (owner 2026-12-28, the 2026-12-26 memorisation test v2):
+    # tsmix / tirex / mvmix, ONE family per copy (cascade/shared/aug_transforms.py).
     aug_guard_mode: str = "off"
     aug_windows: int = 1000
-    aug_families: tuple[str, ...] = ("mix_live", "tirex", "spikes")
+    aug_families: tuple[str, ...] = ("tsmix", "tirex", "mvmix")
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
@@ -365,7 +367,7 @@ def _court_weights(raw: object, reward_prior_kings: int) -> tuple[float, ...]:
 
 
 LANE_D_AUG_MODES = ("off", "shadow", "enforce")
-LANE_D_AUG_FAMILIES = ("mix_live", "tirex", "spikes")
+LANE_D_AUG_FAMILIES = ("tsmix", "tirex", "mvmix")   # = cascade.shared.aug_transforms.FAMILIES
 
 
 def _aug_guard(ld: dict) -> dict:

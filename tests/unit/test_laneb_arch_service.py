@@ -853,7 +853,8 @@ def test_shadow_never_changes_passed(tmp_path, monkeypatch):
     assert row["king_aug_guard"] is None                  # the slot is vacant
     assert row["aug_n"] == len(seen["made"]) == 40 == g["n_aug"]
     assert g["credit"] == min(g["x_public"], g["x_aug"] / 0.85)
-    assert set(g["by_transform"]) <= {"mix_live", "tirex", "spikes"} and g["by_family"]
+    assert set(g["by_family"]) <= {"tsmix", "tirex", "mvmix"} and g["by_family"]
+    assert g["by_transform"] == g["by_family"]            # one family per copy (2026-12-28)
     assert frozen_row_problem(row, TERMS) is None
     json.dumps(row, allow_nan=False)
 
@@ -885,7 +886,7 @@ def test_the_sitting_king_gets_its_own_retention(tmp_path, monkeypatch):
     assert "aug_guard_lane_d" in row                     # both kings: one guard per bar
 
 
-def test_twins_withheld_partners_fresh_and_a_fresh_launch_layout(tmp_path, monkeypatch):
+def test_twins_withheld_partners_public_and_a_fresh_launch_layout(tmp_path, monkeypatch):
     ctx, key, _, seen = _aug_ctx(tmp_path, monkeypatch, mode="shadow")
     _spy_request(ctx, seen)
     assert run_job(ctx, key) == "judged"
@@ -899,9 +900,13 @@ def test_twins_withheld_partners_fresh_and_a_fresh_launch_layout(tmp_path, monke
     assert len(parents) == 40
     req_hashes = {_hk(h) for h in hists}
     assert not {_hk(w["history"]) for w in parents.values()} & req_hashes
-    # partners: live-pool series the job does not use as live windows
-    live_ids = {w["window_id"] for w in ctx.live if _hk(w["history"]) in req_hashes}
-    assert live_ids and seen["partners"] and not set(seen["partners"]) & live_ids
+    # tsmix partners (owner 2026-12-28): withheld PUBLIC candidates, never a
+    # live-pool series and never a series the job scores
+    live_ids = {w["window_id"] for w in ctx.live}
+    pub_ids = {w["window_id"] for w in ctx.public}
+    scored = {w["window_id"] for w in ctx.public if _hk(w["history"]) in req_hashes}
+    assert seen["partners"] and set(seen["partners"]) <= pub_ids
+    assert not set(seen["partners"]) & (live_ids | scored)
     # never an aug target in histories.npz (a censored point sits at a history quantile)
     for i in idx:
         t = aug_at[_hk(hists[i])]["target"]
@@ -922,7 +927,7 @@ def test_twins_withheld_partners_fresh_and_a_fresh_launch_layout(tmp_path, monke
 
 
 def test_too_few_aug_windows_is_ours_and_rents_nothing_under_enforce(tmp_path, monkeypatch):
-    # no partner pool and only spikes ... but every candidate taken: zero parents
+    # every candidate taken: zero parents
     ctx, key, prov, _ = _aug_ctx(tmp_path / "e", monkeypatch, mode="enforce",
                                  aug_windows=40, aug_min_windows=40)
     ctx.public = ctx.public[:24]                          # nothing left to withhold
