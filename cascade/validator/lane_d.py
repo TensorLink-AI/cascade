@@ -2260,7 +2260,12 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2026-12-26: the box-side augmentation guard
                                 # (lane_d_aug_guard); the judge never reads it
                                 "aug_guard_mode", "aug_windows", "aug_families",
-                                "aug_credit_div", "aug_min_windows"})
+                                "aug_credit_div", "aug_min_windows",
+                                # owner 2026-12-28: the adaptive guard (box side,
+                                # lane_d_aug_adaptive; shadow only)
+                                "aug_adaptive_mode", "aug_private_dir", "aug_adaptive_draw",
+                                "aug_adaptive_windows", "aug_heldback_size", "aug_entry_bar",
+                                "aug_learned_rise", "aug_broken_move", "aug_gaming_alert"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -2614,6 +2619,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                                      pub_of=pub_of, public_scores=public_scores,
                                      crown_bar=crown_bar, king_d=str(king_before["digest"]),
                                      house=hd, candidates=candidates, state_path=state_path)
+    # owner 2026-12-28: the adaptive augmentation guard (lane_d_aug_adaptive).
+    # Shadow only: its record and pool file are written beside the state;
+    # nothing it returns reaches the gate, a verdict or the report.
+    if persisted is None and getattr(cfg, "aug_adaptive_mode", "off") != "off":
+        from .lane_d_aug_adaptive import settlement_adaptive
+
+        settlement_adaptive(cfg=cfg, boundary=boundary, block_hash=boundary_block_hash,
+                            judged=judged, pub=pub, pub_of=pub_of, public_scores=public_scores,
+                            king_d=str(king_before["digest"]), house=hd, state_path=state_path)
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
                                         sentinel, bench, bench_texts, guard=guard,

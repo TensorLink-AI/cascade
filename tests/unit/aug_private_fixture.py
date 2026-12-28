@@ -1,0 +1,93 @@
+"""A test-only PRIVATE transform directory for the adaptive augmentation
+guard (owner 2026-12-28). The real private transforms are never in this
+repo; these are toy whole-series maps written into a temp directory."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+PLUGIN = '''
+import numpy as np
+
+
+def _std(x):
+    f = x[np.isfinite(x)]
+    s = float(f.std()) if f.size >= 2 else 0.0
+    return s if s > 0 else 1.0
+
+
+def scale_noise(S, rng, pool=()):
+    rel = float(rng.uniform(0.02, 0.08))
+    return S + rng.normal(0.0, 1.0, S.shape) * rel * np.array([_std(r) for r in S])[:, None], \\
+        {"rel": rel}
+
+
+def offset(S, rng, pool=()):
+    k = float(rng.uniform(-1.0, 1.0))
+    return S + k * np.array([_std(r) for r in S])[:, None], {"k": k}
+
+
+def flip(S, rng, pool=()):
+    a = float(rng.uniform(0.0, 1.0))
+    m = np.array([np.nanmedian(r) for r in S])[:, None]
+    return 2.0 * m - S, {"a": a}
+
+
+def trend(S, rng, pool=()):
+    s = float(rng.uniform(-0.5, 0.5))
+    t = np.linspace(-0.5, 0.5, S.shape[1])
+    return S + s * np.array([_std(r) for r in S])[:, None] * t[None, :], {"slope": s}
+
+
+def borrow(S, rng, pool=()):
+    j = int(rng.integers(0, len(pool)))
+    P = np.asarray(pool[j], dtype=np.float64)
+    L = min(S.shape[1], P.shape[1])
+    out = S.copy()
+    w = float(rng.uniform(0.05, 0.2))
+    seg = np.full(S.shape, np.nan)
+    seg[:, S.shape[1] - L:] = P[:, P.shape[1] - L:]
+    return np.where(np.isfinite(seg), (1 - w) * out + w * seg, out), {"w": w, "j": j}
+
+
+def boom(S, rng, pool=()):
+    raise RuntimeError("a broken plugin draw")
+
+
+TRANSFORMS = [
+    {"name": "scale_noise", "fn": scale_noise},
+    {"name": "offset", "fn": offset},
+    {"name": "flip", "fn": flip},
+    {"name": "trend", "fn": trend},
+    {"name": "borrow", "fn": borrow, "needs_pool": True},
+    {"name": "boom", "fn": boom},
+]
+'''
+
+
+def _test(move: float, n: int = 300) -> dict:
+    return {"models": {m: {"n": n, "crps_parent": 0.5, "crps_aug": 0.5 * (1 + move)}
+                       for m in ("house", "d71f", "timestral")}}
+
+
+def write_private(root: Path, *, failing=("boom",), extra_admitted=()) -> Path:
+    """The plugin + a manifest whose entry tests pass (|move| 2%) except
+    ``failing`` (|move| 30%)."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    (root / "toys.py").write_text(PLUGIN)
+    names = ["scale_noise", "offset", "flip", "trend", "borrow", "boom", *extra_admitted]
+    man = {"schema": "cascade-aug-private-manifest/1",
+           "transforms": {n: {"citation": "test", "params": {},
+                              "entry_test": _test(0.30 if n in failing else 0.02)}
+                          for n in names}}
+    (root / "manifest.json").write_text(json.dumps(man))
+    for p in root.iterdir():
+        os.chmod(p, 0o600)
+    return root
+
+
+SALT = "ab" * 32

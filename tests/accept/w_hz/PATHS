@@ -46,3 +46,9 @@ docs/ARCHITECTURE.md
 cascade/shared/aug_transforms.py
 cascade/validator/lane_d_aug.py
 cascade/validator/lane_d_aug_guard.py
+# Owner 2026-12-28: the shadow ADAPTIVE augmentation guard (private transforms,
+# salted draw, surprise checks, monitor) never changes a signed band report either.
+cascade/shared/aug_registry.py
+cascade/shared/aug_lifecycle.py
+cascade/validator/lane_d_aug_adaptive.py
+tests/unit/aug_private_fixture.py

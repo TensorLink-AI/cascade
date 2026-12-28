@@ -1494,6 +1494,7 @@ class Dispatcher:
         return done
 
     def job_context(self, p: Prepared, state, live, public, entry_dir):
+        from .aug_adaptive import STATE_FILE as AUG_STATE_FILE
         from .moe_rule import pyramid_sha256
         from .pod import Transport
         from .service import JobContext
@@ -1517,7 +1518,11 @@ class Dispatcher:
             block_hash=p.block_hash, work=self.cfg.work_dir,
             extra={"entry_dir": entry_dir,
                    **({"live_rules": p.extra["live_rules"]}
-                      if p.extra.get("live_rules") else {})},
+                      if p.extra.get("live_rules") else {}),
+                   # owner 2026-12-28: the adaptive guard's pool / records
+                   # (shadow, main-only; beside the validator state)
+                   **({"aug_state_path": str(Path(self.rt.state_dir) / AUG_STATE_FILE)}
+                      if getattr(self.rt.cfg, "aug_adaptive_mode", "off") != "off" else {})},
             pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
 

@@ -517,6 +517,128 @@ test v2) the memorising lane B king 3ef32578 went from CRPS .285 to .320 /
   is `bench_hold`. Held clears are not folded yet. The thresholds are
   provisional, so do not arm enforce until the SOTA retention numbers are in.
 
+**The adaptive augmentation guard** (owner 2026-12-28, "Build this"; design:
+"Adaptive augmentation guard: design"). It is SHADOW ONLY and runs on the main
+validator only. Nothing it computes reaches a verdict, the gate, a weight, the
+signed report or a receipt. The 12-26 guard above stays exactly as it is and
+keeps its three public families. The code is
+`cascade/shared/aug_registry.py` (registry, plugin loader, salted draw, copy
+builder), `cascade/shared/aug_lifecycle.py` (pool lifecycle, surprise check,
+monitor, records) and `cascade/validator/lane_d_aug_adaptive.py` (lane D
+wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
+
+- **Private transforms.** The transform code is in a private directory,
+  `[lane_d] aug_private_dir`. It must be an absolute path, owned by the
+  validator user and not writable by group or others. It is never committed
+  to this repo, so miners cannot read it. It holds `*.py` plugins, each
+  defining `TRANSFORMS`, and a `manifest.json`
+  (`cascade-aug-private-manifest/1`) with each transform's citation,
+  parameter ranges and entry test. A transform receives the WHOLE window
+  (history and target joined) and never the cut. It is therefore one map
+  over the whole series, and the truth is the transformed series; the
+  level_shift bug class of 2026-12-05 cannot be written. A point missing in
+  the input stays missing. A non-finite or unscorable copy is redrawn. With
+  `aug_private_dir = ""` nothing runs.
+- **Entry test.** A transform may enter the pool only if every honest
+  reference model's mean CRPS on its copies is within `[lane_d]
+  aug_entry_bar` (0.08) of its mean CRPS on the same parents, on at least 50
+  copies each. The honest models are the house, the lane D king d71f693f and
+  Timestral-209M. The bar comes from 12-26, where honest models moved at most
+  about 8%. `scripts/aug_adaptive_tools.py` (`prep`, `score`, `entry`) runs
+  the test on the lane D eval host and writes the results into the manifest.
+- **Layer 1, the draw.** The salt comes from env `CASCADE_AUG_SALT` (at least
+  32 bytes, hex), set from a root-only env file. It is never logged, written
+  or sent. Each settlement the box draws `aug_adaptive_draw` (4)
+  transforms from the main pool with `HMAC(salt, "lane-d-augx/1:<block
+  hash>:draw")`, plus each transform's seed `HMAC(salt, ...:seed:<name>)`.
+  It sends the eval host only the names, the seeds and the private
+  directory's sha256 (`lane-d-aug-adaptive-request/1`, on the same `aug`
+  command after the 12-26 one). The eval host loads the same directory at
+  the same path and refuses a different sha256 (`aug_registry_mismatch`). It
+  copies up to `aug_adaptive_windows` (600) kept public windows, one copy per
+  parent, split evenly over the drawn transforms, then forecasts and scores
+  them as the 12-26 copies. An older eval host refuses the spec; the refusal
+  is recorded and nothing else changes.
+- **Layer 2, the surprise check.** `aug_heldback_size` (3) admitted
+  transforms are held back and never used live. The first settlement a
+  KING_D is scored, the held-back set is copied too. The king's edge over
+  the house on the held-back copies, compared with its edge on the main
+  copies, gives the gaming score `edge_main - edge_held` (gain scale). An
+  honest model scores about 0. At or above `aug_gaming_alert` (0.05) the
+  record raises an alert. After the check the held-back transforms move to
+  main and the set is refilled from `reserve`. The first assignment keeps
+  one refill in reserve; after that, refills come from transforms added to
+  the private directory (an alert says when the reserve is empty).
+- **Layer 3, the monitor.** For each transform the box tracks, per king,
+  KING_D's retention against the house (edge on the copies divided by edge
+  on the same parents) and the house's CRPS move. **Learned**: retention
+  rose by at least `aug_learned_rise` (0.25) over the last 3 kings while
+  their live-data edge over the house rose by less than 0.02. **Broken**:
+  the house's CRPS moved more than `aug_broken_move` (0.15) in 2
+  consecutive settlements. A flagged private transform is retired, a
+  held-back one replaces it, and an alert is raised. A flagged public family
+  (tsmix / tirex / mvmix, tracked from the 12-26 replies) is only reported
+  (`recommend_retire`); retiring it is the owner's `aug_families` change.
+  The thresholds are provisional; set them from shadow data.
+- **Records.** The pool and its history are in `<state stem>_aug_pool.json`
+  (main-only, atomic, mode 600, never overwritten when unreadable). Each
+  settlement writes `<state stem>_aug_adaptive/<boundary>.json` with
+  per-model, per-transform scores, the king against the house, the surprise
+  check, the flags, the events and the per-transform table. Neither file
+  holds the salt, and the record leaves the seeds out. Log tags:
+  `lane_d_aug_adaptive`, `lane_d_aug_adaptive_surprise`,
+  `lane_d_aug_adaptive_status`, `lane_d_aug_adaptive_alert` (WARNING),
+  `lane_d_aug_adaptive_off`. The weekly summary line is
+  `python -P -m cascade.shared.aug_lifecycle summary <pool json>`.
+- **Knobs** (`[lane_d]`, main-only, left out of the judge request):
+  `aug_adaptive_mode` (`off` | `shadow`, default `off`), `aug_private_dir`
+  (`""`), `aug_adaptive_draw` (4), `aug_adaptive_windows` (600),
+  `aug_heldback_size` (3), `aug_entry_bar` (0.08), `aug_learned_rise` (0.25),
+  `aug_broken_move` (0.15), `aug_gaming_alert` (0.05).
+
+**Adaptive guard tools** (`scripts/aug_adaptive_tools.py`, report-only and
+main-only; neither tool ever writes the live pool or a production cache):
+
+- **Replay** (`replay`) shows how the pool changes over past settlements. It
+  reads a COPY of a pool file (`--state`; a missing file starts an empty
+  pool) and the private directory. The salt comes from `--salt-env`
+  (default `CASCADE_AUG_SALT`). Settlements come from the lane D reports
+  (`--reports /root/cascade/lane_d_state_reports --from-block B --to-block
+  B`, using each report's `gate.block_hash` and `king_before`) or from
+  `--block-hashes h1,h2` / `--hashes-file` with `--king`. For each
+  settlement it prints one JSON line: the transforms drawn (name, set, seed
+  prefix and `settings`, the draw on a fixed probe series), every
+  `reserve -> held_back -> main -> retired` transition, alerts and counts.
+  With `--records <stem>_aug_adaptive` it feeds the recorded observations
+  to the monitor; with `--assume-surprise` and no records, each new king's
+  surprise check counts as passed. `--out` writes the replayed pool to a NEW
+  file only. Lane B: `--lane lane_b_arch --tag laneb-arch-augx/1`.
+- **Scoring** (`prep`, `score`, `retention`). `prep` builds a window set: N
+  parents and one copy per parent under every transform, from a lane D
+  public-half cut (`--cut-dir/--cut`) or from a pickle of windows
+  (`--windows-pkl`, for example lane B candidates; use
+  `--min-finite-history 128` for lane B's rule). `score` writes one model's
+  CRPS / MASE on the parents and copies through the guard's own
+  `score_window` path. Use `--model DIGEST --cache SANDBOX` for a lane D
+  model (the eval host's sandboxed prefetch path; never the production
+  cache), `--timestral SNAPSHOT`, or `--forecaster pkg.mod:fn` for any
+  callable `fn(windows, horizon, context) -> {window_id: (h, 9) | (C, h, 9)}`,
+  for example a lane B model inside the lane B judge image. `retention
+  --dir OUT --reference NAME` prints each model's per-transform retention
+  against the reference (torch-free). On an eval host running an older
+  release, put `aug_registry.py`, `aug_transforms.py` and `aug_lifecycle.py`
+  in an overlay package `cascade_aug` on `PYTHONPATH`.
+
+Deploy (owner's call; shadow only): (1) the box and the lane D eval host
+run a release with this code (the host first, or the box's requests are
+refused and recorded); (2) the private directory is copied to the SAME path
+on both, mode 700 / 600, root-owned; (3) the salt is in a root-only env file
+loaded by the validator's unit (`EnvironmentFile=`), on the box only; (4)
+`[lane_d] aug_adaptive_mode = "shadow"` and `aug_private_dir` are set in the
+deployed chain.toml. The private transforms add one forecasting pass of
+`aug_adaptive_windows` copies per scored model per settlement on the eval
+host, plus the held-back copies once per new king.
+
 **The sentinel** is the cross-lane rotating held-out suite: each era one suite
 is held out for every lane and never gates. It is swept for each new KING_D
 and only published, so the board shows whether lane D generalises.

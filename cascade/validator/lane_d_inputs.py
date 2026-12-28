@@ -991,8 +991,8 @@ class LaneDInputsSource:
                                 int(self.cfg.lane_d.horizon), ns, cache), host
 
     def _public(self, reader: Any, boundary: int, need: dict[str, int],
-                bars: frozenset[str], armed: Sequence[int], aug: dict | None = None
-                ) -> tuple[dict | None, dict | None]:
+                bars: frozenset[str], armed: Sequence[int], aug: dict | None = None,
+                king: str | None = None) -> tuple[dict | None, dict | None]:
         """rev6.18 A3 (F4): ``(public_indexes, public_scores)`` (module
         docstring, item 7); ``(None, None)`` at ``public_weight = 0``.
 
@@ -1000,7 +1000,13 @@ class LaneDInputsSource:
         augmentation guard's spec. Given, every scored digest is also asked
         for its aug scores AFTER the public half (:meth:`_aug_half`) and
         ``public_scores`` carries them under ``"aug"``; nothing of the public
-        half changes, and an aug failure is only recorded."""
+        half changes, and an aug failure is only recorded.
+
+        ``king`` (owner 2026-12-28, the adaptive guard, shadow only; read only
+        when ``[lane_d] aug_adaptive_mode`` is on): KING_D's digest, for the
+        surprise check. With the adaptive guard on, every digest is also asked
+        for its scores on the adaptive copies (:func:`~.lane_d_aug_adaptive.
+        adaptive_request`) after the aug half, under ``"aug_adaptive"``."""
         if float(getattr(self.cfg.lane_d, "public_weight", 0.0) or 0.0) <= 0.0:
             return None, None
         if not self._public_indexes:
@@ -1090,12 +1096,29 @@ class LaneDInputsSource:
                  "mase": float("nan")} for w in d["windows"]
                 if w["window_id"] not in {x["window_id"] for x in dropped.get(d["source"], [])}]
                 for d in draws}
-        if aug is None:
+        from .lane_d_aug_adaptive import adaptive_mode
+
+        augx = adaptive_mode(self.cfg.lane_d) != "off"
+        if aug is None and not augx:
             return idx, {"scores": scores, "dropped": dropped}
-        rec = self._aug_half(aug, [dg for dg in sorted(need) if dg not in faulted], need,
-                             horizon=horizon, draws=draws, block_hash=block_hash, cap=cap,
-                             keep=keep)
-        return idx, {"scores": scores, "dropped": dropped, "aug": rec}
+        out = {"scores": scores, "dropped": dropped}
+        scored = [dg for dg in sorted(need) if dg not in faulted]
+        if aug is not None:
+            out["aug"] = self._aug_half(aug, scored, need, horizon=horizon, draws=draws,
+                                        block_hash=block_hash, cap=cap, keep=keep)
+        if augx:
+            # owner 2026-12-28: the adaptive guard (shadow; never raises)
+            from .lane_d_aug_adaptive import adaptive_request
+
+            spec, info = adaptive_request(self.cfg.lane_d, state_path=self.state_path,
+                                          block_hash=block_hash, boundary=int(boundary),
+                                          king=king, contexts=armed)
+            out["aug_adaptive_info"] = info
+            if spec is not None:
+                rec = self._aug_half(spec, scored, need, horizon=horizon, draws=draws,
+                                     block_hash=block_hash, cap=cap, keep=keep)
+                out["aug_adaptive"] = {**rec, "info": info}
+        return idx, out
 
     def _aug_half(self, spec: dict, digests: Sequence[str], need: Mapping[str, int], *,
                   horizon: int, draws, block_hash: str, cap: int, keep: dict) -> dict:
@@ -1159,7 +1182,8 @@ class LaneDInputsSource:
         from .lane_d_aug import aug_request
 
         aug = aug_request(self.cfg.lane_d, contexts=ctxs)
-        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs, aug=aug)
+        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs, aug=aug,
+                                                     king=str(state["king"]["digest"]))
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
