@@ -115,6 +115,13 @@ Each role's drawn-suite entry gets at most one code:
 | `missing_items` | items are missing: the rows are a strict subset of another record's items (with a pin: of a record that matches the pin; without one: W3b2's rule, items every other checkpoint has). An `"ok"` entry with no rows is `missing_items`. |
 | `nonfinite_metric` | a `crps`/`mase` is NaN, `inf` or `-inf` |
 | `null_metric` | a `crps`/`mase` is `None` |
+
+A `crps`/`mase` with no value (`None`, NaN or `inf`) on the SAME item in
+the rows of every role swept `"ok"` (at least two) is not a defect: the
+metric is undefined on that window for any model (2026-12-28, BOOM's
+all-zero series), so the cell is left out of that metric's pairing for all
+roles alike (`undefined_cells`). The codes above apply to a missing value
+on only some roles.
 | `missing_metric` | a row lacks the `crps` or `mase` key |
 
 A non-ok `status` decides before the rows are looked at. The order among
