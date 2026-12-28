@@ -275,6 +275,9 @@ class ArchConfig:
     aug_broken_retention: float = 0.25
     aug_broken_settlements: int = 3
     aug_gaming_alert: float = 0.05
+    # the honest panel (owner ~23:10): built-in pin names or pin tables
+    # (cascade/shared/aug_panel.py); the loader resolves a TOML list
+    aug_honest_panel: tuple = ("chronos-3", "timestral-209m")
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -517,6 +520,14 @@ def aug_adaptive_problems(c: ArchConfig) -> list[str]:
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
                 or not 0.0 < float(v) <= hi:
             out.append(f"{k} must be in (0, {hi}]")
+    try:
+        from ..shared.aug_panel import resolve
+
+        if not isinstance(c.aug_honest_panel, (tuple, list)):
+            raise ValueError("aug_honest_panel must be a list")
+        resolve(c.aug_honest_panel)
+    except ValueError as e:
+        out.append(str(e) if "aug_honest_panel" in str(e) else f"aug_honest_panel: {e}")
     if c.aug_adaptive_mode == "shadow" and c.aug_guard_mode == "off":
         out.append("aug_adaptive_mode = \"shadow\" needs aug_guard_mode shadow / enforce "
                    "(the adaptive copies ride the aug windows' fresh launch)")
@@ -692,6 +703,11 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "aug_families" in table and isinstance(table["aug_families"], list):
         # owner 2026-12-26: the augmentation guard's families (a TOML array)
         table = {**table, "aug_families": tuple(table["aug_families"])}
+    if "aug_honest_panel" in table and isinstance(table["aug_honest_panel"], list):
+        # owner 2026-12-28 ~23:10: names / pin tables -> pinned models (hashable)
+        from ..shared.aug_panel import resolve
+
+        table = {**table, "aug_honest_panel": resolve(table["aug_honest_panel"])}
     if "live_short_horizons" in table and isinstance(table["live_short_horizons"], dict):
         # owner 2026-12-28: a TOML table {frequency class: points}
         table = {**table, "live_short_horizons": dict(table["live_short_horizons"])}

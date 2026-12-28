@@ -60,7 +60,7 @@ def _scores(tmp, models: dict[str, dict[str, float]], name="out"):
     ids = [f"w{i}" for i in range(60)]
     for m, fac in models.items():
         base = {"house": 0.5, "d71f": 0.45, "timestral": 0.47, "chronos3": 0.44,
-                "king": 0.40}[m]
+                "king": 0.40, "toto2": 0.46}[m]
         j = {"schema": "cascade-aug-entry-test/1", "model": m,
              "parents": [{"window_id": w, "parent": w, "crps": base * (1 + 0.01 * (i % 7)),
                           "mase": base} for i, w in enumerate(ids)]}
@@ -102,6 +102,36 @@ def test_entry_admits_on_the_outside_panel_only(tmp_path, capsys):
     assert oct(os.stat(man).st_mode & 0o777) == "0o600"
     out = capsys.readouterr().out
     assert "PASS hard" in out and "FAIL unfair" in out
+
+
+def test_an_extra_outside_model_counts_once_pinned_and_in_the_panel(tmp_path, capsys):
+    T = _tools()
+    toto = {"name": "toto2-x", "repo": "Org/toto2-x", "revision": "ab" * 20,
+            "weights_sha256": "cd" * 32, "runs_on": "offline", "arch": "toto2",
+            "aliases": ["toto2"]}
+    pf = tmp_path / "panel.json"
+    pf.write_text(json.dumps([toto]))
+    # toto2 breaks its relationship on "t" (40% worse while the others hold)
+    a = _scores(tmp_path, {"chronos3": {"t": 1.1}, "timestral": {"t": 1.1},
+                           "toto2": {"t": 1.5}}, "cutA")
+    b = _scores(tmp_path, {"timestral": {"t": 1.1}, "toto2": {"t": 1.5}}, "cutB")
+    base = ["entry", "--cut", f"A={a}", "--cut", f"B={b}"]
+    T.main(base)                                      # default panel: toto2 ignored
+    assert "PASS t" in capsys.readouterr().out
+    T.main([*base, "--panel-file", str(pf)])          # known, recorded, not in the panel
+    assert "PASS t" in capsys.readouterr().out
+    T.main([*base, "--panel-file", str(pf), "--panel", "chronos-3,timestral-209m,toto2-x"])
+    out = capsys.readouterr().out
+    assert "FAIL t" in out and "toto2-x" in out
+    with pytest.raises(SystemExit):                   # an unpinned name is refused
+        T.main([*base, "--panel", "chronos-3,toto2-x"])
+    rule = T._rule(T.main.__globals__["argparse"].Namespace(
+        panel="", panel_file=str(pf), edge_move=0.05, stability=0.1, min_cuts=2,
+        min_full_cuts=1))
+    res = T.entry_table({"A": T.load_scores(a), "B": T.load_scores(b)}, rule,
+                        T._known(T.main.__globals__["argparse"].Namespace(panel_file=str(pf))))
+    assert set(res["t"]["cuts"]["A"]["models"]) == {"chronos-3", "timestral-209m", "toto2-x"}
+    assert res["t"]["verdict"]["models"] == ["chronos-3", "timestral-209m"]
 
 
 def test_retention_against_a_reference(tmp_path):

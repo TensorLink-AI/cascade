@@ -204,3 +204,37 @@ def test_a_job_without_base_forecasts_adds_no_honest_row(tmp_path):
                         state_path=tmp_path / XA.STATE_FILE, honest_score=None,
                         x_pub_honest=None)
     assert rec["honest"] == {} and not LC.pool_path(tmp_path / XA.STATE_FILE).exists()
+
+
+def test_the_lane_b_honest_row_is_the_panel_model_pinned_to_the_base(tmp_path):
+    from cascade.shared import aug_honest as H
+
+    assert XA.base_panel_model(_cfg_on(tmp_path)).name == H.CHRONOS_3
+    # a panel without the base model's pin: no honest row on lane B
+    no_base = _cfg_on(tmp_path / "b", aug_honest_panel=H.resolve([
+        "timestral-209m", {"name": "toto2-x", "repo": "Org/toto2-x", "revision": "ab" * 20,
+                           "weights_sha256": "cd" * 32, "runs_on": "offline",
+                           "arch": "toto2"}]))
+    assert XA.base_panel_model(no_base) is None
+    rec = XA.job_record(no_base, key="k|1", job={"settlement": 5, "king_kind": "lane_d",
+                                                 "king_digest": "d" * 64, "entry_digest": "e"},
+                        ordered=_ordered(), entry_score=lambda ix: np.full(len(ix), 0.1),
+                        king_score=None, x_pub_entry=np.full(10, 0.2), king_halves=None,
+                        state_path=tmp_path / "b" / XA.STATE_FILE,
+                        honest_score=lambda ix: np.full(len(ix), 0.1),
+                        x_pub_honest=np.full(10, 0.1))
+    assert rec["honest"] == {}
+
+
+def test_the_panel_knob_loads_from_the_file(tmp_path):
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text('[lane_b_arch]\naug_honest_panel = ["chronos-3", "timestral-209m", '
+                 '{name = "toto2-x", repo = "Org/toto2-x", revision = "' + "ab" * 20 + '", '
+                 'weights_sha256 = "' + "cd" * 32 + '", runs_on = "offline", arch = "toto2"}]\n')
+    got = load_arch_config(p)
+    assert [m.name for m in got.aug_honest_panel] == ["chronos-3", "timestral-209m", "toto2-x"]
+    p.write_text('[lane_b_arch]\naug_honest_panel = ["chronos-3"]\n')
+    with pytest.raises(ValueError, match="aug_honest_panel"):
+        load_arch_config(p)
+    with pytest.raises(ValueError, match="aug_honest_panel"):
+        replace(ArchConfig(public_windows=2000), aug_honest_panel=("chronos-3", "nope"))

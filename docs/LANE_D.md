@@ -545,11 +545,20 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
   level_shift bug class of 2026-12-05 cannot be written. A point missing in
   the input stays missing. A non-finite or unscorable copy is redrawn. With
   `aug_private_dir = ""` nothing runs.
-- **Honest panel** (owner 2026-12-28 21:40, "Ok to all";
-  `cascade/shared/aug_honest.py`). Only OUTSIDE models judge a transform:
-  Chronos-3 (`amazon/chronos-3-large` at the `[lane_b_arch.base_model]` pin)
-  and Timestral-209M (`mistralai/Timestral-209M` rev 9874d252, weights
-  sha256 1456effb..., `cascade/shared/retest_reference.py`). Our kings and
+- **Honest panel** (owner 2026-12-28 21:40, "Ok to all"; ~23:10: outside
+  foundation models, "Timestral, Chronos-3, Toto2, and others where they can
+  run", as a configurable list; `cascade/shared/aug_panel.py`,
+  `cascade/shared/aug_honest.py`). Only OUTSIDE foundation models judge a
+  transform. The panel is `[lane_d]` / `[lane_b_arch]` `aug_honest_panel`: a
+  list of built-in pin names or full pin tables `{name, repo, revision (40
+  hex), weights_sha256, runs_on = "lane_d_eval_host" | "lane_b_judge" |
+  "offline", arch, context, aliases}`. Default (until the others are
+  validated): Chronos-3 (`amazon/chronos-3-large` at the
+  `[lane_b_arch.base_model]` pin, runs in the lane B judge image) and
+  Timestral-209M (`mistralai/Timestral-209M` rev 9874d252, weights sha256
+  1456effb..., `cascade/shared/retest_reference.py`, runs on the lane D
+  eval host). Toto2 and others join by adding their pin table once a pin
+  and scores are checked. Our kings and
   the house are never honest references: on 12-28 king d71f fell below both
   outside models on 10 disguises, and the house's mean CRPS is ruled by one
   window (ResidentialPower/160 h736, CRPS 62 = 35% of its mean). Every
@@ -559,14 +568,18 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
 - **Entry test.** Chronos-3 needs torch >= 2.7, so it runs only in the lane
   B judge image; the entry test is an offline tool step that takes both
   models' scores (`scripts/aug_adaptive_tools.py entry --cut NAME=DIR ...`,
-  one directory of score files per public cut). A transform is admitted when
-  the outside models keep their per-window clamped edge relationship: on
-  every cut both were scored on, the pair's edge (Chronos-3 over Timestral)
+  one directory of score files per public cut; a file counts when its stem
+  is a known pinned model's name or alias, `--panel-file` adds pins and
+  `--panel` picks the panel; the record keeps every known model that has
+  scores, the verdict counts the configured panel only). A transform is
+  admitted when the rule holds for EVERY panel model that has scores: on
+  every cut, for every pair of panel models scored there, the pair's edge
   moves by at most `aug_entry_edge_move` (0.05) from the parents to the
-  copies and the order is not reversed (`edge_copy + 2 se > 0`); each
-  model's own robust move agrees across its cuts within
-  `aug_entry_stability` (0.10); and at least `aug_entry_min_cuts` (2) cuts
-  carry a panel model, `aug_entry_min_full_cuts` (1) of them both. A model's
+  copies and the order is not reversed (a model ahead beyond 2 se on the
+  parents is not behind beyond 2 se on the copies); each model's own robust
+  move agrees across its cuts within `aug_entry_stability` (0.10); and at
+  least `aug_entry_min_cuts` (2) cuts carry a panel model,
+  `aug_entry_min_full_cuts` (1) of them two or more. A model's
   own move measures difficulty, not fairness, and is not a bar: the
   structure-breaking disguises move both outside models 13-23% and are the
   ones that catch a memoriser. Calibration on the 12-28 scores (cut
@@ -618,11 +631,13 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
   keeps less than `aug_broken_retention` (0.25) of its edge over the house
   (the lane's fixed ruler, never a panel member) on the transform's copies,
   in `aug_broken_settlements` (3) consecutive observations. On lane D the
-  outside model is Timestral-209M: the box asks the eval host for it as one
-  more digest, `honest:timestral-209m@9874d252ab0a`, on the adaptive copies;
+  outside models are the panel's `runs_on = "lane_d_eval_host"` ones
+  (default Timestral-209M): the box sends their pins in the adaptive spec
+  (`honest`) and asks for each as one more digest,
+  `honest:<name>@<revision[:12]>` (no vault grant), on the adaptive copies;
   the host forecasts it from the pinned Hub snapshot (weights sha256 checked
-  before load) and also scores the copies' parents (the reply's `parents`
-  rows). An eval host without the snapshot or the `[marketcast]` extra
+  before load; a runner exists for `arch = "timestral"` only) and also
+  scores the copies' parents (the reply's `parents` rows). An eval host without the snapshot or the `[marketcast]` extra
   refuses it (`forecast_failed: honest_unavailable`); the record then says
   `honest_error` and nothing is ever flagged broken. On 12-28 the outside
   models kept 0.42-1.29 of their edge over the house on every disguise; the
@@ -649,7 +664,8 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
   (0.05), `aug_entry_stability` (0.10), `aug_entry_min_cuts` (2),
   `aug_entry_min_full_cuts` (1), `aug_learned_rise` (0.25),
   `aug_broken_retention` (0.25), `aug_broken_settlements` (3),
-  `aug_gaming_alert` (0.05). The pool file schema is `cascade-aug-pool/2`
+  `aug_gaming_alert` (0.05), `aug_honest_panel` (Chronos-3 + Timestral-209M).
+  The pool file schema is `cascade-aug-pool/2`
   (the #1150 `/1` was never deployed).
 
 **Adaptive guard tools** (`scripts/aug_adaptive_tools.py`, report-only and

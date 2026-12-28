@@ -284,11 +284,6 @@ def load_scores(d: Path) -> dict[str, dict]:
     return out
 
 
-# score file stem -> honest panel model (cascade.shared.aug_honest.PANEL)
-PANEL_FILES = {"chronos3": "chronos-3", "chronos-3": "chronos-3", "timestral": "timestral-209m",
-               "timestral-209m": "timestral-209m"}
-
-
 def _paired(j: dict, part: str) -> dict[str, tuple]:
     """``{copy id: (parent crps, parent mase, copy crps, copy mase)}``."""
     par = {r["window_id"]: r for r in j["parents"] if _ok(r)}
@@ -297,14 +292,18 @@ def _paired(j: dict, part: str) -> dict[str, tuple]:
             for r in j.get(part) or [] if _ok(r) and r["parent"] in par}
 
 
-def entry_cut(scores: dict[str, dict]) -> dict[str, dict]:
+def entry_cut(scores: dict[str, dict], panel=None) -> dict[str, dict]:
     """One cut's entry-test records ``{transform: cut record}``
     (:func:`cascade.shared.aug_honest.cut_record`) from the score files of
-    that cut; only the OUTSIDE honest panel's files count (:data:`PANEL_FILES`).
-    Every model is taken on the copies ALL present panel models scored."""
+    that cut. Only OUTSIDE panel models' files count: a file whose stem is a
+    ``panel`` model's name or alias (:func:`cascade.shared.aug_panel.stems`;
+    default the built-in pins). Every model is taken on the copies ALL
+    present panel models scored."""
     from cascade.shared import aug_honest as H
+    from cascade.shared import aug_panel as AP
 
-    panel = {PANEL_FILES[k]: j for k, j in scores.items() if k in PANEL_FILES}
+    st = AP.stems(AP.BUILTIN.values() if panel is None else panel)
+    panel = {st[k]: j for k, j in scores.items() if k in st}
     parts = sorted({p for j in panel.values() for p in j if p.startswith("copy:")})
     out = {}
     for part in parts:
@@ -320,27 +319,52 @@ def entry_cut(scores: dict[str, dict]) -> dict[str, dict]:
     return out
 
 
-def entry_table(cuts: dict[str, dict[str, dict]], rule) -> dict:
+def entry_table(cuts: dict[str, dict[str, dict]], rule, known=None) -> dict:
     """``{transform: {"schema", "panel", "cuts": {cut: record}, "verdict"}}``
-    over the cuts' score files (``{cut: {stem: score file}}``)."""
+    over the cuts' score files (``{cut: {stem: score file}}``). The record
+    keeps EVERY known outside model that has scores (``known``: pinned
+    models, default the built-ins), so a later panel change re-judges it;
+    the verdict counts ``rule.panel`` only."""
     from cascade.shared import aug_honest as H
 
-    recs = {c: entry_cut(sc) for c, sc in sorted(cuts.items())}
+    recs = {c: entry_cut(sc, known) for c, sc in sorted(cuts.items())}
     out = {}
     for name in sorted({t for r in recs.values() for t in r}):
-        test = {"schema": H.ENTRY_SCHEMA, "panel": list(H.ORDER),
+        test = {"schema": H.ENTRY_SCHEMA, "panel": list(rule.panel),
                 "cuts": {c: r[name] for c, r in recs.items() if name in r}}
         test["verdict"] = H.entry_verdict(test, rule)
         out[name] = test
     return out
 
 
+def _known(a):
+    """The pinned outside models the tool knows: the built-ins plus
+    ``--panel-file`` (a JSON list of pin tables, ``aug_honest_panel``
+    items)."""
+    from cascade.shared import aug_panel as AP
+
+    extra = json.loads(Path(a.panel_file).read_text()) if getattr(a, "panel_file", "") else []
+    out = {m.name: m for m in AP.BUILTIN.values()}
+    for item in extra:
+        m = AP._model(item)
+        out[m.name] = m
+    return tuple(out.values())
+
+
 def _rule(a):
     from cascade.shared.aug_honest import EntryRule
+    from cascade.shared.aug_panel import resolve
 
+    known = {m.name: m for m in _known(a)}
+    names = [n for n in (a.panel or "").split(",") if n] or ["chronos-3", "timestral-209m"]
+    missing = [n for n in names if n not in known]
+    if missing:
+        raise SystemExit(f"--panel names unknown models {missing}; add their pins with "
+                         f"--panel-file")
+    panel = resolve([known[n] for n in names])
     return EntryRule(edge_move=float(a.edge_move), stability=float(a.stability),
                      min_cuts=int(a.min_cuts), min_full_cuts=int(a.min_full_cuts),
-                     min_copies=MIN_COPIES)
+                     min_copies=MIN_COPIES, panel=tuple(m.name for m in panel))
 
 
 def entry(a) -> None:
@@ -350,15 +374,15 @@ def entry(a) -> None:
         if not name or not d:
             raise SystemExit(f"--cut must be NAME=DIR; got {spec!r}")
         cuts[name] = load_scores(Path(d))
-    res = entry_table(cuts, _rule(a))
+    res = entry_table(cuts, _rule(a), _known(a))
     for name in sorted(res):
         v = res[name]
         cells = []
         for c, r in sorted(v["cuts"].items()):
             ms = " ".join(f"{m}:{x['move']:+.3f}" for m, x in sorted(r["models"].items()))
-            pr = r.get("pair")
-            cells.append(f"{c}[{ms}" + (f" pair {pr['edge_parent']:+.4f}->{pr['edge_copy']:+.4f}"
-                                        if pr else "") + "]")
+            prs = " ".join(f"{k} {p['edge_parent']:+.4f}->{p['edge_copy']:+.4f}"
+                           for k, p in sorted((r.get("pairs") or {}).items()))
+            cells.append(f"{c}[{ms}" + (f" | {prs}" if prs else "") + "]")
         vd = v["verdict"]
         print(f"{'PASS' if vd['pass'] else 'FAIL'} {name:18s} " + " ".join(cells)
               + ("" if vd["pass"] else f"  why: {'; '.join(vd['why'])}"))
@@ -368,8 +392,12 @@ def entry(a) -> None:
         for name, v in res.items():
             if name not in man["transforms"]:
                 continue
-            man["transforms"][name]["entry_test"] = {**v, "date": a.date, "windows": a.note,
-                                                     "rule": dict(vars(_rule(a)))}
+            rule = dict(vars(_rule(a)))
+            rule["panel"] = list(rule["panel"])
+            man["transforms"][name]["entry_test"] = {
+                **v, "date": a.date, "windows": a.note, "rule": rule,
+                "pins": {m.name: m.pin() for m in _known(a)
+                         if any(m.name in (c.get("models") or {}) for c in v["cuts"].values())}}
         tmp = p.parent / f".{p.name}.tmp"
         tmp.write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
         tmp.chmod(0o600)
@@ -557,6 +585,10 @@ def main(argv=None) -> int:
     s.add_argument("--device", default="cuda")
     s.add_argument("--out", required=True)
     def rule_args(q):
+        q.add_argument("--panel", default="",
+                       help="comma-separated panel model names (default chronos-3,timestral-209m)")
+        q.add_argument("--panel-file", default="",
+                       help="JSON list of extra pinned outside models (aug_honest_panel tables)")
         q.add_argument("--edge-move", type=float, default=0.05)
         q.add_argument("--stability", type=float, default=0.10)
         q.add_argument("--min-cuts", type=int, default=2)

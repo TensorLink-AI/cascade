@@ -503,7 +503,10 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   3, `aug_reserve_size` 6, `aug_entry_edge_move` 0.05, `aug_entry_stability`
   0.10, `aug_entry_min_cuts` 2, `aug_entry_min_full_cuts` 1,
   `aug_learned_rise` 0.25, `aug_broken_retention` 0.25,
-  `aug_broken_settlements` 3, `aug_gaming_alert` 0.05). Cost: each job forecasts the extra copies with
+  `aug_broken_settlements` 3, `aug_gaming_alert` 0.05, `aug_honest_panel`
+  Chronos-3 + Timestral-209M). Lane B's honest row is the panel model pinned
+  to the base model (Chronos-3); other judge-image panel models are not
+  forecast by the pod. Cost: each job forecasts the extra copies with
   the entry, the bar, the reference and the base model. Shadow, but not
   free: testnet first. The intakes refuse unknown `laneb_arch.toml` keys, so
   move them to a release with these knobs before adding the keys.

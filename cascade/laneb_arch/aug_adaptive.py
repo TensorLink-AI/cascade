@@ -25,8 +25,10 @@ on the transform's copies divided by its edge on the job's public half (lane
 B withholds the twins, so there are no paired parents); its live edge is its
 edge on the job's live half. The BROKEN flag reads only the OUTSIDE honest
 panel (:mod:`cascade.shared.aug_honest`, owner 2026-12-28 21:40): on lane B
-that is Chronos-3, the job's base model (``base_q``), which the judge pod
-already forecasts on every window of the fresh launch. Its edge over the
+that is the configured panel model whose pin is the base model (default
+Chronos-3; ``base_panel_model``), ``base_q``, which the judge pod already
+forecasts on every window of the fresh launch. Other lane B judge-image
+panel models are not forecast by the pod (not built). Its edge over the
 reference (the lane's fixed ruler, never a panel member) on the adaptive
 copies vs on the public half is its retention; a job whose pod produced no
 base forecasts adds no honest row.
@@ -176,20 +178,34 @@ def job_record(cfg, *, key: str, job: Mapping, ordered: Sequence[tuple[str, Mapp
         return None
 
 
-def _honest_rows(idx_of, set_of, honest_score, x_pub_honest
+def base_panel_model(cfg):
+    """The configured panel model the lane B pod forecasts: the one in the
+    lane B judge image whose pin is the base model's repo (default
+    Chronos-3); None when the panel holds none (no honest row on lane B)."""
+    from .config import BASE_MODEL_REPO
+
+    for m in H.resolve(getattr(cfg, "aug_honest_panel", None)):
+        if m.runs_on == "lane_b_judge" and m.repo == BASE_MODEL_REPO:
+            return m
+    return None
+
+
+def _honest_rows(idx_of, set_of, honest_score, x_pub_honest, name: str | None
                  ) -> tuple[dict[str, dict], dict[str, np.ndarray]]:
-    """``{transform: {"chronos-3": {n, edge_parent, edge_copy, retention}}}``
-    of the base model vs the reference (empty without its forecasts), and
-    its per-copy x by transform (the surprise check's honest gap)."""
-    if honest_score is None or x_pub_honest is None or not np.size(x_pub_honest):
+    """``{transform: {<panel name>: {n, edge_parent, edge_copy,
+    retention}}}`` of the base model vs the reference (empty without its
+    forecasts or without a base panel model), and its per-copy x by
+    transform (the surprise check's honest gap)."""
+    if name is None or honest_score is None or x_pub_honest is None \
+            or not np.size(x_pub_honest):
         return {}, {}
     mp = float(np.mean(x_pub_honest))
     out = {}
     hx = per_transform_x(idx_of, honest_score)
-    for name, x in hx.items():
-        out[name] = {H.CHRONOS_3: {"n": int(x.size), "set": set_of[name],
-                                   "edge_parent": _gain(x_pub_honest), "edge_copy": _gain(x),
-                                   "retention": (float(x.mean()) / mp) if mp > 0 else None}}
+    for t, x in hx.items():
+        out[t] = {name: {"n": int(x.size), "set": set_of[t],
+                         "edge_parent": _gain(x_pub_honest), "edge_copy": _gain(x),
+                         "retention": (float(x.mean()) / mp) if mp > 0 else None}}
     return out, hx
 
 
@@ -208,7 +224,9 @@ def _job_record(cfg, *, key, job, ordered, entry_score, king_score, x_pub_entry,
                  "settlement": settlement, "entry_digest": job.get("entry_digest"),
                  "king_digest": job.get("king_digest"), "king_kind": job.get("king_kind"),
                  "entry": {}, "king_vs_ref": {}, "surprise": None, "flags": [], "events": []}
-    rec["honest"], hx = _honest_rows(idx_of, set_of, honest_score, x_pub_honest)
+    bm = base_panel_model(cfg)
+    rec["honest"], hx = _honest_rows(idx_of, set_of, honest_score, x_pub_honest,
+                                     None if bm is None else bm.name)
     ep = _gain(x_pub_entry) if x_pub_entry is not None else None
     mp = float(np.mean(x_pub_entry)) if x_pub_entry is not None and np.size(x_pub_entry) else None
     for name, x in per_transform_x(idx_of, entry_score).items():
@@ -302,5 +320,5 @@ def write_record(state_path, rec: Mapping) -> Path | None:
 
 
 __all__ = ["AUGX", "AUGX_TAG", "LANE", "RECORD_SCHEMA", "STATE_FILE", "adaptive_mode",
-           "adaptive_on", "build_windows", "job_record", "per_transform_x", "plan_job",
+           "adaptive_on", "base_panel_model", "build_windows", "job_record", "per_transform_x", "plan_job",
            "record_dir", "state_path_of", "write_record"]

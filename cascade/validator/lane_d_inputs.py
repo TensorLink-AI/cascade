@@ -1108,8 +1108,8 @@ class LaneDInputsSource:
                                         block_hash=block_hash, cap=cap, keep=keep)
         if augx:
             # owner 2026-12-28: the adaptive guard (shadow; never raises)
-            from ..shared.aug_honest import PANEL, panel_of_id
-            from .lane_d_aug_adaptive import adaptive_request, honest_digests
+            from ..shared.aug_panel import panel_id
+            from .lane_d_aug_adaptive import adaptive_request, honest_digests, host_panel
 
             spec, info = adaptive_request(self.cfg.lane_d, state_path=self.state_path,
                                           block_hash=block_hash, boundary=int(boundary),
@@ -1118,8 +1118,8 @@ class LaneDInputsSource:
             if spec is not None:
                 # the OUTSIDE honest panel the eval host can run (Timestral-209M),
                 # asked like one more digest; its reply carries its parents' scores
-                hon = list(honest_digests())
-                hneed = {h: int(PANEL[panel_of_id(h)]["context"]) for h in hon}
+                hon = list(honest_digests(self.cfg.lane_d))
+                hneed = {panel_id(m): int(m.context) for m in host_panel(self.cfg.lane_d)}
                 rec = self._aug_half(spec, scored + hon, {**need, **hneed}, horizon=horizon,
                                      draws=draws, block_hash=block_hash, cap=cap, keep=keep)
                 out["aug_adaptive"] = {**rec, "info": info}
@@ -1902,7 +1902,6 @@ class SSHEvalHost:
         its cut public windows alone, owner 2026-12-28). Returns the host's
         ``lane-d-aug-reply/1``
         record, ``ok`` or not; raises only on a transport failure."""
-        from ..shared.aug_honest import panel_of_id
         from .lane_d_aug import AUG_COMMAND_SCHEMA, AUG_REPLY_SCHEMA
 
         host = self._host
@@ -1910,7 +1909,7 @@ class SSHEvalHost:
             raise RuntimeError("lane D eval host: aug scores before a matching hello")
         grant = None
         # an honest panel model (owner 2026-12-28 21:40) is no miner checkpoint: no grant
-        if self._grants is not None and panel_of_id(digest) is None:
+        if self._grants is not None and not str(digest).startswith("honest:"):
             try:
                 grant = self._grants(digest)
             except Exception as e:  # noqa: BLE001 — a cache hit still scores

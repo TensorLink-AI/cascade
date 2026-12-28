@@ -129,10 +129,12 @@ def adaptive_request(cfg, *, state_path, block_hash: str, boundary: int, king: s
             "n_per": max(1, int(cfg.aug_adaptive_windows) // len(pl["transforms"])),
             "max_history": int(min(ctx, AUG_MAX_HISTORY)), "transforms": pl["transforms"],
             "seed": pl["seed"], "private_dir": str(cfg.aug_private_dir),
-            "registry_sha256": reg.sha256}
+            "registry_sha256": reg.sha256,
+            # the panel models the eval host runs, with their pins (owner ~23:10)
+            "honest": [m.pin() for m in host_panel(cfg)]}
     info = {"salt_id": pl["salt_id"], "surprise": pl["surprise"], "king": pl["king"],
             "admitted": len(admitted), "registry_sha256": reg.sha256,
-            "honest": list(honest_digests())}
+            "honest": list(honest_digests(cfg))}
     log.info("lane_d_aug_adaptive_request boundary=%s transforms=%d held_back=%d surprise=%s "
              "registry=%s", boundary, len(pl["transforms"]),
              sum(t["set"] == "held_back" for t in pl["transforms"]), pl["surprise"],
@@ -140,10 +142,25 @@ def adaptive_request(cfg, *, state_path, block_hash: str, boundary: int, king: s
     return spec, info
 
 
-def honest_digests() -> tuple[str, ...]:
+def host_panel(cfg) -> tuple:
+    """The configured panel models the lane D eval host runs
+    (``runs_on = "lane_d_eval_host"``; default Timestral-209M)."""
+    return tuple(m for m in H.resolve(getattr(cfg, "aug_honest_panel", None))
+                 if m.runs_on == "lane_d_eval_host")
+
+
+def honest_digests(cfg) -> tuple[str, ...]:
     """The panel "digests" the box asks the lane D eval host for on the
-    adaptive copies (the panel models it can run: Timestral-209M)."""
-    return tuple(H.panel_id(n) for n in H.LANE_D_HOST_PANEL)
+    adaptive copies, one per :func:`host_panel` model."""
+    return tuple(H.panel_id(m) for m in host_panel(cfg))
+
+
+def spec_panel(spec: Mapping) -> tuple:
+    """The panel models an adaptive spec names (``spec["honest"]``, pins),
+    ``()`` when none (an older box)."""
+    from ..shared.aug_panel import _model
+
+    return tuple(_model(dict(x)) for x in spec.get("honest") or ())
 
 
 def check_adaptive_request(spec) -> dict:
@@ -170,6 +187,10 @@ def check_adaptive_request(spec) -> dict:
     d = spec.get("private_dir")
     if not isinstance(d, str) or not d.startswith("/"):
         raise ValueError("adaptive spec private_dir must be an absolute path")
+    hon = spec.get("honest", [])
+    if not isinstance(hon, list) or not all(isinstance(x, dict) for x in hon):
+        raise ValueError("adaptive spec honest must be a list of pins")
+    spec_panel(spec)                                 # ValueError on a bad pin
     return spec
 
 
@@ -261,17 +282,23 @@ def adaptive_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_ha
     return out
 
 
-def honest_forecaster(name: str, *, device: str, forecast: Callable | None = None
+def honest_forecaster(model, *, device: str, forecast: Callable | None = None
                       ) -> Callable:
     """The eval host's forecaster of one honest panel model:
     ``fc(cut, horizon) -> (rows, horizon, 9)`` stacked like
     :func:`cascade.eval.lane_d_forecasts.forecast_entry`. ``forecast``
     (tests): ``forecast(histories, horizon) -> (rows, horizon, 9)``. Else
     the pinned snapshot from the Hub cache, its weights' sha256 checked
-    against the pin before load (Timestral-209M only: Chronos-3 needs the
-    lane B judge image). Raises ``RuntimeError`` when unavailable."""
-    if H.PANEL[name]["runs_on"] != "lane_d_eval_host":
-        raise RuntimeError(f"honest_unavailable: {name} does not run on the lane D eval host")
+    against the pin before load. ``model``: an :class:`~cascade.shared.
+    aug_panel.HonestModel`; the host has a runner for ``arch = "timestral"``
+    only (Chronos-3 needs the lane B judge image). Raises ``RuntimeError``
+    when unavailable."""
+    if model.runs_on != "lane_d_eval_host":
+        raise RuntimeError(f"honest_unavailable: {model.name} does not run on the lane D "
+                           f"eval host ({model.runs_on})")
+    if forecast is None and model.arch != "timestral":
+        raise RuntimeError(f"honest_unavailable: no lane D eval host runner for arch "
+                           f"{model.arch!r} ({model.name})")
 
     def rows_of(cut):
         out = []
@@ -290,11 +317,10 @@ def honest_forecaster(name: str, *, device: str, forecast: Callable | None = Non
         verify_checkpoint,
     )
 
-    pin = H.PANEL[name]
-    d = _hub_snapshot(pin["repo"], revision=pin["revision"])
-    verify_checkpoint(Path(d) / "model.safetensors", pin["files"]["model.safetensors"]["sha256"])
+    d = _hub_snapshot(model.repo, revision=model.revision)
+    verify_checkpoint(Path(d) / "model.safetensors", model.weights_sha256)
     f = TimestralQuantileForecaster.from_dir(d, device=device)
-    ctx = int(pin["context"])
+    ctx = int(model.context)
     return lambda cut, hz: np.asarray(batched_forecasts(
         f, [r[-ctx:] for r in rows_of(cut)], int(hz), batch=32, levels=SCORING_LEVELS),
         dtype=np.float64)
@@ -473,8 +499,12 @@ def _settle(*, cfg, boundary, block_hash, judged, pub, pub_of, public_scores, ki
     digests = sorted(set((augx or {}).get("replies") or {}) | set((aug12 or {}).get(
         "replies") or {}))
     honest_rows: dict[str, dict[str, list[tuple]]] = {}
+    panel = H.resolve(getattr(cfg, "aug_honest_panel", None))
     for dg in digests:
-        name = H.panel_of_id(dg)
+        m = H.panel_of_id(dg, panel)
+        if m is None and str(dg).startswith("honest:"):
+            continue                  # a model no longer in the configured panel
+        name = None if m is None else m.name
         if name is not None:          # an OUTSIDE honest model: paired with its own parents
             honest_rows[name] = honest_per_transform(((augx or {}).get("replies") or {}).get(dg))
             rec["models"][dg] = {"role": "honest", "transforms": model_summary(
@@ -509,8 +539,8 @@ def _settle(*, cfg, boundary, block_hash, judged, pub, pub_of, public_scores, ki
     if house in rows:
         for name, hr in sorted(honest_rows.items()):
             hv, hx = king_vs_ref(hr, rows[house], floor)
-            if name == H.TIMESTRAL:
-                hxs = hx
+            for k in ("main", "held_back"):   # every panel model's copies pooled
+                hxs[k] = np.concatenate([hxs.get(k, np.zeros(0)), hx.get(k, np.zeros(0))])
             for t, v in hv.items():
                 honest.setdefault(t, {})[name] = {"n": v["n"], "edge_parent": v["edge_parent"],
                                                   "edge_copy": v["edge_aug"],
@@ -613,7 +643,8 @@ def write_record(state_path, rec: Mapping) -> Path | None:
 
 __all__ = ["ADAPTIVE_MODES", "AUGX_REQUEST_SCHEMA", "AUGX_TAG", "LANE", "RECORD_SCHEMA",
            "adaptive_mode", "adaptive_on", "adaptive_request", "adaptive_scores_entry",
-           "build_adaptive_windows", "check_adaptive_request", "honest_digests",
+           "build_adaptive_windows", "check_adaptive_request", "honest_digests", "host_panel",
+           "spec_panel",
            "honest_forecaster", "honest_per_transform", "king_vs_ref", "live_edge",
            "log_record", "model_summary", "per_transform", "record_dir", "settlement_adaptive",
            "write_record"]

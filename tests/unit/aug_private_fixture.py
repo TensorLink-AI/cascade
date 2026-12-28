@@ -71,14 +71,14 @@ def _test(fair: bool, n: int = 300) -> dict:
     """A v2 entry test (cascade/shared/aug_honest.py): the outside panel on
     two cuts, both models on cut A, Timestral alone on cut B. A fair
     disguise keeps the pair's order; an unfair one reverses it."""
-    pair = {"n": n, "edge_parent": 0.03, "edge_copy": 0.028 if fair else -0.08,
-            "se_copy": 0.008, "retention": None}
+    pair = {"n": n, "edge_parent": 0.03, "se_parent": 0.008,
+            "edge_copy": 0.028 if fair else -0.08, "se_copy": 0.008, "retention": None}
     return {"schema": "cascade-aug-entry-test/2", "panel": ["chronos-3", "timestral-209m"],
             "cuts": {"cutA": {"models": {"chronos-3": {"n": n, "move": -0.05},
                                          "timestral-209m": {"n": n, "move": -0.06}},
-                              "pair": pair},
+                              "pairs": {"chronos-3|timestral-209m": pair}},
                      "cutB": {"models": {"timestral-209m": {"n": n, "move": -0.07}},
-                              "pair": None}}}
+                              "pairs": {}}}}
 
 
 def write_private(root: Path, *, failing=("boom",), extra_admitted=()) -> Path:

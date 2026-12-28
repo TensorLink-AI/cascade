@@ -655,7 +655,7 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     Timestral-209M): it is forecast from its pinned snapshot
     (:func:`~cascade.validator.lane_d_aug_adaptive.honest_forecaster`;
     ``honest_forecast`` in tests) and the copies' parents are scored too."""
-    from ..shared.aug_honest import panel_of_id
+    from ..shared.aug_panel import panel_of_id
     from ..validator.lane_d_aug import (
         AUG_COMMAND_SCHEMA,
         AUG_REPLY_SCHEMA,
@@ -733,20 +733,26 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                                   contexts=tuple(contexts), grant=grant, contract=contract,
                                   device=device, forecast=forecast)
 
-        honest = panel_of_id(digest)
-        if honest is not None:
+        honest = None
+        if str(digest).startswith("honest:"):
             if not adaptive:
                 raise LaneDForecastError("forecast_failed",
                                          "honest_unavailable: an honest panel model is scored "
                                          "on the adaptive copies only")
-            from ..validator.lane_d_aug_adaptive import honest_forecaster
+            from ..validator.lane_d_aug_adaptive import honest_forecaster, spec_panel
+
+            honest = panel_of_id(digest, spec_panel(spec))
+            if honest is None:
+                raise LaneDForecastError("forecast_failed",
+                                         f"honest_unavailable: {digest} is not in the spec's "
+                                         f"panel")
 
             try:
                 fc = honest_forecaster(honest, device=device, forecast=honest_forecast)
             except Exception as e:  # noqa: BLE001 — this host's install, never a miner's
                 raise LaneDForecastError("forecast_failed",
-                                         f"honest_unavailable: {honest}: {type(e).__name__}: "
-                                         f"{e}"[:300]) from e
+                                         f"honest_unavailable: {honest.name}: "
+                                         f"{type(e).__name__}: {e}"[:300]) from e
             body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
                                          block_hash=block_hash, key=key, context=context,
                                          cut_cache=cut_cache, score_parents=True)

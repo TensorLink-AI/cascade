@@ -24,6 +24,8 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..aug_panel import DEFAULT_PANEL, resolve
+
 LANE_D_TAKES_FROM = ("lane_a", "lane_b", "lane_c")
 LANE_D_REMAINDERS = ("burn",)
 # D2 (rev6.6): the context variants an entry may DECLARE, all of them from
@@ -203,7 +205,10 @@ class LaneDConfig:
     # aug_entry_min_cuts / aug_entry_min_full_cuts = cuts with a panel model /
     # with both. aug_broken_retention / aug_broken_settlements: BROKEN when an
     # outside honest model keeps less than that share of its edge over the
-    # house for that many observations in a row. aug_learned_rise /
+    # house for that many observations in a row. aug_honest_panel (owner
+    # ~23:10): the panel, a list of built-in pin names or full pin tables
+    # (cascade/shared/aug_panel.py); default Chronos-3 + Timestral-209M.
+    # aug_learned_rise /
     # aug_gaming_alert: the monitor's PROVISIONAL thresholds. Main validator
     # only: not signed parameters, not overlay keys, left out of the judge
     # request.
@@ -221,6 +226,7 @@ class LaneDConfig:
     aug_broken_retention: float = 0.25
     aug_broken_settlements: int = 3
     aug_gaming_alert: float = 0.05
+    aug_honest_panel: tuple = DEFAULT_PANEL
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -478,7 +484,21 @@ def _aug_adaptive(ld: dict) -> dict:
             "aug_broken_retention": unit("aug_broken_retention", 0.25, 1.0),
             "aug_broken_settlements": _int(ld.get("aug_broken_settlements", 3),
                                            "aug_broken_settlements", lo=1, hi=100),
-            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0)}
+            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0),
+            "aug_honest_panel": _honest_panel(ld.get("aug_honest_panel"))}
+
+
+def _honest_panel(raw) -> tuple:
+    """``aug_honest_panel``: absent = the default panel; else a list of
+    built-in pin names / pin tables (:func:`cascade.shared.aug_panel.resolve`)."""
+    if raw is None:
+        return DEFAULT_PANEL
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"[lane_d] aug_honest_panel must be a list; got {raw!r}")
+    try:
+        return resolve(raw)
+    except ValueError as e:
+        raise ValueError(f"[lane_d] {e}") from e
 
 
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None

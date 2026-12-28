@@ -116,7 +116,9 @@ def test_the_request_is_salted_and_holds_no_salt(tmp_path):
     assert sorted(pool["transforms"]) == ["borrow", "flip", "offset", "scale_noise", "trend"]
     assert "boom" not in pool["transforms"]                        # failed its entry test
     assert pool["kings"]["K1"]["surprise"]["status"] == "sent"      # recorded before sending
-    assert info["honest"] == [H.panel_id(H.TIMESTRAL)]
+    assert [x["name"] for x in spec["honest"]] == [H.TIMESTRAL]       # the host panel's pins
+    assert spec["honest"][0]["weights_sha256"] == H.BUILTIN[H.TIMESTRAL].weights_sha256
+    assert info["honest"] == [H.panel_id(H.BUILTIN[H.TIMESTRAL])]
     again, info2 = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=900,
                                       king="K1", contexts=[4096, 65536], env=ENV)
     # deterministic, and the king's surprise is never sent twice
@@ -259,7 +261,7 @@ def _pub(n=120):
         {"window_id": w, "source": "gift", "family": "ds"} for w in ids]}, ids
 
 
-HONEST = H.panel_id(H.TIMESTRAL)
+HONEST = H.panel_id(H.BUILTIN[H.TIMESTRAL])
 
 
 def _replies(ids, spec_ts, factor, *, base):
@@ -410,7 +412,7 @@ def test_the_eval_host_scores_an_honest_model_with_its_parents(tmp_path):
         return np.stack([np.repeat(np.full((hz, 1), float(r[-1])), 9, axis=1)
                          + np.linspace(-1, 1, 9)[None, :] for r in rows])
 
-    fc = X.honest_forecaster(H.TIMESTRAL, device="cpu", forecast=fake)
+    fc = X.honest_forecaster(H.BUILTIN[H.TIMESTRAL], device="cpu", forecast=fake)
     body = X.adaptive_scores_entry(fc, parents_of=lambda: uni, spec=spec, block_hash=HASH,
                                    key="k" * 64, context=256, score_parents=True)
     assert body["ok"] and len(body["parents"]) == len({r["parent"] for r in body["rows"]})
@@ -418,7 +420,12 @@ def test_the_eval_host_scores_an_honest_model_with_its_parents(tmp_path):
     paired = X.honest_per_transform(body)
     assert sum(len(v) for v in paired.values()) == len(body["rows"])
     with pytest.raises(RuntimeError, match="honest_unavailable"):
-        X.honest_forecaster(H.CHRONOS_3, device="cpu", forecast=fake)
+        X.honest_forecaster(H.BUILTIN[H.CHRONOS_3], device="cpu", forecast=fake)
+    toto = H.resolve(["chronos-3", {"name": "toto2-x", "repo": "Org/toto2-x",
+                                    "revision": "ab" * 20, "weights_sha256": "cd" * 32,
+                                    "runs_on": "lane_d_eval_host", "arch": "toto2"}])[1]
+    with pytest.raises(RuntimeError, match="no lane D eval host runner"):
+        X.honest_forecaster(toto, device="cpu")
     # serve_aug: an honest digest on a 12-26 (non-adaptive) spec is refused, never forecast
     meta = {"schema": A.AUG_COMMAND_SCHEMA, "digest": HONEST, "context": 4096, "horizon": 64,
             "contexts": [4096], "max_channels": 4, "block_hash": HASH,
@@ -469,3 +476,35 @@ def test_the_box_asks_the_adaptive_half_after_the_aug_half():
     rec = src._aug_half({"schema": X.AUGX_REQUEST_SCHEMA}, ["a"], {"a": 4096}, horizon=64,
                         draws=[], block_hash=HASH, cap=4, keep={})
     assert rec["replies"]["a"]["ok"] and src._eval_host.specs == [X.AUGX_REQUEST_SCHEMA]
+
+
+def test_the_panel_knob_parses_round_trips_and_picks_the_host_models(tmp_path):
+    from cascade.shared.config.lane_d import parse_lane_d
+    from cascade.shared.config.loader import load_chain_config
+    from cascade.validator.lane_d import lane_d_config_from_record, lane_d_config_record
+
+    toto = {"name": "toto2-x", "repo": "Org/toto2-x", "revision": "ab" * 20,
+            "weights_sha256": "cd" * 32, "runs_on": "lane_d_eval_host", "arch": "toto2",
+            "context": 2048}
+    raw = tomllib.loads((REPO / "chain.toml").read_text(encoding="utf-8"))
+    raw.setdefault("lane_d", {})["aug_honest_panel"] = ["chronos-3", "timestral-209m", toto]
+    ld = load_chain_config(raw=raw).lane_d
+    assert [m.name for m in ld.aug_honest_panel] == ["chronos-3", "timestral-209m", "toto2-x"]
+    assert ld.aug_honest_panel[2].context == 2048
+    assert [m.name for m in X.host_panel(ld)] == ["timestral-209m", "toto2-x"]
+    assert len(X.honest_digests(ld)) == 2
+    off = parse_lane_d({"public_weight": 0.8})
+    assert off.aug_honest_panel == H.DEFAULT_PANEL
+    # judge-skipped: the judge request never carries the panel
+    assert lane_d_config_record(off) == lane_d_config_record(
+        dataclasses.replace(off, aug_honest_panel=ld.aug_honest_panel))
+    assert lane_d_config_from_record(lane_d_config_record(off)) == off
+    for bad in (["chronos-3"], "chronos-3", ["chronos-3", {**toto, "revision": "main"}]):
+        with pytest.raises(ValueError, match="aug_honest_panel"):
+            parse_lane_d({"public_weight": 0.8, "aug_honest_panel": bad})
+    # the eval host refuses a spec whose panel pin is malformed
+    cfg = _cfg(tmp_path)
+    spec, _ = X.adaptive_request(cfg, state_path=tmp_path / "s.json", block_hash=HASH,
+                                 boundary=1, king=None, contexts=[4096], env=ENV)
+    with pytest.raises(ValueError):
+        X.check_adaptive_request({**spec, "honest": [{"name": "x"}]})
