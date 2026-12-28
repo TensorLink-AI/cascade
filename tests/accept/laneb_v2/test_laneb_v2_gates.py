@@ -397,6 +397,56 @@ def test_g2_frozen_passes_aug_guarded_rows(tmp_path):
     assert by["aug_dethrone"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
 
 
+def test_g2_frozen_passes_rows_judged_on_lane_b_s_own_live_rules(tmp_path):
+    """Owner 2026-12-28 (lane B: more live target windows; satellites never
+    update): rows judged on lane B's own live rules (32-point sub-daily
+    short band, 168 h over-lag limit, lane B's own unfiltered pool) carry
+    the rules as an additive ``live_rules`` field and a draw of up to
+    ``live_windows`` (2000) windows. The frozen checker never re-derives the
+    draw (it reads the row's verdict fields only): every receipt PASSes and
+    the crown is paid."""
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch.config import ArchConfig
+    from cascade.laneb_arch.stats import Verdict, frozen_row_problem, verdict_row
+    from cascade.laneb_arch.windows import live_rules_record
+
+    rules = {**live_rules_record(ArchConfig(), SimpleNamespace(max_mirror_lag_hours=6.0)),
+             "pool": "lane_b"}
+    assert rules["short_horizons"] == {"daily": 32, "subdaily": 32}
+
+    def row(hotkey, passed, lcb, n_live, inconclusive=""):
+        v = Verdict(passed, lcb, 0.05 if lcb is not None else None,
+                    0.004 if lcb is not None else None, 0.05 if lcb is not None else None,
+                    n_live, 400, 3000, inconclusive, "", live_lcb=lcb, public_weight=0.8)
+        prov = {k: val for k, val in _row(hotkey, passed, lcb).items()
+                if k not in verdict_row(v, hotkey=hotkey, uid=1, provenance={})}
+        prov["live_rules"] = rules
+        return verdict_row(v, hotkey=hotkey, uid=UIDS[hotkey], provenance=prov)
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    rows = {"win": row("hk_win", True, 0.051, 2000), "lose": row("hk_lose", False, 0.01, 1736),
+            "inc": row("hk_inc", False, None, 312, inconclusive="floors: 312 windows")}
+    for r in rows.values():
+        assert r["live_rules"] == rules and frozen_row_problem(r, TERMS) is None
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, rows["win"])
+    _judge(st, B1, "2" * 64, KD, rows["lose"])
+    _judge(st, B1, "4" * 64, KD, rows["inc"])
+    recs = [_receipt("live_rules_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    recs.append(_receipt("live_rules_held", st, cfg, B2, [], "r2"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {x["name"]: x for x in res["results"]}
+    for name, x in by.items():
+        assert x["status"] == "PASS", (name, x)
+        assert x["pay_why"] is None, (name, x)
+    assert by["live_rules_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["live_rules_held"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
 # ── G1 invariants ───────────────────────────────────────────────────────────
 
 

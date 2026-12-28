@@ -29,6 +29,19 @@ public_weight = 0.8   # live since 2026-12-22 08:18 UTC (was 0.75)
 # aug_credit_div = 0.85                  # credit = min(public, aug / div), (0, 1]
 # aug_min_windows = 300                  # fewer usable aug windows = aug_short (ours, retried)
 # aug_audit_fraction = 0.2               # singleton re-run share of the aug windows
+# Owner 2026-12-28 ("lane B: more live target windows"), lane B's LIVE windows only (lane
+# D's pool, pins and [lane_d] terms are never touched; docs/LANE_B_V2.md "Live windows").
+# The defaults are the owner's: the short band's horizon per frequency class (only ever
+# shortens; multiples of 32; {} = lane D's GIFT bands) and the over_lag limit (lane D: 6 h).
+# Every other window rule stays lane D's (every target point dated AND first seen after
+# the bound). The eval host must run this release (the box refuses a host that ignores it).
+# live_short_horizons = { subdaily = 32, daily = 32 }
+# live_max_mirror_lag_hours = 168.0
+# Lane B's own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build:
+# every series the forge selected, none of lane D's build flags; refused + quarantined
+# series still out). Both set or neither (neither = lane D's pool_d pins and eval_pool_root).
+# live_pool_pins = "/root/cascade-state/lane-b/pool_b_pins.json"   # on the box
+# live_pool_root = "/root/lane_d_pool_d/pool_b"                    # on the lane D eval host
 pod_sku = "L40S"
 # judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
 # tag + digest: Lium's launch API takes the tag (it 400-rejects a digest ref), the
