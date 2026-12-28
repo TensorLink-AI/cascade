@@ -494,10 +494,16 @@ from .484 to .486.
   provisional, so do not arm enforce until the SOTA retention numbers are in.
 - **Retrospective re-test of the court** (owner 2026-12-27 / 2026-12-28,
   `cascade/validator/lane_d_retest.py`). At the first settlement in
-  `enforce`, every king in the court is re-tested once against the model it
-  beat. KING_D beat `prior_kings[0]`, and `prior_kings[0]` beat
-  `prior_kings[1]`. The oldest prior king's bar is not in the state, so that
-  king cannot be re-tested and keeps its pay.
+  `enforce`, every king in the court is re-tested once against ONE fixed
+  reference (owner 2026-12-28): `[lane_d] aug_retest_reference =
+  "timestral-209m"`, mistralai/Timestral-209M, pinned as in
+  [LANE_B_V2.md](LANE_B_V2.md) (weights licence Modified-MIT with a revenue
+  restriction). No reference configured means the re-test never starts.
+  `aug_retest_bar` is the pass bar; absent, it is the crown bar.
+  The reference's scores ride the settlement's tables under its
+  `reference:` key. Until the reference is scored on the eval host (once
+  per window set, cached: a separate step), every pair is
+  `reference_unscored` and retries.
   - **The rule.** It is the guard's own: `would_clear`, with the
     settlement's crown bar. The re-test needs live windows, so it runs on
     the cohort windows of a settlement that duels anyone. The eval host

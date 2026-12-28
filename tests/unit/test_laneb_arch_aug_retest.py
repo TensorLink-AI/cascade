@@ -314,12 +314,13 @@ class _V:
         self.persisted += 1
 
 
-def _disp(tmp_path, mode, st):
+def _disp(tmp_path, mode, st, ref="timestral-209m"):
     from tests.unit.test_laneb_arch_dispatch import _dcfg
 
     rt = SimpleNamespace(cfg=replace(ArchConfig(), aug_guard_mode="off") if mode == "off"
                          else SimpleNamespace(aug_guard_mode=mode, bar_fault_strikes=3,
-                                              reference={}), state_dir=tmp_path)
+                                              reference={}, aug_retest_reference=ref),
+                         state_dir=tmp_path)
     v = _V(tmp_path, st)
     d = D.Dispatcher(v, rt, _dcfg(tmp_path), chain_factory=lambda: None,
                      provider=SimpleNamespace(), host=SimpleNamespace(), run_job=None)
@@ -374,3 +375,46 @@ def test_a_crown_during_the_walk_makes_it_moot(tmp_path):
     d._retest_one = lambda p, w: pytest.fail("moot: nothing to test")
     assert d.aug_retest(SimpleNamespace(boundary=5400)) is False
     assert R.run_record(st)["state"] == R.MOOT
+
+
+def test_enforce_without_a_reference_is_dormant(tmp_path):
+    st = _lineage()
+    v, d = _disp(tmp_path, "enforce", st, ref="")
+    d.aug_retest_begin(4500)
+    assert R.run_record(st) is None and v.persisted == 0
+    d._retest_one = lambda p, w: pytest.fail("no re-test without a reference")
+    assert d.aug_retest(SimpleNamespace(boundary=4500)) is False
+
+
+def test_the_reference_has_no_judge_pod_runner_yet_so_it_retries(tmp_path):
+    st = _lineage()
+    v, d = _disp(tmp_path, "enforce", st)
+    d.aug_retest_begin(4500)
+    p = SimpleNamespace(boundary=4500)
+    assert d._retest_one(p, st.wins[SLOT]) is False                   # retried, never a fail
+    assert R.next_step(st, strikes=3)[0] == "test" and R.run_record(st)["state"] == R.TESTING
+
+
+def test_the_lane_b_reference_and_bar_knobs_parse_and_round_trip(tmp_path):
+    from cascade.laneb_arch.config import load_arch_config
+
+    assert ArchConfig().aug_retest_reference == "" and ArchConfig().aug_retest_bar is None
+    f = tmp_path / "laneb_arch.toml"
+    f.write_text('[lane_b_arch]\naug_retest_reference = "timestral-209m"\n'
+                 'aug_retest_bar = 0.05\n')
+    c = load_arch_config(f)
+    assert c.aug_retest_reference == "timestral-209m" and c.aug_retest_bar == 0.05
+    for bad in ('aug_retest_reference = "chronos-3"', "aug_retest_bar = 2.5",
+                'aug_retest_bar = "x"'):
+        f.write_text(f"[lane_b_arch]\n{bad}\n")
+        with pytest.raises(ValueError):
+            load_arch_config(f)
+
+
+def test_the_bar_knob_sets_the_pass_bar(tmp_path, monkeypatch):
+    ctx, key, _ = _retest_ctx(tmp_path, monkeypatch)
+    ctx.cfg = replace(ctx.cfg, aug_retest_bar=1.99)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["guard"]["ok"] is True                    # it clears gain_margin ...
+    assert row["passed"] is False and "aug_retest_bar 1.99" in row["reason"]   # ... not 1.99

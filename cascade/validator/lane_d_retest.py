@@ -7,14 +7,19 @@ never written).
 
 Rule:
 
-* The model a court king beat is the next older court member: KING_D beat
-  ``prior_kings[0]``, which beat ``prior_kings[1]``. The oldest prior king's
-  bar is not in the state: it cannot be re-tested (``unavailable``, never a
-  fail) and keeps its pay.
+* Every court king is graded against ONE fixed reference model (owner
+  2026-12-28: ``[lane_d] aug_retest_reference``, mistralai/Timestral-209M,
+  pinned in :mod:`cascade.shared.retest_reference`), not against the model
+  it beat. No reference configured: the re-test never starts, even under
+  ``enforce``. The reference's scores ride the settlement's tables under
+  :func:`reference_key` (live ``retest_rows``, public scores, aug replies);
+  scoring it (once per window set, cached) is a separate step, and until
+  its scores are there every pair is ``reference_unscored`` and retries.
 * The pass rule is the live augmentation guard's own
   (:func:`~.lane_d_aug_guard.judge_pair`, ``would_clear``): the combined
   LCB with the public half credited at ``min(mean x_pub, mean x_aug /
-  aug_credit_div)`` at or above the settlement's crown bar, and a positive
+  aug_credit_div)`` at or above ``[lane_d] aug_retest_bar`` (absent: the
+  settlement's crown bar, the live guard's semantics), and a positive
   live gain and credit gain. The live half is the settlement's cohort
   windows (forward of every court king's reveal), scored for both models
   on the eval host (``retest_rows``); a settlement without a cohort cannot
@@ -66,7 +71,15 @@ TESTING, APPLIED, NO_KING = "testing", "applied", "no_king"
 
 
 def armed(cfg) -> bool:
-    return aug_mode(cfg) == "enforce"
+    """``enforce`` AND a fixed reference configured (owner 2026-12-28)."""
+    return aug_mode(cfg) == "enforce" and bool(getattr(cfg, "aug_retest_reference", ""))
+
+
+def reference_key(cfg) -> str:
+    """The key the reference's scores carry in the settlement's tables."""
+    from ..shared.retest_reference import reference_id
+
+    return reference_id(str(cfg.aug_retest_reference))
 
 
 def record(state: Mapping) -> dict | None:
@@ -87,12 +100,13 @@ def begin(state: dict, cfg, boundary: int, *, reward_prior_kings: int,
     king = state["king"]
     court = [] if king.get("house") else [dict(king)]
     court += [dict(p) for p in state.get("prior_kings") or []][:max(0, int(reward_prior_kings))]
-    pairs = []
-    for i, k in enumerate(court):
-        bar = court[i + 1]["digest"] if i + 1 < len(court) else None
-        pairs.append({"digest": str(k["digest"]), "hotkey": k.get("hotkey"),
-                      "bar": None if bar is None else str(bar)})
-    rec = {"schema": SCHEMA, "state": TESTING if court else NO_KING,
+    # owner 2026-12-28: every king is graded against ONE fixed reference
+    # (not the model it beat); the swap / walk-back / burn mechanics are
+    # unchanged
+    ref = reference_key(cfg)
+    pairs = [{"digest": str(k["digest"]), "hotkey": k.get("hotkey"), "bar": ref}
+             for k in court]
+    rec = {"schema": SCHEMA, "state": TESTING if court else NO_KING, "reference": ref,
            "started_at": int(boundary), "king": court[0]["digest"] if court else None,
            "court": pairs, "results": {}, "burned": {}}
     state[KEY] = rec
@@ -160,6 +174,8 @@ def judge(pair: Mapping, *, judged: Mapping, pub: Mapping | None, pub_of: Callab
     live = live_table(judged)
     mine, bar = live.get(dg) or {}, live.get(kd) or {}
     ids = sorted(set(mine) & set(bar))
+    if not bar:
+        return {"status": "reference_unscored"}
     if not ids:
         return {"status": "no_live_windows"}
     if not all(_finite(bar[i]) for i in ids):
@@ -175,8 +191,11 @@ def judge(pair: Mapping, *, judged: Mapping, pub: Mapping | None, pub_of: Callab
     xl = _xs([bar[i][0] for i in ids], [bar[i][1] for i in ids], [mine[i][0] for i in ids],
              [mine[i][1] for i in ids], float(cfg.window_ratio_floor))
     cl = [str((win.get(i) or {}).get("source") or "live") for i in ids]
+    bar_lcb = getattr(cfg, "aug_retest_bar", None)
     got = judge_pair(kd=kd, dg=dg, xl=np.asarray(xl), cl_live=cl, pub=pub, pub_of=pub_of,
-                     aug_in=aug_in, cfg=cfg, crown_bar=crown_bar, seed=f"{seed}|aug_retest|{dg}")
+                     aug_in=aug_in, cfg=cfg,
+                     crown_bar=float(crown_bar if bar_lcb is None else bar_lcb),
+                     seed=f"{seed}|aug_retest|{dg}")
     if got.get("status") != "judged":
         return {"status": str(got.get("status"))}
     return {"status": "judged", "passed": bool(got["would_clear"]), "bar": kd,

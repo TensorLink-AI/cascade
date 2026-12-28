@@ -1095,7 +1095,13 @@ def _decide_retest(ctx, led, key, job, out: Path, ordered, live_idx, pub_idx) ->
     aug_idx = [i for i, (h, _w) in enumerate(ordered) if h == AUG]
     g = _retention(ctx, key, ordered, aug_idx, lh, ph, bar_q, ent_q, base_q, "retest",
                    "enforce")
-    row = _retest_row(job, passed=g.ok, reason=g.reason, guard=g.row(), n_live=int(lh.x.size),
+    # owner 2026-12-28: [lane_b_arch] aug_retest_bar (None = gain_margin)
+    bar = getattr(ctx.cfg, "aug_retest_bar", None)
+    ok = g.ok if bar is None else bool(math.isfinite(g.aug_combined_lcb)
+                                       and g.aug_combined_lcb >= float(bar))
+    reason = g.reason if bar is None else (
+        "" if ok else f"aug combined LCB {g.aug_combined_lcb:.4f} < aug_retest_bar {bar}")
+    row = _retest_row(job, passed=ok, reason=reason, guard=g.row(), n_live=int(lh.x.size),
                       n_public=int(ph.x.size), live_gain=float(np.mean(lh.x)),
                       audit_max_rel=ent.get("audit_max_rel"))
     led.judged(key, row)

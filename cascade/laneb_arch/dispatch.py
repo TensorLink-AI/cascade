@@ -1324,12 +1324,18 @@ class Dispatcher:
         pinned = getattr(self.rt.cfg, "reference", None)
         return reference_digest(pinned) if pinned else ""
 
+    def _retest_armed(self) -> bool:
+        """``enforce`` AND a fixed reference configured (owner 2026-12-28)."""
+        cfg = self.rt.cfg
+        return (getattr(cfg, "aug_guard_mode", "off") == "enforce"
+                and bool(getattr(cfg, "aug_retest_reference", "")))
+
     def aug_retest_begin(self, boundary: int) -> None:
         """At the first boundary in ``enforce``: write the run record with
         the king earning now (None = nothing earns: the run is done). Never
         again once written (restarts read it back). Not ``enforce``:
         nothing (the feature is dormant)."""
-        if getattr(self.rt.cfg, "aug_guard_mode", "off") != "enforce":
+        if not self._retest_armed():
             return
         from . import retest as R
         from .crown import effective_win
@@ -1353,7 +1359,7 @@ class Dispatcher:
         that changes the bar was recorded now (the caller re-prepares).
         Stops (False) at the first re-test that cannot be computed: it is
         planned again at the next boundary. Never raises."""
-        if getattr(self.rt.cfg, "aug_guard_mode", "off") != "enforce":
+        if not self._retest_armed():
             return False
         from . import retest as R
 
@@ -1403,6 +1409,12 @@ class Dispatcher:
                       "boundary", type(e).__name__, e)
         return False
 
+    def _reference_bar(self, p: Prepared, ref: str) -> tuple[object, str, int] | None:
+        """``(bar, king_kind, t_bar)`` for the fixed reference, or None: the
+        judge pod cannot run it yet (owner 2026-12-28; the reference runner
+        is a separate step)."""
+        return None
+
     def _retest_bar(self, p: Prepared, king) -> tuple[object, str, int] | None:
         """``(bar, king_kind, t_bar)`` for a re-test of ``king`` against the
         model it beat, or None (that model is not available here)."""
@@ -1430,19 +1442,25 @@ class Dispatcher:
     def _retest_one(self, p: Prepared, king) -> bool:
         """Plan and run ONE king's re-test at this boundary; True when it
         was judged (pass or fail), False when it could not be computed."""
+        from ..shared.retest_reference import reference_id
         from .intake import fetch_entry
-        from .jobs import Ledger, retest_key
+        from .jobs import Ledger
         from .service import ArchEntry, plan_retest
         from .windows import judging_open
 
-        kd, bd = str(king.rebased_pointer), str(king.king_pointer or "")
-        key = retest_key(p.boundary, kd, bd) if bd else f"aug_retest:{kd}"
-        got = self._retest_bar(p, king) if bd else None
+        # owner 2026-12-28: every king is graded against the FIXED reference
+        # (not the model it beat). The judge pod has no reference runner yet:
+        # until it lands the re-test is planned, logged and retried, never a fail
+        kd = str(king.rebased_pointer)
+        ref = reference_id(str(self.rt.cfg.aug_retest_reference))
+        key = f"aug_retest:{kd}:{ref}"
+        got = self._reference_bar(p, ref)
         if got is None:
-            emit("aug_retest", "info", key, reason="bar_unavailable", bar=bd[:16])
-            log.warning("lane B arch: aug re-test of %s: the model it beat (%s) is not "
-                        "available; retried at the next boundary", kd[:12], bd[:12])
+            emit("aug_retest", "info", key, reason="reference_unavailable", ref=ref)
+            log.warning("lane B arch: aug re-test of %s: the reference %s has no runner on "
+                        "the judge pod yet; retried at the next boundary", kd[:12], ref)
             return False
+        bd = ref
         bar, kind, t_bar = got
         with self.access.lock:
             job = Ledger(self.access.state()).get(key)

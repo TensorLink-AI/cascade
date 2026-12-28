@@ -180,6 +180,14 @@ class LaneDConfig:
     aug_families: tuple[str, ...] = ("mix_live", "tirex", "spikes")
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
+    # owner 2026-12-28 (cascade/validator/lane_d_retest.py): the retrospective
+    # aug re-test of the court grades every king against ONE fixed reference
+    # model ("" = none configured: the re-test never starts, even under
+    # enforce). ``aug_retest_bar`` is its pass bar on the guard's combined LCB
+    # (None = the settlement's crown bar, the live guard's semantics; the
+    # credit divisor is aug_credit_div). Main-only, never signed.
+    aug_retest_reference: str = ""
+    aug_retest_bar: float | None = None
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -366,6 +374,9 @@ def _court_weights(raw: object, reward_prior_kings: int) -> tuple[float, ...]:
 
 LANE_D_AUG_MODES = ("off", "shadow", "enforce")
 LANE_D_AUG_FAMILIES = ("mix_live", "tirex", "spikes")
+# owner 2026-12-28: the aug re-test's fixed reference (mistralai/Timestral-209M,
+# pinned in cascade.shared.retest_reference)
+LANE_D_RETEST_REFERENCES = ("timestral-209m",)
 
 
 def _aug_guard(ld: dict) -> dict:
@@ -391,9 +402,18 @@ def _aug_guard(ld: dict) -> dict:
     floor = _int(ld.get("aug_min_windows", 300), "aug_min_windows", lo=1)
     if floor > n:
         raise ValueError(f"[lane_d] aug_min_windows={floor} must be <= aug_windows={n}")
+    ref = ld.get("aug_retest_reference", "")
+    if not isinstance(ref, str) or (ref and ref not in LANE_D_RETEST_REFERENCES):
+        raise ValueError(f"[lane_d] aug_retest_reference must be \"\" or one of "
+                         f"{list(LANE_D_RETEST_REFERENCES)}; got {ref!r}")
+    bar = ld.get("aug_retest_bar")
+    if bar is not None:
+        bar = _float(bar, "aug_retest_bar")
+        if not -1.0 < bar < 1.0:
+            raise ValueError(f"[lane_d] aug_retest_bar must be in (-1, 1); got {bar!r}")
     return {"aug_guard_mode": str(mode), "aug_windows": n,
             "aug_families": tuple(str(f) for f in fams), "aug_credit_div": div,
-            "aug_min_windows": floor}
+            "aug_min_windows": floor, "aug_retest_reference": ref, "aug_retest_bar": bar}
 
 
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None

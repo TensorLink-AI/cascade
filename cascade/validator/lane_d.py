@@ -2289,7 +2289,9 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2026-12-26: the box-side augmentation guard
                                 # (lane_d_aug_guard); the judge never reads it
                                 "aug_guard_mode", "aug_windows", "aug_families",
-                                "aug_credit_div", "aug_min_windows"})
+                                "aug_credit_div", "aug_min_windows",
+                                # owner 2026-12-28: the aug re-test's reference + bar
+                                "aug_retest_reference", "aug_retest_bar"})
 
 
 def lane_d_config_record(cfg) -> dict:

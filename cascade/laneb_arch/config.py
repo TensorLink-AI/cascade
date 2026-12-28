@@ -190,6 +190,13 @@ class ArchConfig:
     aug_credit_div: float = 0.85
     aug_min_windows: int = 300
     aug_audit_fraction: float = 0.2
+    # owner 2026-12-28 (retest.py): the retrospective aug re-test grades the
+    # king against ONE fixed reference ("timestral-209m" = mistralai/
+    # Timestral-209M, cascade.shared.retest_reference; "" = none: the re-test
+    # never starts, even under enforce) at aug_retest_bar on the guard's
+    # combined LCB (None = gain_margin, the live guard's semantics). Main-only.
+    aug_retest_reference: str = ""
+    aug_retest_bar: float | None = None
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -350,6 +357,17 @@ def aug_config_problems(c: ArchConfig) -> list[str]:
     from .stats import AUG_MODES
 
     out = []
+    from ..shared.retest_reference import REFERENCES
+
+    if not isinstance(c.aug_retest_reference, str) or (
+            c.aug_retest_reference and c.aug_retest_reference not in REFERENCES):
+        out.append(f"aug_retest_reference must be \"\" or one of {sorted(REFERENCES)}")
+    b = c.aug_retest_bar
+    if b is not None and (isinstance(b, bool) or not isinstance(b, (int, float))
+                          or not math.isfinite(float(b)) or abs(float(b)) > 2.0):
+        # the guard's combined LCB is on the verdict's statistic scale
+        # (base_skill: each term clipped to +- base_clip <= 2)
+        out.append("aug_retest_bar must be a finite number in [-2, 2]")
     if c.aug_guard_mode not in AUG_MODES:
         out.append(f"aug_guard_mode must be one of {AUG_MODES}")
     fams = c.aug_families

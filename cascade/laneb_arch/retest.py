@@ -1,7 +1,15 @@
 """The retrospective aug re-test of lane B kings (owner 2026-12-27): when
-``[lane_b_arch] aug_guard_mode`` is ``enforce``, the king earning at the
-first such settlement is re-tested ONCE against the model it beat, and a
-king that fails is burned.
+``[lane_b_arch] aug_guard_mode`` is ``enforce`` AND ``aug_retest_reference``
+is set, the king earning at the first such settlement is re-tested ONCE, and
+a king that fails is burned.
+
+Owner 2026-12-28: every king is graded against ONE fixed reference
+(``aug_retest_reference = "timestral-209m"``, mistralai/Timestral-209M,
+:mod:`cascade.shared.retest_reference`) at ``aug_retest_bar`` (None =
+``gain_margin``), not against the model it beat. The judge pod has no
+reference runner yet (:meth:`.dispatch.Dispatcher._reference_bar`): a
+configured re-test is planned and retried, never a fail, until it lands.
+Item 1 below describes the job the reference sits in (the bar slot).
 
 Rule (owner decisions, final):
 

@@ -388,22 +388,37 @@ While the mode is `off` or `shadow` nothing runs and nothing changes. There
 is no extra knob and no activation block: the re-test arms with the mode.
 
 - **What is re-tested.** Lane B pays one slot (pure KOTH), so only the
-  sitting king earns. It is judged against the model it beat (its win's
-  `king_pointer`, the index's `bar_digest`): the pinned reference, an earlier
-  arch king, or the lane D king under the pre-reference rule. The job is an
-  ordinary judge-pod job with the aug windows: the king in the entry slot,
-  its bar in the bar slot, a fresh draw at that settlement. It passes when
-  the augmentation guard's combined LCB reaches `gain_margin`: the public
-  half credited at `min(public, aug / aug_credit_div)` (live
-  `aug_credit_div = 0.3`), the same rule a challenger meets under
+  sitting king earns. Owner 2026-12-28: every king (lanes B and D) is graded
+  against ONE fixed reference, not the model it beat. The reference is
+  `[lane_b_arch] aug_retest_reference = "timestral-209m"`:
+  [mistralai/Timestral-209M](https://huggingface.co/mistralai/Timestral-209M)
+  at revision `9874d252ab0aae16f7f7c999f98f98d6ad7d8365`. The pin is in
+  `cascade/shared/retest_reference.py`:
+  - `model.safetensors`: sha256 `1456effb…ad7d2b7fa`, 837,271,648 bytes.
+  - `config.json`: sha256 `1764139b…4538bfd8`, 1,130 bytes.
+
+  It runs on torch 2.4.1 through the `[marketcast]` extra (timestral at git
+  commit a534bdbd). **Weights licence: Modified-MIT with a revenue
+  restriction**, as with Timestral-28M (the code is Apache-2.0).
+- **The rule.** The king sits in the entry slot and the reference in the
+  bar slot. Each king is judged on an ordinary judge-pod job with the aug
+  windows and a fresh draw. It passes when the augmentation guard's
+  combined LCB reaches `aug_retest_bar`. The public half is credited at
+  `min(public, aug / aug_credit_div)` (live `aug_credit_div = 0.3`). An
+  absent bar means `gain_margin`, the rule a challenger meets under
   `enforce`. The frozen verdict is not re-run.
+- **Dormant until wired.** No reference configured means the re-test never
+  starts, even under `enforce`. The judge pod has no reference runner yet,
+  so a configured reference is planned, logged (`reference_unavailable`)
+  and retried at every settlement. It is never a fail. The reference is to
+  be scored once per window set and cached.
 - **Fail.** The king is vacated at the next fold through the existing vacate
   path: a `stale` receipt row with `vacated = "aug_retest_failed"` and the
   numbers under `aug_retest`. Its share goes to `burn_uid` (the empty
   slot's remainder burns). Nothing is redistributed.
 - **The throne.** When the sitting king fails, the earlier arch kings are
-  re-tested one at a time, newest crown first, each against the model IT
-  beat, until one passes. That king goes back on the throne with its
+  re-tested one at a time, newest crown first, each against the same
+  reference, until one passes. That king goes back on the throne with its
   original crown block, so the frozen checker sees a held slot. If none
   passes, the slot reopens against the pinned reference, as with the
   3ef32578 lineage vacate. An earlier king vacated for a cause of its own is
