@@ -438,7 +438,13 @@ so no miner can know it at commit. On the drawn suite, CRPS and MASE must each
 satisfy `LCB ≥ -tau_public` (`tau_public = 0.01`) against both KING_D and the
 house, run paired on one host in one sweep. A loss is `gate_regression`; a
 sweep that errors, returns partial results or NaN is the miner's
-`checkpoint_fault`; a bench host outage, or a sweep past its time limit
+`checkpoint_fault`. A metric that has no value on an item for EVERY model
+(candidate, KING_D and the house alike) is undefined on that window, not a
+model's fault, and is left out of that metric's pairing for all three
+(2026-12-28): BOOM has 42 such cells (all-zero or constant series, zero CRPS
+or MASE denominator; DataDog's own Seasonal-Naive baseline is null on the same
+42), and before this rule every BOOM draw held every candidate. A null on
+only some of the models still counts against them. A bench host outage, or a sweep past its time limit
 (`[eval] bench_hold_max_hours`, 9 h), holds the crowning (`bench_hold`).
 After `max_bench_holds` (4) holds the entry goes back to the queue unjudged
 and is never charged. Multivariate suites are scored jointly, as `(C, L)`
