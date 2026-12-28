@@ -67,14 +67,23 @@ TRANSFORMS = [
 '''
 
 
-def _test(move: float, n: int = 300) -> dict:
-    return {"models": {m: {"n": n, "crps_parent": 0.5, "crps_aug": 0.5 * (1 + move)}
-                       for m in ("house", "d71f", "timestral")}}
+def _test(fair: bool, n: int = 300) -> dict:
+    """A v2 entry test (cascade/shared/aug_honest.py): the outside panel on
+    two cuts, both models on cut A, Timestral alone on cut B. A fair
+    disguise keeps the pair's order; an unfair one reverses it."""
+    pair = {"n": n, "edge_parent": 0.03, "edge_copy": 0.028 if fair else -0.08,
+            "se_copy": 0.008, "retention": None}
+    return {"schema": "cascade-aug-entry-test/2", "panel": ["chronos-3", "timestral-209m"],
+            "cuts": {"cutA": {"models": {"chronos-3": {"n": n, "move": -0.05},
+                                         "timestral-209m": {"n": n, "move": -0.06}},
+                              "pair": pair},
+                     "cutB": {"models": {"timestral-209m": {"n": n, "move": -0.07}},
+                              "pair": None}}}
 
 
 def write_private(root: Path, *, failing=("boom",), extra_admitted=()) -> Path:
-    """The plugin + a manifest whose entry tests pass (|move| 2%) except
-    ``failing`` (|move| 30%)."""
+    """The plugin + a manifest whose (v2) entry tests pass except
+    ``failing`` (the outside pair's order reversed)."""
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     os.chmod(root, 0o700)
@@ -82,7 +91,7 @@ def write_private(root: Path, *, failing=("boom",), extra_admitted=()) -> Path:
     names = ["scale_noise", "offset", "flip", "trend", "borrow", "boom", *extra_admitted]
     man = {"schema": "cascade-aug-private-manifest/1",
            "transforms": {n: {"citation": "test", "params": {},
-                              "entry_test": _test(0.30 if n in failing else 0.02)}
+                              "entry_test": _test(n not in failing)}
                           for n in names}}
     (root / "manifest.json").write_text(json.dumps(man))
     for p in root.iterdir():

@@ -69,5 +69,9 @@ docs/EVAL_POOL.md
 # its copies ride the fresh launch and add no row field.
 cascade/shared/aug_registry.py
 cascade/shared/aug_lifecycle.py
+# Owner 2026-12-28 21:40 ("Ok to all"): the outside honest panel and its clamped
+# statistics, and the panel's Timestral-209M pin.
+cascade/shared/aug_honest.py
+cascade/shared/retest_reference.py
 tests/unit/test_laneb_arch_aug_adaptive.py
 tests/unit/aug_private_fixture.py

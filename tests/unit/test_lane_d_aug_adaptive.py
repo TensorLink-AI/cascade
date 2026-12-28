@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from cascade.shared import aug_honest as H
 from cascade.shared import aug_lifecycle as LC
 from cascade.shared import aug_registry as R
 from cascade.validator import lane_d_aug as A
@@ -23,8 +24,10 @@ REPO = Path(__file__).resolve().parents[2]
 HASH = "0x" + "33" * 32
 ENV = {R.SALT_ENV: SALT}
 KEYS = {"aug_adaptive_mode": "shadow", "aug_private_dir": "/x/p", "aug_adaptive_draw": 3,
-        "aug_adaptive_windows": 90, "aug_heldback_size": 2, "aug_entry_bar": 0.1,
-        "aug_learned_rise": 0.3, "aug_broken_move": 0.2, "aug_gaming_alert": 0.04}
+        "aug_adaptive_windows": 90, "aug_heldback_size": 2, "aug_reserve_size": 4,
+        "aug_entry_edge_move": 0.04, "aug_entry_stability": 0.12, "aug_entry_min_cuts": 3,
+        "aug_entry_min_full_cuts": 2, "aug_learned_rise": 0.3, "aug_broken_retention": 0.2,
+        "aug_broken_settlements": 4, "aug_gaming_alert": 0.04}
 
 
 # ── config ───────────────────────────────────────────────────────────────────
@@ -35,8 +38,11 @@ def test_the_defaults_are_off_and_change_nothing():
 
     d = LaneDConfig()
     assert (d.aug_adaptive_mode, d.aug_private_dir, d.aug_adaptive_draw, d.aug_adaptive_windows,
-            d.aug_heldback_size, d.aug_entry_bar, d.aug_learned_rise, d.aug_broken_move,
-            d.aug_gaming_alert) == ("off", "", 4, 600, 3, 0.08, 0.25, 0.15, 0.05)
+            d.aug_heldback_size, d.aug_reserve_size, d.aug_entry_edge_move,
+            d.aug_entry_stability, d.aug_entry_min_cuts, d.aug_entry_min_full_cuts,
+            d.aug_learned_rise, d.aug_broken_retention, d.aug_broken_settlements,
+            d.aug_gaming_alert) == ("off", "", 4, 600, 3, 6, 0.05, 0.10, 2, 1, 0.25, 0.25, 3,
+                                    0.05)
     cfg = parse_lane_d({"public_weight": 0.8})
     assert not X.adaptive_on(cfg)
     assert X.adaptive_request(cfg, state_path="/nonexistent/s.json", block_hash=HASH,
@@ -59,8 +65,12 @@ def test_every_knob_parses_through_the_chain_loader_and_round_trips():
                                  {"aug_private_dir": "rel/dir"}, {"aug_private_dir": 3},
                                  {"aug_adaptive_draw": 0}, {"aug_adaptive_draw": 11},
                                  {"aug_adaptive_windows": 0}, {"aug_heldback_size": -1},
-                                 {"aug_entry_bar": 0.0}, {"aug_entry_bar": 1.5},
-                                 {"aug_learned_rise": 0}, {"aug_broken_move": -1},
+                                 {"aug_reserve_size": -1}, {"aug_reserve_size": 201},
+                                 {"aug_entry_edge_move": 0.0}, {"aug_entry_edge_move": 1.5},
+                                 {"aug_entry_stability": -0.1}, {"aug_entry_min_cuts": 0},
+                                 {"aug_entry_min_full_cuts": 0}, {"aug_entry_min_cuts": 2.0},
+                                 {"aug_learned_rise": 0}, {"aug_broken_retention": 0},
+                                 {"aug_broken_retention": 1.5}, {"aug_broken_settlements": 0},
                                  {"aug_gaming_alert": 2.0}])
 def test_bad_adaptive_keys_are_refused(bad):
     from cascade.shared.config.lane_d import parse_lane_d
@@ -105,12 +115,33 @@ def test_the_request_is_salted_and_holds_no_salt(tmp_path):
     pool = LC.read_pool(LC.pool_path(st), "lane_d")
     assert sorted(pool["transforms"]) == ["borrow", "flip", "offset", "scale_noise", "trend"]
     assert "boom" not in pool["transforms"]                        # failed its entry test
-    again, _ = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=900,
-                                  king="K1", contexts=[4096, 65536], env=ENV)
-    assert again == spec                                           # deterministic
+    assert pool["kings"]["K1"]["surprise"]["status"] == "sent"      # recorded before sending
+    assert info["honest"] == [H.panel_id(H.TIMESTRAL)]
+    again, info2 = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=900,
+                                      king="K1", contexts=[4096, 65536], env=ENV)
+    # deterministic, and the king's surprise is never sent twice
+    assert again["transforms"] == [t for t in spec["transforms"] if t["set"] == "main"]
+    assert not info2["surprise"]
     other, _ = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=900,
                                   king="K1", contexts=[4096], env={R.SALT_ENV: "cd" * 32})
-    assert [t["seed"] for t in other["transforms"]] != [t["seed"] for t in spec["transforms"]]
+    assert [t["seed"] for t in other["transforms"]] != [t["seed"] for t in again["transforms"]]
+
+
+def test_an_empty_main_asks_nothing_and_says_why(tmp_path):
+    cfg = _cfg(tmp_path)
+    st = tmp_path / "lane_d_state.json"
+    X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=1, king=None,
+                       contexts=[4096], env=ENV)
+    pool = LC.read_pool(LC.pool_path(st), "lane_d")
+    for t in pool["transforms"].values():
+        if t["status"] == "main":
+            t["status"] = "retired"
+    LC.save_pool(LC.pool_path(st), pool)
+    spec, info = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=2, king="K1",
+                                    contexts=[4096], env=ENV)
+    assert spec is None and info["reason"] == "main_empty" and "main_empty" in info["error"]
+    pool = LC.read_pool(LC.pool_path(st), "lane_d")
+    assert "K1" not in pool["kings"]                       # no surprise spent on nothing
 
 
 def test_no_salt_or_a_bad_dir_asks_nothing(tmp_path, caplog):
@@ -228,11 +259,15 @@ def _pub(n=120):
         {"window_id": w, "source": "gift", "family": "ds"} for w in ids]}, ids
 
 
+HONEST = H.panel_id(H.TIMESTRAL)
+
+
 def _replies(ids, spec_ts, factor, *, base):
     """Each digest's adaptive rows: copies of the parents, ``crps = base x
-    factor[(digest, transform)]``."""
+    factor[(digest, transform)]``. The honest panel model's reply carries its
+    own parents' scores."""
     out = {}
-    for dg in (KING, HOUSE, CHAL):
+    for dg in (KING, HOUSE, CHAL, HONEST):
         rows = []
         for j, t in enumerate(spec_ts):
             for w in ids[j * 20:(j + 1) * 20]:
@@ -242,6 +277,9 @@ def _replies(ids, spec_ts, factor, *, base):
                              "source": "gift", "family": "ds", "aug_family": t["name"],
                              "aug_set": t["set"], "crps": c, "mase": c})
         out[dg] = {"ok": True, "rows": rows, "windows": len(rows)}
+        if dg == HONEST:
+            out[dg]["parents"] = [{"window_id": w, "crps": base[dg], "mase": base[dg]}
+                                  for w in ids]
     return out
 
 
@@ -250,8 +288,9 @@ def _settle(tmp_path, cfg, factor, king=KING, boundary=900, block_hash=HASH):
     spec, info = X.adaptive_request(cfg, state_path=st, block_hash=block_hash,
                                     boundary=boundary, king=king, contexts=[4096], env=ENV)
     pub, ids = _pub()
-    base = {KING: 0.40, HOUSE: 0.50, CHAL: 0.45}
-    arr = {dg: (np.full(len(ids), b), np.full(len(ids), b)) for dg, b in base.items()}
+    base = {KING: 0.40, HOUSE: 0.50, CHAL: 0.45, HONEST: 0.46}
+    arr = {dg: (np.full(len(ids), b), np.full(len(ids), b)) for dg, b in base.items()
+           if dg != HONEST}                       # the panel model has no public-half scores
     ps = {"aug_adaptive": {"spec": spec, "replies": _replies(ids, spec["transforms"], factor,
                                                              base=base),
                            "errors": {}, "info": info}}
@@ -266,10 +305,18 @@ def test_a_new_king_gets_one_surprise_check_and_honest_kings_score_no_gaming(tmp
     cfg = _cfg(tmp_path)
     rec, spec, st = _settle(tmp_path, cfg, {})
     assert rec["surprise"]["status"] == "judged" and abs(rec["surprise"]["gaming"]) < 1e-9
+    assert rec["surprise"]["honest_gap"] == pytest.approx(0.0)
     held = [t["name"] for t in spec["transforms"] if t["set"] == "held_back"]
     pool = LC.read_pool(LC.pool_path(st), "lane_d")
-    assert all(pool["transforms"][n]["status"] == "main" for n in held)
+    # 5 admitted, draw 2, held 2: reserve 1 < 2, so the used set is KEPT for the next king
+    assert all(pool["transforms"][n]["status"] == "held_back" for n in held)
+    assert any(e.get("alert") == "reserve_short" for e in rec["events"])
     assert pool["kings"][KING]["surprise"]["held"] == sorted(held)
+    assert pool["kings"][KING]["surprise"]["status"] == "judged"
+    # the honest panel model is its own role, paired with its own parents
+    assert rec["models"][HONEST]["role"] == "honest"
+    assert set(rec["honest"]) == {t["name"] for t in spec["transforms"]}
+    assert all(v[H.TIMESTRAL]["retention"] == pytest.approx(1.0) for v in rec["honest"].values())
     kv = rec["king_vs_ref"]
     assert all(v["retention"] == pytest.approx(1.0) for v in kv.values())
     assert rec["models"][HOUSE]["role"] == "house"
@@ -297,18 +344,90 @@ def test_a_king_tuned_to_the_live_set_shows_a_gaming_score_and_an_alert(tmp_path
                for r in caplog.records)
 
 
-def test_a_transform_that_breaks_the_house_is_retired_after_two_settlements(tmp_path):
+def test_a_transform_that_breaks_the_outside_model_is_retired_after_k_settlements(tmp_path):
     cfg = _cfg(tmp_path, aug_heldback_size=0, aug_adaptive_draw=5)
     spec, _ = X.adaptive_request(cfg, state_path=tmp_path / "probe.json", block_hash=HASH,
                                  boundary=900, king=KING, contexts=[4096], env=ENV)
     bad = spec["transforms"][0]["name"]
-    factor = {(dg, bad): 1.4 for dg in (KING, HOUSE, CHAL)}
-    _settle(tmp_path, cfg, factor, boundary=900)
-    rec, _, st = _settle(tmp_path, cfg, factor, boundary=1800)
+    factor = {(HONEST, bad): 1.4}                 # Timestral falls below the house on it
+    for i in range(2):
+        rec, _, st = _settle(tmp_path, cfg, factor, boundary=900 * (i + 1))
+        assert rec["flags"] == []
+        assert rec["honest"][bad][H.TIMESTRAL]["retention"] < 0
+    rec, _, st = _settle(tmp_path, cfg, factor, boundary=2700)
     assert [(f["transform"], f["kind"]) for f in rec["flags"]] == [(bad, "broken")]
     pool = LC.read_pool(LC.pool_path(st), "lane_d")
     assert pool["transforms"][bad]["status"] == "retired"
     assert any(e.get("alert") == "retired" for e in rec["events"])
+
+
+def test_a_transform_that_only_moves_the_house_or_the_king_is_never_broken(tmp_path):
+    """#1150's rule (the house's mean-CRPS move) retired every transform by
+    settlement 3 on the 12-28 replay."""
+    cfg = _cfg(tmp_path, aug_heldback_size=0, aug_adaptive_draw=5)
+    factor = {(dg, n): 1.8 for dg in (HOUSE, KING, CHAL)
+              for n in ("borrow", "flip", "offset", "scale_noise", "trend")}
+    for i in range(6):
+        rec, _, st = _settle(tmp_path, cfg, factor, boundary=900 * (i + 1))
+        assert rec["flags"] == [] and not rec.get("honest_error")
+    pool = LC.read_pool(LC.pool_path(st), "lane_d")
+    assert not LC.names(pool, "retired")
+
+
+def test_without_the_honest_panel_nothing_is_ever_broken(tmp_path):
+    cfg = _cfg(tmp_path, aug_heldback_size=0, aug_adaptive_draw=5)
+    st = tmp_path / "lane_d_state.json"
+    pub, ids = _pub()
+    for i in range(4):
+        spec, info = X.adaptive_request(cfg, state_path=st, block_hash=HASH, boundary=900 * i,
+                                        king=KING, contexts=[4096], env=ENV)
+        rep = _replies(ids, spec["transforms"], {}, base={KING: .4, HOUSE: .5, CHAL: .45,
+                                                          HONEST: .46})
+        rep.pop(HONEST)
+        arr = {dg: (np.full(len(ids), b), np.full(len(ids), b))
+               for dg, b in {KING: .4, HOUSE: .5, CHAL: .45}.items()}
+        rec = X.settlement_adaptive(cfg=cfg, boundary=900 * i, block_hash=HASH, judged={},
+                                    pub=pub, pub_of=lambda dg, arr=arr: arr.get(dg),
+                                    public_scores={"aug_adaptive": {
+                                        "spec": spec, "replies": rep, "errors": {
+                                            HONEST: "forecast_failed: honest_unavailable"},
+                                        "info": info}},
+                                    king_d=KING, house=HOUSE, state_path=st, env=ENV)
+        assert rec["honest"] == {} and rec["honest_error"] and rec["flags"] == []
+
+
+def test_the_eval_host_scores_an_honest_model_with_its_parents(tmp_path):
+    from cascade.eval.lane_d_forecasts import serve_aug
+
+    cfg = _cfg(tmp_path)
+    spec, _ = X.adaptive_request(cfg, state_path=tmp_path / "s.json", block_hash=HASH,
+                                 boundary=1, king=None, contexts=[4096], env=ENV)
+    uni = [p for p in _parents() if np.ndim(p["history"]) == 1]
+    calls = []
+
+    def fake(rows, hz):
+        calls.append(len(rows))
+        return np.stack([np.repeat(np.full((hz, 1), float(r[-1])), 9, axis=1)
+                         + np.linspace(-1, 1, 9)[None, :] for r in rows])
+
+    fc = X.honest_forecaster(H.TIMESTRAL, device="cpu", forecast=fake)
+    body = X.adaptive_scores_entry(fc, parents_of=lambda: uni, spec=spec, block_hash=HASH,
+                                   key="k" * 64, context=256, score_parents=True)
+    assert body["ok"] and len(body["parents"]) == len({r["parent"] for r in body["rows"]})
+    assert {p["window_id"] for p in body["parents"]} == {r["parent"] for r in body["rows"]}
+    paired = X.honest_per_transform(body)
+    assert sum(len(v) for v in paired.values()) == len(body["rows"])
+    with pytest.raises(RuntimeError, match="honest_unavailable"):
+        X.honest_forecaster(H.CHRONOS_3, device="cpu", forecast=fake)
+    # serve_aug: an honest digest on a 12-26 (non-adaptive) spec is refused, never forecast
+    meta = {"schema": A.AUG_COMMAND_SCHEMA, "digest": HONEST, "context": 4096, "horizon": 64,
+            "contexts": [4096], "max_channels": 4, "block_hash": HASH,
+            "draws": [{"source": "rmisc", "windows": []}], "pinned": {}, "grant": None,
+            "aug": A.aug_request(dataclasses.replace(cfg, aug_guard_mode="shadow"),
+                                 contexts=[4096])}
+    got = serve_aug(json.dumps(meta).encode(), cache_dir=tmp_path / "ckpt", budget_bytes=2**30,
+                    device="cpu", honest_forecast=fake)
+    assert got["ok"] is False and "honest_unavailable" in got["detail"]
 
 
 def test_off_or_missing_inputs_never_raise(tmp_path):

@@ -634,7 +634,8 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
 
 
 def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_toml=None,
-              cut_cache=None, pool_root=None, forecast: Callable | None = None) -> dict:
+              cut_cache=None, pool_root=None, forecast: Callable | None = None,
+              honest_forecast: Callable | None = None) -> dict:
     """Answer one ``aug`` request (owner 2026-12-26, the augmentation guard;
     :mod:`cascade.validator.lane_d_aug`): a public request's fields (the
     same digest, draws, context and keep rule the public half was scored on)
@@ -647,7 +648,14 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     forecast and scored for this digest. The reply is
     :data:`~cascade.validator.lane_d_aug.AUG_REPLY_SCHEMA`: the per-window
     rows, or ``ok: false`` with the reason. Nothing here reads or writes the
-    public half's reply. ``ValueError`` on a malformed request."""
+    public half's reply. ``ValueError`` on a malformed request.
+
+    Owner 2026-12-28 21:40: on the ADAPTIVE command the digest may name an
+    OUTSIDE honest panel model (:func:`cascade.shared.aug_honest.panel_id`,
+    Timestral-209M): it is forecast from its pinned snapshot
+    (:func:`~cascade.validator.lane_d_aug_adaptive.honest_forecaster`;
+    ``honest_forecast`` in tests) and the copies' parents are scored too."""
+    from ..shared.aug_honest import panel_of_id
     from ..validator.lane_d_aug import (
         AUG_COMMAND_SCHEMA,
         AUG_REPLY_SCHEMA,
@@ -725,9 +733,27 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                                   contexts=tuple(contexts), grant=grant, contract=contract,
                                   device=device, forecast=forecast)
 
-        entry = adaptive_scores_entry if adaptive else aug_scores_entry
-        body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
-                     key=key, context=context, cut_cache=cut_cache)
+        honest = panel_of_id(digest)
+        if honest is not None:
+            if not adaptive:
+                raise LaneDForecastError("forecast_failed",
+                                         "honest_unavailable: an honest panel model is scored "
+                                         "on the adaptive copies only")
+            from ..validator.lane_d_aug_adaptive import honest_forecaster
+
+            try:
+                fc = honest_forecaster(honest, device=device, forecast=honest_forecast)
+            except Exception as e:  # noqa: BLE001 — this host's install, never a miner's
+                raise LaneDForecastError("forecast_failed",
+                                         f"honest_unavailable: {honest}: {type(e).__name__}: "
+                                         f"{e}"[:300]) from e
+            body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                         block_hash=block_hash, key=key, context=context,
+                                         cut_cache=cut_cache, score_parents=True)
+        else:
+            entry = adaptive_scores_entry if adaptive else aug_scores_entry
+            body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
+                         key=key, context=context, cut_cache=cut_cache)
     except LaneDForecastError as e:
         log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}

@@ -525,9 +525,23 @@ def _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, li
                                half([i for i in pub_idx if keep[i]], ref_q, bar_q))
             except Exception:  # noqa: BLE001 — no king numbers this job
                 king_score = king_halves = None
+        # owner 2026-12-28 21:40: the broken monitor's OUTSIDE honest model is
+        # Chronos-3, the base model, against the reference (absent base_q: none)
+        honest_score = x_pub_honest = None
+        if ref_q and base_q:
+            hkeep = [bool(np.isfinite(q).all()) for q in base_q]
+
+            def honest_score(ix):
+                return half([i for i in ix if hkeep[i]], ref_q, base_q)
+
+            try:
+                x_pub_honest = half([i for i in pub_idx if hkeep[i]], ref_q, base_q)
+            except Exception:  # noqa: BLE001 — no honest numbers this job
+                honest_score = x_pub_honest = None
         job_record(cfg, key=key, job=job, ordered=ordered, entry_score=entry_score,
                    king_score=king_score, x_pub_entry=None if ph is None else ph.x,
-                   king_halves=king_halves, state_path=sp)
+                   king_halves=king_halves, state_path=sp, honest_score=honest_score,
+                   x_pub_honest=x_pub_honest)
     except Exception as e:  # noqa: BLE001 — shadow: never fails a job
         _log.warning("lane B arch: %s adaptive aug record failed (%s: %s)", key,
                      type(e).__name__, e)

@@ -257,15 +257,23 @@ class ArchConfig:
     # from the main pool with HMAC(salt, block hash) settings to the aug
     # windows' fresh launch (plus the held-back set once per new arch king:
     # the surprise check), scores them beside the verdict and writes a
-    # record + pool file beside the state. The other knobs as [lane_d]'s.
+    # record + pool file beside the state. The other knobs as [lane_d]'s
+    # (owner 2026-12-28 21:40 "Ok to all": the outside honest panel, the
+    # reserve, the clamped entry test; lane B's broken monitor reads
+    # Chronos-3, the job's base model, against the reference).
     aug_adaptive_mode: str = "off"
     aug_private_dir: str = ""
     aug_adaptive_draw: int = 4
     aug_adaptive_windows: int = 400
     aug_heldback_size: int = 3
-    aug_entry_bar: float = 0.08
+    aug_reserve_size: int = 6
+    aug_entry_edge_move: float = 0.05
+    aug_entry_stability: float = 0.10
+    aug_entry_min_cuts: int = 2
+    aug_entry_min_full_cuts: int = 1
     aug_learned_rise: float = 0.25
-    aug_broken_move: float = 0.15
+    aug_broken_retention: float = 0.25
+    aug_broken_settlements: int = 3
     aug_gaming_alert: float = 0.05
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
@@ -496,12 +504,15 @@ def aug_adaptive_problems(c: ArchConfig) -> list[str]:
     if not isinstance(d, str) or (d and not d.startswith("/")):
         out.append("aug_private_dir must be an absolute path or \"\"")
     for k, lo, hi in (("aug_adaptive_draw", 1, 10), ("aug_adaptive_windows", 1, 5000),
-                      ("aug_heldback_size", 0, 20)):
+                      ("aug_heldback_size", 0, 20), ("aug_reserve_size", 0, 200),
+                      ("aug_entry_min_cuts", 1, 20), ("aug_entry_min_full_cuts", 1, 20),
+                      ("aug_broken_settlements", 1, 100)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             out.append(f"{k} must be an integer in [{lo}, {hi}]")
-    for k, hi in (("aug_entry_bar", 1.0), ("aug_learned_rise", 10.0),
-                  ("aug_broken_move", 10.0), ("aug_gaming_alert", 1.0)):
+    for k, hi in (("aug_entry_edge_move", 1.0), ("aug_entry_stability", 1.0),
+                  ("aug_learned_rise", 10.0), ("aug_broken_retention", 1.0),
+                  ("aug_gaming_alert", 1.0)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
                 or not 0.0 < float(v) <= hi:

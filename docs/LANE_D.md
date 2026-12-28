@@ -545,13 +545,38 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
   level_shift bug class of 2026-12-05 cannot be written. A point missing in
   the input stays missing. A non-finite or unscorable copy is redrawn. With
   `aug_private_dir = ""` nothing runs.
-- **Entry test.** A transform may enter the pool only if every honest
-  reference model's mean CRPS on its copies is within `[lane_d]
-  aug_entry_bar` (0.08) of its mean CRPS on the same parents, on at least 50
-  copies each. The honest models are the house, the lane D king d71f693f and
-  Timestral-209M. The bar comes from 12-26, where honest models moved at most
-  about 8%. `scripts/aug_adaptive_tools.py` (`prep`, `score`, `entry`) runs
-  the test on the lane D eval host and writes the results into the manifest.
+- **Honest panel** (owner 2026-12-28 21:40, "Ok to all";
+  `cascade/shared/aug_honest.py`). Only OUTSIDE models judge a transform:
+  Chronos-3 (`amazon/chronos-3-large` at the `[lane_b_arch.base_model]` pin)
+  and Timestral-209M (`mistralai/Timestral-209M` rev 9874d252, weights
+  sha256 1456effb..., `cascade/shared/retest_reference.py`). Our kings and
+  the house are never honest references: on 12-28 king d71f fell below both
+  outside models on 10 disguises, and the house's mean CRPS is ruled by one
+  window (ResidentialPower/160 h736, CRPS 62 = 35% of its mean). Every
+  statistic is the guard's own per-window clamped log-ratio (`+- log 2`,
+  floor 0.5) of the window score `sqrt(crps * mase)`, aggregated by its
+  mean; never a mean CRPS.
+- **Entry test.** Chronos-3 needs torch >= 2.7, so it runs only in the lane
+  B judge image; the entry test is an offline tool step that takes both
+  models' scores (`scripts/aug_adaptive_tools.py entry --cut NAME=DIR ...`,
+  one directory of score files per public cut). A transform is admitted when
+  the outside models keep their per-window clamped edge relationship: on
+  every cut both were scored on, the pair's edge (Chronos-3 over Timestral)
+  moves by at most `aug_entry_edge_move` (0.05) from the parents to the
+  copies and the order is not reversed (`edge_copy + 2 se > 0`); each
+  model's own robust move agrees across its cuts within
+  `aug_entry_stability` (0.10); and at least `aug_entry_min_cuts` (2) cuts
+  carry a panel model, `aug_entry_min_full_cuts` (1) of them both. A model's
+  own move measures difficulty, not fairness, and is not a bar: the
+  structure-breaking disguises move both outside models 13-23% and are the
+  ones that catch a memoriser. Calibration on the 12-28 scores (cut
+  36b222d9 both models, 99dd07ce Timestral): the pair's edge moved at most
+  0.036, a model's move agreed across cuts within 0.070; a 0.02 bar would
+  reject exactly six structure-breakers. All 21 private transforms pass
+  (the private manifest holds the per-transform numbers; their names are
+  never published). Chronos-3 holds one
+  cut so far; `aug_entry_min_full_cuts = 2` needs one more Chronos-3 scoring
+  run in the lane B judge image.
 - **Layer 1, the draw.** The salt comes from env `CASCADE_AUG_SALT` (at least
   32 bytes, hex), set from a root-only env file. It is never logged, written
   or sent. Each settlement the box draws `aug_adaptive_draw` (4)
@@ -565,24 +590,45 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
   parent, split evenly over the drawn transforms, then forecasts and scores
   them as the 12-26 copies. An older eval host refuses the spec; the refusal
   is recorded and nothing else changes.
-- **Layer 2, the surprise check.** `aug_heldback_size` (3) admitted
-  transforms are held back and never used live. The first settlement a
-  KING_D is scored, the held-back set is copied too. The king's edge over
-  the house on the held-back copies, compared with its edge on the main
-  copies, gives the gaming score `edge_main - edge_held` (gain scale). An
-  honest model scores about 0. At or above `aug_gaming_alert` (0.05) the
-  record raises an alert. After the check the held-back transforms move to
-  main and the set is refilled from `reserve`. The first assignment keeps
-  one refill in reserve; after that, refills come from transforms added to
-  the private directory (an alert says when the reserve is empty).
+- **Layer 2, the surprise check.** The first assignment of the admitted
+  transforms gives main at least `aug_adaptive_draw` (so every draw is
+  full), then `aug_heldback_size` (3) to held-back, then up to
+  `aug_reserve_size` (6) to the reserve, the rest to main: every size is
+  satisfiable (an alert, `budget_short`, when held-back or main is short).
+  Held-back copies are NEVER sent live except as one king's one-time
+  surprise: the first settlement a KING_D (not the house) is scored with a
+  non-empty main draw, the held-back set is copied too and the king's check
+  is recorded as sent before the request goes out, so it is never sent to
+  that king again, scored or not. The king's edge over the house on the
+  held-back copies, compared with its edge on the main copies, is its gap;
+  the gaming score is that gap minus Timestral's gap on the same copies
+  (the two sets differ in difficulty: on 12-28 Timestral's own gap on
+  537b's split was +0.028). At or above `aug_gaming_alert` (0.05) the
+  record raises an alert. After a check the used set goes to main and the
+  held-back set is refilled from the reserve, but only when the reserve
+  holds a full set; otherwise the used set is kept for the next king (it
+  was never live) and an alert (`reserve_short`) asks for more admitted
+  transforms. With main empty nothing is drawn and the record says why
+  (`main_empty`).
 - **Layer 3, the monitor.** For each transform the box tracks, per king,
   KING_D's retention against the house (edge on the copies divided by edge
-  on the same parents) and the house's CRPS move. **Learned**: retention
-  rose by at least `aug_learned_rise` (0.25) over the last 3 kings while
-  their live-data edge over the house rose by less than 0.02. **Broken**:
-  the house's CRPS moved more than `aug_broken_move` (0.15) in 2
-  consecutive settlements. A flagged private transform is retired, a
-  held-back one replaces it, and an alert is raised. A flagged public family
+  on the same parents). **Learned**: retention rose by at least
+  `aug_learned_rise` (0.25) over the last 3 kings while their live-data edge
+  over the house rose by less than 0.02. **Broken**: an outside honest model
+  keeps less than `aug_broken_retention` (0.25) of its edge over the house
+  (the lane's fixed ruler, never a panel member) on the transform's copies,
+  in `aug_broken_settlements` (3) consecutive observations. On lane D the
+  outside model is Timestral-209M: the box asks the eval host for it as one
+  more digest, `honest:timestral-209m@9874d252ab0a`, on the adaptive copies;
+  the host forecasts it from the pinned Hub snapshot (weights sha256 checked
+  before load) and also scores the copies' parents (the reply's `parents`
+  rows). An eval host without the snapshot or the `[marketcast]` extra
+  refuses it (`forecast_failed: honest_unavailable`); the record then says
+  `honest_error` and nothing is ever flagged broken. On 12-28 the outside
+  models kept 0.42-1.29 of their edge over the house on every disguise; the
+  60-settlement replay never came near the floor (minimum 0.375 on a
+  subsample, no streak). A flagged private transform is retired, a reserve
+  one replaces it (never a held-back one), and an alert is raised. A flagged public family
   (tsmix / tirex / mvmix, tracked from the 12-26 replies) is only reported
   (`recommend_retire`); retiring it is the owner's `aug_families` change.
   The thresholds are provisional; set them from shadow data.
@@ -599,8 +645,12 @@ wiring). Lane B has its own wiring; see `docs/LANE_B_V2.md`.
 - **Knobs** (`[lane_d]`, main-only, left out of the judge request):
   `aug_adaptive_mode` (`off` | `shadow`, default `off`), `aug_private_dir`
   (`""`), `aug_adaptive_draw` (4), `aug_adaptive_windows` (600),
-  `aug_heldback_size` (3), `aug_entry_bar` (0.08), `aug_learned_rise` (0.25),
-  `aug_broken_move` (0.15), `aug_gaming_alert` (0.05).
+  `aug_heldback_size` (3), `aug_reserve_size` (6), `aug_entry_edge_move`
+  (0.05), `aug_entry_stability` (0.10), `aug_entry_min_cuts` (2),
+  `aug_entry_min_full_cuts` (1), `aug_learned_rise` (0.25),
+  `aug_broken_retention` (0.25), `aug_broken_settlements` (3),
+  `aug_gaming_alert` (0.05). The pool file schema is `cascade-aug-pool/2`
+  (the #1150 `/1` was never deployed).
 
 **Adaptive guard tools** (`scripts/aug_adaptive_tools.py`, report-only and
 main-only; neither tool ever writes the live pool or a production cache):

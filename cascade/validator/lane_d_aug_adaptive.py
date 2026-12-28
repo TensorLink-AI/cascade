@@ -18,14 +18,26 @@ never called. Numpy only on the box.
   command under :data:`AUGX_REQUEST_SCHEMA`; an older host refuses it, which
   is recorded).
 * Layer 2, surprise checks (:mod:`cascade.shared.aug_lifecycle`): when
-  KING_D has no surprise check yet, the held-back transforms are scored too;
-  the king's edge over the house on the held-back copies vs on the main
-  copies is the gaming score.
+  KING_D has no surprise check yet (and the main draw is non-empty), the
+  held-back transforms are scored too, ONCE for that king (recorded as sent
+  in the request); the king's edge over the house on the held-back copies
+  vs on the main copies is the gaming score.
 * Layer 3, the monitor: per transform, KING_D's retention against the house
-  (edge on copies / edge on the same parents) and the house's CRPS move.
-  The 12-26 public families are tracked from the ``aug`` replies the same
-  way (report only). Flags retire private transforms and alert
-  (``lane_d_aug_adaptive_alert``).
+  (edge on copies / edge on the same parents). The BROKEN flag reads only the
+  OUTSIDE honest panel (:mod:`cascade.shared.aug_honest`): on lane D that is
+  Timestral-209M, the panel model the eval host can run. The box asks for it
+  as one more "digest", :func:`~cascade.shared.aug_honest.panel_id`
+  ``honest:timestral-209m@9874d252ab0a``, on the adaptive copies; the eval
+  host forecasts it from the pinned snapshot (sha256-checked) and also
+  scores the copies' parents (the reply's ``parents`` rows), and its edge
+  over the house (the lane's fixed ruler, never a panel member) on the
+  copies vs on the parents is its retention. Chronos-3 needs the lane B
+  judge image: its rows reach lane B's monitor (:mod:`cascade.laneb_arch.
+  aug_adaptive`), and the entry test, not this one. An eval host without the
+  snapshot refuses the panel digest; the monitor then has no honest row and
+  never flags broken. The 12-26 public families are tracked from the
+  ``aug`` replies the same way (report only). Flags retire private
+  transforms and alert (``lane_d_aug_adaptive_alert``).
 
 Records: ``<state stem>_aug_adaptive/<boundary>.json`` (per transform,
 per model; the pool table) and the pool ``<state stem>_aug_pool.json``.
@@ -46,6 +58,7 @@ from pathlib import Path
 import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain
+from ..shared import aug_honest as H
 from ..shared import aug_lifecycle as LC
 from ..shared import aug_registry as R
 from .lane_d_aug import AUG_MAX_HISTORY, AUG_REPLY_SCHEMA, MAX_DRAWS, MIN_FINITE_HISTORY
@@ -86,23 +99,30 @@ def adaptive_request(cfg, *, state_path, block_hash: str, boundary: int, king: s
     try:
         reg = R.load_private(cfg.aug_private_dir)
         salt = R.load_salt(env)
-        admitted = R.admitted(reg, float(cfg.aug_entry_bar))
+        admitted = R.admitted(reg, H.EntryRule.of(cfg))
         path = LC.pool_path(state_path)
         pool = LC.read_pool(path, LANE)
         evs = LC.sync(pool, admitted=admitted, salt=salt, boundary=int(boundary),
                       heldback_size=int(cfg.aug_heldback_size),
-                      main_min=int(cfg.aug_adaptive_draw), now=now)
+                      main_min=int(cfg.aug_adaptive_draw),
+                      reserve_size=int(cfg.aug_reserve_size), now=now)
         pl = LC.plan(pool, salt=salt, tag=AUGX_TAG, block_hash=str(block_hash),
                      k=int(cfg.aug_adaptive_draw), king=king, present=admitted)
+        if pl["surprise"] and king:
+            # the king's ONE surprise: recorded before it is sent, never re-sent
+            evs += LC.mark_surprise(pool, king=str(king), held=pl["held"],
+                                    boundary=int(boundary), now=now)
         LC.save_pool(path, pool)
     except (R.PrivateDirError, R.SaltError, LC.PoolStateError, OSError) as e:
         log.warning("lane_d_aug_adaptive_off boundary=%s %s: %s", boundary, type(e).__name__, e)
         return None, {"error": f"{type(e).__name__}: {e}"[:300]}
     _log_alerts(evs)
     if not pl["transforms"]:
-        log.warning("lane_d_aug_adaptive_off boundary=%s no admitted transform in the main pool "
-                    "(admitted=%d)", boundary, len(admitted))
-        return None, {"error": "no transforms", "admitted": len(admitted)}
+        # main empty: nothing is drawn (the held-back set is never sent in its place)
+        log.warning("lane_d_aug_adaptive_off boundary=%s nothing drawn: %s (admitted=%d)",
+                    boundary, pl["reason"] or "no transforms", len(admitted))
+        return None, {"error": f"no transforms ({pl['reason'] or 'none drawn'})",
+                      "reason": pl["reason"], "admitted": len(admitted)}
     ctx = max([int(c) for c in contexts] or [4096])
     spec = {"schema": AUGX_REQUEST_SCHEMA, "tag": AUGX_TAG,
             "windows": int(cfg.aug_adaptive_windows),
@@ -111,12 +131,19 @@ def adaptive_request(cfg, *, state_path, block_hash: str, boundary: int, king: s
             "seed": pl["seed"], "private_dir": str(cfg.aug_private_dir),
             "registry_sha256": reg.sha256}
     info = {"salt_id": pl["salt_id"], "surprise": pl["surprise"], "king": pl["king"],
-            "admitted": len(admitted), "registry_sha256": reg.sha256}
+            "admitted": len(admitted), "registry_sha256": reg.sha256,
+            "honest": list(honest_digests())}
     log.info("lane_d_aug_adaptive_request boundary=%s transforms=%d held_back=%d surprise=%s "
              "registry=%s", boundary, len(pl["transforms"]),
              sum(t["set"] == "held_back" for t in pl["transforms"]), pl["surprise"],
              reg.sha256[:12])
     return spec, info
+
+
+def honest_digests() -> tuple[str, ...]:
+    """The panel "digests" the box asks the lane D eval host for on the
+    adaptive copies (the panel models it can run: Timestral-209M)."""
+    return tuple(H.panel_id(n) for n in H.LANE_D_HOST_PANEL)
 
 
 def check_adaptive_request(spec) -> dict:
@@ -174,10 +201,14 @@ def build_adaptive_windows(parents: Sequence[Mapping], spec: Mapping) -> list[di
 
 
 def adaptive_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: str,
-                          key: str, context: int, cut_cache=None) -> dict:
+                          key: str, context: int, cut_cache=None,
+                          score_parents: bool = False) -> dict:
     """One digest's adaptive reply body (eval host), as
     :func:`.lane_d_aug.aug_scores_entry` with the adaptive copies (built once
-    per settlement, cached under ``key``). Rows carry ``aug_set``."""
+    per settlement, cached under ``key``). Rows carry ``aug_set``.
+    ``score_parents`` (an honest panel model, which has no public-half
+    scores of its own): the copies' parents are forecast and scored too,
+    under ``"parents"``."""
     from ..eval.lane_d_forecasts import _split_rows
     from .lane_d_aug import _score_rows
 
@@ -208,9 +239,63 @@ def adaptive_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_ha
     t2 = time.monotonic()
     sets = {w["window_id"]: w.get("aug_set", "main") for w in wins}
     rows = [{**r, "aug_set": sets.get(r["window_id"], "main")} for r in _score_rows(wins, fc)]
-    return {"schema": AUG_REPLY_SCHEMA, "ok": True, "tag": AUGX_TAG, "key": key,
-            "windows": len(wins), "info": info, "rows": rows,
-            "seconds": {"build": round(t1 - t0, 3), "forecast": round(t2 - t1, 3)}}
+    out = {"schema": AUG_REPLY_SCHEMA, "ok": True, "tag": AUGX_TAG, "key": key,
+           "windows": len(wins), "info": info, "rows": rows,
+           "seconds": {"build": round(t1 - t0, 3), "forecast": round(t2 - t1, 3)}}
+    if score_parents:
+        want = {str(w["parent"]) for w in wins}
+        par = [p for p in parents_of() if str(p["window_id"]) in want]
+        pf: dict = {}
+        by_p: dict[int, list[dict]] = {}
+        for p in par:
+            by_p.setdefault(int(np.shape(p["target"])[-1]), []).append(p)
+        for hz in sorted(by_p):
+            cut = [{"window_id": p["window_id"],
+                    "history": np.asarray(p["history"])[..., -int(context):]} for p in by_p[hz]]
+            pf.update(_split_rows(forecast_entry(cut, hz), cut))
+        out["parents"] = [{"window_id": r["window_id"], "crps": r["crps"], "mase": r["mase"]}
+                          for r in _score_rows(par, pf)]
+        out["seconds"]["parents"] = round(time.monotonic() - t2, 3)
+    return out
+
+
+def honest_forecaster(name: str, *, device: str, forecast: Callable | None = None
+                      ) -> Callable:
+    """The eval host's forecaster of one honest panel model:
+    ``fc(cut, horizon) -> (rows, horizon, 9)`` stacked like
+    :func:`cascade.eval.lane_d_forecasts.forecast_entry`. ``forecast``
+    (tests): ``forecast(histories, horizon) -> (rows, horizon, 9)``. Else
+    the pinned snapshot from the Hub cache, its weights' sha256 checked
+    against the pin before load (Timestral-209M only: Chronos-3 needs the
+    lane B judge image). Raises ``RuntimeError`` when unavailable."""
+    if H.PANEL[name]["runs_on"] != "lane_d_eval_host":
+        raise RuntimeError(f"honest_unavailable: {name} does not run on the lane D eval host")
+
+    def rows_of(cut):
+        out = []
+        for w in cut:
+            h = np.asarray(w["history"], dtype=np.float64)
+            out += [h] if h.ndim == 1 else [h[c] for c in range(h.shape[0])]
+        return out
+
+    if forecast is not None:
+        return lambda cut, hz: np.asarray(forecast(rows_of(cut), int(hz)), dtype=np.float64)
+    from ..eval.lane_d_scorer import SCORING_LEVELS
+    from ..eval.timestral_adapter import (
+        TimestralQuantileForecaster,
+        _hub_snapshot,
+        batched_forecasts,
+        verify_checkpoint,
+    )
+
+    pin = H.PANEL[name]
+    d = _hub_snapshot(pin["repo"], revision=pin["revision"])
+    verify_checkpoint(Path(d) / "model.safetensors", pin["files"]["model.safetensors"]["sha256"])
+    f = TimestralQuantileForecaster.from_dir(d, device=device)
+    ctx = int(pin["context"])
+    return lambda cut, hz: np.asarray(batched_forecasts(
+        f, [r[-ctx:] for r in rows_of(cut)], int(hz), batch=32, levels=SCORING_LEVELS),
+        dtype=np.float64)
 
 
 # ── the box's settlement step ───────────────────────────────────────────────
@@ -254,15 +339,36 @@ def per_transform(dg: str, *, aug_in: Mapping | None, pub: Mapping, pub_of: Call
     return out
 
 
+def honest_per_transform(reply: Mapping | None) -> dict[str, list[tuple]]:
+    """:func:`per_transform` for an honest panel model: its copies paired
+    with its OWN scores on the same parents from the reply's ``parents``
+    rows (it has no public-half scores)."""
+    if not isinstance(reply, Mapping):
+        return {}
+    par = {str(r.get("window_id")): r for r in reply.get("parents") or []
+           if isinstance(r, Mapping) and _ok(r.get("crps"), r.get("mase"))}
+    out: dict[str, list[tuple]] = {}
+    for r in reply.get("rows") or []:
+        if not isinstance(r, Mapping) or not _ok(r.get("crps"), r.get("mase")):
+            continue
+        p = par.get(str(r.get("parent")))
+        if p is None:
+            continue
+        out.setdefault(str(r.get("aug_family")), []).append(
+            (str(r["window_id"]), float(p["crps"]), float(p["mase"]), float(r["crps"]),
+             float(r["mase"]), str(r.get("aug_set") or "public")))
+    return out
+
+
 def model_summary(rows: Mapping[str, list[tuple]]) -> dict[str, dict]:
-    """Per transform: ``n``, mean CRPS on the parents and on the copies and
-    the relative ``move`` (the entry test's statistic)."""
+    """Per transform: ``n``, the set and the model's ROBUST move parents ->
+    copies (:func:`cascade.shared.aug_honest.robust_move`: clamped
+    per-window log-ratios, never a mean CRPS)."""
     out = {}
     for name, v in sorted(rows.items()):
         a = np.asarray([x[1:5] for x in v], dtype=np.float64)
-        cp, ca = float(a[:, 0].mean()), float(a[:, 2].mean())
-        out[name] = {"n": len(v), "set": v[0][5], "crps_parent": cp, "crps_aug": ca,
-                     "move": (ca / cp - 1.0) if cp > 0 else None}
+        out[name] = {"n": len(v), "set": v[0][5],
+                     "move": H.robust_move(a[:, 0], a[:, 1], a[:, 2], a[:, 3])}
     return out
 
 
@@ -364,7 +470,14 @@ def _settle(*, cfg, boundary, block_hash, judged, pub, pub_of, public_scores, ki
     rows: dict[str, dict[str, list[tuple]]] = {}
     digests = sorted(set((augx or {}).get("replies") or {}) | set((aug12 or {}).get(
         "replies") or {}))
+    honest_rows: dict[str, dict[str, list[tuple]]] = {}
     for dg in digests:
+        name = H.panel_of_id(dg)
+        if name is not None:          # an OUTSIDE honest model: paired with its own parents
+            honest_rows[name] = honest_per_transform(((augx or {}).get("replies") or {}).get(dg))
+            rec["models"][dg] = {"role": "honest", "transforms": model_summary(
+                honest_rows[name])}
+            continue
         r = per_transform(dg, aug_in=augx, pub=pub, pub_of=pub_of) if isinstance(
             augx, Mapping) else {}
         if isinstance(aug12, Mapping):
@@ -382,35 +495,55 @@ def _settle(*, cfg, boundary, block_hash, judged, pub, pub_of, public_scores, ki
         log.warning("lane_d_aug_adaptive_failed boundary=%s pool unreadable (%s)", boundary, e)
         return rec
     try:
-        present = R.admitted(R.load_private(cfg.aug_private_dir), float(cfg.aug_entry_bar)) \
+        present = R.admitted(R.load_private(cfg.aug_private_dir), H.EntryRule.of(cfg)) \
             if cfg.aug_private_dir else []
     except R.PrivateDirError as e:
         present = []
         rec["registry_error"] = str(e)[:300]
     evs: list[dict] = []
-    if king_d != house and king_d in rows and house in rows:
+    # the OUTSIDE honest panel's edge over the house (the lane's fixed ruler)
+    honest: dict[str, dict[str, dict]] = {}
+    hxs: dict[str, np.ndarray] = {}
+    if house in rows:
+        for name, hr in sorted(honest_rows.items()):
+            hv, hx = king_vs_ref(hr, rows[house], floor)
+            if name == H.TIMESTRAL:
+                hxs = hx
+            for t, v in hv.items():
+                honest.setdefault(t, {})[name] = {"n": v["n"], "edge_parent": v["edge_parent"],
+                                                  "edge_copy": v["edge_aug"],
+                                                  "retention": v["retention"]}
+    rec["honest"] = honest
+    if not honest:
+        rec["honest_error"] = "no honest panel rows (the eval host scored no panel model)"
+    king_obs = king_d != house and king_d in rows and house in rows
+    kv, xs, le = {}, {}, None
+    if king_obs:
         kv, xs = king_vs_ref(rows[king_d], rows[house], floor)
         rec["king_vs_ref"] = kv
         le = live_edge(judged, king_d, house, floor)
         rec["live_edge"] = le
-        honest = {n: {house[:16]: s.get("move")} for n, s in
-                  rec["models"][house]["transforms"].items()}
-        LC.observe(pool, boundary=boundary, king=king_d, retention=kv, honest=honest,
-                   live_edge=le)
-        held = [t["name"] for t in ((augx or {}).get("spec") or {}).get("transforms") or []
-                if t.get("set") == "held_back"]
-        if held and isinstance(augx, Mapping):
-            res = LC.surprise(xs["main"], xs["held_back"])
-            rec["surprise"] = res
-            evs += LC.apply_surprise(pool, king=king_d, result=res, held=held,
-                                     boundary=boundary, heldback_size=int(cfg.aug_heldback_size),
-                                     present=present, gaming_alert=float(cfg.aug_gaming_alert),
-                                     now=now)
     else:
         rec["king_vs_ref_error"] = ("the king is the house" if king_d == house
                                     else "king or house not scored on the copies")
+    LC.observe(pool, boundary=boundary, king=king_d if king_obs else None, retention=kv,
+               honest=honest, live_edge=le)
+    held = [t["name"] for t in ((augx or {}).get("spec") or {}).get("transforms") or []
+            if t.get("set") == "held_back"]
+    if held and isinstance(augx, Mapping) and LC.surprise_pending(pool, king_d):
+        res = LC.surprise(xs.get("main", []), xs.get("held_back", []),
+                          honest_main=hxs.get("main"), honest_held=hxs.get("held_back")) \
+            if king_obs else {
+            "status": "short", "gaming": None, "n_main": 0, "n_held": 0, "edge_main": None,
+            "edge_held": None, "why": rec["king_vs_ref_error"]}
+        rec["surprise"] = res
+        evs += LC.apply_surprise(pool, king=king_d, result=res, held=held,
+                                 boundary=boundary, heldback_size=int(cfg.aug_heldback_size),
+                                 present=present, gaming_alert=float(cfg.aug_gaming_alert),
+                                 now=now)
     flags = LC.evaluate(pool, learned_rise=float(cfg.aug_learned_rise),
-                        broken_move=float(cfg.aug_broken_move))
+                        broken_retention=float(cfg.aug_broken_retention),
+                        broken_settlements=int(cfg.aug_broken_settlements))
     rec["flags"] = flags
     evs += LC.act(pool, flags, boundary=boundary, heldback_size=int(cfg.aug_heldback_size),
                   present=present, now=now)
@@ -478,6 +611,7 @@ def write_record(state_path, rec: Mapping) -> Path | None:
 
 __all__ = ["ADAPTIVE_MODES", "AUGX_REQUEST_SCHEMA", "AUGX_TAG", "LANE", "RECORD_SCHEMA",
            "adaptive_mode", "adaptive_on", "adaptive_request", "adaptive_scores_entry",
-           "build_adaptive_windows", "check_adaptive_request", "king_vs_ref", "live_edge",
+           "build_adaptive_windows", "check_adaptive_request", "honest_digests",
+           "honest_forecaster", "honest_per_transform", "king_vs_ref", "live_edge",
            "log_record", "model_summary", "per_transform", "record_dir", "settlement_adaptive",
            "write_record"]

@@ -22,16 +22,20 @@ from .aug_private_fixture import SALT, write_private
 from .test_laneb_arch_service import _aug_ctx, _hk, _spy_request
 
 KEYS = {"aug_adaptive_mode": "shadow", "aug_private_dir": "/x/p", "aug_adaptive_draw": 3,
-        "aug_adaptive_windows": 90, "aug_heldback_size": 2, "aug_entry_bar": 0.1,
-        "aug_learned_rise": 0.3, "aug_broken_move": 0.2, "aug_gaming_alert": 0.04}
+        "aug_adaptive_windows": 90, "aug_heldback_size": 2, "aug_reserve_size": 4,
+        "aug_entry_edge_move": 0.04, "aug_entry_stability": 0.12, "aug_entry_min_cuts": 3,
+        "aug_entry_min_full_cuts": 2, "aug_learned_rise": 0.3, "aug_broken_retention": 0.2,
+        "aug_broken_settlements": 4, "aug_gaming_alert": 0.04}
 
 
 def test_the_knobs_default_off_load_from_the_file_and_round_trip(tmp_path):
     d = ArchConfig()
     assert (d.aug_adaptive_mode, d.aug_private_dir, d.aug_adaptive_draw,
-            d.aug_adaptive_windows, d.aug_heldback_size, d.aug_entry_bar, d.aug_learned_rise,
-            d.aug_broken_move, d.aug_gaming_alert) == ("off", "", 4, 400, 3, 0.08, 0.25, 0.15,
-                                                       0.05)
+            d.aug_adaptive_windows, d.aug_heldback_size, d.aug_reserve_size,
+            d.aug_entry_edge_move, d.aug_entry_stability, d.aug_entry_min_cuts,
+            d.aug_entry_min_full_cuts, d.aug_learned_rise, d.aug_broken_retention,
+            d.aug_broken_settlements, d.aug_gaming_alert) == (
+        "off", "", 4, 400, 3, 6, 0.05, 0.10, 2, 1, 0.25, 0.25, 3, 0.05)
     assert not XA.adaptive_on(d)
     lines = "\n".join(f"{k} = {json.dumps(v)}" for k, v in KEYS.items())
     p = tmp_path / "laneb_arch.toml"
@@ -44,9 +48,12 @@ def test_the_knobs_default_off_load_from_the_file_and_round_trip(tmp_path):
 
 @pytest.mark.parametrize("bad", [{"aug_adaptive_mode": "enforce"}, {"aug_private_dir": "rel"},
                                  {"aug_adaptive_draw": 0}, {"aug_adaptive_windows": 6000},
-                                 {"aug_heldback_size": 21}, {"aug_entry_bar": 0.0},
+                                 {"aug_heldback_size": 21}, {"aug_reserve_size": -1},
+                                 {"aug_entry_edge_move": 0.0}, {"aug_entry_stability": 2.0},
+                                 {"aug_entry_min_cuts": 0}, {"aug_entry_min_full_cuts": 21},
                                  {"aug_learned_rise": float("nan")},
-                                 {"aug_broken_move": True}, {"aug_gaming_alert": 3.0},
+                                 {"aug_broken_retention": True},
+                                 {"aug_broken_settlements": 0}, {"aug_gaming_alert": 3.0},
                                  {"aug_adaptive_mode": "shadow", "aug_guard_mode": "off"}])
 def test_bad_knobs_are_refused(bad):
     with pytest.raises(ValueError, match="aug_"):
@@ -135,3 +142,65 @@ def test_job_record_learns_nothing_without_an_arch_king(tmp_path):
                         state_path=tmp_path / XA.STATE_FILE)
     assert rec["entry"]["flip"]["retention"] == pytest.approx(0.5)
     assert rec["king_vs_ref"] == {} and not LC.pool_path(tmp_path / XA.STATE_FILE).exists()
+
+
+def _cfg_on(tmp_path, **kw):
+    return replace(ArchConfig(public_windows=2000), aug_guard_mode="shadow",
+                   aug_adaptive_mode="shadow",
+                   aug_private_dir=str(write_private(tmp_path / "p")), **kw)
+
+
+def test_a_king_is_sent_its_surprise_once_across_parallel_jobs(tmp_path, monkeypatch):
+    monkeypatch.setenv(R.SALT_ENV, SALT)
+    cfg = _cfg_on(tmp_path, aug_adaptive_draw=1, aug_heldback_size=2)
+    st = tmp_path / XA.STATE_FILE
+    one, info = XA.plan_job(cfg, state_path=st, block_hash="0x" + "11" * 32, king="K" * 64,
+                            settlement=7)
+    two, _ = XA.plan_job(cfg, state_path=st, block_hash="0x" + "11" * 32, king="K" * 64,
+                         settlement=7)
+    assert info["surprise"] and {t["set"] for t in one["transforms"]} == {"main", "held_back"}
+    assert {t["set"] for t in two["transforms"]} == {"main"}       # the same settlement's job 2
+    pool = LC.read_pool(LC.pool_path(st), "lane_b_arch")
+    assert pool["kings"]["K" * 64]["surprise"]["status"] == "sent"
+
+
+def _ordered():
+    return [("augx", {"aug_family": n, "aug_set": "main"}) for n in ("flip", "offset")
+            for _ in range(30)]
+
+
+def test_chronos3_the_base_model_is_the_honest_row_and_breaks_a_transform(tmp_path):
+    from cascade.shared import aug_honest as H
+
+    cfg = _cfg_on(tmp_path)
+    st = tmp_path / XA.STATE_FILE
+    ordered = _ordered()
+    flip = {i for i, (_h, w) in enumerate(ordered) if w["aug_family"] == "flip"}
+
+    def honest(ix):                     # Chronos-3 vs the reference: loses it all on flip
+        return np.asarray([-0.05 if i in flip else 0.1 for i in ix])
+
+    job = {"settlement": 5, "king_kind": "lane_d", "king_digest": "d" * 64, "entry_digest": "e"}
+    for k in range(3):
+        rec = XA.job_record(cfg, key=f"k|{k}", job={**job, "settlement": 5 + k},
+                            ordered=ordered, entry_score=lambda ix: np.full(len(ix), 0.1),
+                            king_score=None, x_pub_entry=np.full(10, 0.2), king_halves=None,
+                            state_path=st, honest_score=honest, x_pub_honest=np.full(40, 0.1))
+        assert rec["honest"]["offset"][H.CHRONOS_3]["retention"] == pytest.approx(1.0)
+        assert rec["honest"]["flip"][H.CHRONOS_3]["retention"] < 0
+    assert [(f["transform"], f["kind"]) for f in rec["flags"]] == [("flip", "broken")]
+    pool = LC.read_pool(LC.pool_path(st), "lane_b_arch")
+    assert pool["transforms"]["flip"]["status"] == "retired"
+    assert pool["transforms"]["offset"]["status"] != "retired"
+    assert pool["kings"] == {}                       # no arch king: nothing about kings
+
+
+def test_a_job_without_base_forecasts_adds_no_honest_row(tmp_path):
+    cfg = _cfg_on(tmp_path)
+    rec = XA.job_record(cfg, key="k|1", job={"settlement": 5, "king_kind": "lane_d",
+                                             "king_digest": "d" * 64, "entry_digest": "e"},
+                        ordered=_ordered(), entry_score=lambda ix: np.full(len(ix), 0.1),
+                        king_score=None, x_pub_entry=np.full(10, 0.2), king_halves=None,
+                        state_path=tmp_path / XA.STATE_FILE, honest_score=None,
+                        x_pub_honest=None)
+    assert rec["honest"] == {} and not LC.pool_path(tmp_path / XA.STATE_FILE).exists()

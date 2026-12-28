@@ -2264,8 +2264,11 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2026-12-28: the adaptive guard (box side,
                                 # lane_d_aug_adaptive; shadow only)
                                 "aug_adaptive_mode", "aug_private_dir", "aug_adaptive_draw",
-                                "aug_adaptive_windows", "aug_heldback_size", "aug_entry_bar",
-                                "aug_learned_rise", "aug_broken_move", "aug_gaming_alert"})
+                                "aug_adaptive_windows", "aug_heldback_size", "aug_reserve_size",
+                                "aug_entry_edge_move", "aug_entry_stability",
+                                "aug_entry_min_cuts", "aug_entry_min_full_cuts",
+                                "aug_learned_rise", "aug_broken_retention",
+                                "aug_broken_settlements", "aug_gaming_alert"})
 
 
 def lane_d_config_record(cfg) -> dict:

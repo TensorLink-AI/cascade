@@ -482,15 +482,28 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   the same opaque ids. They are not audited and not counted in `aug_n` or
   `aug_decoys`, and they add no row field: the row is unchanged. For an arch
   king with no surprise check yet, the held-back transforms are copied too,
-  and the king's edge over the reference on them is set against its edge on
-  the main copies. Lane B withholds the twins, so a king's retention is its
-  edge over the reference on a transform's copies divided by its edge on the
-  public half. The `broken` flag needs paired parents and so is lane D's.
+  ONCE per king (recorded as sent when the first job plans it, so a parallel
+  job of the same settlement never sends it again), and the king's edge over
+  the reference on them is set against its edge on the main copies, less
+  Chronos-3's gap on the same copies. Lane B withholds the twins, so a
+  king's retention is its edge over the reference on a transform's copies
+  divided by its edge on the public half. The `broken` flag (owner
+  2026-12-28 21:40) reads only the OUTSIDE honest panel
+  (`cascade/shared/aug_honest.py`): on lane B that is Chronos-3, the job's
+  base model, which the judge pod already forecasts on every fresh-launch
+  window. Its edge over the reference on a transform's copies, divided by
+  its edge on the public half, below `aug_broken_retention` (0.25) for
+  `aug_broken_settlements` (3) jobs in a row retires the transform from
+  lane B's pool. A job without base forecasts adds no honest row. The entry
+  test is the lane D one (`docs/LANE_D.md`): Chronos-3's entry-test scores
+  are made in the judge image and fed to the offline `entry` tool.
   Records go to `<validator state dir>/laneb_arch_state_aug_adaptive/
   <settlement>/<job>.json`, the pool to `laneb_arch_state_aug_pool.json`.
   The same knobs as lane D apply (`aug_adaptive_draw` 4, `aug_heldback_size`
-  3, `aug_entry_bar` 0.08, `aug_learned_rise` 0.25, `aug_broken_move` 0.15,
-  `aug_gaming_alert` 0.05). Cost: each job forecasts the extra copies with
+  3, `aug_reserve_size` 6, `aug_entry_edge_move` 0.05, `aug_entry_stability`
+  0.10, `aug_entry_min_cuts` 2, `aug_entry_min_full_cuts` 1,
+  `aug_learned_rise` 0.25, `aug_broken_retention` 0.25,
+  `aug_broken_settlements` 3, `aug_gaming_alert` 0.05). Cost: each job forecasts the extra copies with
   the entry, the bar, the reference and the base model. Shadow, but not
   free: testnet first. The intakes refuse unknown `laneb_arch.toml` keys, so
   move them to a release with these knobs before adding the keys.
