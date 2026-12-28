@@ -253,8 +253,10 @@ def adaptive_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_ha
             cut = [{"window_id": p["window_id"],
                     "history": np.asarray(p["history"])[..., -int(context):]} for p in by_p[hz]]
             pf.update(_split_rows(forecast_entry(cut, hz), cut))
+        as_rows = [{**q, "parent": q["window_id"], "source": q.get("source"),
+                    "family": q.get("family"), "aug_family": None} for q in par]
         out["parents"] = [{"window_id": r["window_id"], "crps": r["crps"], "mase": r["mase"]}
-                          for r in _score_rows(par, pf)]
+                          for r in _score_rows(as_rows, pf)]
         out["seconds"]["parents"] = round(time.monotonic() - t2, 3)
     return out
 
