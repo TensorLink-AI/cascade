@@ -38,10 +38,11 @@ transform never invents a value the data does not have), a non-finite output
 is a failed draw, and the copy must pass :func:`.aug_transforms.aug_problem`.
 
 ``manifest.json`` (schema :data:`MANIFEST_SCHEMA`) records, per transform,
-its citation, its parameter ranges and its entry test: the honest reference
-models' CRPS on the copies relative to the parents (:func:`entry_passes`).
-Only a transform whose recorded entry test passes the configured bar may
-enter the held-back or main pool (:func:`admitted`).
+its citation, its parameter ranges and its entry test: the OUTSIDE honest
+panel's (:mod:`.aug_honest`) per-window clamped scores on the copies and on
+their parents, per public cut (:func:`entry_passes`). Only a transform whose
+recorded entry test passes the configured rule may enter the held-back or
+main pool (:func:`admitted`).
 """
 
 from __future__ import annotations
@@ -248,43 +249,22 @@ def registry(private_dir: str | None) -> dict[str, Transform]:
     return out
 
 
-def entry_moves(entry: Mapping | None) -> dict[str, float] | None:
-    """``{model: |crps_aug / crps_parent - 1|}`` of a manifest entry's test,
-    or None when it has no usable result."""
-    test = (entry or {}).get("entry_test") if isinstance(entry, Mapping) else None
-    models = (test or {}).get("models") if isinstance(test, Mapping) else None
-    if not isinstance(models, Mapping) or not models:
-        return None
-    out = {}
-    for m, r in sorted(models.items()):
-        try:
-            cp, ca = float(r["crps_parent"]), float(r["crps_aug"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if not (np.isfinite(cp) and np.isfinite(ca)) or cp <= 0.0:
-            return None
-        out[str(m)] = abs(ca / cp - 1.0)
-    return out
+def entry_passes(entry: Mapping | None, rule) -> bool:
+    """The entry test (owner 2026-12-28 21:40, "Ok to all"): the OUTSIDE
+    honest panel keeps its per-window clamped edge relationship on the
+    transform's copies (:func:`.aug_honest.entry_verdict` under ``rule``, an
+    :class:`.aug_honest.EntryRule`). A v1 mean-CRPS entry test never passes."""
+    from .aug_honest import entry_verdict
+
+    test = entry.get("entry_test") if isinstance(entry, Mapping) else None
+    return bool(entry_verdict(test, rule)["pass"])
 
 
-def entry_passes(entry: Mapping | None, bar: float, min_copies: int = 50) -> bool:
-    """The entry test (the 12-26 standard): EVERY honest reference model's
-    mean CRPS on the copies is within ``bar`` (relative) of its mean CRPS on
-    the same parents, on at least ``min_copies`` copies per model."""
-    moves = entry_moves(entry)
-    if moves is None:
-        return False
-    models = entry["entry_test"]["models"]
-    if any(int((models[m] or {}).get("n", 0)) < int(min_copies) for m in moves):
-        return False
-    return all(v < float(bar) for v in moves.values())
-
-
-def admitted(reg: PrivateRegistry, bar: float) -> list[str]:
+def admitted(reg: PrivateRegistry, rule) -> list[str]:
     """The private transforms that may enter the held-back / main pool: in
-    the directory AND their manifest entry test passes ``bar``."""
+    the directory AND their manifest entry test passes ``rule``."""
     man = reg.manifest.get("transforms") or {}
-    return [n for n in sorted(reg.transforms) if entry_passes(man.get(n), bar)]
+    return [n for n in sorted(reg.transforms) if entry_passes(man.get(n), rule)]
 
 
 # ── the salt and the salted draw ────────────────────────────────────────────
@@ -458,6 +438,6 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
 __all__ = ["MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC", "REGISTRY_SCHEMA",
            "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError", "Transform",
            "admitted", "apply_checked", "build_copies", "copy_rng", "dir_sha256",
-           "draw_transforms", "entry_moves", "entry_passes", "hmac_hex", "load_private",
+           "draw_transforms", "entry_passes", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "registry", "salt_id", "settlement_seed",
            "transform_seed"]

@@ -24,6 +24,8 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..aug_panel import DEFAULT_PANEL, resolve
+
 LANE_D_TAKES_FROM = ("lane_a", "lane_b", "lane_c")
 LANE_D_REMAINDERS = ("burn",)
 # D2 (rev6.6): the context variants an entry may DECLARE, all of them from
@@ -193,19 +195,38 @@ class LaneDConfig:
     # block hash) settings (aug_adaptive_windows copies in all), plus the
     # held-back set once per new king (surprise check), and runs the
     # adaptation monitor. aug_heldback_size: the held-back set's size;
-    # aug_entry_bar: the entry test's bar (honest models' |CRPS move|);
-    # aug_learned_rise / aug_broken_move / aug_gaming_alert: the monitor's
-    # PROVISIONAL thresholds. Main validator only: not signed parameters,
-    # not overlay keys, left out of the judge request.
+    # aug_reserve_size: the reserve that refills it (owner 2026-12-28 21:40,
+    # "Ok to all": the first sync gives main >= aug_adaptive_draw, then the
+    # held-back set, then the reserve, the rest to main). The entry test
+    # (cascade/shared/aug_honest.py; the OUTSIDE honest panel Chronos-3 +
+    # Timestral-209M only, per-window clamped edges, never mean CRPS):
+    # aug_entry_edge_move = max |pair edge move| per cut, aug_entry_stability =
+    # max spread of a panel model's robust move across cuts,
+    # aug_entry_min_cuts / aug_entry_min_full_cuts = cuts with a panel model /
+    # with both. aug_broken_retention / aug_broken_settlements: BROKEN when an
+    # outside honest model keeps less than that share of its edge over the
+    # house for that many observations in a row. aug_honest_panel (owner
+    # ~23:10): the panel, a list of built-in pin names or full pin tables
+    # (cascade/shared/aug_panel.py); default Chronos-3 + Timestral-209M.
+    # aug_learned_rise /
+    # aug_gaming_alert: the monitor's PROVISIONAL thresholds. Main validator
+    # only: not signed parameters, not overlay keys, left out of the judge
+    # request.
     aug_adaptive_mode: str = "off"
     aug_private_dir: str = ""
     aug_adaptive_draw: int = 4
     aug_adaptive_windows: int = 600
     aug_heldback_size: int = 3
-    aug_entry_bar: float = 0.08
+    aug_reserve_size: int = 6
+    aug_entry_edge_move: float = 0.05
+    aug_entry_stability: float = 0.10
+    aug_entry_min_cuts: int = 2
+    aug_entry_min_full_cuts: int = 1
     aug_learned_rise: float = 0.25
-    aug_broken_move: float = 0.15
+    aug_broken_retention: float = 0.25
+    aug_broken_settlements: int = 3
     aug_gaming_alert: float = 0.05
+    aug_honest_panel: tuple = DEFAULT_PANEL
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -451,10 +472,33 @@ def _aug_adaptive(ld: dict) -> dict:
                                          "aug_adaptive_windows", lo=1, hi=5000),
             "aug_heldback_size": _int(ld.get("aug_heldback_size", 3), "aug_heldback_size",
                                       lo=0, hi=20),
-            "aug_entry_bar": unit("aug_entry_bar", 0.08, 1.0),
+            "aug_reserve_size": _int(ld.get("aug_reserve_size", 6), "aug_reserve_size",
+                                     lo=0, hi=200),
+            "aug_entry_edge_move": unit("aug_entry_edge_move", 0.05, 1.0),
+            "aug_entry_stability": unit("aug_entry_stability", 0.10, 1.0),
+            "aug_entry_min_cuts": _int(ld.get("aug_entry_min_cuts", 2), "aug_entry_min_cuts",
+                                       lo=1, hi=20),
+            "aug_entry_min_full_cuts": _int(ld.get("aug_entry_min_full_cuts", 1),
+                                            "aug_entry_min_full_cuts", lo=1, hi=20),
             "aug_learned_rise": unit("aug_learned_rise", 0.25, 10.0),
-            "aug_broken_move": unit("aug_broken_move", 0.15, 10.0),
-            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0)}
+            "aug_broken_retention": unit("aug_broken_retention", 0.25, 1.0),
+            "aug_broken_settlements": _int(ld.get("aug_broken_settlements", 3),
+                                           "aug_broken_settlements", lo=1, hi=100),
+            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0),
+            "aug_honest_panel": _honest_panel(ld.get("aug_honest_panel"))}
+
+
+def _honest_panel(raw) -> tuple:
+    """``aug_honest_panel``: absent = the default panel; else a list of
+    built-in pin names / pin tables (:func:`cascade.shared.aug_panel.resolve`)."""
+    if raw is None:
+        return DEFAULT_PANEL
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"[lane_d] aug_honest_panel must be a list; got {raw!r}")
+    try:
+        return resolve(raw)
+    except ValueError as e:
+        raise ValueError(f"[lane_d] {e}") from e
 
 
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None

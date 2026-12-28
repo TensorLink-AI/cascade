@@ -11,8 +11,11 @@ a production cache or the live pool state.
                a lane D digest (--model, the eval host's sandboxed prefetch
                path), Timestral (--timestral) or any forecaster callable
                (--forecaster pkg.mod:fn, e.g. in the lane B judge image).
-    entry      the ENTRY TEST per transform (honest models' |CRPS move|
-               < --bar), optionally written into the private manifest.
+    entry      the ENTRY TEST per transform from the OUTSIDE honest panel's
+               scores on one or more public cuts (Chronos-3 from the lane B
+               judge image, Timestral-209M from the lane D eval host; owner
+               2026-12-28 21:40), optionally written into the private
+               manifest (cascade.shared.aug_honest.entry_verdict).
     retention  per model and transform, retention against a reference model
                (edge on the copies / edge on the same parents), torch-free.
     replay     the pool lifecycle over past settlements (block hashes, or a
@@ -21,21 +24,27 @@ a production cache or the live pool state.
                draw), and every held_back -> main -> retired transition.
                Never writes the state it reads.
 
-Typical entry test (eval host, then anywhere)::
+Typical entry test (one window set per public cut; Timestral on the lane D
+eval host, Chronos-3 in the lane B judge image, then anywhere)::
 
     aug_adaptive_tools.py prep --cut-dir /workspace/lane_d_public_cache/cut --cut KEY \\
         --private-dir /root/cascade-aug-private --parents 300 --out wins.pkl
-    aug_adaptive_tools.py score --wins wins.pkl --model DIGEST --cache SANDBOX --out out
-    aug_adaptive_tools.py score --wins wins.pkl --timestral SNAPSHOT --out out
-    aug_adaptive_tools.py entry --dir out --bar 0.08 [--manifest M --write]
+    aug_adaptive_tools.py score --wins wins.pkl --timestral SNAPSHOT --name timestral --out out
+    aug_adaptive_tools.py score --wins wins.pkl --forecaster MOD:FN --name chronos3 --out out
+    aug_adaptive_tools.py entry --cut 36b222d9=outA --cut 99dd07ce=outB \\
+        [--manifest M --write]
 
-The entry statistic per (transform, model), on the parents that got a copy and
-both scored: ``move = mean CRPS(copies) / mean CRPS(same parents) - 1``; a
-transform PASSES when ``|move| < bar`` for EVERY honest model with at least 50
-copies (cascade.shared.aug_registry.entry_passes). Proposed bar 0.08: on 12-26
-the honest models moved at most ~8% (d71f .484 -> .472 / .486 / .521, the
-69.02M reference .542 -> .525 / .541 / .575), the memoriser 3ef32578 moved
-+12% / +81% / +49%.
+The entry statistics (cascade/shared/aug_honest.py; every one a per-window
+clamped log-ratio of the lane D window score sqrt(crps * mase), +- log 2,
+never a mean CRPS): per cut, each panel model's robust move parents -> copies
+and the pair's edge (Chronos-3 over Timestral) on the parents and on the
+copies, on the copies both scored. A transform PASSES when the pair's edge
+moves by at most --edge-move and the order holds on every cut both were
+scored on, every model's robust move agrees across its cuts within
+--stability, and at least --min-cuts cuts (--min-full-cuts with both) count.
+Calibration 2026-12-28 (cut 36b222d9 both, 99dd07ce Timestral): max |pair
+edge move| 0.036, max cross-cut spread 0.070; the hard structure-breaking
+disguises move both models 13-23% and keep their order.
 """
 
 from __future__ import annotations
@@ -54,7 +63,6 @@ import numpy as np
 
 CONTEXTS = (4096, 8192, 16384, 32768, 65536, 131072)
 SCHEMA = "cascade-aug-entry-test/1"
-DEFAULT_BAR = 0.08
 MIN_COPIES = 50
 
 
@@ -276,55 +284,120 @@ def load_scores(d: Path) -> dict[str, dict]:
     return out
 
 
-def entry_table(scores: dict[str, dict], bar: float) -> dict:
-    """``{transform: {"models": {model: {n, crps_parent, crps_aug, move,
-    median_ratio}}, "max_move", "pass"}}``."""
-    out: dict = {}
-    for model, j in sorted(scores.items()):
-        par = {r["window_id"]: r for r in j["parents"] if _ok(r)}
-        for part, rows in j.items():
-            if not part.startswith("copy:"):
-                continue
-            name = part[5:]
-            pairs = [(par[r["parent"]]["crps"], r["crps"]) for r in rows
-                     if _ok(r) and r["parent"] in par]
-            m = out.setdefault(name, {"models": {}})["models"]
-            if not pairs:
-                m[model] = {"n": 0}
-                continue
-            p = np.asarray(pairs, dtype=np.float64)
-            cp, ca = float(p[:, 0].mean()), float(p[:, 1].mean())
-            ratio = np.maximum(p[:, 1], 1e-12) / np.maximum(p[:, 0], 1e-12)
-            m[model] = {"n": int(p.shape[0]), "crps_parent": cp, "crps_aug": ca,
-                        "move": (ca / cp - 1.0) if cp > 0 else None,
-                        "median_ratio": float(np.median(ratio))}
-    R = _registry()
-    for v in out.values():
-        moves = [abs(m["move"]) for m in v["models"].values() if m.get("move") is not None]
-        v["max_move"] = max(moves) if moves else None
-        v["pass"] = R.entry_passes({"entry_test": {"models": v["models"]}}, bar, MIN_COPIES)
+def _paired(j: dict, part: str) -> dict[str, tuple]:
+    """``{copy id: (parent crps, parent mase, copy crps, copy mase)}``."""
+    par = {r["window_id"]: r for r in j["parents"] if _ok(r)}
+    return {r["window_id"]: (par[r["parent"]]["crps"], par[r["parent"]]["mase"], r["crps"],
+                             r["mase"])
+            for r in j.get(part) or [] if _ok(r) and r["parent"] in par}
+
+
+def entry_cut(scores: dict[str, dict], panel=None) -> dict[str, dict]:
+    """One cut's entry-test records ``{transform: cut record}``
+    (:func:`cascade.shared.aug_honest.cut_record`) from the score files of
+    that cut. Only OUTSIDE panel models' files count: a file whose stem is a
+    ``panel`` model's name or alias (:func:`cascade.shared.aug_panel.stems`;
+    default the built-in pins). Every model is taken on the copies ALL
+    present panel models scored."""
+    from cascade.shared import aug_honest as H
+    from cascade.shared import aug_panel as AP
+
+    st = AP.stems(AP.BUILTIN.values() if panel is None else panel)
+    panel = {st[k]: j for k, j in scores.items() if k in st}
+    parts = sorted({p for j in panel.values() for p in j if p.startswith("copy:")})
+    out = {}
+    for part in parts:
+        P = {n: _paired(j, part) for n, j in panel.items()}
+        ids = sorted(set.intersection(*[set(v) for v in P.values()])) if P else []
+        if not ids:
+            continue
+        per = {}
+        for n, v in P.items():
+            a = np.asarray([v[i] for i in ids], dtype=np.float64)
+            per[n] = {"pc": a[:, 0], "pm": a[:, 1], "cc": a[:, 2], "cm": a[:, 3]}
+        out[part[5:]] = H.cut_record(per)
     return out
 
 
+def entry_table(cuts: dict[str, dict[str, dict]], rule, known=None) -> dict:
+    """``{transform: {"schema", "panel", "cuts": {cut: record}, "verdict"}}``
+    over the cuts' score files (``{cut: {stem: score file}}``). The record
+    keeps EVERY known outside model that has scores (``known``: pinned
+    models, default the built-ins), so a later panel change re-judges it;
+    the verdict counts ``rule.panel`` only."""
+    from cascade.shared import aug_honest as H
+
+    recs = {c: entry_cut(sc, known) for c, sc in sorted(cuts.items())}
+    out = {}
+    for name in sorted({t for r in recs.values() for t in r}):
+        test = {"schema": H.ENTRY_SCHEMA, "panel": list(rule.panel),
+                "cuts": {c: r[name] for c, r in recs.items() if name in r}}
+        test["verdict"] = H.entry_verdict(test, rule)
+        out[name] = test
+    return out
+
+
+def _known(a):
+    """The pinned outside models the tool knows: the built-ins plus
+    ``--panel-file`` (a JSON list of pin tables, ``aug_honest_panel``
+    items)."""
+    from cascade.shared import aug_panel as AP
+
+    extra = json.loads(Path(a.panel_file).read_text()) if getattr(a, "panel_file", "") else []
+    out = {m.name: m for m in AP.BUILTIN.values()}
+    for item in extra:
+        m = AP._model(item)
+        out[m.name] = m
+    return tuple(out.values())
+
+
+def _rule(a):
+    from cascade.shared.aug_honest import EntryRule
+    from cascade.shared.aug_panel import resolve
+
+    known = {m.name: m for m in _known(a)}
+    names = [n for n in (a.panel or "").split(",") if n] or ["chronos-3", "timestral-209m"]
+    missing = [n for n in names if n not in known]
+    if missing:
+        raise SystemExit(f"--panel names unknown models {missing}; add their pins with "
+                         f"--panel-file")
+    panel = resolve([known[n] for n in names])
+    return EntryRule(edge_move=float(a.edge_move), stability=float(a.stability),
+                     min_cuts=int(a.min_cuts), min_full_cuts=int(a.min_full_cuts),
+                     min_copies=MIN_COPIES, panel=tuple(m.name for m in panel))
+
+
 def entry(a) -> None:
-    res = entry_table(load_scores(Path(a.dir)), float(a.bar))
+    cuts = {}
+    for spec in a.cut:
+        name, _, d = spec.partition("=")
+        if not name or not d:
+            raise SystemExit(f"--cut must be NAME=DIR; got {spec!r}")
+        cuts[name] = load_scores(Path(d))
+    res = entry_table(cuts, _rule(a), _known(a))
     for name in sorted(res):
         v = res[name]
-        ms = " ".join(f"{m}:{r.get('crps_parent', float('nan')):.4f}->"
-                      f"{r.get('crps_aug', float('nan')):.4f}({(r.get('move') or 0):+.1%},"
-                      f"n={r['n']})" for m, r in sorted(v["models"].items()))
-        print(f"{'PASS' if v['pass'] else 'FAIL'} {name:18s} max|move|="
-              f"{(v['max_move'] or 0):.1%}  {ms}")
+        cells = []
+        for c, r in sorted(v["cuts"].items()):
+            ms = " ".join(f"{m}:{x['move']:+.3f}" for m, x in sorted(r["models"].items()))
+            prs = " ".join(f"{k} {p['edge_parent']:+.4f}->{p['edge_copy']:+.4f}"
+                           for k, p in sorted((r.get("pairs") or {}).items()))
+            cells.append(f"{c}[{ms}" + (f" | {prs}" if prs else "") + "]")
+        vd = v["verdict"]
+        print(f"{'PASS' if vd['pass'] else 'FAIL'} {name:18s} " + " ".join(cells)
+              + ("" if vd["pass"] else f"  why: {'; '.join(vd['why'])}"))
     if a.manifest and a.write:
         p = Path(a.manifest)
         man = json.loads(p.read_text())
         for name, v in res.items():
             if name not in man["transforms"]:
                 continue
+            rule = dict(vars(_rule(a)))
+            rule["panel"] = list(rule["panel"])
             man["transforms"][name]["entry_test"] = {
-                "schema": SCHEMA, "bar": float(a.bar), "min_copies": MIN_COPIES,
-                "date": a.date, "windows": a.note, "models": v["models"],
-                "max_move": v["max_move"], "pass": bool(v["pass"])}
+                **v, "date": a.date, "windows": a.note, "rule": rule,
+                "pins": {m.name: m.pin() for m in _known(a)
+                         if any(m.name in (c.get("models") or {}) for c in v["cuts"].values())}}
         tmp = p.parent / f".{p.name}.tmp"
         tmp.write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
         tmp.chmod(0o600)
@@ -427,45 +500,49 @@ def replay_run(a, *, env=None, emit=print) -> dict:
             raise SystemExit("--out must be a NEW file (the replay never writes its input)")
     pool = LC.read_pool(src, a.lane) if src.exists() else LC.new_pool(a.lane)
     reg = R.load_private(a.private_dir)
-    adm = R.admitted(reg, float(a.entry_bar))
+    adm = R.admitted(reg, _rule(a))
     allreg = R.registry(a.private_dir)
     salt = R.load_salt({R.SALT_ENV: (os.environ if env is None else env).get(a.salt_env, "")})
     tag = a.tag
     recs = Path(a.records) if a.records else None
     for b, bh, king in settlements(a):
         evs = LC.sync(pool, admitted=adm, salt=salt, boundary=b,
-                      heldback_size=int(a.heldback), main_min=int(a.draw), now=b)
+                      heldback_size=int(a.heldback), main_min=int(a.draw),
+                      reserve_size=int(a.reserve), now=b)
         pl = LC.plan(pool, salt=salt, tag=tag, block_hash=bh, k=int(a.draw), king=king,
                      present=adm)
+        if pl["surprise"] and king:
+            evs += LC.mark_surprise(pool, king=king, held=pl["held"], boundary=b, now=b)
         drawn = [{"name": t["name"], "set": t["set"], "seed": t["seed"][:12],
                   "settings": probe_settings(allreg[t["name"]], t["seed"])}
                  for t in pl["transforms"]]
         rec = None
         if recs is not None and (recs / f"{b}.json").exists():
             rec = json.loads((recs / f"{b}.json").read_text())
-        if rec is not None and king:
-            hs = (rec.get("models") or {}).get(rec.get("reference") or "", {})
-            honest = {n: {"house": s.get("move")} for n, s in (hs.get("transforms") or {}).items()}
-            LC.observe(pool, boundary=b, king=king, retention=rec.get("king_vs_ref") or {},
-                       honest=honest, live_edge=rec.get("live_edge"))
-            if isinstance(rec.get("surprise"), dict):
+        if rec is not None:
+            LC.observe(pool, boundary=b, king=king or None,
+                       retention=rec.get("king_vs_ref") or {} if king else {},
+                       honest=rec.get("honest") or {}, live_edge=rec.get("live_edge"))
+            if isinstance(rec.get("surprise"), dict) and LC.surprise_pending(pool, king):
                 held = [t["name"] for t in pl["transforms"] if t["set"] == "held_back"]
                 evs += LC.apply_surprise(pool, king=king, result=rec["surprise"], held=held,
                                          boundary=b, heldback_size=int(a.heldback),
                                          present=adm, gaming_alert=float(a.gaming_alert),
                                          now=b)
-        elif a.assume_surprise and pl["surprise"] and king:
+        elif a.assume_surprise and LC.surprise_pending(pool, king):
             held = [t["name"] for t in pl["transforms"] if t["set"] == "held_back"]
             evs += LC.apply_surprise(pool, king=king, result={
                 "status": "judged", "gaming": 0.0, "edge_main": None, "edge_held": None,
                 "n_main": 0, "n_held": 0, "assumed": True}, held=held, boundary=b,
                 heldback_size=int(a.heldback), present=adm, gaming_alert=1.0, now=b)
         flags = LC.evaluate(pool, learned_rise=float(a.learned_rise),
-                            broken_move=float(a.broken_move))
+                            broken_retention=float(a.broken_retention),
+                            broken_settlements=int(a.broken_settlements))
         evs += LC.act(pool, flags, boundary=b, heldback_size=int(a.heldback), present=adm,
                       now=b)
         emit(json.dumps({"boundary": b, "block_hash": bh, "king": (king or "")[:16],
-                         "surprise": pl["surprise"], "drawn": drawn,
+                         "surprise": pl["surprise"], "drawn": drawn, "reason": pl["reason"],
+                         "flags": flags,
                          "transitions": [{"transform": e["transform"], "from": e["old"],
                                           "to": e["new"], "reason": e["reason"]}
                                          for e in evs if e.get("kind") == "status"],
@@ -507,9 +584,20 @@ def main(argv=None) -> int:
     s.add_argument("--context", type=int, default=4096)
     s.add_argument("--device", default="cuda")
     s.add_argument("--out", required=True)
+    def rule_args(q):
+        q.add_argument("--panel", default="",
+                       help="comma-separated panel model names (default chronos-3,timestral-209m)")
+        q.add_argument("--panel-file", default="",
+                       help="JSON list of extra pinned outside models (aug_honest_panel tables)")
+        q.add_argument("--edge-move", type=float, default=0.05)
+        q.add_argument("--stability", type=float, default=0.10)
+        q.add_argument("--min-cuts", type=int, default=2)
+        q.add_argument("--min-full-cuts", type=int, default=1)
+
     n = sub.add_parser("entry")
-    n.add_argument("--dir", required=True)
-    n.add_argument("--bar", type=float, default=DEFAULT_BAR)
+    n.add_argument("--cut", action="append", required=True,
+                   help="NAME=DIR: one public cut's score files (repeat per cut)")
+    rule_args(n)
     n.add_argument("--manifest", default="")
     n.add_argument("--write", action="store_true")
     n.add_argument("--date", default="")
@@ -537,9 +625,11 @@ def main(argv=None) -> int:
                    help="without records: each new king's surprise check counts as judged")
     y.add_argument("--draw", type=int, default=4)
     y.add_argument("--heldback", type=int, default=3)
-    y.add_argument("--entry-bar", type=float, default=DEFAULT_BAR)
+    y.add_argument("--reserve", type=int, default=6)
+    rule_args(y)
     y.add_argument("--learned-rise", type=float, default=0.25)
-    y.add_argument("--broken-move", type=float, default=0.15)
+    y.add_argument("--broken-retention", type=float, default=0.25)
+    y.add_argument("--broken-settlements", type=int, default=3)
     y.add_argument("--gaming-alert", type=float, default=0.05)
     a = ap.parse_args(argv)
     {"prep": prep, "score": score, "entry": entry, "retention": retention,

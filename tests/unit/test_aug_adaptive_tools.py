@@ -53,38 +53,85 @@ def test_build_set_copies_every_parent_under_every_transform(tmp_path):
                zip(ws["copies"]["flip"], again["copies"]["flip"], strict=True))
 
 
-def _scores(tmp, models: dict[str, dict[str, float]]):
+def _scores(tmp, models: dict[str, dict[str, float]], name="out"):
     """Score files: model -> {transform: CRPS factor on the copies}."""
-    out = tmp / "out"
+    out = tmp / name
     out.mkdir()
     ids = [f"w{i}" for i in range(60)]
     for m, fac in models.items():
-        base = {"house": 0.5, "d71f": 0.45, "timestral": 0.47, "king": 0.40}[m]
+        base = {"house": 0.5, "d71f": 0.45, "timestral": 0.47, "chronos3": 0.44,
+                "king": 0.40, "toto2": 0.46}[m]
         j = {"schema": "cascade-aug-entry-test/1", "model": m,
-             "parents": [{"window_id": w, "parent": w, "crps": base, "mase": base} for w in ids]}
+             "parents": [{"window_id": w, "parent": w, "crps": base * (1 + 0.01 * (i % 7)),
+                          "mase": base} for i, w in enumerate(ids)]}
         for t, f in fac.items():
             j[f"copy:{t}"] = [{"window_id": f"x|{w}|{t}", "parent": w, "aug_family": t,
-                               "crps": base * f, "mase": base * f} for w in ids]
+                               "crps": base * f * (1 + 0.01 * (i % 7)), "mase": base * f}
+                              for i, w in enumerate(ids)]
         (out / f"{m}.json").write_text(json.dumps(j))
     return out
 
 
-def test_entry_passes_only_when_every_honest_model_barely_moves(tmp_path, capsys):
+def test_entry_admits_on_the_outside_panel_only(tmp_path, capsys):
+    from cascade.shared.aug_honest import EntryRule
+
     T = _tools()
-    out = _scores(tmp_path, {"house": {"a": 1.03, "b": 1.12}, "d71f": {"a": 0.97, "b": 1.01},
-                             "timestral": {"a": 1.05, "b": 1.0}})
-    res = T.entry_table(T.load_scores(out), 0.08)
-    assert res["a"]["pass"] and not res["b"]["pass"]
-    assert res["b"]["max_move"] == pytest.approx(0.12)
+    # "hard": both outside models 25% worse, their edge kept; "unfair": Chronos-3
+    # falls behind Timestral; our models (house, d71f) move wildly and never count
+    a = _scores(tmp_path, {"chronos3": {"hard": 1.25, "unfair": 1.30, "easy": 1.0},
+                           "timestral": {"hard": 1.25, "unfair": 1.0, "easy": 1.0},
+                           "house": {"hard": 3.0, "unfair": 1.0, "easy": 2.0},
+                           "d71f": {"hard": 0.5, "unfair": 1.0, "easy": 2.0}}, "cutA")
+    b = _scores(tmp_path, {"timestral": {"hard": 1.27, "unfair": 1.0, "easy": 1.01}}, "cutB")
+    rule = EntryRule()
+    res = T.entry_table({"A": T.load_scores(a), "B": T.load_scores(b)}, rule)
+    assert res["hard"]["verdict"]["pass"] and res["easy"]["verdict"]["pass"]
+    assert not res["unfair"]["verdict"]["pass"]
+    assert set(res["hard"]["cuts"]["A"]["models"]) == {"chronos-3", "timestral-209m"}
+    only_a = T.entry_table({"A": T.load_scores(a)}, rule)          # one cut is not enough
+    assert not only_a["hard"]["verdict"]["pass"]
     man = tmp_path / "manifest.json"
     man.write_text(json.dumps({"schema": R.MANIFEST_SCHEMA, "transforms": {
-        "a": {"entry_test": None}, "b": {"entry_test": None}}}))
-    T.main(["entry", "--dir", str(out), "--manifest", str(man), "--write", "--date", "d"])
+        "hard": {"entry_test": None}, "unfair": {"entry_test": None}}}))
+    T.main(["entry", "--cut", f"A={a}", "--cut", f"B={b}", "--manifest", str(man), "--write",
+            "--date", "d"])
     got = json.loads(man.read_text())["transforms"]
-    assert got["a"]["entry_test"]["pass"] is True and got["b"]["entry_test"]["pass"] is False
-    assert R.entry_passes(got["a"], 0.08) and not R.entry_passes(got["b"], 0.08)
+    assert got["hard"]["entry_test"]["verdict"]["pass"] is True
+    assert R.entry_passes(got["hard"], rule) and not R.entry_passes(got["unfair"], rule)
+    assert got["hard"]["entry_test"]["rule"]["edge_move"] == 0.05
     assert oct(os.stat(man).st_mode & 0o777) == "0o600"
-    assert "PASS a" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "PASS hard" in out and "FAIL unfair" in out
+
+
+def test_an_extra_outside_model_counts_once_pinned_and_in_the_panel(tmp_path, capsys):
+    T = _tools()
+    toto = {"name": "toto2-x", "repo": "Org/toto2-x", "revision": "ab" * 20,
+            "weights_sha256": "cd" * 32, "runs_on": "offline", "arch": "toto2",
+            "aliases": ["toto2"]}
+    pf = tmp_path / "panel.json"
+    pf.write_text(json.dumps([toto]))
+    # toto2 breaks its relationship on "t" (40% worse while the others hold)
+    a = _scores(tmp_path, {"chronos3": {"t": 1.1}, "timestral": {"t": 1.1},
+                           "toto2": {"t": 1.5}}, "cutA")
+    b = _scores(tmp_path, {"timestral": {"t": 1.1}, "toto2": {"t": 1.5}}, "cutB")
+    base = ["entry", "--cut", f"A={a}", "--cut", f"B={b}"]
+    T.main(base)                                      # default panel: toto2 ignored
+    assert "PASS t" in capsys.readouterr().out
+    T.main([*base, "--panel-file", str(pf)])          # known, recorded, not in the panel
+    assert "PASS t" in capsys.readouterr().out
+    T.main([*base, "--panel-file", str(pf), "--panel", "chronos-3,timestral-209m,toto2-x"])
+    out = capsys.readouterr().out
+    assert "FAIL t" in out and "toto2-x" in out
+    with pytest.raises(SystemExit):                   # an unpinned name is refused
+        T.main([*base, "--panel", "chronos-3,toto2-x"])
+    rule = T._rule(T.main.__globals__["argparse"].Namespace(
+        panel="", panel_file=str(pf), edge_move=0.05, stability=0.1, min_cuts=2,
+        min_full_cuts=1))
+    res = T.entry_table({"A": T.load_scores(a), "B": T.load_scores(b)}, rule,
+                        T._known(T.main.__globals__["argparse"].Namespace(panel_file=str(pf))))
+    assert set(res["t"]["cuts"]["A"]["models"]) == {"chronos-3", "timestral-209m", "toto2-x"}
+    assert res["t"]["verdict"]["models"] == ["chronos-3", "timestral-209m"]
 
 
 def test_retention_against_a_reference(tmp_path):
@@ -117,8 +164,8 @@ def test_replay_reads_a_copy_and_never_writes_it(tmp_path, capsys):
     LC.save_pool(st, LC.new_pool("lane_d"))
     before = st.read_bytes()
     args = ["replay", "--state", str(st), "--private-dir", str(d), "--reports",
-            str(_reports(tmp_path)), "--from-block", "9000900", "--draw", "2", "--heldback", "2",
-            "--assume-surprise"]
+            str(_reports(tmp_path)), "--from-block", "9000900", "--draw", "1", "--heldback", "2",
+            "--reserve", "2", "--assume-surprise"]
     os.environ[R.SALT_ENV] = SALT
     try:
         T.main(args)
@@ -133,7 +180,10 @@ def test_replay_reads_a_copy_and_never_writes_it(tmp_path, capsys):
         k2 = next(x for x in lines if x["king"] == "K2")
         assert k2["surprise"]                                   # a new king, a new check
         assert sum(len(x["drawn"]) for x in lines if not x["surprise"]) == \
-            2 * sum(1 for x in lines if not x["surprise"])
+            sum(1 for x in lines if not x["surprise"])
+        # held-back copies are drawn only in a king's one surprise
+        assert sum(1 for x in lines if x["surprise"]) == 2
+        assert all(t["set"] == "main" for x in lines if not x["surprise"] for t in x["drawn"])
         # --out writes a NEW file only
         with pytest.raises(SystemExit):
             T.main([*args, "--out", str(st)])

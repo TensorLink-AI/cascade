@@ -1,6 +1,6 @@
 """The adaptive augmentation guard's registry (owner 2026-12-28): the private
-plugin loader, the entry test, the salt and the salted draw, the copy
-builder. Numpy only."""
+plugin loader, the entry test (the outside honest panel, cascade/shared/
+aug_honest.py), the salt and the salted draw, the copy builder. Numpy only."""
 
 from __future__ import annotations
 
@@ -84,17 +84,19 @@ def test_private_dir_refusals(tmp_path, bad):
 
 
 def test_entry_test_admits_only_passers(tmp_path):
+    from cascade.shared.aug_honest import EntryRule
+
     reg = R.load_private(write_private(tmp_path / "p"))
-    assert R.admitted(reg, 0.08) == ["borrow", "flip", "offset", "scale_noise", "trend"]
-    assert R.admitted(reg, 0.01) == []                        # the bar is the knob
-    ok = {"entry_test": {"models": {"a": {"n": 60, "crps_parent": 1.0, "crps_aug": 1.07},
-                                    "b": {"n": 60, "crps_parent": 1.0, "crps_aug": 0.95}}}}
-    assert R.entry_passes(ok, 0.08)
-    ok["entry_test"]["models"]["b"]["crps_aug"] = 0.9          # one honest model moved 10%
-    assert not R.entry_passes(ok, 0.08)
-    ok["entry_test"]["models"]["b"] = {"n": 10, "crps_parent": 1.0, "crps_aug": 1.0}
-    assert not R.entry_passes(ok, 0.08)                        # too few copies
-    assert not R.entry_passes(None, 0.08) and not R.entry_passes({"entry_test": None}, 0.08)
+    assert R.admitted(reg, EntryRule()) == ["borrow", "flip", "offset", "scale_noise", "trend"]
+    assert R.admitted(reg, EntryRule(min_cuts=3)) == []          # the rule is the knobs
+    assert R.admitted(reg, EntryRule(min_full_cuts=2)) == []
+    ok = reg.manifest["transforms"]["flip"]
+    assert R.entry_passes(ok, EntryRule())
+    # a #1150 (v1) mean-CRPS entry test never admits
+    v1 = {"entry_test": {"models": {"a": {"n": 60, "crps_parent": 1.0, "crps_aug": 1.0}}}}
+    assert not R.entry_passes(v1, EntryRule())
+    assert not R.entry_passes(None, EntryRule())
+    assert not R.entry_passes({"entry_test": None}, EntryRule())
 
 
 def test_salt_from_env_never_in_the_error():
