@@ -74,3 +74,4 @@ cascade/shared/disguise_hidden.py
 tests/unit/test_disguise_duel_rule.py
 tests/unit/test_disguise_reaudit.py
 tests/unit/test_disguise_wall.py
+tests/unit/test_retro_half_cap.py

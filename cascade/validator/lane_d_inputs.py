@@ -1331,7 +1331,7 @@ class LaneDInputsSource:
         # re-audit 4 (N1): a king is skipped on its king_tries ONLY (run_retro's
         # keep set); fails.json only orders the asks
         tries = dict(retro[2]) if len(retro) > 2 else {}
-        cap = int(getattr(ld, "disguise_retro_max_attempts", 8))
+        tries_cap = int(getattr(ld, "disguise_retro_max_attempts", 8))  # NOT `cap` (that is max_channels)
         fails = LDD.retro_fails(self.state_path)       # consecutive failed steps, ours
         ref = LDD.floor_digest(ld)
         rec: dict = {"replies": {}, "errors": {}, "codes": {}, "absent": dict(absent),
@@ -1356,7 +1356,7 @@ class LaneDInputsSource:
         size = max(1, int(getattr(ld, "disguise_retro_chunk_groups", 4)))
         chunks = [groups[i:i + size] for i in range(0, len(groups), size)]
         todo = {str(d): int(c) for d, c in models.items()
-                if int(tries.get(str(d), 0)) < cap}
+                if int(tries.get(str(d), 0)) < tries_cap}
         if ref is not None:
             todo[str(ref)] = int(LDD.floor_model(ld).context)
         rec["kept"] = sorted(str(d) for d in models if str(d) not in todo)
