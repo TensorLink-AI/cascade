@@ -5,10 +5,12 @@ overfitting kings"). Stdlib only.
 THE RULE (both lanes, behind ``disguise_mode``; default ``off``):
 
 * the PUBLIC half of a verdict is scored ONLY on disguised copies of public
-  windows: the owner's 2026-12-26 families ``tsmix``, ``tirex`` and ``mvmix``
-  (:mod:`cascade.shared.aug_transforms`), averaged per family, the
-  challenger and its opponent paired on the same copy. The live half is
-  unchanged;
+  windows: the owner's 2026-12-26 families (:mod:`cascade.shared.aug_transforms`;
+  default ``tsmix`` and ``tirex``, ``mvmix`` dropped by the owner 2026-12-29),
+  one copy per family of EVERY scored public window (owner 2026-12-29;
+  ``disguise_windows_per_family`` = :data:`ALL_WINDOWS`, a cap when > 0), every
+  level from the window's history only, averaged per family, the challenger
+  and its opponent paired on the same copy. The live half is unchanged;
 * the LCB is the joint cluster bootstrap with every copy resampled with its
   parent's cluster; the halves are weighted by each lane's existing
   ``public_weight``;
@@ -43,6 +45,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 
 DISGUISE_MODES = ("off", "shadow", "enforce")
 DISGUISE_FAMILIES = ("tsmix", "tirex", "mvmix")
+# owner 2026-12-29: "mvmix dropped" (both lanes' default)
+DEFAULT_FAMILIES = ("tsmix", "tirex")
+# owner 2026-12-29: every scored public window is disguised (one copy per
+# family); ``disguise_windows_per_family`` > 0 is a cap, this value = all
+ALL_WINDOWS = 0
+MAX_WINDOWS_PER_FAMILY = 100_000
 FLOOR_REFERENCES = ("", "timestral-209m")
 
 # a step's outcome (``judge`` callbacks return one of these as ``status``)
@@ -182,6 +190,7 @@ def walk(crowns: Sequence[Mapping], *, genesis: str,
             "failed": [d for d in order if not stood.get(d)]}
 
 
-__all__ = ["COMPLETE", "CRASH", "DISGUISE_FAMILIES", "DISGUISE_MODES", "FLOOR_REFERENCES",
+__all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DISGUISE_FAMILIES",
+           "DISGUISE_MODES", "FLOOR_REFERENCES", "MAX_WINDOWS_PER_FAMILY",
            "INCOMPLETE", "JUDGED", "LIVE_CHAINED", "LIVE_EXACT", "RETRY", "chained_means",
            "check_families", "check_floor_reference", "check_mode", "equal_family_ids", "walk"]

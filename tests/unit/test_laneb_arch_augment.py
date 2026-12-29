@@ -105,7 +105,8 @@ def test_every_family_is_used_on_its_own_and_mvmix_only_on_multivariate():
 def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam):
     """Parameter- and bit-identical: the copy is the shared 12-26 function
     on concat(history, target) with the copy's own seeded stream (redraws
-    continue it), split at the cut."""
+    continue it), split at the cut, every level from the history (owner
+    2026-12-29: ``levels="history"``, no target leakage)."""
     pub = _pub(n=12) + _mv(n=12)
     out = _aug(pub, families=(fam,))
     assert out
@@ -117,9 +118,12 @@ def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam):
                 if A.dataset_key(q) == A.dataset_key(p) and q["window_id"] != p["window_id"]
                 and np.ndim(q["history"]) == np.ndim(p["history"])]
         rng = np.random.default_rng(aug_seed(BH, 9680400, p["window_id"], fam))
+        assert A.LEVELS == "history"
         for _ in range(A.MAX_DRAWS):
-            X, _r = T.apply(fam, S, rng, pool)
-            if T.aug_problem(X, S, L, A.MIN_FINITE_HISTORY) is None:
+            X, _r = T.apply(fam, S, rng, pool, L)
+            bad = T.copy_problem(X, S, L, A.MIN_FINITE_HISTORY, "history")
+            assert bad is None or bad[0] == "redraw"            # a drop gives no copy
+            if bad is None:
                 break
         hist, tgt = np.atleast_2d(w["history"]), np.atleast_2d(w["target"])
         assert np.array_equal(tgt, X[:, L:], equal_nan=True)
@@ -131,9 +135,9 @@ def test_tsmix_partners_are_other_series_of_the_same_dataset(monkeypatch):
     seen = []
     real = T.tsmix
 
-    def spy(a, pool, rng):
+    def spy(a, pool, rng, hist_len=None):
         seen.append((a, list(pool)))
-        return real(a, pool, rng)
+        return real(a, pool, rng, hist_len)
 
     monkeypatch.setattr(T, "tsmix", spy)
     pub = _pub(n=30, datasets=3)
@@ -225,7 +229,10 @@ def test_every_aug_window_is_scorable_and_changed():
     assert len(out) == len(pub)
     for w in out:
         t = np.atleast_2d(w["target"])
-        assert np.isfinite(t).any() and np.nanmax(np.abs(t)) > 0 and np.nanstd(t) > 0
+        # scorable (lane D's public data rules); since 2026-12-29 a constant
+        # target is kept (redrawing on it would make the copy depend on the
+        # target: aug_transforms "THE LEVELS")
+        assert np.isfinite(t).any() and np.nanmax(np.abs(t)) > 0
         h = np.atleast_2d(w["history"])
         assert np.isfinite(h[:, -A.MIN_FINITE_HISTORY:]).all()
         p = by[w["parent"]]                               # changed: the whole series (12-26)

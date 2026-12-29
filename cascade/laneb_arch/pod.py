@@ -220,20 +220,32 @@ class Transport:
         terminated anyway, but a terminate can fail and leave it running)."""
         self.ssh(self.scrub_command(), timeout=timeout)
 
-    def pull(self, local: Path) -> None:
+    def pull(self, local: Path, *, timeout: float = 1800) -> None:
+        """The job's ``reply.json`` and forecast files, streamed ``ssh tar |
+        tar -x`` straight onto the box disk (2026-12-29 dry run, box memory:
+        the whole tar used to be held in memory first). Only ``reply.json``
+        and ``*.npz`` members are extracted, and anything else in ``local``
+        is refused; the ssh's own exit status decides (a missing optional
+        member only makes the local tar complain)."""
         r = shlex.quote(f"{self.remote_root}/out")
         # owner 2026-12-28 ~23:40 (.disguise shadow): the shadow launches'
         # forecasts travel in their own optional file
-        out = self.ssh(f"tar -C {r} -cf - reply.json $(test -f {r}/forecasts.npz && "
-                       f"echo forecasts.npz) $(test -f {r}/shadow_dis.npz && "
-                       "echo shadow_dis.npz)", timeout=1800)
+        remote = self._ssh_argv(f"tar -C {r} -cf - reply.json $(test -f {r}/forecasts.npz && "
+                                f"echo forecasts.npz) $(test -f {r}/shadow_dis.npz && "
+                                "echo shadow_dis.npz)")
         local.mkdir(parents=True, exist_ok=True)
-        x = subprocess.run(["tar", "-C", str(local), "-xf", "-", "--no-same-owner",
-                            "--no-same-permissions", "--wildcards", "reply.json",
-                            "*.npz"],
-                           input=out.stdout, capture_output=True, check=False)
+        untar = ["tar", "-C", str(local), "-xf", "-", "--no-same-owner",
+                 "--no-same-permissions", "--wildcards", "reply.json", "*.npz"]
+        pipe = (f"{shlex.join(remote)} | {shlex.join(untar)}; "
+                'exit "${PIPESTATUS[0]}"')
+        try:
+            out = self._run(["bash", "-c", pipe], capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise PodInfraError(f"pull: {type(e).__name__}") from e
+        if out.returncode != 0:
+            raise PodInfraError(f"ssh rc={out.returncode}")
         if not (local / "reply.json").is_file():
-            raise PodInfraError(f"pull: no reply.json (tar rc={x.returncode})")
+            raise PodInfraError("pull: no reply.json")
         names = sorted(p.name for p in local.iterdir())
         if any(n not in ("reply.json", "forecasts.npz", "shadow_dis.npz") for n in names):
             raise PodInfraError(f"pull: unexpected files {names}")

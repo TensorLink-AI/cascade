@@ -520,20 +520,41 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | knob | default | meaning |
 |---|---|---|
 | `disguise_mode` | `"off"` | `off` / `shadow` / `enforce` |
-| `disguise_windows_per_family` | 300 | copies per family per job (and for the retro pod) |
+| `disguise_windows_per_family` | 0 | 0 = every parent, one copy per family (owner 2026-12-29); > 0 caps each family's copies (per job and for the retro pod) |
 | `disguise_min_per_family` | 100 | fewer scored copies in a family = `disguise_short` (ours, retried) |
-| `disguise_families` | `["tsmix", "tirex", "mvmix"]` | the owner's 2026-12-26 disguises |
+| `disguise_families` | `["tsmix", "tirex"]` | the owner's 2026-12-26 disguises (mvmix dropped, owner 2026-12-29) |
 | `disguise_floor_reference` | `"timestral-209m"` | floor diagnostic (record only; `""` = none) |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
 
-`enforce` needs two or more `public_suites` and `statistic = "base_skill"`; the retro needs
-the pinned `[lane_b_arch.reference]` (the genesis bar).
+`shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
+indexes in the lane D inputs file (`public_indexes`, as lane D's own public half); the retro
+needs the pinned `[lane_b_arch.reference]` (the genesis bar).
 
-**The statistic.** Each challenger job also gets up to `disguise_windows_per_family`
-copies per family of public series WITHHELD from the job (parents from the suites the
-settlement did not draw: the eval host's `dis_public`, request key `dis_n_keep` = 2 parents
-per wanted copy; never a series the job scores, never an aug-guard parent; one family per
-parent, `mvmix` served first since it needs a multivariate parent). Under `enforce` the
+**The parents (owner 2026-12-29).** ONLY lane D's public eval, GIFT-Eval pretrain + rmisc,
+never BOOM / TIME (lane B's own public half stays the configured `public_suites`). The box
+builds lane D's own public draw at the boundary block hash from its lane D public indexes
+(`lane_d.public_draws`, the draw the lane D settlement makes) and sends it as the eval-host
+request key `dis_public` (`{draws, series, n_keep = 5000 (lane D's PUBLIC_KEEP_TOTAL),
+max_history = 4096}`); the eval host cuts it from its mirror to lane D's kept set (lane D's
+keep rule) and cuts each history to its newest 4096 points (`disguise.PARENT_MAX_HISTORY`:
+lane B's reference and kings run at context 4096; box memory). A host without this code
+ignores the key: no parents (`enforce`: every job `disguise_short`, ours; the retro
+incomplete). There is no fallback to the aug parents or the public candidates. Every copy
+takes every data-dependent level (the tsmix rescale, the censor quantile, the spike std)
+from the HISTORY only (`aug_transforms` `levels="history"`: a copy's history never depends
+on its target).
+
+**Box memory (2026-12-29 dry run).** The retro asks the eval host for the parents only (no
+public half: it pulled 1.21 GB of npz at `public_windows` 3000 to use none of it). The reply's
+npz is streamed into a box file and opened lazily (`HostWindows._fetch_npz`; it was held as
+stdout bytes, a BytesIO and a dict of every array), and a pod's pull is streamed `ssh tar |
+tar -x` (`Transport.pull`). Measured with `scripts/laneb_disguise_memory.py` (the real
+`_retro_run` against a synthetic eval host): see the PR / OPSLOG entry of 2026-12-29.
+
+**The statistic.** Each challenger job also gets ONE copy per family of EVERY parent
+WITHHELD from the job (the host's `dis_public`, above; at most `disguise_windows_per_family`
+per family when that is > 0; never a series the job scores, never an aug-guard parent; one
+per series; `mvmix`, when configured, served first since it needs a multivariate parent). Under `enforce` the
 copies are scored windows: appended AFTER the job's shuffled windows, they ride the fresh
 sandbox launch after its own batches with every check (walls, NaN, audits). Under `shadow`
 they never enter the job's request: they travel in `req/shadow_dis/` and the pod runs them
@@ -583,7 +604,9 @@ when one exists, else the CHAINED mean (the challenger's live gain + `R(its oppo
 R(the surviving king)`, `R` = the signed live means along the actual chain, a direct job
 against the reference preferred); every step records `exact` / `direct` / `chained`. A
 king's own crash fails its crown; anything else (pod, reference, base model, a vault fetch,
-a short family) leaves the replay incomplete and it is retried next settlement.
+a short family) leaves the replay incomplete and it is retried next settlement. The retro
+pod is scrubbed (`Transport.scrub`: the request with every king's weights, the output, the
+sandbox stages) before it is terminated, like every judge job (2026-12-29 dry run).
 
 `enforce` (once): the run record `disguise_retro:run` (lane B state, ledger fields that
 every ledger walk skips) is written at the first enforce boundary; a complete replay is
@@ -593,20 +616,32 @@ survivor, the survivor is RESTORED from the history with its ORIGINAL crown (`me
 so the frozen checker sees a held slot (a `stale` info row carries `disguise_retro` when
 nothing is vacated, e.g. into a vacant slot); no crown survives = the slot reopens against the
 reference. While decided-not-folded, `sitting_bar` already names the survivor, so the queue
-is planned against it. Never again once `applied`. `shadow`: at the first shadow
-settlement (then every `disguise_retro_shadow_every` settlements when that is > 0), the
+is planned against it. Never again once `applied`. Under `enforce` NO challenger job is
+planned until a fold has APPLIED the outcome (`Dispatcher.retro_hold`: run record absent,
+`testing` or `decided`; 2026-12-29 dry run: at the flip ~27 queued jobs ran against the
+reference before the retro and all folded stale): the boundary runs the retro and plans
+nothing (an earlier settlement's queued job is abandoned as stale, never charged; the entries
+keep their place). `shadow`: at the first shadow settlement (then every
+`disguise_retro_shadow_every` settlements when that is > 0) a COMPLETE run counts (a failed
+run is retried at the next boundary; a re-call of the same boundary never re-runs), the
 outcome is written to
 `<state_dir>/laneb_disguise/retro/<settlement>.json` and logged (`laneb_disguise_retro`:
 each step, the survivor, who would be vacated); nothing in state changes. The retro job is
 not a challenger job and is exempt from `judging_paused` (#1154).
 
-Arming sequence (owner decisions): deploy (box + the eval host's `host_windows`, which now
-answers `dis_n_keep`) -> `disguise_mode = "shadow"`, review the job records and the shadow
-retro (report-only replay 2026-12-28: survivor 1243358e, crowned 9787500) -> the owner sets
-`disguise_mode = "enforce"` and clears `judging_paused` together (no code clears a knob) ->
-the first enforce settlement runs the retro pod, decides, the next fold restores the survivor
-into the (currently vacant) slot, and the queue is planned against it under the disguised
-statistic.
+Arming sequence (owner decisions; flip order fixed 2026-12-29):
+
+1. Deploy: the eval host first (its `host_windows` answers `dis_public`), then the box.
+2. `disguise_mode = "shadow"`; review the job records and the shadow retro.
+3. Flip WITH `judging_paused = true` KEPT: set `disguise_mode = "enforce"` only. The paused
+   boundary still runs the retro (it is exempt from the pause), decides, and the next fold
+   applies it (restore the survivor / reopen), paused or not. Nothing is judged meanwhile.
+4. After the `laneb_disguise_retro ... applied` fold (run record `applied`): clear
+   `judging_paused` (one change, a restart). The queue is then planned against the restored
+   king under the disguised statistic.
+
+Clearing the pause before step 4 is safe too (`retro_hold` keeps the queue waiting until the
+fold), but it is not the documented order.
 
 Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
 `test_g2_frozen_passes_the_disguised_verdict_rows`,

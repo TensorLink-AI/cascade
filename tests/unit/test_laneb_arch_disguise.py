@@ -74,16 +74,24 @@ def test_every_knob_is_parsed_from_the_file_and_round_trips(tmp_path):
     p2.write_text(_toml(back))
     c2 = load_arch_config(p2)
     assert all(getattr(c2, k) == getattr(c, k) for k in raw)
-    assert disguise_parent_keep(c) == 2 * 2 * 120
+    # owner 2026-12-29: the parents are lane D's whole kept public cut
+    from cascade.validator.lane_d_public import PUBLIC_KEEP_TOTAL
+
+    assert disguise_parent_keep(c) == PUBLIC_KEEP_TOTAL == 5000
 
 
 def test_defaults_are_off_and_cost_nothing():
+    """Owner 2026-12-29: mvmix dropped; every parent disguised (0 = all)."""
     c = ArchConfig()
     assert c.disguise_mode == "off" and disguise_parent_keep(c) == 0
-    assert c.disguise_families == ("tsmix", "tirex", "mvmix")
+    assert c.disguise_families == SD.DEFAULT_FAMILIES == ("tsmix", "tirex")
     assert c.disguise_floor_reference == "timestral-209m"
     assert (c.disguise_windows_per_family, c.disguise_min_per_family,
-            c.disguise_retro_shadow_every) == (300, 100, 0)
+            c.disguise_retro_shadow_every) == (SD.ALL_WINDOWS, 100, 0) == (0, 100, 0)
+    # enforce no longer needs two public suites (the parents are lane D's cut)
+    from cascade.laneb_arch.config import disguise_problems
+
+    assert disguise_problems(replace(c, disguise_mode="enforce", public_suites=("boom",))) == []
 
 
 @pytest.mark.parametrize("bad", [
@@ -92,10 +100,10 @@ def test_defaults_are_off_and_cost_nothing():
     {"disguise_families": []},
     {"disguise_families": ["tirex", "tirex"]},
     {"disguise_floor_reference": "chronos"},
-    {"disguise_windows_per_family": 0},
-    {"disguise_min_per_family": 400},
+    {"disguise_windows_per_family": -1},
+    {"disguise_windows_per_family": 100_001},
+    {"disguise_windows_per_family": 50, "disguise_min_per_family": 400},
     {"disguise_retro_shadow_every": -1},
-    {"disguise_mode": "enforce", "public_suites": ["boom"]},
     {"disguise_mode": "shadow", "statistic": "log_ratio"},
 ])
 def test_bad_knobs_are_refused(tmp_path, bad):
@@ -209,29 +217,52 @@ def _pubwin(i, rng, mc=False):
             "history": s[..., :n], "target": s[..., n:], "seasonal_period": 1, "h": 16}
 
 
-def test_copies_per_family_withheld_one_family_per_parent_deterministic():
+def test_every_parent_gets_one_copy_per_family_withheld_deterministic():
+    """Owner 2026-12-29: every scored public parent is disguised once per
+    family (``disguise_windows_per_family`` 0 = all; > 0 caps a family)."""
     rng = np.random.default_rng(4)
     pool = [_pubwin(i, rng) for i in range(80)] + [_pubwin(100 + i, rng, mc=True)
                                                    for i in range(30)]
     taken = {f"p:u{i}" for i in range(10)}
     kw = dict(taken=taken, seed=7, block_hash="0x" + "a" * 64, settlement=900,
-              families=("tsmix", "tirex", "mvmix"), per_family=12)
+              families=("tsmix", "tirex"), per_family=SD.ALL_WINDOWS)
     got = DR.build_windows(pool, **kw)
     again = DR.build_windows(pool, **kw)
     assert [w["window_id"] for w in got] == [w["window_id"] for w in again]
     assert all(np.array_equal(a["history"], b["history"]) for a, b in zip(got, again,
                                                                            strict=True))
-    counts = DR.family_counts(got, ("tsmix", "tirex", "mvmix"))
-    assert all(0 < n <= 12 for n in counts.values()), counts
-    parents = [w["parent"] for w in got]
-    assert len(parents) == len(set(parents))                    # one family per parent
-    assert not {f"p:{p.split(':')[1]}" for p in parents} & taken  # withheld
+    by: dict[str, set] = {}
     for w in got:
         assert w["window_id"] == f"dis|{w['parent']}|{w['aug_family']}"
-        if w["aug_family"] == "mvmix":
-            assert np.ndim(w["history"]) == 2
-    assert DR.short_families(got, ("tsmix", "tirex", "mvmix"), 13) == list(counts)
+        by.setdefault(w["aug_family"], set()).add(w["parent"])
+    withheld = {w["window_id"] for w in pool} - {w["window_id"] for w in pool
+                                                  if f"p:{w['series_id']}" in taken}
+    assert by["tirex"] == withheld                     # tirex always applies: every parent
+    assert by["tsmix"] <= withheld and len(by["tsmix"]) >= 0.9 * len(withheld)
+    assert not {f"p:{p.split(':')[1]}" for p in by["tirex"]} & taken  # withheld
+    capped = DR.build_windows(pool, **{**kw, "per_family": 12})
+    assert DR.family_counts(capped, ("tsmix", "tirex")) == {"tsmix": 12, "tirex": 12}
+    assert DR.short_families(capped, ("tsmix", "tirex"), 13) == ["tsmix", "tirex"]
     assert DR.family_order(("tsmix", "tirex", "mvmix")) == ["mvmix", "tsmix", "tirex"]
+    mv = DR.build_windows(pool, **{**kw, "families": ("mvmix",)})
+    assert mv and all(np.ndim(w["history"]) == 2 for w in mv)
+
+
+def test_a_copy_history_never_depends_on_the_target():
+    """Owner 2026-12-29 (target leakage): lane B's copies take every level
+    from the history, so changing only a parent's target leaves every copy's
+    history bit-identical."""
+    rng = np.random.default_rng(9)
+    pool = [_pubwin(i, rng) for i in range(40)]
+    alt = [{**w, "target": np.asarray(w["target"]) * 50.0 + 1e3} for w in pool]
+    kw = dict(taken=set(), seed=7, block_hash="0x" + "b" * 64, settlement=900,
+              families=("tsmix", "tirex"), per_family=SD.ALL_WINDOWS)
+    a, b = DR.build_windows(pool, **kw), DR.build_windows(alt, **kw)
+    ha = {w["window_id"]: w["history"] for w in a}
+    hb = {w["window_id"]: w["history"] for w in b}
+    common = set(ha) & set(hb)
+    assert len(common) >= 0.9 * max(len(ha), len(hb)) and common
+    assert all(np.array_equal(ha[k], hb[k], equal_nan=True) for k in common)
 
 
 # ── the job (service integration) ───────────────────────────────────────────
@@ -317,7 +348,9 @@ def _job_ctx(tmp_path, monkeypatch, *, mode, fault=None):
     extra = [_win(100 + i, 4100, rng, public=True) for i in range(60)]
     for i, w in enumerate(extra):
         w["family"] = f"d{i % 3}"
-    ctx.public = list(ctx.public) + extra
+    # owner 2026-12-29: the parents are ONLY the host's dis_public (lane D's
+    # public eval cut), never the job's public candidates
+    ctx.extra = {**ctx.extra, "dis_public": extra}
     targets = ctx.transport(None).targets
     for w in extra:
         targets[_hk(w["history"])] = w["target"]
@@ -467,30 +500,53 @@ def test_shadow_refuses_a_job_whose_own_flow_ran_past_the_off_timeout(tmp_path):
 
 
 def test_the_pull_brings_the_shadow_arrays_back(tmp_path):
+    """The pull streams ``ssh tar | tar -x`` (2026-12-29: never the whole tar
+    in box memory): the real pipe, with the pod's ssh played by ``cat``."""
     import io
     import subprocess
     import tarfile
 
-    from cascade.laneb_arch.pod import PodHandle, Transport
+    from cascade.laneb_arch.pod import PodHandle, PodInfraError, Transport
 
-    blob = io.BytesIO()
-    with tarfile.open(fileobj=blob, mode="w") as tf:
-        for name in ("reply.json", "forecasts.npz", "shadow_dis.npz"):
-            data = b"{}" if name.endswith(".json") else b"x"
-            ti = tarfile.TarInfo(name)
-            ti.size = len(data)
-            tf.addfile(ti, io.BytesIO(data))
+    def tar_of(names):
+        blob = io.BytesIO()
+        with tarfile.open(fileobj=blob, mode="w") as tf:
+            for name in names:
+                data = b"{}" if name.endswith(".json") else b"x"
+                ti = tarfile.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        return blob.getvalue()
+
+    seen = []
 
     def run(argv, **kw):
-        if argv[0] == "tar":
-            return subprocess.run(argv, **kw)
-        return subprocess.CompletedProcess(argv, 0, stdout=blob.getvalue(), stderr=b"")
+        assert argv[:2] == ["bash", "-c"] and kw.get("capture_output")
+        seen.append(argv[2])
+        return subprocess.run(argv, **kw)
 
     pod = PodHandle(pod_id="p", host="h", port=22, user="root")
+    for i, (names, ok) in enumerate(((("reply.json", "forecasts.npz", "shadow_dis.npz"), True),
+                                     (("reply.json",), True),
+                                     (("reply.json", "evil.sh"), True),
+                                     (("x.npz",), False))):
+        src = tmp_path / f"t{i}.tar"
+        src.write_bytes(tar_of(names))
+        tr = Transport(pod, run=run)
+        tr._ssh_argv = lambda cmd, src=src: ["cat", str(src)]
+        out = tmp_path / f"o{i}"
+        if not ok:
+            with pytest.raises(PodInfraError, match="no reply.json"):
+                tr.pull(out)
+            continue
+        tr.pull(out)
+        want = sorted(n for n in names if n == "reply.json" or n.endswith(".npz"))
+        assert sorted(p.name for p in out.iterdir()) == want      # evil.sh never extracted
     tr = Transport(pod, run=run)
-    tr.pull(tmp_path / "o")
-    assert sorted(p.name for p in (tmp_path / "o").iterdir()) == [
-        "forecasts.npz", "reply.json", "shadow_dis.npz"]
+    tr._ssh_argv = lambda cmd: ["false"]
+    with pytest.raises(PodInfraError, match="ssh rc=1"):
+        tr.pull(tmp_path / "bad")
+    assert all("PIPESTATUS[0]" in c for c in seen)
 
 
 def test_enforce_signs_the_disguised_half(tmp_path, monkeypatch):
@@ -816,13 +872,38 @@ def test_the_dispatcher_decides_once_in_enforce_and_only_logs_in_shadow(tmp_path
 
 
 def test_the_shadow_retro_runs_once_by_default_then_every_n(tmp_path):
-    from cascade.laneb_arch.disguise import shadow_retro_due
+    from cascade.laneb_arch.disguise import shadow_retro_done, shadow_retro_due
 
-    once = [shadow_retro_due(tmp_path / "a", b, 0) for b in range(1, 6)]
-    assert once == [True, False, False, False, False]
+    def seq(d, every, n, fail=()):
+        out = []
+        for b in range(1, n + 1):
+            due = shadow_retro_due(d, b, every)
+            out.append(due)
+            if due and b not in fail:
+                shadow_retro_done(d, b)
+        return out
+
+    assert seq(tmp_path / "a", 0, 5) == [True, False, False, False, False]
     assert shadow_retro_due(tmp_path / "a", 5, 0) is False          # the same boundary again
-    every3 = [shadow_retro_due(tmp_path / "b", b, 3) for b in range(1, 8)]
-    assert every3 == [True, False, False, True, False, False, True]
+    assert seq(tmp_path / "b", 3, 7) == [True, False, False, True, False, False, True]
+
+
+def test_a_failed_shadow_retro_is_retried_at_the_next_boundary(tmp_path):
+    """2026-12-29 dry run: the boundary was marked seen BEFORE the run, so a
+    failed first shadow retro was never retried. Only a complete run counts."""
+    from cascade.laneb_arch.disguise import shadow_retro_done, shadow_retro_due
+
+    d = tmp_path / "s"
+    assert shadow_retro_due(d, 900, 0) is True           # runs, fails (no done)
+    assert shadow_retro_due(d, 900, 0) is False          # a re-call of that boundary
+    assert shadow_retro_due(d, 1800, 0) is True          # retried
+    shadow_retro_done(d, 1800)
+    assert shadow_retro_due(d, 2700, 0) is False         # once it succeeded: never again
+    e = tmp_path / "e"
+    assert shadow_retro_due(e, 900, 2) is True
+    assert shadow_retro_due(e, 1800, 2) is True          # the first never succeeded
+    shadow_retro_done(e, 1800)
+    assert [shadow_retro_due(e, b, 2) for b in (2700, 3600)] == [False, True]
 
 
 def test_a_paused_boundary_still_runs_the_retro(tmp_path):
@@ -840,3 +921,290 @@ def test_a_paused_boundary_still_runs_the_retro(tmp_path):
     d.abandon_stale = lambda b: calls.append(("plan", b))
     assert d.run_boundary(9_900_000) == []
     assert calls == [("pause", 9_900_000), ("retro", 9_900_000)]
+
+
+# ── pre-enforce fixes (2026-12-29 dry run + owner changes) ──────────────────
+
+
+def _lane_d_indexes(tmp_path):
+    from .test_laneb_arch_v2_rules import _pub_index
+
+    return {"gift_eval_pretrain": _pub_index(tmp_path, "gift_eval_pretrain",
+                                             [("alpha", "H", 30, 6000, 1),
+                                              ("delta", "D", 20, 1500, 1)]),
+            "rmisc": _pub_index(tmp_path, "rmisc", [("beta", "H", 6, 5000, 3)])}
+
+
+def _reader(row):
+    t = np.arange(int(row["length"]), dtype=np.float64)
+    k = int(row["ordinal"]) + 1
+    return np.stack([10 + c + np.sin(t / (5 + k + c)) for c in range(int(row["n_channels"]))])
+
+
+class _Mirror:
+    workers = None
+
+    def __init__(self, idx):
+        self.idx = idx
+
+    def reader(self, d):
+        return self.idx[d["source"]], _reader
+
+
+def test_the_parents_are_lane_d_s_public_cut_never_the_bench_suites(tmp_path):
+    """Owner 2026-12-29: lane B's disguise parents come ONLY from lane D's
+    public eval (GIFT-Eval pretrain + rmisc); lane B's own public half stays
+    the configured suites. The per-job fetch never re-asks the parents."""
+    from cascade.laneb_arch.dispatch import Dispatcher, job_fetch_request
+    from cascade.validator.lane_d import public_draws
+    from cascade.validator.lane_d_public import PUBLIC_KEEP_TOTAL
+    from tests.accept.w_hz import helpers as hz
+
+    idx = _lane_d_indexes(tmp_path)
+    bh = "0x" + "cd" * 32
+    p = SimpleNamespace(lane_d_cfg=hz.band_cfg(), block_hash=bh,
+                        pin={"snapshot": "pool_d-x", "sha256": "f" * 64},
+                        extra={"max_channels": 32})
+    jobs = [{"key": "k1", "entry_digest": "e" * 64}]
+    cfg = replace(ArchConfig(public_suites=("boom", "time")), disguise_mode="shadow")
+    fake = SimpleNamespace(cfg=SimpleNamespace(public_indexes={k: str(v) for k, v in idx.items()}),
+                           rt=SimpleNamespace(cfg=cfg))
+    req = Dispatcher.host_request(fake, p, jobs)
+    assert req["public"] == {"suites": ["boom", "time"], "root": "/data/bench",
+                             "n_keep": cfg.public_windows}          # no BOOM/TIME parents
+    dis = req["dis_public"]
+    assert {d["source"] for d in dis["draws"]} == {"gift_eval_pretrain", "rmisc"}
+    assert dis["draws"] == public_draws(p.lane_d_cfg, fake.cfg.public_indexes, bh)
+    assert dis["n_keep"] == PUBLIC_KEEP_TOTAL and dis["max_history"] == DR.PARENT_MAX_HISTORY
+    assert "dis_public" not in job_fetch_request(req, "k1")
+    retro = Dispatcher.host_request(fake, p, [], public=False)
+    assert retro["public"] is None and retro["dis_public"] == dis
+    assert "dis_public" not in Dispatcher.host_request(fake, p, [{"key": "d", "defence": True}])
+    fake.rt.cfg = ArchConfig(public_suites=("boom", "time"))           # off: nothing asked
+    assert "dis_public" not in Dispatcher.host_request(fake, p, jobs)
+    fake.rt.cfg = cfg
+    fake.cfg.public_indexes = {}                                       # no lane D indexes
+    assert "dis_public" not in Dispatcher.host_request(fake, p, jobs)
+
+
+def test_the_eval_host_serves_lane_d_s_kept_cut_with_histories_cut(tmp_path, monkeypatch):
+    from cascade.laneb_arch import host_windows as H
+    from cascade.laneb_arch import windows as W
+    from cascade.validator.lane_d import lane_d_config_record, public_draws
+    from cascade.validator.lane_d_public import draw_series, keep_public, read_public_windows
+    from tests.accept.w_hz import helpers as hz
+
+    idx = _lane_d_indexes(tmp_path)
+    cfg = hz.band_cfg()
+    bh = "0x" + "cd" * 32
+    draws = public_draws(cfg, {k: str(v) for k, v in idx.items()}, bh)
+    dis = {"draws": draws, "series": draw_series(draws), "n_keep": 40, "max_history": 1024}
+    got = H.dis_parents(dis, public_root=None, mirror=_Mirror(idx), block_hash=bh,
+                        max_channels=32)
+    allw = [w for d in draws for w in read_public_windows(
+        d, index_dir=idx[d["source"]], reader=_reader, block_hash=bh, max_channels=32)[0]]
+    kept, _ = keep_public(allw, boundary_block_hash=bh, series=draw_series(draws), total=40)
+    assert [w["window_id"] for w in got] == [w["window_id"] for w in kept] and len(got) == 40
+    full = {w["window_id"]: w for w in kept}
+    for w in got:
+        hist = np.asarray(w["history"])
+        assert hist.shape[-1] == min(1024, np.shape(full[w["window_id"]]["history"])[-1])
+        assert np.array_equal(hist, np.asarray(full[w["window_id"]]["history"])[..., -1024:])
+        assert w["pool_series_id"] == f"{w['source']}:{w['series_id']}" and w["h"] >= 1
+    assert any(np.shape(full[w["window_id"]]["history"])[-1] > 1024 for w in got)
+    # serve: the reply carries them as dis_public; the plan request's jobs are untouched
+    monkeypatch.setattr(W, "load_live_pool", lambda d, c, **kw: ({"sha256": "f" * 64}, {}))
+    monkeypatch.setattr(W, "series_meta", lambda d: {})
+    req = {"schema": H.REQUEST_SCHEMA, "snapshot": "pool_d-1", "pool_sha256": "f" * 64,
+           "lane_d": lane_d_config_record(cfg), "max_channels": 32, "block_hash": bh,
+           "live_windows": 10, "jobs": [], "public": None, "dis_public": dis}
+    out = tmp_path / "o.npz"
+    reply = json.loads(json.dumps(H.serve(json.dumps(req).encode(), pool_root=tmp_path,
+                                          out=out, mirror=_Mirror(idx))))
+    from cascade.laneb_arch.dispatch import dis_public_windows
+
+    with np.load(out) as z:
+        back = dis_public_windows(reply, {k: z[k] for k in z.files})
+    assert [w["window_id"] for w in back] == [w["window_id"] for w in got]
+    assert all(np.array_equal(a["history"], b["history"]) for a, b in zip(back, got,
+                                                                           strict=True))
+
+
+def test_host_windows_streams_the_npz_to_disk_and_reads_it_lazily(tmp_path):
+    """2026-12-29 dry run (box memory): the npz was held as stdout bytes, a
+    BytesIO and a dict of every array. It is now streamed into a file that
+    is unlinked once open, and each array is read only when used."""
+    import io
+
+    from cascade.laneb_arch import dispatch as D
+
+    from .test_laneb_arch_dispatch import _dcfg
+
+    arrays = {f"a{i}": np.arange(1000.0) + i for i in range(5)}
+    blob = io.BytesIO()
+    np.savez(blob, **arrays)
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(kw)
+        if "stdout" in kw:                                     # ssh cat > file
+            kw["stdout"].write(blob.getvalue())
+            return SimpleNamespace(returncode=0, stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=(json.dumps(
+            {"ok": True, "arrays": 5}) + "\n").encode(), stderr=b"")
+
+    cfg = _dcfg(tmp_path)
+    hw = D.HostWindows(cfg, run=run)
+    hw._host = lambda: SimpleNamespace(name="h", workdir="/w", remote_python="python",
+                                       user="root", host="h", port=22, key_path=None)
+    import cascade.trainer.remote as R
+
+    old = R.build_ssh_argv
+    R.build_ssh_argv = lambda host, cmd: ["ssh", cmd]
+    try:
+        reply, got = hw.windows({"schema": "x"})
+    finally:
+        R.build_ssh_argv = old
+    assert reply["ok"] and "capture_output" not in calls[1] and calls[1]["input"] == b""
+    assert isinstance(got, np.lib.npyio.NpzFile) and sorted(got.files) == sorted(arrays)
+    assert list(Path(cfg.work_dir).iterdir()) == []            # unlinked once open
+    assert np.array_equal(got["a3"], arrays["a3"])
+    got.close()
+
+
+def test_no_lane_d_parents_is_disguise_short_in_enforce_and_nothing_in_shadow(tmp_path,
+                                                                            monkeypatch):
+    """Owner 2026-12-29: no fallback to the job's public candidates or the
+    aug parents (BOOM / TIME): without the host's lane D parents an enforce
+    job is ``disguise_short`` before any rental (ours), a shadow job has no
+    copies."""
+    from cascade.laneb_arch.service import _dis_windows
+
+    for mode in ("enforce", "shadow"):
+        ctx, key, _ = _job_ctx(tmp_path / mode, monkeypatch, mode=mode)
+        ctx.extra = {k: v for k, v in ctx.extra.items() if k != "dis_public"}
+        ctx.public = list(ctx.public) + [_pubwin(500 + i, np.random.default_rng(i))
+                                         for i in range(30)]
+        job = Ledger(ctx.state).get(key)
+        if mode == "enforce":
+            with pytest.raises(JobFailed, match="disguise_short"):
+                _dis_windows(ctx, job, [], [], [], False)
+        else:
+            assert _dis_windows(ctx, job, [], [], [], False) == []
+
+
+def test_enforce_holds_challenger_jobs_until_a_fold_applied_the_retro(tmp_path):
+    """2026-12-29 dry run: at the flip ~27 queued jobs ran against the
+    reference before the retro. Under enforce no challenger job is planned
+    until the retro's outcome is APPLIED (the queue waits; the retro runs)."""
+    v, d, _ = _disp(tmp_path / "e", "enforce")
+    calls = []
+    d.disguise_retro = lambda b, chain, p: calls.append(("retro", b))
+    d.abandon_stale = lambda b: calls.append(("stale", b)) or []
+    d.chain_factory = lambda: None
+
+    def prepare(b, chain, **kw):
+        calls.append(("prepare", b))
+        return None
+
+    d.prepare = prepare
+    assert d.retro_hold() == DR.TESTING
+    assert d.run_boundary(900) == [] and ("prepare", 900) not in calls
+    assert calls == [("stale", 900), ("retro", 900)]
+    rec = DR.begin(v.state, settlement=900, genesis=REF)
+    for state, held in ((DR.TESTING, True), (DR.DECIDED, True), (DR.APPLIED, False)):
+        rec["state"] = state
+        calls.clear()
+        d.run_boundary(1800)
+        assert (("prepare", 1800) in calls) is (not held), state
+    for mode in ("shadow", "off"):
+        _v, ds, _ = _disp(tmp_path / mode, mode)
+        assert ds.retro_hold() is None
+    # no pinned reference: the retro cannot run, so nothing is held for it
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, reference={}), state_dir=d.rt.state_dir)
+    rec["state"] = DR.TESTING
+    assert d.retro_hold() is None
+
+
+def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp_path,
+                                                                           monkeypatch):
+    """2026-12-29 dry run: the retro pulled the whole public half (1.21 GB at
+    public_windows 3000) to use only the parents, and terminated its pod
+    without the scrub every judge job gets."""
+    from cascade.laneb_arch.pod import PodHandle, PodInfraError
+
+    v, d, _ = _disp(tmp_path, "enforce")
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, disguise_min_per_family=5),
+                           state_dir=d.rt.state_dir)
+    asked, order = [], []
+    wins = [_pubwin(i, np.random.default_rng(i)) for i in range(20)]
+
+    def windows(req):
+        asked.append(req)
+        from cascade.laneb_arch import host_windows as H
+
+        arrays: dict = {}
+        return ({"ok": True, "dis_public": [H.split_record(w, f"d.{i}", arrays)
+                                            for i, w in enumerate(wins)]}, arrays)
+
+    d.host = SimpleNamespace(windows=windows)
+    monkeypatch.setattr(d, "host_request", lambda p, jobs, **kw: asked.append(kw) or {
+        "public": None, "dis_public": {"draws": []}})
+
+    class Tr:
+        def push_code(self, *a):
+            order.append("push")
+            raise PodInfraError("push_code rc=255")
+
+        def scrub(self):
+            order.append("scrub")
+
+    class Prov:
+        def rent(self, **kw):
+            order.append("rent")
+            return PodHandle(pod_id="p1", host="h", port=22)
+
+        def terminate(self, pod_id):
+            order.append(f"terminate:{pod_id}")
+
+    d.provider = Prov()
+    ctx = SimpleNamespace(transport=lambda pod: Tr(), code_bundle=lambda: (b"", "h"),
+                          expected_git_head="h", expected_package_hash="x")
+    d.job_context = lambda *a, **k: ctx
+    monkeypatch.setattr(DR, "retro_request", lambda *a, **k: {"order": []})
+    DR.begin(v.state, settlement=900, genesis=REF)
+    p = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64,
+                        lane_d_cfg=SimpleNamespace(horizon=16, contexts=(4096,)),
+                        bar=SimpleNamespace(lane_d_dir=tmp_path))
+    out = d._retro_run(p, v.state, [], REF)
+    assert out["state"] == SD.INCOMPLETE and "push_code" in out["why"]
+    assert asked[0] == {"public": False}                        # parents only
+    assert order == ["rent", "push", "scrub", "terminate:p1"]
+    # a host that serves no parents: incomplete, nothing rented
+    order.clear()
+    d.host = SimpleNamespace(windows=lambda req: ({"ok": True}, {}))
+    out = d._retro_run(p, v.state, [], REF)
+    assert out["state"] == SD.INCOMPLETE and "dis_public" in out["why"] and order == []
+
+
+def test_the_retro_fetch_is_the_lane_d_parents_only_small_run():
+    """scripts/laneb_disguise_memory.py (the real _retro_run against a
+    synthetic eval host in its own process), small: the retro asks the
+    eval host for lane D's parents only, never the public half, and each
+    parent's history is cut on the host (box memory, 2026-12-29)."""
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    out = subprocess.run([sys.executable, "-P", str(root / "scripts" /
+                                                   "laneb_disguise_memory.py"), "box",
+                          "--public", "300", "--aug", "50", "--history", "500", "--dis", "120",
+                          "--dis-history", str(DR.PARENT_MAX_HISTORY + 500), "--h", "16"],
+                         capture_output=True, env=env, timeout=300, check=True)
+    res = json.loads(out.stdout.decode().strip().splitlines()[-1])
+    assert res["release_has_fix"] and res["asked_dis_public"] and not res["asked_public"]
+    assert res["sources"] == ["gift_eval_pretrain"] and res["parents"] == 120
+    assert res["copies"] == {"tsmix": 120, "tirex": 120}           # every parent, per family
+    assert res["copy_history_max"] == DR.PARENT_MAX_HISTORY

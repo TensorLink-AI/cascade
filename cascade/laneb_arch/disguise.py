@@ -5,13 +5,16 @@ only (the pod part of the retro job is :func:`.pod_job.run_job`'s ``retro``
 request).
 
 THE STATISTIC (``[lane_b_arch] disguise_mode``; default ``off``). Every
-challenger job gets, beside its live and public halves, up to
-``disguise_windows_per_family`` copies per family (``tsmix``, ``tirex``,
-``mvmix``, the owner's 2026-12-26 transforms, :func:`.augment.augment_windows`
-with one family) of public series WITHHELD from the job (the parents come
-from the suites the settlement did not draw, the host's ``dis_public``;
-never a series the job scores elsewhere, never an aug-guard parent; one
-copy per parent, the scarce ``mvmix`` served first). ``enforce``: the copies are
+challenger job gets, beside its live and public halves, ONE copy per family
+(``disguise_families``, default ``tsmix`` + ``tirex``, the owner's 2026-12-26
+transforms, :func:`.augment.augment_windows` with one family, every level
+from the history only) of EVERY public parent WITHHELD from the job
+(``disguise_windows_per_family`` 0 = all, > 0 caps each family). Owner
+2026-12-29: the parents are ONLY lane D's public eval cut (GIFT-Eval
+pretrain + rmisc: the lane D eval host's kept lane D public windows at the
+boundary block hash, the host's ``dis_public``, each history cut to
+:data:`PARENT_MAX_HISTORY`), never BOOM / TIME; never a series the job
+scores elsewhere, never an aug-guard parent. ``enforce``: the copies are
 scored windows and ride the aug windows' FRESH sandbox launch after every
 existing batch, with every check. ``shadow``: they never enter the job's
 request; the pod runs them AFTER the job's whole flow in SEPARATE launches
@@ -109,6 +112,11 @@ INFO = "disguise_retro"               # the info row's ``stale_reason`` / record
 SIDE_DIR = "laneb_disguise"
 TESTING, DECIDED, APPLIED, NO_CHAIN = "testing", "decided", "applied", "no_chain"
 Z95 = 1.6448536269514722
+# owner 2026-12-29 (box memory): the parents' histories are cut to the newest
+# PARENT_MAX_HISTORY points on the eval host (lane B's reference and kings run
+# at context 4096; a copy is scored paired, the entry and its bar on the same
+# cut). 5,000 lane D public parents then hold <= ~170 MB float64 on the box.
+PARENT_MAX_HISTORY = 4096
 FLOOR_REASON = ("no Timestral-209M runner on the lane B judge image; the entry's "
                 "disguised edge over the pinned base model (Chronos-3) is the recorded proxy")
 
@@ -139,28 +147,29 @@ def seed_of(*parts) -> int:
 def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash: str,
                   settlement: int, families: Sequence[str], per_family: int,
                   horizon: int | None = None) -> list[dict]:
-    """Up to ``per_family`` copies per family of parents drawn from ``pool``
-    (one per series, none in ``taken``), one family per parent, ``mvmix``
-    served first. Window id ``dis|<parent window id>|<family>``.
-    Deterministic in (pool, taken, seed, block hash, settlement)."""
+    """One copy per family of EVERY parent drawn from ``pool`` (owner
+    2026-12-29: every scored public window is disguised, one copy per
+    family): the parents one per series and none in ``taken``, in the
+    seeded draw order; ``per_family`` > 0 caps each family's copies (0 =
+    :data:`~cascade.shared.disguise.ALL_WINDOWS`, every parent). A parent a
+    family cannot copy is skipped for that family. Window id
+    ``dis|<parent window id>|<family>``. Deterministic in (pool, taken,
+    seed, block hash, settlement)."""
     from .augment import augment_windows
     from .windows import draw, series_key
 
     fams = SD.check_families(tuple(families))
     cands = [w for w in pool if series_key(w) not in taken]
-    if not cands or int(per_family) <= 0:
+    if not cands or int(per_family) < 0:
         return []
-    parents = draw(cands, 2 * len(fams) * int(per_family), seed=int(seed),
-                   per_source_cap=1.0, taken=set(taken))
+    parents = draw(cands, len(cands), seed=int(seed), per_source_cap=1.0, taken=set(taken))
+    cap = None if int(per_family) == SD.ALL_WINDOWS else int(per_family)
     out: list[dict] = []
-    used: set[str] = set()
     for f in family_order(fams):
-        rest = [p for p in parents if str(p["window_id"]) not in used]
-        got = augment_windows(rest, cands, block_hash=str(block_hash),
+        got = augment_windows(parents, cands, block_hash=str(block_hash),
                               settlement=int(settlement), families=(f,), horizon=horizon,
-                              limit=int(per_family))
+                              limit=cap)
         for w in got:
-            used.add(str(w["parent"]))
             w["window_id"] = f"{HALF}|{w['parent']}|{f}"
             out.append(w)
     return out
@@ -876,23 +885,40 @@ def log_retro(boundary: int, mode_: str, out: Mapping) -> None:
                 [str(d)[:16] for d in out.get("failed") or []])
 
 
-def shadow_retro_due(state_dir, boundary: int, every: int) -> bool:
-    """Shadow: the retro runs at the FIRST shadow settlement (the owner's
-    review needs one outcome), then once per ``every`` settlements when
-    ``every > 0`` (``0``, the default: never again; owner rule 2026-12-03,
-    judge pods on demand). A counter of the boundaries seen, beside the
-    state."""
+def _shadow_doc(state_dir) -> tuple[Path, dict]:
     p = record_dir(state_dir) / "retro_shadow.json"
     try:
         doc = json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         doc = {}
+    return p, doc if isinstance(doc, dict) else {}
+
+
+def shadow_retro_due(state_dir, boundary: int, every: int) -> bool:
+    """Shadow: the retro runs at the FIRST shadow settlement (the owner's
+    review needs one outcome), then once per ``every`` settlements when
+    ``every > 0`` (``0``, the default: never again; owner rule 2026-12-03,
+    judge pods on demand). A counter of the boundaries seen, beside the
+    state; a boundary already seen is never due again (a re-call). The run
+    counts only once it SUCCEEDS (:func:`shadow_retro_done`, 2026-12-29 dry
+    run: a failed first shadow retro was never retried): until then every
+    new boundary is due."""
+    p, doc = _shadow_doc(state_dir)
     seen = int(doc.get("seen") or 0)
     if int(doc.get("last_boundary") or 0) == int(boundary):
         return False
-    due = seen == 0 or (int(every) > 0 and seen % int(every) == 0)
-    _atomic(p, {"seen": seen + 1, "last_boundary": int(boundary)})
+    seen += 1
+    ok_at = doc.get("ok_seen")
+    due = ok_at is None or (int(every) > 0 and seen - int(ok_at) >= int(every))
+    _atomic(p, {**doc, "seen": seen, "last_boundary": int(boundary)})
     return due
+
+
+def shadow_retro_done(state_dir, boundary: int) -> None:
+    """Record a COMPLETE shadow retro at ``boundary`` (the interval counts
+    from here)."""
+    p, doc = _shadow_doc(state_dir)
+    _atomic(p, {**doc, "ok_seen": int(doc.get("seen") or 0), "ok_boundary": int(boundary)})
 
 
 __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RUN_KEY",
@@ -902,5 +928,5 @@ __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RU
            "family_order", "floor_record", "job_record", "judge_disguised", "live_for",
            "log_job_record", "log_retro", "mode", "note_try", "on", "pending", "reinstate_win",
            "replay", "retro_forecasts", "retro_request", "row_record", "run_checks", "run_record",
-           "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
+           "shadow_retro_done", "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
            "write_retro_record"]

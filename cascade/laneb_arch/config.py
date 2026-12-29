@@ -298,14 +298,20 @@ class ArchConfig:
     # the DISGUISED public half + the one-time retro chain replay (owner
     # 2026-12-28 ~23:40 "we need to get rid of the overfitting kings";
     # cascade/shared/disguise.py, laneb_arch/disguise.py). Main-only, never a
-    # row field: "off" (nothing), "shadow" (every job also gets
-    # disguise_windows_per_family copies per family of withheld public
-    # series, the verdict under the rule is computed and written beside the
-    # state, the signed row is the off row; the retro replay runs on ONE
-    # judge pod at the first shadow settlement, then every
-    # disguise_retro_shadow_every settlements when > 0, outcome logged), "enforce" (the verdict's public half is the disguised copies,
-    # averaged per family; the retro replay runs once at the first enforce
-    # settlement and its outcome is applied by the next fold). A family
+    # row field: "off" (nothing), "shadow" (every job also gets one copy per
+    # family of EVERY withheld parent, the verdict under the rule is computed
+    # and written beside the state, the signed row is the off row; the retro
+    # replay runs on ONE judge pod at the first shadow settlement, then every
+    # disguise_retro_shadow_every settlements when > 0, outcome logged),
+    # "enforce" (the verdict's public half is the disguised copies, averaged
+    # per family; the retro replay runs once at the first enforce settlement
+    # and its outcome is applied by the next fold; no challenger job is
+    # planned until it is applied). Owner 2026-12-29: the parents are ONLY
+    # lane D's public eval cut (GIFT-Eval pretrain + rmisc, the eval host's
+    # kept lane D public windows at the boundary block hash; never BOOM /
+    # TIME), every one of them disguised once per family
+    # (disguise_windows_per_family = 0 = all, the default; > 0 caps the
+    # copies per family), families tsmix + tirex (mvmix dropped). A family
     # short of disguise_min_per_family copies is "disguise_short" (ours,
     # retried, never charged). disguise_floor_reference: the floor
     # diagnostic's model (record only; lane B's judge image has no Timestral
@@ -315,9 +321,9 @@ class ArchConfig:
     # 2026-12-03: judge pods on demand); 0 (default) = once, 1 = every
     # settlement.
     disguise_mode: str = "off"
-    disguise_windows_per_family: int = 300
+    disguise_windows_per_family: int = 0
     disguise_min_per_family: int = 100
-    disguise_families: tuple = ("tsmix", "tirex", "mvmix")
+    disguise_families: tuple = ("tsmix", "tirex")
     disguise_floor_reference: str = "timestral-209m"
     disguise_retro_shadow_every: int = 0
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
@@ -564,8 +570,15 @@ def aug_config_problems(c: ArchConfig) -> list[str]:
 
 
 def disguise_problems(c: ArchConfig) -> list[str]:
-    """The disguised public half's knobs (owner 2026-12-28 ~23:40)."""
-    from ..shared.disguise import check_families, check_floor_reference, check_mode
+    """The disguised public half's knobs (owner 2026-12-28 ~23:40;
+    2026-12-29: ``disguise_windows_per_family`` 0 = every parent)."""
+    from ..shared.disguise import (
+        ALL_WINDOWS,
+        MAX_WINDOWS_PER_FAMILY,
+        check_families,
+        check_floor_reference,
+        check_mode,
+    )
 
     out = []
     for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
@@ -574,22 +587,20 @@ def disguise_problems(c: ArchConfig) -> list[str]:
             fn(getattr(c, k))
         except ValueError as e:
             out.append(str(e))
-    for k, lo, hi in (("disguise_windows_per_family", 1, 5000),
-                      ("disguise_min_per_family", 1, 5000),
+    for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
+                      ("disguise_min_per_family", 1, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_retro_shadow_every", 0, 10_000)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             out.append(f"{k} must be an integer in [{lo}, {hi}]")
     if isinstance(c.disguise_windows_per_family, int) \
             and isinstance(c.disguise_min_per_family, int) \
+            and c.disguise_windows_per_family != ALL_WINDOWS \
             and c.disguise_min_per_family > c.disguise_windows_per_family:
-        out.append("disguise_min_per_family must be <= disguise_windows_per_family")
+        out.append("disguise_min_per_family must be <= disguise_windows_per_family "
+                   "(when it is a cap, > 0)")
     if c.disguise_mode != "off" and c.statistic != "base_skill":
         out.append("disguise_mode shadow / enforce needs statistic = \"base_skill\"")
-    if c.disguise_mode == "enforce" and len(set(c.public_suites or ())) < 2:
-        out.append("disguise_mode = \"enforce\" needs two or more public_suites (the "
-                   "disguised copies' parents come from the suites a settlement does not "
-                   "draw)")
     return out
 
 
@@ -598,12 +609,16 @@ def disguise_on(c) -> bool:
 
 
 def disguise_parent_keep(c) -> int:
-    """The withheld public candidates the eval host is asked for (``dis_n_keep``)
-    when the disguised half is on: two parents per wanted copy (a parent no
-    family can copy is skipped; mvmix needs a multivariate one)."""
+    """The lane D public windows the eval host is asked for as the disguised
+    copies' parents when the disguised half is on (owner 2026-12-29: lane D's
+    whole kept public cut, :data:`~cascade.validator.lane_d_public.PUBLIC_KEEP_TOTAL`,
+    the same windows lane D scores; a cap > 0 is applied to the copies, not
+    the parents). 0 when off."""
     if not disguise_on(c):
         return 0
-    return 2 * len(tuple(c.disguise_families)) * int(c.disguise_windows_per_family)
+    from ..validator.lane_d_public import PUBLIC_KEEP_TOTAL
+
+    return int(PUBLIC_KEEP_TOTAL)
 
 
 AUG_ADAPTIVE_MODES = ("off", "shadow")

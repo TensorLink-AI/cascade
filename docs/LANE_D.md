@@ -744,14 +744,31 @@ signed; code `cascade/validator/lane_d_disguise.py`, shared rule
 `cascade/shared/disguise.py`):
 
 - **The rule.** The public half of a verdict is scored ONLY on disguised
-  copies of the kept public windows: the 2026-12-26 families `tsmix`,
-  `tirex` and `mvmix` (`disguise_families`), averaged per family, the
-  challenger and its bar paired on the same copy. The live half is
-  unchanged. Up to `disguise_windows_per_family` copies per family are built
-  on the eval host (parents in the block-hash rank, each copy seeded by the
-  block hash, the parent and the family); the box keeps the same number per
+  copies of the kept public windows: the 2026-12-26 families
+  (`disguise_families`; default `tsmix` and `tirex`, `mvmix` dropped by the
+  owner 2026-12-29), averaged per family, the challenger and its bar paired
+  on the same copy. The live half is unchanged. EVERY kept public window
+  (~5,000 at /3) gets one copy per family it applies to
+  (`disguise_windows_per_family = 0`, the default, owner 2026-12-29 "all
+  scored public windows"; > 0 caps it). The copies are built on the eval host
+  (parents in the block-hash rank, each copy seeded by the block hash, the
+  parent and the family; spec `lane-d-disguise-request/2`, which a pre-fix
+  host refuses); the box keeps the same number per
   family (the smallest family's count, at least `disguise_min_per_family`),
-  so the mean over the copies is exactly the per-family average. The LCB is
+  so the mean over the copies is exactly the per-family average.
+- **The levels come from the history** (owner 2026-12-29, the
+  target-leakage fix, `cascade/shared/aug_transforms.py`): every
+  data-dependent level of a transform (the tsmix mean scales, the tirex
+  censor quantile and spike std, the mvmix z-score) is computed from the
+  window's HISTORY only (a tsmix partner's from its points that land in the
+  history), and a draw is redrawn on its history only (a target that breaks
+  the public half's rules drops the copy instead). A copy's history is then
+  the same whatever the target is. The aug guard (#1149, spec
+  `lane-d-aug-request/3`) and the adaptive guard's public transforms use the
+  same levels; `levels="whole"` (the 12-26 build) is kept only for the
+  offline manifest replay. A private adaptive transform gets the cut only
+  when it declares `history_levels` (else it still computes its own levels).
+  The LCB is
   the verdict's own two-part cluster bootstrap with every copy in its
   parent's `<source>|<family>` cluster, at `public_weight`. A crown needs
   `LCB >= crown bar` and positive live and public gains, as before.
@@ -784,11 +801,42 @@ signed; code `cascade/validator/lane_d_disguise.py`, shared rule
   burned. A king's own non-finite scores fail its crown; a missing reply
   leaves the replay incomplete and it is retried at the next settlement
   (`state.disguise_retro.attempts`).
+- **While the retro is pending nothing is duelled or crowned** (dry run
+  2026-12-29). Every `enforce` settlement before the retro applies (the
+  first, and any retry) duels NOBODY against the king it may depose: the
+  queue's selection and the house challenger wait `pending_floor` (unjudged,
+  uncharged), and a clear held under the OLD rule (`gate_hold`, e.g. a
+  `bench_hold` against the deposed king) goes back to the queue, uncharged,
+  instead of being re-gated without a disguised duel (it could otherwise
+  crown and skip the swap). The next settlement judges them all afresh, on
+  the disguised half, against the survivor. The eval host must run the fixed
+  code: it gets `retro_defer` in the judge request and acknowledges it
+  (`retro_deferred`); the box refuses a reply without it
+  (`public_missing`, retried). A settlement that duels nobody keeps the
+  drawn public half (no digest to disguise it for) and the retro and floor
+  use their own copies. A re-call at an already-settled boundary scores no
+  floor reference and no chain king.
 - **Shadow.** Every settlement: the would-be verdicts beside the signed
   ones, the floor diagnostic and the full retro outcome (who would be king,
   who would burn) are logged (`lane_d_disguise*` lines) and written to
   `<state stem>_disguise/<boundary>.json`. Nothing signed, ordered,
   persisted in state or paid changes.
+
+### The flip (owner's change; both lanes)
+
+1. Release with the fixes: the lane D eval host first (copy builder,
+   `lane-d-disguise-request/2` / `lane-d-aug-request/3`, the retro deferral),
+   then the box. Shadow first.
+2. Lane D: set `[lane_d] disguise_mode = "enforce"`. The first enforce
+   settlement defers every duel, runs the retro once and applies it (swap
+   report: `ld_crown` on satellites for that report only). From the next
+   settlement the queue (and any dropped held clear) is judged against the
+   survivor on the disguised half.
+3. Lane B, in the SAME change: set `[lane_b_arch] disguise_mode = "enforce"`
+   and KEEP `judging_paused = true`. The retro runs at the next boundary
+   (exempt from the pause), the following fold restores the survivor; only
+   then clear `judging_paused` (docs/LANE_B_V2.md "The flip"), so no queued
+   job runs against the reference before the retro.
 
 ## Lane D FAQ
 

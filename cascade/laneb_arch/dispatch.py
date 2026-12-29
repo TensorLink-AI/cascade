@@ -71,7 +71,6 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
-import io
 import json
 import logging
 import os
@@ -428,7 +427,14 @@ class HostWindows:
                          timeout=timeout, check=False)
         return proc
 
-    def windows(self, request: Mapping) -> tuple[dict, dict]:
+    def _ssh_to(self, host, cmd: str, *, fh, timeout: float):
+        """``cmd`` on the host with its stdout written straight into ``fh``."""
+        from ..trainer.remote import build_ssh_argv
+
+        return self._run(build_ssh_argv(host, cmd), input=b"", stdout=fh,
+                         stderr=subprocess.PIPE, timeout=timeout, check=False)
+
+    def windows(self, request: Mapping) -> tuple[dict, Mapping]:
         host = self._host()
         tag = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:16]
         out = f"{self.cfg.eval_cache_dir.rstrip('/')}/laneb_arch/{tag}.npz"
@@ -455,15 +461,36 @@ class HostWindows:
             raise DispatchError(f"eval host windows: rc={proc.returncode} {err}") from None
         if not reply.get("ok"):
             raise DispatchError(f"eval host windows: {reply.get('error')}")
-        got = self._ssh(host, f"cat {shlex.quote(out)} && rm -f {shlex.quote(out)}",
-                        payload=b"", timeout=1800.0)
-        if got.returncode != 0:
-            raise DispatchError(f"eval host windows: npz fetch rc={got.returncode}")
-        with np.load(io.BytesIO(got.stdout), allow_pickle=False) as z:
-            arrays = {k: z[k] for k in z.files}
-        if len(arrays) != int(reply.get("arrays", -1)):
+        arrays = self._fetch_npz(host, out)
+        if len(arrays.files) != int(reply.get("arrays", -1)):
+            arrays.close()
             raise DispatchError("eval host windows: npz does not match the reply")
         return reply, arrays
+
+    def _fetch_npz(self, host, remote: str):
+        """The reply's npz streamed into a box file (``ssh cat > file``) and
+        opened LAZILY (2026-12-29 dry run, box memory: the reply was held
+        three times over, as stdout bytes, a BytesIO and a dict of every
+        array, ~2.5-3 GB for a 1.21 GB npz). Each array is read from the file
+        only when a window is joined (:func:`.host_windows.join_record`), so
+        a caller that keeps one part of the reply reads only that part. The
+        file is unlinked as soon as it is open (Linux keeps the bytes until
+        the returned ``NpzFile`` is closed or collected)."""
+        import tempfile
+
+        d = Path(self.cfg.work_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix="laneb_host_", suffix=".npz", dir=str(d))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                got = self._ssh_to(host, f"cat {shlex.quote(remote)} && "
+                                         f"rm -f {shlex.quote(remote)}", fh=fh, timeout=1800.0)
+            if got.returncode != 0:
+                raise DispatchError(f"eval host windows: npz fetch rc={got.returncode}")
+            return np.load(name, allow_pickle=False)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
 
 
 def check_live_rules_echo(request: Mapping, reply: Mapping) -> None:
@@ -492,7 +519,7 @@ def job_fetch_request(request: Mapping, key: str) -> dict:
     one = [dict(j) for j in request.get("jobs") or [] if str(j.get("key")) == str(key)]
     if not one:
         raise DispatchError(f"job {key} is not in this boundary's host request")
-    out = {k: v for k, v in request.items() if k != "stubs_only"}
+    out = {k: v for k, v in request.items() if k not in ("stubs_only", "dis_public")}
     out.update(jobs=one, public=None)
     return out
 
@@ -529,6 +556,36 @@ def dis_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     from .host_windows import join_record
 
     return [join_record(r, arrays) for r in reply.get("dis_public") or []]
+
+
+def dis_request(cfg, dcfg: DispatchConfig, p) -> dict | None:
+    """The disguised copies' parents (owner 2026-12-29: ONLY lane D's
+    public eval, GIFT-Eval pretrain + rmisc, never BOOM / TIME): lane D's
+    own public draw at the boundary block hash from the box's lane D
+    public indexes (:func:`~cascade.validator.lane_d.public_draws`, the
+    draw the lane D settlement makes), cut on the eval host from its
+    mirror to lane D's kept set (``n_keep`` =
+    :data:`~cascade.validator.lane_d_public.PUBLIC_KEEP_TOTAL`, lane D's
+    keep rule), each history cut to the newest ``max_history`` points.
+    ``None`` when the disguise is off or the box has no lane D public
+    indexes (logged: under enforce every job is then ``disguise_short``,
+    ours)."""
+    from .config import disguise_parent_keep
+    from .disguise import PARENT_MAX_HISTORY
+
+    n = disguise_parent_keep(cfg)
+    if n <= 0:
+        return None
+    if not dcfg.public_indexes:
+        log.warning("lane B arch: disguise on but no lane D public indexes in the lane D "
+                    "inputs file: no disguised parents")
+        return None
+    from ..validator.lane_d import public_draws
+    from ..validator.lane_d_public import draw_series
+
+    draws = public_draws(p.lane_d_cfg, dcfg.public_indexes, p.block_hash)
+    return {"draws": draws, "series": draw_series(draws), "n_keep": int(n),
+            "max_history": int(PARENT_MAX_HISTORY)}
 
 
 # ── vault fetches (streamed, re-hashed) ─────────────────────────────────────
@@ -1453,6 +1510,10 @@ class Dispatcher:
             rec = {"schema": DR.RETRO_SCHEMA, "mode": m, "boundary": int(boundary), **out}
             DR.log_retro(int(boundary), m, out)
             DR.write_retro_record(self.rt.state_dir, int(boundary), rec)
+            if m == "shadow" and out.get("state") == SD.COMPLETE:
+                # 2026-12-29 dry run: only a complete run counts (a failed first
+                # shadow retro is retried at the next boundary)
+                DR.shadow_retro_done(self.rt.state_dir, int(boundary))
             if m == "enforce":
                 with self.access.lock:
                     st = self.access.state()
@@ -1472,6 +1533,21 @@ class Dispatcher:
                                 why=f"{type(e).__name__}: {e}")
                     self.v._persist_lane_b()
         return rec
+
+    def retro_hold(self) -> str | None:
+        """``enforce`` with a pinned reference: why challenger jobs wait for
+        the disguise retro (its run record's state: ``testing`` / ``decided``,
+        ``testing`` before the first enforce boundary wrote it), or ``None``
+        once a fold has APPLIED it (and always under off / shadow)."""
+        from . import disguise as DR
+
+        if DR.mode(self.rt.cfg) != "enforce" or not self._reference_digest():
+            return None
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+        if rec is not None and rec.get("state") == DR.APPLIED:
+            return None
+        return DR.TESTING if rec is None else str(rec.get("state"))
 
     def retro_while_paused(self, boundary: int) -> dict | None:
         """The retro replay is EXEMPT from ``[lane_b_arch] judging_paused``
@@ -1504,9 +1580,16 @@ class Dispatcher:
             return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
                     "failed": [], "why": why, "genesis": ref}
 
-        reply, arrays = self.host.windows(self.host_request(p, [], force_public=True))
-        pool = (dis_public_windows(reply, arrays) or aug_public_windows(reply, arrays)
-                or public_windows(reply, arrays))
+        # owner 2026-12-29: the parents are ONLY lane D's public eval cut; the
+        # request asks nothing else (2026-12-29 dry run, box memory: it pulled
+        # the whole public half, 1.21 GB at public_windows 3000, to use none of it)
+        req = self.host_request(p, [], public=False)
+        if "dis_public" not in req:
+            return incomplete("no lane D public parents (no lane D public indexes)")
+        reply, arrays = self.host.windows(req)
+        if reply.get("dis_public") is None:
+            return incomplete("the eval host served no dis_public (sync its code)")
+        pool = dis_public_windows(reply, arrays)
         del reply, arrays
         fams = tuple(cfg.disguise_families)
         wins = DR.build_windows(pool, taken=set(), seed=DR.seed_of(p.block_hash, p.boundary,
@@ -1539,7 +1622,7 @@ class Dispatcher:
         key = f"disguise_retro:{p.boundary}"
         ctx = self.job_context(p, snap, [], [], None)
         tmp = Path(tempfile.mkdtemp(prefix="laneb_disguise_retro_", dir=str(self.cfg.work_dir)))
-        pod = None
+        pod = tr = None
         try:
             got = DR.retro_request(tmp / "req", key=key, windows=wins,
                                    kings=[(s, kd, a) for s, _d, kd, a in kings], ctx=ctx,
@@ -1585,6 +1668,15 @@ class Dispatcher:
             return incomplete(f"{type(e).__name__}: {e}"[:300])
         finally:
             if pod is not None:
+                # 2026-12-29 dry run: the retro pod held every past king's
+                # weights and was terminated unscrubbed; scrubbed first like
+                # every judge job (service._scrub; a failed scrub never blocks
+                # the terminate)
+                try:
+                    (tr if tr is not None else ctx.transport(pod)).scrub()
+                    emit("scrub", "ok", key)
+                except Exception as e:  # noqa: BLE001 — the terminate still runs
+                    emit("scrub", "fail", key, err=type(e).__name__)
                 try:
                     self.provider.terminate(pod.pod_id)
                     self._retro_pod(pod, alive=False)
@@ -1606,14 +1698,16 @@ class Dispatcher:
             self.v._persist_lane_b()
 
     def host_request(self, p: Prepared, jobs: Sequence[Mapping], *,
-                     force_public: bool = False) -> dict:
+                     force_public: bool = False, public: bool = True) -> dict:
+        """The boundary's eval host request: the jobs' live stubs, the public
+        half (``public`` False: none, the disguise retro's request) and, with
+        the disguise on, the disguised copies' parents (:func:`dis_request`)."""
         from ..validator.lane_d import lane_d_config_record
-        from .config import disguise_parent_keep
 
         pub = None
         suites = tuple(getattr(self.rt.cfg, "public_suites", ()) or ())
-        want_public = force_public or (self.rt.cfg.public_windows > 0
-                                       and any(not j.get("defence") for j in jobs))
+        want_public = public and (force_public or (self.rt.cfg.public_windows > 0
+                                                   and any(not j.get("defence") for j in jobs)))
         if suites and want_public:
             # owner 2026-12-23: the benchmark suites (bench_public), drawn by
             # the eval host from its pinned copy at the settlement block hash
@@ -1622,10 +1716,6 @@ class Dispatcher:
             if aug_from_other_suites(self.rt.cfg):
                 # owner 2026-12-27: the aug parents from the suites not drawn
                 pub["aug_n_keep"] = int(self.rt.cfg.aug_windows)
-            if len(set(suites)) >= 2 and disguise_parent_keep(self.rt.cfg) > 0:
-                # owner 2026-12-28 ~23:40: the disguised copies' parents, the
-                # same rule, their own count (the aug parents are unchanged)
-                pub["dis_n_keep"] = int(disguise_parent_keep(self.rt.cfg))
         elif self.cfg.public_indexes and want_public:
             from ..validator.lane_d import public_draws
             from ..validator.lane_d_public import draw_series
@@ -1643,6 +1733,10 @@ class Dispatcher:
                # 2026-12-28 (box memory): stubs only; each job fetches its
                # own drawn windows right before it runs (fetch_job_windows)
                "stubs_only": True}
+        if any(not j.get("defence") for j in jobs) or not jobs:
+            dis = dis_request(self.rt.cfg, self.cfg, p)
+            if dis is not None:
+                req["dis_public"] = dis
         # owner 2026-12-28: lane B's own live rules, sent only when they differ
         # from lane D's (so lane D's rules need no eval-host update)
         rules = live_rules_record(self.rt.cfg, p.lane_d_cfg)
@@ -1661,6 +1755,21 @@ class Dispatcher:
             # what restores the surviving king; the queue waits for unpause)
             self.retro_while_paused(boundary)
             return out
+        why = self.retro_hold()
+        if why is not None:
+            # 2026-12-29 dry run: at the flip ~27 queued jobs ran against the
+            # reference before the retro and all folded stale. Under enforce no
+            # challenger job is planned until the retro's outcome is APPLIED by
+            # a fold (the bar is then the survivor): the retro runs (its own
+            # pod), the queue waits (an earlier settlement's queued job is
+            # abandoned as stale, never charged; the entries stay open)
+            self.abandon_stale(boundary)
+            self.disguise_retro(boundary, self.chain_factory(), None)
+            emit("dispatch", "info", "", boundary=boundary, reason="disguise_retro_pending",
+                 retro=why)
+            log.warning("lane B arch: disguise retro %s: no challenger job planned at %d "
+                        "(the queue waits for the retro's fold)", why, boundary)
+            return []
         self.abandon_stale(boundary)
         chain = self.chain_factory()
         p = self.prepare(boundary, chain)
@@ -1707,6 +1816,15 @@ class Dispatcher:
         if aug_public:
             p = dc_replace(p, extra={**p.extra, "aug_public": aug_public})
         dis_public = dis_public_windows(reply, arrays)
+        if "dis_public" in req and reply.get("dis_public") is None:
+            # a host whose release predates the lane D parents (owner
+            # 2026-12-29): no disguised parents (enforce: disguise_short, ours)
+            emit("dispatch", "info", "", boundary=boundary, reason="host_without_dis_public")
+            log.warning("lane B arch: the eval host served no lane D disguise parents at %d "
+                        "(sync its code)", boundary)
+        elif reply.get("dis_public") is not None:
+            emit("dispatch", "info", "", boundary=boundary, public="disguise",
+                 windows=len(dis_public))
         if dis_public:
             # owner 2026-12-28 ~23:40: the disguised copies' parents
             p = dc_replace(p, extra={**p.extra, "dis_public": dis_public})

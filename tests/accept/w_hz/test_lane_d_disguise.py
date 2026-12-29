@@ -13,7 +13,14 @@ satellite checker (release 09f19baa) on every report:
 * ``shadow``: the signed report and receipt are byte for byte ``off``'s, the
   record beside the state holds the would-be verdicts, the floor diagnostic
   and the retro outcome (who would be king, who would burn);
-* what cannot be computed (a chain king's scores missing) retries.
+* what cannot be computed (a chain king's scores missing) retries;
+* (dry run 2026-12-29) while the retro is pending nothing is duelled or
+  crowned: the queue waits ``pending_floor`` and a held old-rule clear goes
+  back to the queue uncharged, judged afresh against the SURVIVOR at the next
+  settlement; a settlement that duels nobody keeps the drawn public half, on
+  the real offloaded path too (the eval host judges, the box forecasts only
+  the duelled digests), and a pre-fix eval host that ignores the deferral is
+  refused.
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ B2 = BOUNDARY_1 + SETTLEMENT
 PUB = {"public_weight": 0.5, "window_ratio_floor": 0.5}
 DIS = {"disguise_windows_per_family": 200, "disguise_min_per_family": 5}
 UID = {"alice": 6, "king": 7, "p0": 8, "p1": 9}
-FAMS = ("tsmix", "tirex", "mvmix")
+FAMS = ("tsmix", "tirex")             # owner 2026-12-29: the default (mvmix dropped)
 
 
 def _has(release: str) -> None:
@@ -76,8 +83,10 @@ def _floor() -> str:
     return floor_digest(band_cfg(**PUB, disguise_mode="shadow"))
 
 
-def _prior_state(path: Path, court: list[str]) -> None:
-    """KING_D ``court[0]``, its prior kings the rest (each beat the next)."""
+def _prior_state(path: Path, court: list[str], held: dict | None = None) -> None:
+    """KING_D ``court[0]``, its prior kings the rest (each beat the next).
+    ``held``: ``{name: lcb}`` open entries holding an (old-rule) first clear
+    against KING_D (``gate_hold``, a ``bench_hold``)."""
     from cascade.validator.lane_d_state import STATE_SCHEMA, save_state
 
     e, h = _ents(), house()
@@ -97,6 +106,12 @@ def _prior_state(path: Path, court: list[str]) -> None:
           "king": {**king(e[court[0]]), "since_boundary": BOUNDARY_1 - 4 * SETTLEMENT},
           "prior_kings": [king(e[n]) for n in court[1:]],
           "entries": {e[n]["digest"]: rec(e[n]) for n in court}, "king_tenure": 3}
+    for n, lcb in (held or {}).items():
+        st["entries"][e[n]["digest"]] = {
+            **rec(e[n]), "status": "hold", "reason": "bench_hold",
+            "gate_hold": {"boundary": BOUNDARY_1 - SETTLEMENT, "king_d": e[court[0]]["digest"],
+                          "lcb": float(lcb), "set_sha256": "c" * 64, "holds": 1,
+                          "report_sha256": "d" * 64}}
     path.parent.mkdir(parents=True, exist_ok=True)
     save_state(path, st)
 
@@ -196,13 +211,13 @@ DIS_LEVEL = {"house": 2.0, "p1": 1.5, "p0": 1.2, "king": 1.4, "alice": 1.4}
 
 def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), boundary=BOUNDARY_1,
          block_hash=HASH_A, write_state=True, dis_level=None, drop=(), entries=("alice",),
-         **over):
+         held=None, offloaded=False, host_defers=True, **over):
     from cascade.validator.lane_d import load_pool_for
 
     cfg = band_cfg(**PUB, **{**DIS, **over}, disguise_mode=mode)
     state = Path(tmp) / "state.json"
     if write_state:
-        _prior_state(state, list(court))
+        _prior_state(state, list(court), held)
         _crowns(state)
     e, h = _ents(), house()
     fleet = minute_fleet(bound=BOUND, sources=4, per_source=6)
@@ -218,10 +233,47 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
         dis[_floor()] = 1.3
     kw = _public(monkeypatch, block_hash, level, dis, cfg)
     uid_of = {e[n]["hotkey"]: u for n, u in UID.items()}
-    out = settle(cfg, boundary, d, [e[n] for n in entries], h, fc, uid_of, state, block_hash,
-                 **kw)
+    ents = [e[n] for n in entries]
+    if offloaded:
+        fc, kw["pool_phase"] = _host(cfg, boundary, d, ents, h, fc, uid_of, state, host_defers)
+    out = settle(cfg, boundary, d, ents, h, fc, uid_of, state, block_hash, **kw)
     assert out.report is not None
     return out, json.loads(state.read_text()), e
+
+
+def _host(cfg, boundary, pool_dir, ents, h, fc_all, uid_of, state, defers=True):
+    """The REAL offloaded path (W-OFFBOX): the box forecasts only what its
+    plan duels (lane_d_inputs._judged: judged_digests' duel + KING_D when any
+    is duelled) and the eval host judges from the JSON judge request
+    (judge_phase_of -> _judge_pools -> judged_record), both ways through
+    JSON. ``defers=False`` is a pre-fix eval host: it drops the request's
+    deferral flag and judges as before."""
+    from cascade.validator.lane_d import (
+        RETRO_DEFER_KEY,
+        _judge_pools,
+        judge_phase_of,
+        judged_digests,
+        judged_record,
+        load_pool_for,
+    )
+
+    pools = [load_pool_for(pool_dir, cfg)]
+    plan = judged_digests(cfg=cfg, boundary=boundary, boundary_ts=2_000_000_000 + 12 * boundary,
+                          state=json.loads(Path(state).read_text()), house=dict(h),
+                          entries=[dict(x) for x in ents], uid_of=dict(uid_of), armed=None)
+    live = set(plan["duel"]) | ({plan["king_d"]} if plan["duel"] else set())
+    seen = []
+
+    def pool_phase(request):
+        req = json.loads(json.dumps(request))
+        seen.append(bool(req.get(RETRO_DEFER_KEY)))
+        if not defers:
+            req.pop(RETRO_DEFER_KEY, None)
+        judged = _judge_pools(forecasts=fc_all, pools=pools, **judge_phase_of(req))
+        return json.loads(json.dumps(judged_record(judged)))
+
+    pool_phase.seen = seen
+    return {dg: fc_all[dg] for dg in sorted(live)}, pool_phase
 
 
 def _old(tmp, report) -> dict:
@@ -247,8 +299,22 @@ def _unsigned(obj):
 
 def test_a_enforce_signs_the_copies_as_the_public_rows_and_the_old_checker_rederives_them(
         tmp_path, monkeypatch):
-    # the king keeps its edge on the copies: its crown stands, no swap
-    s1, st, e = _run(tmp_path, monkeypatch, dis_level={"king": 1.0, "alice": 1.0})
+    # the king keeps its edge on the copies: its crown stands, no swap. The
+    # flip (the retro pending) duels nobody: alice waits pending_floor,
+    # uncharged, and is judged at the next settlement on the copies
+    lv = {"king": 1.0, "alice": 1.0}
+    s0, st0, e = _run(tmp_path, monkeypatch, dis_level=lv)
+    A = e["alice"]["digest"]
+    assert s0.report["verdicts"] == [] and s0.report["crowned"] is None
+    assert {"digest": A, "reason": "pending_floor"} in s0.report["skipped"]
+    assert st0["entries"][A]["status"] == "pending"
+    rr = s0.report["extensions"]["disguise_retro"]
+    assert rr["state"] == "applied" and rr["swap"] is None and rr["burned"] == {}
+    assert rr["outcome"]["survivor"] == e["king"]["digest"]
+    got = _old(tmp_path / "o0", s0.report)
+    assert got["burn"] is None and got["transient"] == "", got
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level=lv)
     rep = s1.report
     pub = rep["public"]
     kept = []
@@ -262,10 +328,9 @@ def test_a_enforce_signs_the_copies_as_the_public_rows_and_the_old_checker_reder
     ext = rep["extensions"]["disguise"]
     assert ext["families"] == fam_n and ext["per_family"] == fam_n["tsmix"]
     v = rep["verdicts"][0]
+    assert v["digest"] == A and v["king_digest"] == e["king"]["digest"]
     assert v["halves"]["public"]["n"] == len(kept)
-    rr = rep["extensions"]["disguise_retro"]
-    assert rr["state"] == "applied" and rr["swap"] is None and rr["burned"] == {}
-    assert rr["outcome"]["survivor"] == e["king"]["digest"]
+    assert rep["extensions"]["disguise_retro"]["applied_at"] == BOUNDARY_1   # once
     got = _old(tmp_path / "o", rep)
     assert got["burn"] is None and got["transient"] == "", got
     assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
@@ -403,3 +468,108 @@ def test_g_the_judge_record_takes_the_floor_rows_optionally():
             L.remote_judge(lambda req: {**base, "surprise": 1}, {})
     finally:
         L.judge_request = real
+
+
+# ── dry run 2026-12-29: the flip on the real offloaded path ────────────────
+
+
+def test_h_a_flip_that_duels_nobody_applies_the_retro_on_the_offloaded_path(tmp_path,
+                                                                           monkeypatch,
+                                                                           caplog):
+    """The dry run's blocker: production judges on the eval host and the box
+    forecasts only the duelled digests, so a settlement with no duel had no
+    digest to score the disguised half for and was refused public_missing on
+    every retry. It now keeps the drawn half, applies the retro (the swap
+    report: ld_crown on 09f19baa, that report only) and the next no-duel
+    settlement passes, with no "no judged model; retro" warning."""
+    import logging
+
+    s1, st, e = _run(tmp_path, monkeypatch, entries=(), offloaded=True)
+    rep = s1.report
+    K, P0, P1 = e["king"]["digest"], e["p0"]["digest"], e["p1"]["digest"]
+    rr = rep["extensions"]["disguise_retro"]
+    assert rr["state"] == "applied" and rr["swap"] == {"from": K, "to": P0}
+    assert rep["king_after"]["digest"] == P0 and rep["verdicts"] == []
+    assert "disguise" not in rep["extensions"]           # the drawn half, signed as off signs it
+    assert not any(w["window_id"].startswith("aug|") for s in rep["public"]["sources"]
+                   for w in s["windows"])
+    assert _court(rep) == [(P0, UID["p0"], None), (K, None, "deregistered"),
+                           (P1, UID["p1"], None)]
+    got = _old(tmp_path / "o1", rep)
+    assert got["burn"] is not None and got["burn"][0] == "ld_crown", got
+    caplog.set_level(logging.INFO, logger="cascade.validator.lane_d_disguise")
+    caplog.clear()
+    s2, st2, _ = _run(tmp_path, monkeypatch, court=("p0",), boundary=B2, block_hash=HASH_B,
+                      write_state=False, entries=(), offloaded=True)
+    assert s2.report["king_after"]["digest"] == P0 and _court(s2.report) == _court(rep)
+    assert st2["disguise_retro"]["applied_at"] == BOUNDARY_1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING
+                and "no judged model" in r.getMessage()]
+    got = _old(tmp_path / "o2", s2.report)
+    assert got["burn"] is None and got["transient"] == "", got
+
+
+def test_i_a_held_old_rule_clear_goes_back_to_the_queue_and_meets_the_survivor(tmp_path,
+                                                                              monkeypatch):
+    """The dry run's 3a6d6bcc case (a clear held under the OLD rule against
+    the king the retro deposes): at the flip it is NOT re-gated (it could
+    crown, and the swap would then be skipped); it goes back to the queue
+    unjudged and uncharged with everyone else, the retro swaps, and the next
+    settlement judges it afresh on the disguised half against the SURVIVOR.
+    The real offloaded path: the eval host acknowledges the deferral."""
+    s1, st, e = _run(tmp_path, monkeypatch, held={"alice": 0.08}, offloaded=True)
+    rep = s1.report
+    A, K, P0 = e["alice"]["digest"], e["king"]["digest"], e["p0"]["digest"]
+    assert rep["crowned"] is None and rep["verdicts"] == [] and "gate" not in rep
+    assert rep["king_after"]["digest"] == P0
+    assert rep["extensions"]["disguise_retro"]["swap"] == {"from": K, "to": P0}
+    ent = st["entries"][A]
+    assert ent["status"] == "pending" and ent["reason"] == "pending_floor"
+    assert "gate_hold" not in ent
+    assert {"digest": A, "reason": "pending_floor"} in rep["skipped"]
+    got = _old(tmp_path / "o1", rep)
+    assert got["burn"] is not None and got["burn"][0] == "ld_crown", got
+    # beside the swap's ld_crown, only what an OFF settlement that duels
+    # nobody already raises (the ld_draw / ld_embargo alerts: no cohort, so
+    # no draw record names the block hash)
+    off, _st, _e = _run(tmp_path / "off", monkeypatch, mode="off", entries=())
+    assert off.report["verdicts"] == []
+    g_off = _old(tmp_path / "o_off", off.report)
+    assert g_off["burn"] is None
+    assert {c for c, _ in got["findings"]} <= {c for c, _ in g_off["findings"]} | {"ld_crown"}
+    # next settlement: judged against the survivor p0 (never charged vs K)
+    s2, st2, _ = _run(tmp_path, monkeypatch, court=("p0",), boundary=B2, block_hash=HASH_B,
+                      write_state=False, offloaded=True)
+    (v,) = s2.report["verdicts"]
+    assert v["digest"] == A and v["king_digest"] == P0
+    assert s2.report["extensions"]["disguise"]["families"]   # on the copies
+    got = _old(tmp_path / "o2", s2.report)
+    assert got["burn"] is None and got["transient"] == "", got
+
+
+def test_j_a_pre_fix_eval_host_that_ignores_the_deferral_is_refused(tmp_path, monkeypatch):
+    """A host on the pre-fix code drops the deferral flag and would duel the
+    king the retro deposes: the box refuses its reply (infrastructure,
+    retried) before anything is written."""
+    from cascade.validator.lane_d import LaneDPublicError
+
+    with pytest.raises(LaneDPublicError, match="did not defer"):
+        _run(tmp_path, monkeypatch, held={"alice": 0.08}, offloaded=True, host_defers=False)
+    st = json.loads((Path(tmp_path) / "state.json").read_text())
+    assert st["boundary"] == BOUNDARY_1 - SETTLEMENT and "disguise_retro" not in st
+
+
+def test_k_shadow_and_off_never_defer(tmp_path, monkeypatch):
+    """The deferral exists only while an ENFORCE retro is pending: shadow and
+    off judge the queue and re-gate a held clear exactly as before (the
+    judge request carries no flag)."""
+    from cascade.validator.lane_d import RETRO_DEFER_KEY, judge_request
+
+    for mode in ("off", "shadow"):
+        s1, st, e = _run(tmp_path / mode, monkeypatch, mode=mode)
+        assert [v["digest"] for v in s1.report["verdicts"]] == [e["alice"]["digest"]], mode
+    phase = {"cfg": band_cfg(**PUB), "boundary": 1, "boundary_ts": None,
+             "boundary_block_hash": None, "max_channels": None, "armed_fields": None,
+             "state": {}, "entries": [], "uid_of": {}, "pub": None, "crown_bar": 0.03}
+    assert RETRO_DEFER_KEY not in judge_request(phase)
+    assert judge_request({**phase, RETRO_DEFER_KEY: True})[RETRO_DEFER_KEY] is True

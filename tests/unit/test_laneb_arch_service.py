@@ -907,13 +907,19 @@ def test_twins_withheld_partners_public_and_a_fresh_launch_layout(tmp_path, monk
     scored = {w["window_id"] for w in ctx.public if _hk(w["history"]) in req_hashes}
     assert seen["partners"] and set(seen["partners"]) <= pub_ids
     assert not set(seen["partners"]) & (live_ids | scored)
-    # never an aug target in histories.npz (a censored point sits at a history quantile)
+    # never an aug target in histories.npz (a censored point sits at a history
+    # quantile; since 2026-12-29 the censor level is a HISTORY quantile, so a
+    # fully censored target may hold only history values)
+    checked = 0
     for i in idx:
         t = aug_at[_hk(hists[i])]["target"]
         own = t[np.isfinite(t) & ~np.isin(t, hists[i])]
-        assert own.size
+        if not own.size:
+            continue
+        checked += 1
         for h in hists:
             assert not np.isin(own, h).any()
+    assert checked >= len(idx) // 2
     # the fresh launch: aug windows only there (with decoys), every audit there
     fresh = spec["fresh"]
     main = {i for b in spec["order"] for i in b}

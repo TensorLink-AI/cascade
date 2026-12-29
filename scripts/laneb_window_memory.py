@@ -159,6 +159,19 @@ def box(argv) -> int:
     hw = D.HostWindows(dcfg)
     hw._host = lambda: SimpleNamespace(workdir="/w", remote_python="python")
     hw._ssh = ssh                     # the eval host process, then ``ssh cat`` = a file read
+    if hasattr(hw, "_ssh_to"):
+        # 2026-12-29: the npz is streamed into a box file (``ssh cat > file``)
+        def ssh_to(_host, cmd, *, fh, timeout):
+            import shutil
+
+            local = served.pop("last")
+            served["npz_bytes"] = max(served["npz_bytes"], local.stat().st_size)
+            with local.open("rb") as src:
+                shutil.copyfileobj(src, fh, 1 << 20)
+            local.unlink()
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        hw._ssh_to = ssh_to
     trace = {"job_peak_mb": 0.0, "drawn": []}
 
     def run_job(ctx, k):

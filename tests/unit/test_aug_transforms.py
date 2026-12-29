@@ -159,7 +159,7 @@ def test_make_copy_is_the_1226_transform_of_history_and_target_together(fam, C):
     S, L = T.window_series(w, 48)
     seed = 1234
     got = T.make_copy(fam, S, L, np.random.default_rng(seed), pool, min_finite_history=32,
-                      max_draws=16)
+                      max_draws=16, levels="whole")
     assert got is not None
     hist, tgt, rec = got
     rng = np.random.default_rng(seed)
@@ -181,14 +181,22 @@ def test_an_unchanged_draw_is_redrawn_never_returned():
     are redrawn: a copy equal to its parent is not a disguise."""
     S, L = T.window_series(_window(1, 300, 48, 2), 48)
     pool = [T.window_series(_window(1, 300, 48, 3))[0]]
+    made = 0
     for seed in range(40):
         for fam in ("tsmix", "tirex"):
-            got = T.make_copy(fam, S, L, np.random.default_rng(seed), pool,
-                              min_finite_history=32, max_draws=16)
-            assert got is not None
-            assert not np.allclose(np.concatenate(got[:2], axis=1), S, equal_nan=True)
-            if fam == "tsmix":
-                assert got[2]["k"] >= 2
+            for levels in ("whole", "history"):
+                got = T.make_copy(fam, S, L, np.random.default_rng(seed), pool,
+                                  min_finite_history=32, max_draws=16, levels=levels)
+                if levels == "history" and got is None:
+                    continue                    # dropped on its target (never redrawn)
+                assert got is not None
+                made += levels == "history"
+                assert not np.allclose(np.concatenate(got[:2], axis=1), S, equal_nan=True)
+                if levels == "history":         # the history itself is disguised
+                    assert not np.allclose(got[0], S[:, -got[0].shape[1]:], equal_nan=True)
+                if fam == "tsmix":
+                    assert got[2]["k"] >= 2
+    assert made >= 60
 
 
 def test_which_families_apply():
@@ -202,3 +210,112 @@ def test_which_families_apply():
                        min_finite_history=32, max_draws=16) is None
     assert T.make_copy("tsmix", np.ones((1, 300)), 250, np.random.default_rng(0), (),
                        min_finite_history=32, max_draws=16) is None
+
+
+# ── owner 2026-12-29: every level from the HISTORY (the target-leakage fix) ──
+
+
+def _with_target(w: dict, tgt) -> dict:
+    return {**w, "target": np.asarray(tgt, dtype=np.float64)}
+
+
+def _targets(w: dict, n: int = 6) -> list:
+    """``n`` very different targets for ``w`` (same shape): rescaled,
+    shifted, reversed, noisy, a spike, a trend."""
+    t = np.asarray(w["target"], dtype=np.float64)
+    rng = np.random.default_rng(99)
+    ramp = np.linspace(0.0, 1.0, t.shape[-1])
+    return [t * 50.0, t - 1e3, t[..., ::-1], t + rng.normal(0, 5.0, t.shape),
+            np.where(ramp > 0.5, t * 20.0, t), t + 200.0 * ramp][:n]
+
+
+@pytest.mark.parametrize("fam,C", [("tsmix", 1), ("tsmix", 3), ("tirex", 1), ("tirex", 3),
+                                   ("mvmix", 3)])
+def test_the_disguised_history_is_identical_when_only_the_target_changes(fam, C):
+    """levels="history" (the scorers' default): the copy's history is a
+    function of the parent's history (and the partners' history-side points)
+    alone. Changing ONLY the parent's target never changes it."""
+    made = 0
+    for seed in range(30):
+        w = _window(C, 300, 48, seed)
+        pool = [T.window_series(_window(C, 280 + 10 * i, 48, 100 + i))[0] for i in range(4)]
+        S, L = T.window_series(w, 48)
+        base = T.make_copy(fam, S, L, np.random.default_rng(seed), pool,
+                           min_finite_history=32, max_draws=16)
+        for tgt in _targets(w):
+            S2, L2 = T.window_series(_with_target(w, tgt), 48)
+            assert L2 == L and np.array_equal(S2[:, :L], S[:, :L])
+            got = T.make_copy(fam, S2, L2, np.random.default_rng(seed), pool,
+                              min_finite_history=32, max_draws=16)
+            if base is None or got is None:
+                continue                         # dropped on a target rule: no copy
+            made += 1
+            assert np.array_equal(got[0], base[0], equal_nan=True), (fam, C, seed)
+            assert json.dumps(got[2], sort_keys=True) == json.dumps(base[2], sort_keys=True)
+    assert made >= 100                           # not vacuous
+
+
+@pytest.mark.parametrize("fam,C", [("tsmix", 1), ("tirex", 1), ("mvmix", 3)])
+def test_whole_window_levels_leak_the_target_into_the_history(fam, C):
+    """The bug the history levels fix: with the 12-26 whole-window levels
+    the copy's history moves when only the target changes."""
+    moved = 0
+    for seed in range(30):
+        w = _window(C, 300, 48, seed)
+        pool = [T.window_series(_window(C, 280 + 10 * i, 48, 100 + i))[0] for i in range(4)]
+        S, L = T.window_series(w, 48)
+        base = T.make_copy(fam, S, L, np.random.default_rng(seed), pool,
+                           min_finite_history=32, max_draws=16, levels="whole")
+        S2, _ = T.window_series(_with_target(w, np.asarray(w["target"]) * 50.0), 48)
+        got = T.make_copy(fam, S2, L, np.random.default_rng(seed), pool,
+                          min_finite_history=32, max_draws=16, levels="whole")
+        if base is not None and got is not None and base[0].shape == got[0].shape \
+                and not np.allclose(base[0], got[0], equal_nan=True):
+            moved += 1
+    assert moved >= 5
+
+
+def test_the_history_levels_use_only_the_history_side_points():
+    """tsmix: the parent's scale is its history's mean |x| and a partner's the
+    mean |x| of its points that land in the history (end-aligned); tirex: the
+    censor threshold is the history's quantile; mvmix: the z-score is the
+    history's. hist_len=None is the 12-26 function exactly."""
+    S, L = T.window_series(_window(1, 300, 48, 4), 48)
+    part = T.window_series(_window(1, 260, 30, 5))[0]       # 290 points, end-aligned
+    seed = next(s for s in range(200)
+                if int(np.random.default_rng(s).integers(1, T.K_MAX + 1)) == 2)
+    y, rec = T.tsmix(S, [part], np.random.default_rng(seed), hist_len=L)
+    w0, w1 = rec["weights"]
+    h = S.shape[1] - L
+    want = (w0 * S[0, -290:] / T.mean_abs(S[:, :L])[0]
+            + w1 * part[0] / T.mean_abs(part[:, :part.shape[1] - h])[0]) \
+        * T.mean_abs(S[:, :L])[0]
+    assert np.allclose(y[0, -290:], want)
+    x = S[0].copy()
+    got, r = T.censor(x, np.random.default_rng(3), hist_len=L)
+    assert r["thr"] == float(np.quantile(x[:L], r["q"]))
+    ya, _ = T.tsmix(S, [part], np.random.default_rng(seed))
+    yb, _ = T.tsmix(S, [part], np.random.default_rng(seed), hist_len=None)
+    assert np.array_equal(ya, yb, equal_nan=True)
+    with pytest.raises(ValueError):
+        T.make_copy("tirex", S, L, np.random.default_rng(0), min_finite_history=32,
+                    max_draws=16, levels="target")
+
+
+def test_a_history_copy_is_dropped_not_redrawn_on_its_target():
+    """levels="history": a draw whose TARGET breaks a scoring rule gives no
+    copy (a redraw would make the kept history depend on the target); a
+    draw whose history equals the parent's is redrawn."""
+    S, L = T.window_series(_window(1, 300, 48, 6), 48)
+    X = S.copy()
+    X[:, :L] = X[:, :L] * 1.1
+    X[:, L:] = 7.0                                            # a constant target
+    assert T.copy_problem(X, S, L, 32, "history") is None     # kept (a censored truth)
+    assert T.copy_problem(X, S, L, 32, "whole") == ("redraw", "target_constant")
+    X[:, L:] = np.nan                                         # no finite target point
+    assert T.copy_problem(X, S, L, 32, "history") == ("drop", "target_unscorable")
+    assert T.copy_problem(X, S, L, 32, "whole") == ("redraw", "target_unscorable")
+    Y = S.copy()
+    Y[:, L:] = Y[:, L:] * 2.0                                # history unchanged
+    assert T.copy_problem(Y, S, L, 32, "history") == ("redraw", "unchanged")
+    assert T.copy_problem(Y, S, L, 32, "whole") is None

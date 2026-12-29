@@ -32,7 +32,9 @@ def test_the_defaults_are_off():
     d = LaneDConfig()
     assert (d.disguise_mode, d.disguise_windows_per_family, d.disguise_min_per_family,
             d.disguise_families, d.disguise_floor_reference, d.disguise_floor_live) == (
-        "off", 300, 100, ("tsmix", "tirex", "mvmix"), "timestral-209m", True)
+        "off", D.ALL_WINDOWS, 100, D.DEFAULT_FAMILIES, "timestral-209m", True)
+    # owner 2026-12-29: mvmix dropped; every kept public window disguised (0 = all)
+    assert D.DEFAULT_FAMILIES == ("tsmix", "tirex") and D.ALL_WINDOWS == 0
     cfg = parse_lane_d({"public_weight": 0.8})
     assert not LD.disguise_on(cfg) and LD.disguise_request(cfg, contexts=[4096]) is None
     # on, but no public half: nothing runs
@@ -53,10 +55,11 @@ def test_every_knob_parses_through_the_chain_loader_and_round_trips():
 
 
 @pytest.mark.parametrize("bad", [{"disguise_mode": "on"}, {"disguise_mode": 1},
-                                 {"disguise_windows_per_family": 0},
-                                 {"disguise_windows_per_family": 5001},
+                                 {"disguise_windows_per_family": -1},
+                                 {"disguise_windows_per_family": 100_001},
                                  {"disguise_min_per_family": 0},
-                                 {"disguise_min_per_family": 400},
+                                 {"disguise_min_per_family": 400,
+                                  "disguise_windows_per_family": 300},
                                  {"disguise_families": []}, {"disguise_families": ["x"]},
                                  {"disguise_families": ["tsmix", "tsmix"]},
                                  {"disguise_floor_reference": "chronos-3"},
@@ -117,6 +120,22 @@ def test_the_builder_makes_up_to_n_copies_per_family_deterministically():
     assert [w["window_id"] for w in c] != [w["window_id"] for w in a]
 
 
+def test_per_family_zero_disguises_every_kept_public_window_once_per_family():
+    """Owner 2026-12-29 "all scored public windows": 0 = every parent the
+    family applies to, one copy each; the cap still applies when > 0."""
+    ps = _parents(40)
+    allw = LD.build_disguised_windows(ps, block_hash=HASH, per_family=D.ALL_WINDOWS,
+                                      families=D.DEFAULT_FAMILIES, max_history=4096)
+    n = {f: sum(1 for w in allw if w["aug_family"] == f) for f in D.DEFAULT_FAMILIES}
+    assert n["tirex"] == len(ps)                             # tirex applies to every parent
+    assert 0 < n["tsmix"] <= len(ps)
+    assert len({(w["parent"], w["aug_family"]) for w in allw}) == len(allw)
+    capped = LD.build_disguised_windows(ps, block_hash=HASH, per_family=7,
+                                        families=D.DEFAULT_FAMILIES, max_history=4096)
+    assert {f: sum(1 for w in capped if w["aug_family"] == f)
+            for f in D.DEFAULT_FAMILIES} == {"tsmix": 7, "tirex": 7}
+
+
 def test_a_copy_is_the_12_26_aug_guards_copy_of_that_parent_and_family():
     ps = _parents(30)
     old = {w["parent"]: w for w in A.build_aug_windows(ps, block_hash=HASH, n=30,
@@ -138,7 +157,11 @@ def test_the_spec_round_trips_through_the_eval_hosts_check():
     assert LD.check_disguise_request(json.loads(json.dumps(spec))) == spec
     assert [m.name for m in LD.spec_panel(spec)] == ["timestral-209m"]
     assert LD.floor_digest(cfg).startswith("honest:timestral-209m@9874d252ab0a")
-    for bad in ({**spec, "schema": "x"}, {**spec, "per_family": 0},
+    assert spec["schema"] == "lane-d-disguise-request/2" and spec["levels"] == "history"
+    assert spec["per_family"] == 0 and spec["families"] == ["tsmix", "tirex"]   # all, 2 fams
+    for bad in ({**spec, "schema": "x"}, {**spec, "schema": "lane-d-disguise-request/1"},
+                {**spec, "per_family": -1}, {**spec, "levels": "whole2"},
+                {k: v for k, v in spec.items() if k != "levels"},
                 {**spec, "families": ["x"]}):
         with pytest.raises(ValueError):
             LD.check_disguise_request(bad)
@@ -199,6 +222,7 @@ def _cfg(**kw):
 
     return parse_lane_d({"public_weight": 0.8, "disguise_mode": "enforce",
                          "disguise_min_per_family": 5, "disguise_windows_per_family": 300,
+                         "disguise_families": list(D.DISGUISE_FAMILIES),
                          "window_ratio_floor": 0.5, **kw})
 
 
@@ -517,3 +541,33 @@ def test_the_box_asks_judged_models_first_and_refuses_only_under_enforce():
     src = _src(_cfg(), _Host(fail={"old": "aug_failed"}))
     assert "old" in src._disguise_half({}, ["e", "k"], [], {"e": 4096, "k": 4096},
                                        {"old": 4096}, **kw)["errors"]
+
+
+def test_a_recall_at_a_settled_boundary_scores_no_extra_model(monkeypatch):
+    """Dry run 2026-12-29: a re-call at an already-settled boundary (a restart
+    after the publish) re-scored the floor reference on the eval host and,
+    under shadow, every crown-chain king (purged ones re-fetched). The
+    persisted report is returned, so nothing extra is asked."""
+    import cascade.validator.lane_d_disguise as LDm
+
+    monkeypatch.setattr(LDm, "crown_index", lambda _p: {"genesis": "h" * 64, "crowns": [
+        {"challenger": "c" * 64, "opponent": "h" * 64}]})
+    src = _src(_cfg(disguise_mode="shadow"), _Host())
+    src.state_path = "/nonexistent/state.json"
+    state = {"boundary": 100, "house": {"digest": "h" * 64}, "entries": {}}
+    house = {"digest": "h" * 64}
+    fresh = src._disguise_extra(state, house, [4096], 101)
+    assert LD.floor_digest(src.cfg.lane_d) in fresh and "c" * 64 in fresh
+    assert src._disguise_extra(state, house, [4096], 100) == {}        # settled
+    assert src._disguise_extra(state, house, [4096], 99) == {}
+    assert src._floor_need()                                          # asked when fresh only
+
+
+def test_disguised_pub_keeps_the_drawn_half_when_nobody_is_judged():
+    """Dry run 2026-12-29 (the blocker): an enforce settlement that duels
+    nobody (production: the box forecasts only the duelled digests) keeps the
+    drawn public half instead of refusing public_missing on every retry."""
+    pub = _pub()
+    dis = _dis(pub, {"k": 1.0})
+    assert LD.disguised_pub(pub, dis, cfg=_cfg(), block_hash=HASH, digests=[]) is pub
+    assert LD.disguised_pub(pub, None, cfg=_cfg(), block_hash=HASH, digests=[]) is pub

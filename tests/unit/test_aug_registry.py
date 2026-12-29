@@ -187,3 +187,50 @@ def test_apply_checked_enforces_the_nan_rule():
     assert R.apply_checked(t2, S, np.random.default_rng(0))[0] is None
     t3 = R.Transform(name="shape", origin="private", fn=lambda S, rng, pool: (S[:, :2], {}))
     assert R.apply_checked(t3, S, np.random.default_rng(0)) == (None, "shape")
+
+
+# ── owner 2026-12-29: the levels come from the history (aug_transforms) ────
+
+
+def test_public_copies_keep_their_history_when_only_the_target_changes():
+    """R.make_copy (the adaptive guard's builder) with the scorers' default
+    levels="history": a public transform's copy history does not move when
+    only the parent's target does."""
+    made = 0
+    for i in range(20):
+        w = _win(i, nan=False)
+        w2 = {**w, "target": np.asarray(w["target"]) * 40.0 - 7.0}
+        S, L = T.window_series(w)
+        S2, _ = T.window_series(w2)
+        for name in ("tsmix", "tirex"):
+            t = R.PUBLIC[name]
+            pool = [T.window_series(_win(100 + i, nan=False))[0]] if t.needs_pool else ()
+            a = R.make_copy(t, S, L, np.random.default_rng(i), pool, min_finite_history=32,
+                            max_draws=16)
+            b = R.make_copy(t, S2, L, np.random.default_rng(i), pool, min_finite_history=32,
+                            max_draws=16)
+            if a is None or b is None:
+                continue
+            made += 1
+            assert np.array_equal(a[0], b[0], equal_nan=True), (name, i)
+    assert made >= 30
+
+
+def test_a_private_transform_gets_the_cut_only_when_it_declares_history_levels():
+    S = np.arange(1.0, 41.0)[None, :]
+    seen = {}
+
+    def fn(S, rng, pool, hist_len=None):
+        seen["hist_len"] = hist_len
+        return S * 2.0, {}
+
+    old = R.Transform(name="old", origin="private", fn=lambda S, rng, pool: (S * 2.0, {}))
+    new = R.Transform(name="new", origin="private", fn=fn, history_levels=True)
+    assert R.make_copy(old, S, 30, np.random.default_rng(0), min_finite_history=8,
+                       max_draws=2) is not None                  # called as before
+    assert R.make_copy(new, S, 30, np.random.default_rng(0), min_finite_history=8,
+                       max_draws=2) is not None and seen["hist_len"] == 30
+    R.make_copy(new, S, 30, np.random.default_rng(0), min_finite_history=8, max_draws=2,
+                levels="whole")
+    assert seen["hist_len"] is None
+    assert R.PUBLIC["tirex"].history_levels and not old.history_levels

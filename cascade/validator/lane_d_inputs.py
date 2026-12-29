@@ -1220,12 +1220,15 @@ class LaneDInputsSource:
 
         return {panel_id(m): int(m.context)}
 
-    def _disguise_extra(self, state: Mapping, house: Mapping, armed: Sequence[int]
-                        ) -> dict[str, int]:
+    def _disguise_extra(self, state: Mapping, house: Mapping, armed: Sequence[int],
+                        boundary: int | None = None) -> dict[str, int]:
         """``{digest: context}`` of the models the disguised copies are scored
         for besides the judged ones (:meth:`_public`): the floor reference and,
         while the retro replay runs (shadow: always; enforce: until applied),
-        every model of the crown chain at its effective context. Never raises."""
+        every model of the crown chain at its effective context. Nothing at a
+        ``boundary`` already settled (dry run 2026-12-29: a re-call re-scored
+        the floor and re-fetched purged kings; the persisted report is
+        returned, nothing is scored). Never raises."""
         from .lane_d_disguise import (
             chain_digests,
             crown_index,
@@ -1236,6 +1239,8 @@ class LaneDInputsSource:
 
         ld = self.cfg.lane_d
         if not disguise_on(ld):
+            return {}
+        if boundary is not None and already_settled(state, int(boundary)):
             return {}
         out: dict[str, int] = {}
         try:
@@ -1328,7 +1333,7 @@ class LaneDInputsSource:
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs, aug=aug,
             king=None if kd == str(house.get("digest")) else kd,
-            disguise_extra=self._disguise_extra(state, house, ctxs))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b))
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
@@ -1365,7 +1370,10 @@ class LaneDInputsSource:
             # a re-call at a settled boundary judges nothing: no guard bundle
             guard=(None if already_settled(state, b)
                    else self._guard_request(b, block_hash, ctxs)),
-            guard_need=guard_need, floor_need=self._floor_need())
+            # dry run 2026-12-29: a re-call at a settled boundary scores no
+            # floor reference either (settle_lane_d returns the persisted report)
+            guard_need=guard_need,
+            floor_need={} if already_settled(state, b) else self._floor_need())
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1441,7 +1449,7 @@ class LaneDInputsSource:
         forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs,
-            disguise_extra=self._disguise_extra(state, house, ctxs))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b))
         # W3b6a: the bench host sweeps each digest at the context it is
         # forecast at (the same map, once per settlement).
         set_contexts = getattr(self._bench_host, "set_contexts", None)

@@ -82,3 +82,7 @@ tests/unit/aug_private_fixture.py
 cascade/shared/disguise.py
 cascade/laneb_arch/disguise.py
 tests/unit/test_laneb_arch_disguise.py
+# Owner 2026-12-29 pre-enforce fixes: the disguise parents are lane D's public eval cut
+# (GIFT-Eval pretrain + rmisc) served by the eval host (host_windows dis_public); the retro
+# fetches only them, streamed and read lazily (box memory measured by this script).
+scripts/laneb_disguise_memory.py

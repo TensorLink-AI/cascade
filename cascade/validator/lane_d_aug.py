@@ -70,7 +70,10 @@ from ..shared import aug_transforms as T
 AUG_TAG = "lane-d-aug/2"
 AUG_MODES = ("off", "shadow", "enforce")
 FAMILIES = T.FAMILIES                           # tsmix, tirex, mvmix (one per copy)
-AUG_REQUEST_SCHEMA = "lane-d-aug-request/2"     # the box's aug spec
+# /3 (owner 2026-12-29): the spec names the copies' ``levels`` ("history":
+# every level from the history, aug_transforms); a pre-/3 host refuses it, so
+# it never builds whole-window copies for this box
+AUG_REQUEST_SCHEMA = "lane-d-aug-request/3"     # the box's aug spec
 AUG_COMMAND_SCHEMA = "lane-d-aug-command/1"     # the eval host's `aug` request
 AUG_REPLY_SCHEMA = "lane-d-aug-reply/1"
 AUG_CUT_SCHEMA = "lane-d-aug-cut/1"             # the eval host's aug window cache key
@@ -100,7 +103,7 @@ def aug_request(cfg, *, contexts: Sequence[int]) -> dict | None:
     ctx = max([int(c) for c in contexts] or [4096])
     return {"schema": AUG_REQUEST_SCHEMA, "tag": AUG_TAG, "windows": int(cfg.aug_windows),
             "families": [str(f) for f in cfg.aug_families],
-            "max_history": int(min(ctx, AUG_MAX_HISTORY))}
+            "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history"}
 
 
 def check_aug_request(spec) -> dict:
@@ -115,6 +118,8 @@ def check_aug_request(spec) -> dict:
     if not isinstance(fams, list) or not fams or any(f not in FAMILIES for f in fams) \
             or len(set(fams)) != len(fams):
         raise ValueError(f"aug spec families must be a non-empty subset of {FAMILIES}")
+    if spec.get("levels") not in T.LEVELS:
+        raise ValueError(f"aug spec levels must be one of {list(T.LEVELS)}")
     return spec
 
 
@@ -155,13 +160,16 @@ def _series_id(w: Mapping) -> str:
 
 
 def build_aug_windows(parents: Sequence[Mapping], *, block_hash: str, n: int,
-                      families: Sequence[str], max_history: int) -> list[dict]:
+                      families: Sequence[str], max_history: int,
+                      levels: str = "history") -> list[dict]:
     """Up to ``n`` aug windows (``window_id`` order), one per parent: the
     parents (the kept public windows) in :func:`parent_rank` order until
     ``n`` are built (a parent no family can copy is skipped). The ``tsmix``
     partners are the other parents of the same dataset and channel count
     (whole windows, history cut to ``max_history``). Deterministic in
-    (parents, block hash, n, families, max_history)."""
+    (parents, block hash, n, families, max_history, levels); ``levels``:
+    :func:`cascade.shared.aug_transforms.make_copy`'s (the guard scores
+    ``"history"`` copies, owner 2026-12-29)."""
     for f in families:
         if f not in FAMILIES:
             raise ValueError(f"unknown augmentation family {f!r}")
@@ -187,7 +195,7 @@ def build_aug_windows(parents: Sequence[Mapping], *, block_hash: str, n: int,
                                                                           "order"))):
             made = T.make_copy(fam, S, L, np.random.default_rng(_seed(block_hash, pid, fam)),
                                pool, min_finite_history=MIN_FINITE_HISTORY,
-                               max_draws=MAX_DRAWS)
+                               max_draws=MAX_DRAWS, levels=levels)
             if made is None:
                 continue
             hist, tgt, _rec = made
@@ -245,7 +253,9 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         wins, info = got[0], {**dict((got[1].get("info") or [{}])[0]), "cached": True}
     else:
         parents = parents_of()
-        if spec.get("schema") == "lane-d-disguise-request/1":
+        from .lane_d_disguise import REQUEST_SCHEMA as DISGUISE_REQUEST_SCHEMA
+
+        if spec.get("schema") == DISGUISE_REQUEST_SCHEMA:
             # owner 2026-12-28 ~23:40: the disguised public half's copies
             # (cascade/validator/lane_d_disguise.py), per family
             from .lane_d_disguise import build_disguised_windows
@@ -253,11 +263,13 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
             wins = build_disguised_windows(parents, block_hash=str(block_hash),
                                            per_family=int(spec["per_family"]),
                                            families=list(spec["families"]),
-                                           max_history=int(spec["max_history"]))
+                                           max_history=int(spec["max_history"]),
+                                           levels=str(spec["levels"]))
         else:
             wins = build_aug_windows(parents, block_hash=str(block_hash),
                                      n=int(spec["windows"]), families=list(spec["families"]),
-                                     max_history=int(spec["max_history"]))
+                                     max_history=int(spec["max_history"]),
+                                     levels=str(spec["levels"]))
         fam: dict[str, int] = {}
         for w in wins:
             fam[w["aug_family"]] = fam.get(w["aug_family"], 0) + 1
