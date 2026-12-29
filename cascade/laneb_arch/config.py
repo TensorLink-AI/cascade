@@ -333,11 +333,28 @@ class ArchConfig:
     # 2026-12-03: judge pods on demand); 0 (default) = once, 1 = every
     # settlement.
     disguise_mode: str = "off"
-    disguise_windows_per_family: int = 0
+    # owner 2026-12-29 ~13:40: 1,000 per group by default (0 = every parent)
+    disguise_windows_per_family: int = 1000
     disguise_min_per_family: int = 100
     disguise_families: tuple = ("tsmix", "tirex")
     disguise_floor_reference: str = "timestral-209m"
     disguise_retro_shadow_every: int = 0
+    # owner 2026-12-29 ~13:00 UTC (the duel rule, cascade/shared/disguise.py;
+    # identical to lane D): the disguised half's per-window statistic is the
+    # difference in Timestral units (the reference forecast on every copy by
+    # the lane D eval host, laneb_arch/host_reference.py; a copy without a
+    # usable reference score is dropped), a crown needs its LCB >=
+    # disguise_margin (3%; never below the signed gain_margin), the half
+    # pools disguise_hidden_k private transforms per job (one salted seed; 0 =
+    # the public families only; > 0 needs aug_private_dir) and the one-time
+    # retro replays the chain on disguise_retro_seeds seeds, a crown standing
+    # on >= 2/3 of them.
+    disguise_margin: float = 0.03
+    disguise_hidden_k: int = 4
+    disguise_retro_seeds: int = 3
+    # owner review 2026-12-29: incomplete enforce retro attempts before a past
+    # king with no forecasts fails its crown (alerted: laneb_disguise_retro_stuck)
+    disguise_retro_max_attempts: int = 8
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -616,19 +633,25 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         MAX_WINDOWS_PER_FAMILY,
         check_families,
         check_floor_reference,
+        check_hidden_k,
+        check_margin,
         check_mode,
+        check_retro_seeds,
     )
 
     out = []
     for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
-                  (check_floor_reference, "disguise_floor_reference")):
+                  (check_floor_reference, "disguise_floor_reference"),
+                  (check_margin, "disguise_margin"), (check_hidden_k, "disguise_hidden_k"),
+                  (check_retro_seeds, "disguise_retro_seeds")):
         try:
             fn(getattr(c, k))
         except ValueError as e:
             out.append(str(e))
     for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_min_per_family", 1, MAX_WINDOWS_PER_FAMILY),
-                      ("disguise_retro_shadow_every", 0, 10_000)):
+                      ("disguise_retro_shadow_every", 0, 10_000),
+                      ("disguise_retro_max_attempts", 1, 1_000)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             out.append(f"{k} must be an integer in [{lo}, {hi}]")
@@ -640,6 +663,9 @@ def disguise_problems(c: ArchConfig) -> list[str]:
                    "(when it is a cap, > 0)")
     if c.disguise_mode != "off" and c.statistic != "base_skill":
         out.append("disguise_mode shadow / enforce needs statistic = \"base_skill\"")
+    if c.disguise_mode != "off" and not c.disguise_floor_reference:
+        out.append("disguise_mode shadow / enforce needs disguise_floor_reference (the "
+                   "statistic is in its units)")
     return out
 
 

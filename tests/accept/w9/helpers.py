@@ -65,7 +65,10 @@ LANE_D_AUDIT_ALLOWED = ("cascade.eval.bootstrap", "cascade.shared.sr25519",
                         # ([lane_d] live_multichannel), pure like the bands'
                         "cascade.shared.lane_d_panels",
                         "cascade.shared.config.lane_d", "cascade.audit.checks",
-                        "cascade.audit.lane_d_chain")
+                        "cascade.audit.lane_d_chain",
+                        # owner 2026-12-29 ~13:00 (the duel rule): the encoding of
+                        # the disguised public rows, pure (numpy + the bootstrap)
+                        "cascade.shared.disguise")
 
 
 def forbidden(name: str) -> bool:

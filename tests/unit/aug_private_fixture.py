@@ -18,30 +18,36 @@ def _std(x):
     return s if s > 0 else 1.0
 
 
-def scale_noise(S, rng, pool=()):
+# owner review 2026-12-29: every level from the HISTORY (``hist_len``; None =
+# the whole window, the 12-26 build), so each declares history_levels
+
+
+def scale_noise(S, rng, pool=(), hist_len=None):
     rel = float(rng.uniform(0.02, 0.08))
-    return S + rng.normal(0.0, 1.0, S.shape) * rel * np.array([_std(r) for r in S])[:, None], \\
+    H = S[:, :hist_len]
+    return S + rng.normal(0.0, 1.0, S.shape) * rel * np.array([_std(r) for r in H])[:, None], \\
         {"rel": rel}
 
 
-def offset(S, rng, pool=()):
+def offset(S, rng, pool=(), hist_len=None):
     k = float(rng.uniform(-1.0, 1.0))
-    return S + k * np.array([_std(r) for r in S])[:, None], {"k": k}
+    return S + k * np.array([_std(r) for r in S[:, :hist_len]])[:, None], {"k": k}
 
 
-def flip(S, rng, pool=()):
+def flip(S, rng, pool=(), hist_len=None):
     a = float(rng.uniform(0.0, 1.0))
-    m = np.array([np.nanmedian(r) for r in S])[:, None]
+    m = np.array([np.nanmedian(r) for r in S[:, :hist_len]])[:, None]
     return 2.0 * m - S, {"a": a}
 
 
-def trend(S, rng, pool=()):
+def trend(S, rng, pool=(), hist_len=None):
     s = float(rng.uniform(-0.5, 0.5))
     t = np.linspace(-0.5, 0.5, S.shape[1])
-    return S + s * np.array([_std(r) for r in S])[:, None] * t[None, :], {"slope": s}
+    return S + s * np.array([_std(r) for r in S[:, :hist_len]])[:, None] * t[None, :], \\
+        {"slope": s}
 
 
-def borrow(S, rng, pool=()):
+def borrow(S, rng, pool=(), hist_len=None):
     j = int(rng.integers(0, len(pool)))
     P = np.asarray(pool[j], dtype=np.float64)
     L = min(S.shape[1], P.shape[1])
@@ -57,11 +63,11 @@ def boom(S, rng, pool=()):
 
 
 TRANSFORMS = [
-    {"name": "scale_noise", "fn": scale_noise},
-    {"name": "offset", "fn": offset},
-    {"name": "flip", "fn": flip},
-    {"name": "trend", "fn": trend},
-    {"name": "borrow", "fn": borrow, "needs_pool": True},
+    {"name": "scale_noise", "fn": scale_noise, "history_levels": True},
+    {"name": "offset", "fn": offset, "history_levels": True},
+    {"name": "flip", "fn": flip, "history_levels": True},
+    {"name": "trend", "fn": trend, "history_levels": True},
+    {"name": "borrow", "fn": borrow, "needs_pool": True, "history_levels": True},
     {"name": "boom", "fn": boom},
 ]
 '''

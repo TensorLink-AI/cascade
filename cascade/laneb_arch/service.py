@@ -392,16 +392,34 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     shadow_ws: list = []
     if dis_ws and getattr(ctx.cfg, "disguise_mode", "off") == "shadow":
         shadow_ws, dis_ws = dis_ws, []
+    n_aug_decoys = len(fresh["decoys"]) if fresh else 0
     if dis_ws:
         at = len(ordered)
         ordered = ordered + [(DIS, w) for w in dis_ws]
         horizons = horizons + [window_h(w, ctx.horizon) for w in dis_ws]
-        dis_b = _sub_batches(list(range(at, len(ordered))), horizons,
-                             int(ctx.cfg.batch_windows))
+        dis_idx = list(range(at, len(ordered)))
+        # owner review 2026-12-29: the copies are never a block of their own:
+        # mixed with decoys (plain windows forecast again, never a copy's
+        # parent) in ONE seeded shuffle of the fresh launch, so no batch or
+        # position marks them
+        mseed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+                          entry_digest=job["entry_digest"], king_digest=job["king_digest"],
+                          half="dis_mix")
+        mrng = np.random.default_rng(mseed)
+        have = set(fresh["decoys"]) if fresh else set()
+        free = [i for i in rerun if i not in have]
+        k = min(len(free), int(math.ceil(DECOY_FRACTION * len(dis_idx))))
+        dis_decoys = sorted(free[int(j)] for j in mrng.choice(len(free), size=k,
+                                                                replace=False)) if k else []
+        old_fresh = [i for b in (fresh["order"] if fresh else []) for i in b]
+        mix = old_fresh + dis_idx + dis_decoys
+        mix = [mix[int(j)] for j in mrng.permutation(len(mix))]
+        order_f = _sub_batches(mix, horizons, int(ctx.cfg.batch_windows))
         if fresh:
-            fresh = {**fresh, "order": list(fresh["order"]) + dis_b}
+            fresh = {**fresh, "order": order_f,
+                     "decoys": sorted(list(fresh["decoys"]) + dis_decoys)}
         else:
-            fresh = {"order": dis_b, "decoys": [], "audit": audit}
+            fresh = {"order": order_f, "decoys": dis_decoys, "audit": audit}
             audit = []
         n = len(ordered)
     req.mkdir(parents=True, exist_ok=True)
@@ -414,7 +432,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     channels = sorted(set(art.side_inputs) | set(king_side))
     facts: dict = {"audit_n": len(fresh["audit"] if fresh else audit)}
     if augs:
-        facts.update(aug_n=len(augs), aug_decoys=len(fresh["decoys"]))
+        facts.update(aug_n=len(augs), aug_decoys=n_aug_decoys)
     if channels:
         try:
             side = side_request(ordered, channels, effective_pins(ctx.cfg))
@@ -663,12 +681,30 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             pool = list((ctx.extra or {}).get("dis_public") or ())
             taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
         taken |= {f"w:{w['parent']}" for w in aug_ws}
+        # owner 2026-12-29 ~13:00: ONE salted seed of private transforms per
+        # job (the box's salt; scrubbed reasons only)
+        from ..shared import disguise_hidden as HD
+
+        hidden, why = HD.plan(cfg, block_hash=str(ctx.block_hash), seeds=1, lane="lane_b")
+        if hidden is None and int(cfg.disguise_hidden_k) > 0:
+            # owner review 2026-12-29: never a public-only stand-in for the rule
+            if m == "enforce":
+                raise JobFailed("disguise_short", f"no hidden draw ({why})")
+            _log.warning("lane B arch: no hidden draw in shadow (%s): no disguised copies",
+                         why)
+            return []
         out = DR.build_windows(
             pool, taken=taken, block_hash=ctx.block_hash, settlement=int(job["settlement"]),
             seed=DR.seed_of(ctx.block_hash, job["settlement"], job["entry_digest"],
                             job["king_digest"], "parents"),
             families=fams, per_family=int(cfg.disguise_windows_per_family),
-            horizon=ctx.horizon)
+            horizon=ctx.horizon, hidden=hidden)
+        if hidden is not None:
+            from ..shared.disguise_hidden import labels
+
+            fams = fams + tuple(labels(hidden))
+    except JobFailed:
+        raise
     except Exception as e:  # noqa: BLE001 — shadow is log-only
         if m == "enforce":
             raise
@@ -1448,6 +1484,26 @@ class _Disguise:
             self.idx = [i for i, (h, _w) in enumerate(ordered) if h == DIS]
             self.wins = [ordered[i][1] for i in self.idx]
             self.ent_q, self.base_q = ent_q, base_q
+        # owner 2026-12-29 ~13:00 (the duel rule): the reference's forecasts on
+        # the copies (``self.wins`` order), from the lane D eval host
+        self.ref_q = None
+        if self.mode != "off" and self.wins and not job.get("role"):
+            self._load_reference()
+
+    def _load_reference(self) -> None:
+        """The reference (Timestral) forecasts on the copies. Infrastructure
+        only: enforce raises :class:`JobFailed` ``reference_unavailable``
+        (ours: retried, never charged); shadow records it."""
+        fetch = (self.ctx.extra or {}).get("dis_reference")
+        try:
+            if not callable(fetch):
+                raise RuntimeError("no reference forecaster on this box")
+            self.ref_q = fetch(self.wins)
+        except Exception as e:  # noqa: BLE001 — infrastructure, never the entry's
+            why = f"{type(e).__name__}: {e}"[:200]
+            if self.mode == "enforce":
+                raise JobFailed("reference_unavailable", why) from None
+            self.error = self.error or f"reference: {why}"
 
     def _load_shadow(self, out, reply) -> None:
         """The shadow launches' forecasts (each ``None`` when its launch
@@ -1494,16 +1550,21 @@ class _Disguise:
                                                     and self.base_q is None):
                 self.error = self.error or f"{tag}: shadow forecasts missing"
                 return old
+        if self.ref_q is None:
+            if self.mode == "enforce":
+                raise JobFailed("reference_unavailable", "no reference forecasts")
+            self.error = self.error or f"{tag}: no reference forecasts"
+            return old
         try:
             cfg = self.ctx.cfg
-            fams = self.DR.family_halves(self.wins, self.idx, bq, self.ent_q, self.base_q,
-                                         cfg=cfg, horizon=self.ctx.horizon,
-                                         families=tuple(cfg.disguise_families))
+            groups = self.DR.groups_of(self.wins, tuple(cfg.disguise_families))
+            fams = self.DR.family_halves(self.wins, self.idx, bq, self.ent_q, self.ref_q,
+                                         cfg=cfg, horizon=self.ctx.horizon, families=groups)
             rv, st = self.DR.judge_disguised(
                 lh, fams, self.ctx.terms, seed=seed, public_weight=cfg.public_weight,
                 live_guard_tau=getattr(cfg, "live_guard_tau", None),
-                families=tuple(cfg.disguise_families),
-                min_per_family=int(cfg.disguise_min_per_family))
+                families=groups, min_per_family=int(cfg.disguise_min_per_family),
+                margin=float(cfg.disguise_margin))
             self.rules[tag], self.stats[tag] = rv, st
             self.rule = rv if self.rule is None else self.rule
         except Exception as e:  # noqa: BLE001 — shadow: recorded, never a job failure
@@ -1530,7 +1591,8 @@ class _Disguise:
             rec = self.DR.job_record(
                 mode_=self.mode, key=self.key, job=self.job, signed=v, rule=self.rule,
                 stat=self.stats.get("bar"),
-                counts=self.DR.family_counts(self.wins, tuple(cfg.disguise_families)),
+                counts=self.DR.family_counts(
+                    self.wins, self.DR.groups_of(self.wins, tuple(cfg.disguise_families))),
                 floor=floor, error=self.error or ("" if self.wins else "no disguised copies"))
             if self.pod is not None:
                 rec["shadow_launches"] = self.pod

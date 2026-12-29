@@ -97,6 +97,9 @@ class HalfScores:
 
 
 STATISTICS = ("log_ratio", "base_skill")
+# owner 2026-12-29 ~13:00: the disguised half's statistic (never a config
+# value: the live and plain public halves keep ``statistic``)
+TIMESTRAL = "timestral"
 
 
 def window_h(w: Mapping, default: int | None = None) -> int:
@@ -316,13 +319,15 @@ def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floo
     n = len(windows)
     if n == 0:
         raise JobFailed("no_windows", "public" if public else "live")
-    if statistic not in STATISTICS:
-        raise ValueError(f"statistic {statistic!r} not in {STATISTICS}")
+    if statistic not in (*STATISTICS, TIMESTRAL):
+        raise ValueError(f"statistic {statistic!r} not in {STATISTICS + (TIMESTRAL,)}")
     shapes = window_shapes(windows, horizon)
     a = check_shape(fc_bar, shapes, "bar")
     b = check_shape(fc_ent, shapes, "entry")
     if not all(np.isfinite(q).all() for q in b):
         raise ValueError("score_half needs the entry's clean forecasts")
+    if statistic == TIMESTRAL:
+        return _timestral_half(windows, shapes, a, b, fc_base, public=public)
     base = statistic == "base_skill"
     if base:
         if fc_base is None:
@@ -371,6 +376,62 @@ def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floo
         src = str(w.get("source") or "")
         cl.append(f"{src}|{w.get('family', '')}" if public else src)
     return HalfScores(np.asarray(xs, dtype=np.float64), cl, dropped, faults, statistic)
+
+
+def _timestral_half(windows, shapes, a, b, fc_ref, *, public: bool) -> HalfScores:
+    """Owner 2026-12-29 ~13:00 (the duel rule, both lanes): the disguised
+    copies' per-window statistic in TIMESTRAL units
+    (:func:`cascade.shared.disguise.timestral_x`), the reference's forecasts
+    ``fc_ref`` scored exactly as the bar's and the entry's. A copy whose
+    reference score is not finite and positive is DROPPED (nobody's fault);
+    a bar fault counts as the bar losing it at the clip (``+log 2``)."""
+    from ..eval.lane_d_scorer import score_window
+    from ..shared import disguise as SD
+
+    if fc_ref is None:
+        raise JobFailed("reference_forecast_missing", "public" if public else "live")
+    z = check_shape(fc_ref, shapes, "reference")
+    scale = None
+    if public:
+        from ..validator.lane_d_public import scale_history as scale
+    xs, cl = [], []
+    dropped = faults = 0
+    for i, w in enumerate(windows):
+        hist = scale(w["history"]) if scale is not None else w["history"]
+        tgt = np.asarray(w["target"], dtype=np.float64)[..., :shapes[i][-2]]
+        k = tgt.shape[-1]
+        sp = int(w["seasonal_period"])
+        try:
+            c1, m1 = score_window(_cut(b[i], k), tgt, hist, sp)
+        except ValueError:
+            dropped += 1                 # the target has no scale: nobody's fault
+            continue
+        if not (math.isfinite(c1) and math.isfinite(m1)):
+            raise JobFailed("score_nonfinite", str(w.get("window_id")))
+        zi = z[i]
+        try:
+            ct, mt = score_window(_cut(zi, k), tgt, hist, sp) if np.isfinite(zi).all() \
+                else (float("nan"), float("nan"))
+        except ValueError:
+            ct = mt = float("nan")
+        if not bool(SD.reference_ok([ct], [mt])[0]):
+            dropped += 1                 # no reference score: the copy leaves the half
+            continue
+        bar_ok = bool(np.isfinite(a[i]).all())
+        if bar_ok:
+            try:
+                c0, m0 = score_window(_cut(a[i], k), tgt, hist, sp)
+                bar_ok = math.isfinite(c0) and math.isfinite(m0)
+            except ValueError:
+                bar_ok = False
+        if bar_ok:
+            xs.append(float(SD.timestral_x(([c0], [m0]), ([c1], [m1]), ([ct], [mt]))[0]))
+        else:
+            faults += 1
+            xs.append(SD.X_CLIP)
+        src = str(w.get("source") or "")
+        cl.append(f"{src}|{w.get('family', '')}" if public else src)
+    return HalfScores(np.asarray(xs, dtype=np.float64), cl, dropped, faults, TIMESTRAL)
 
 
 def half_stat(h: HalfScores, *, alpha: float, B: int, seed: str

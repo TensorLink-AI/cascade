@@ -524,10 +524,14 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | knob | default | meaning |
 |---|---|---|
 | `disguise_mode` | `"off"` | `off` / `shadow` / `enforce` |
-| `disguise_windows_per_family` | 0 | 0 = every parent, one copy per family (owner 2026-12-29); > 0 caps each family's copies (per job and for the retro pod) |
+| `disguise_windows_per_family` | 1000 | copies per group (each family and each hidden transform; owner 2026-12-29 ~13:40); 0 = every parent |
 | `disguise_min_per_family` | 100 | fewer scored copies in a family = `disguise_short` (ours, retried) |
 | `disguise_families` | `["tsmix", "tirex"]` | the owner's 2026-12-26 disguises (mvmix dropped, owner 2026-12-29) |
-| `disguise_floor_reference` | `"timestral-209m"` | floor diagnostic (record only; `""` = none) |
+| `disguise_floor_reference` | `"timestral-209m"` | the statistic's unit (required when on) and the floor diagnostic |
+| `disguise_margin` | 0.03 | the crown bar of the disguised verdict and of the retro (never below `gain_margin`) |
+| `disguise_hidden_k` | (config) | how many private transforms one job's salted seed draws (several; 0 = public families only) |
+| `disguise_retro_seeds` | 3 | retro seeds; a crown stands on >= 2/3 |
+| `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
 
 `shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
@@ -651,6 +655,55 @@ Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
 `test_g2_frozen_passes_the_disguised_verdict_rows`,
 `test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger`,
 `test_g2_frozen_passes_the_disguise_retro_outcomes`.
+
+### The duel rule (owner 2026-12-29; identical to lane D)
+
+docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
+
+- **Timestral on the copies.** The judge image has no Timestral runner, so
+  the box streams the copies' HISTORIES (never a target, never a transform
+  name) to the lane D eval host (`cascade/laneb_arch/host_reference.py`,
+  under the host's request lock), which forecasts the pinned Timestral-209M;
+  the box scores those forecasts with lane B's own scorer, exactly as the
+  entry's and the bar's. A failure is ours (`reference_unavailable`,
+  retried, never charged). The floor's `max s` is the pair's.
+- **Rows.** A disguised verdict passes only at `LCB >= disguise_margin`
+  (3%): a row with `1% <= LCB < 3%` is signed `passed = false`, so the
+  frozen 890fe6d1 rule `passed => LCB >= gain_margin` holds.
+- **Launch safety.** Every parent is shown under ONE group only (the groups
+  take the parents in turn), and under `enforce` the copies are mixed with
+  decoys (plain re-runs, never a copy's parent) in one seeded shuffle of the
+  fresh launch, so no batch or position marks them.
+- **Retro.** Hidden seeds as lane D, the registry pinned in the run record,
+  a chained live half's se widened by the chain's own signed se (an unknown
+  king is a retry, never a silent 0), an artifact refusal other than "cannot
+  run" retried and alerted (a rule changed since the crown is never a failed crown), a survivor
+  with no original win to restore never decided. Between `decided` and the
+  next fold the slot still pays the sitting king for that one settlement
+  while new jobs already pair against the survivor (`effective_win`).
+
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
 
 ## Public source: the lane D cut (owner 2026-12-29)
 

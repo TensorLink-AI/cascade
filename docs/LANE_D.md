@@ -822,11 +822,91 @@ signed; code `cascade/validator/lane_d_disguise.py`, shared rule
   `<state stem>_disguise/<boundary>.json`. Nothing signed, ordered,
   persisted in state or paid changes.
 
+### The duel rule (owner 2026-12-29 ~12:00-13:40 UTC; both lanes identical)
+
+One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
+
+- **Per-window statistic, Timestral units.** On a disguised copy every
+  model's score is `s = sqrt(CRPS * MASE)`; the statistic is
+  `x = clip(y_opponent - y_challenger, +-log 2)` with
+  `y = min(s / d, 20) - 1` and `d = max(s_T, 0.1 * max s)`: `s_T` is
+  mistralai/Timestral-209M on the same copy (the pin in
+  `cascade/shared/retest_reference.py`, scored on every copy by the eval
+  host), and the floor `0.1 * max s` (the largest score of the compared
+  models on that copy; lane B's `base_floor`) stops a copy Timestral nails
+  from turning a hair's difference into a full clip. A copy without a
+  finite, positive Timestral score is dropped for every model (never a
+  model's fault); Timestral missing altogether is infrastructure (the
+  settlement or job is retried).
+- **The frozen checker re-derives it exactly.** Lane D signs ENCODED public
+  rows: `crps = mase = exp(y)` per model and copy, so the released checker's
+  clamped log-ratio (its clamp `+-log(1/window_ratio_floor) = +-log 2`) of
+  two rows IS `x`, bit for bit (the box computes every verdict, shadow
+  record and retro step through the same arithmetic). The floor's `max s` is
+  over every model with signed public rows on that copy (a per-model row
+  cannot carry a pairwise floor; the retro and lane B use the pair). The
+  REAL CRPS / MASE ride `extensions.disguise.real` (`models`, `reference`,
+  `window_ids`), and our own audit re-encodes them to the signed rows
+  (`ld_disguise`, alert class). Anything that reads `public.rows` of an
+  enforce report as CRPS / MASE must read `extensions.disguise.real`
+  instead; the box's aug and adaptive guards are handed the real scores.
+- **Bar.** `disguise_margin = 0.03` in both lanes, for duels after the flip
+  and for the retro. Lane D enforce needs the EFFECTIVE (overlaid) crown bar
+  to equal it at every tenure (`d_margin_start = d_margin = disguise_margin`,
+  live overlays set 0.03) and `window_ratio_floor = 0.5`; otherwise every
+  enforce settlement is refused before anything is written (shadow records
+  `enforce_blocker`). Tenure is inherited across a retro swap (the frozen
+  checker requires it to continue); moot while the bar is flat.
+- **Bar faults.** A copy that KING_D (or the house as a second bar) did not
+  score is signed as its loss (`y = 19`): every challenger wins that copy at
+  the clip, as lane B blames a bar fault. It never stops the lane; each
+  enforce settlement with such copies adds a strike
+  (`state.disguise_bar_faults`, alert `lane_d_disguise_bar_fault`). A
+  vacate is not signed (a released checker would burn a king change without
+  a crown).
+- **Hidden disguises.** Beside `tsmix` and `tirex`, every settlement pools
+  several PRIVATE transforms (`disguise_hidden_k`; `cascade/shared/
+  disguise_hidden.py`): ONE salted seed per settlement (`CASCADE_AUG_SALT`,
+  box only), drawn from the transforms admitted as fair (the honest panel's
+  entry test) AND declared history-only (`"history_levels": True`) AND
+  passing the registry's load-time leak test (the target perturbed, the
+  history must not move). The registry refuses every other transform for a
+  history-level build.
+  A hidden copy's id is opaque, `aug|<parent>|h<seed>.<j>`; transform names
+  stay on the box and our own eval host. No private dir, no salt or no
+  eligible transform is refused (enforce: retried; shadow: nothing
+  computed), never replaced by a public-only half.
+- **Counts and GPU.** Every group (each public family and each hidden
+  transform) holds the same number of copies, `disguise_windows_per_family`
+  (default 1,000, owner 2026-12-29 ~13:40; the parents in the block-hash
+  rank, the same windows for every model), so the pooled mean is the
+  average over the groups. Disguise replies are cached on the box per
+  (digest, context, copies key), so a retried settlement never forecasts a
+  model twice and a crash recovery re-builds the same report.
+- **The retro.** On `disguise_retro_seeds = 3` seeds at the flip, each seed
+  = the public copies + that seed's hidden draw; a crown stands only on a
+  majority (`>= 2/3`). After the flip, one seed per settlement. The private
+  registry is frozen for the retro (its sha256 pinned in the signed run
+  record, a draw commitment per attempt; a changed registry is refused). The
+  surviving king's unscored copies are its loss; a chained live half carries
+  the chain's own sampling variance; an unreadable crown report or a KING_D
+  missing from the chain leaves the replay incomplete (re-scanned). After
+  `disguise_retro_max_attempts` (8) incomplete attempts a chain king with no
+  scores at all fails its crown (alert `lane_d_disguise_retro_stuck`). The
+  shadow retro runs once (then every `disguise_retro_shadow_every`
+  settlements when > 0). Every past run record schema is accepted, so a
+  schema bump never re-runs an applied retro.
+- **For auditors.** A slot `uid null` / `burn_reason "deregistered"` after
+  the flip is a retro burn (the true reason is in
+  `extensions.disguise_retro`); an auditor that passes the metagraph `uid_of`
+  to a released checker sees `ld_court` while that king is still registered.
+
 ### The flip (owner's change; both lanes)
 
 1. Release with the fixes: the lane D eval host first (copy builder,
-   `lane-d-disguise-request/2` / `lane-d-aug-request/3`, the retro deferral),
-   then the box. Shadow first.
+   `lane-d-disguise-request/3` with the hidden draws / `lane-d-aug-request/3`,
+   the retro deferral, the private dir in the same path, history-only
+   plugins), then the box. Shadow first.
 2. Lane D: set `[lane_d] disguise_mode = "enforce"`. The first enforce
    settlement defers every duel, runs the retro once and applies it (swap
    report: `ld_crown` on satellites for that report only). From the next
@@ -837,6 +917,29 @@ signed; code `cascade/validator/lane_d_disguise.py`, shared rule
    (exempt from the pause), the following fold restores the survivor; only
    then clear `judging_paused` (docs/LANE_B_V2.md "The flip"), so no queued
    job runs against the reference before the retro.
+
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
 
 ## Lane D FAQ
 

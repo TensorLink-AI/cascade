@@ -998,8 +998,8 @@ class LaneDInputsSource:
 
     def _public(self, reader: Any, boundary: int, need: dict[str, int],
                 bars: frozenset[str], armed: Sequence[int], aug: dict | None = None,
-                king: str | None = None, disguise_extra: Mapping[str, int] | None = None
-                ) -> tuple[dict | None, dict | None]:
+                king: str | None = None, disguise_extra: Mapping[str, int] | None = None,
+                disguise_seeds: int = 1) -> tuple[dict | None, dict | None]:
         """rev6.18 A3 (F4): ``(public_indexes, public_scores)`` (module
         docstring, item 7); ``(None, None)`` at ``public_weight = 0``.
 
@@ -1115,7 +1115,10 @@ class LaneDInputsSource:
         from .lane_d_disguise import disguise_request
 
         augx = adaptive_mode(self.cfg.lane_d) != "off"
-        dspec = disguise_request(self.cfg.lane_d, contexts=armed)
+        # owner 2026-12-29 ~13:00: the hidden draws (seeds: the retro's while
+        # it runs, else one) ride the spec
+        dspec = disguise_request(self.cfg.lane_d, contexts=armed, block_hash=block_hash,
+                                 seeds=int(disguise_seeds))
         if aug is None and not augx and dspec is None:
             return idx, {"scores": scores, "dropped": dropped}
         out = {"scores": scores, "dropped": dropped}
@@ -1159,10 +1162,13 @@ class LaneDInputsSource:
         ``enforce`` any other failure of a JUDGED digest refuses the inputs
         (``public_unavailable``, retried); extra models and shadow only
         record it."""
-        from .lane_d_disguise import enforced
+        from .lane_d_disguise import enforced, floor_digest, host_spec
 
         enforce = enforced(self.cfg.lane_d)
         ask = getattr(self._eval_host, "aug_scores", None)
+        sent = host_spec(spec)
+        if spec.get("hidden") is None and spec.get("hidden_why") not in (None, "off"):
+            log.warning("lane_d_disguise_hidden_off %s", spec.get("hidden_why"))
         replies: dict[str, dict] = {}
         errors: dict[str, str] = {}
         codes: dict[str, str] = {}
@@ -1174,9 +1180,16 @@ class LaneDInputsSource:
             if not callable(ask):
                 errors[dg], codes[dg] = "the eval host cannot score aug windows", "unsupported"
                 continue
+            ckey = self._dis_cache_key(dg, int(ctx[dg]), horizon, draws, block_hash, cap,
+                                       keep, sent)
+            got = self._dis_cache_load(block_hash, ckey)
             try:
-                got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
-                          block_hash=block_hash, max_channels=cap, keep=keep, aug=spec)
+                if got is None:
+                    got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
+                              block_hash=block_hash, max_channels=cap, keep=keep, aug=sent)
+                    if isinstance(got, dict) and got.get("ok") \
+                            and isinstance(got.get("rows"), list):
+                        self._dis_cache_store(block_hash, ckey, got)
             except Exception as e:  # noqa: BLE001 — recorded (enforce: refused below)
                 errors[dg], codes[dg] = f"{type(e).__name__}: {e}"[:300], "transport"
                 continue
@@ -1191,8 +1204,10 @@ class LaneDInputsSource:
         template = next((replies[d] for d in scored if d in replies), None) \
             or next(iter(replies.values()), None)
         for dg in [*faulted, *[d for d in scored if d not in replies
-                                and codes.get(d) in MINER_FAULT_CODES and d not in bars]]:
-            # the entry's own fault: no finite score (closed checkpoint_fault)
+                                and codes.get(d) in MINER_FAULT_CODES]]:
+            # the entry's own fault: no finite score (closed checkpoint_fault);
+            # owner review 2026-12-29: a BAR's own fault too (KING_D / the
+            # house: its copies are then signed as its loss, never a refusal)
             if template is not None:
                 replies[dg] = {**template, "rows": [{**r, "crps": None, "mase": None}
                                                     for r in template["rows"]]}
@@ -1201,11 +1216,82 @@ class LaneDInputsSource:
             log.warning("lane_d_disguise_unscored digest=%s %s", dg[:16], why)
         if enforce:
             lost = [d for d in scored if d not in replies]
+            ref = floor_digest(self.cfg.lane_d)
+            if scored and ref is not None and ref not in replies:
+                # owner 2026-12-29 ~13:00: the statistic is in Timestral units
+                lost.append(ref)
             if lost:
                 raise LaneDInputsError("public_unavailable",
                                        f"disguised public half: no scores for "
                                        f"{[d[:16] for d in lost]} ({errors.get(lost[0])})")
         return {"spec": dict(spec), "replies": replies, "errors": errors, "codes": codes}
+
+    # owner review 2026-12-29 (the GPU budget): a disguise reply is kept on the
+    # box per (digest, context, copies key), so a retried settlement never
+    # re-forecasts a model it already has; only the boundary's own dir is kept
+    def _dis_cache_dir(self, block_hash: str):
+        from .lane_d_disguise import record_dir
+
+        sp = getattr(self, "state_path", None)
+        if not sp:
+            return None
+        return record_dir(sp) / "replies" / str(block_hash).lower().removeprefix("0x")[:24]
+
+    @staticmethod
+    def _dis_cache_key(dg, ctx, horizon, draws, block_hash, cap, keep, spec) -> str:
+        import hashlib
+        import json
+
+        body = {"digest": str(dg), "context": int(ctx), "horizon": int(horizon),
+                "draws": draws, "block_hash": str(block_hash), "cap": cap, "keep": keep,
+                "spec": spec}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()
+                              ).hexdigest()
+
+    def _dis_cache_load(self, block_hash: str, key: str) -> dict | None:
+        import json
+
+        d = self._dis_cache_dir(block_hash)
+        if d is None:
+            return None
+        try:
+            got = json.loads((d / f"{key}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) and got.get("ok") else None
+
+    def _dis_cache_store(self, block_hash: str, key: str, reply: dict) -> None:
+        import json
+        import os
+        import shutil
+
+        d = self._dis_cache_dir(block_hash)
+        if d is None:
+            return
+        try:
+            if d.parent.is_dir():
+                for old in d.parent.iterdir():
+                    if old.is_dir() and old.name != d.name:
+                        shutil.rmtree(old, ignore_errors=True)
+            d.mkdir(parents=True, exist_ok=True)
+            tmp = d / f".{key}.tmp"
+            tmp.write_text(json.dumps(reply, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, d / f"{key}.json")
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("lane_d_disguise_cache_write_failed %s", type(e).__name__)
+
+    def _disguise_seeds(self, state: Mapping, boundary: int | None = None) -> int:
+        """The hidden seeds this settlement draws (:func:`.lane_d_disguise.
+        retro_seeds`); never raises."""
+        try:
+            from .lane_d_disguise import retro_seeds
+
+            return int(retro_seeds(state, self.cfg.lane_d,
+                                   state_path=getattr(self, "state_path", None),
+                                   boundary=boundary))
+        except Exception as e:  # noqa: BLE001 — one seed (the settlement's own)
+            log.warning("lane_d_disguise_seeds_failed %s: %s", type(e).__name__, e)
+            return 1
 
     def _floor_need(self) -> dict[str, int]:
         """The floor reference on the live windows (``disguise_floor_live``)."""
@@ -1234,7 +1320,7 @@ class LaneDInputsSource:
             crown_index,
             disguise_on,
             floor_model,
-            pending,
+            retro_runs,
         )
 
         ld = self.cfg.lane_d
@@ -1250,7 +1336,7 @@ class LaneDInputsSource:
             m = floor_model(ld)
             if m is not None:
                 out[panel_id(m)] = int(m.context)
-            if getattr(ld, "disguise_mode", "off") == "shadow" or pending(state, ld):
+            if retro_runs(state, ld, state_path=self.state_path, boundary=boundary):
                 arm = [int(c) for c in armed]
                 houses = {str(state["house"]["digest"]), str(house["digest"])}
                 hctx = (effective_context(HOUSE_TRAINED_CONTEXT, arm)
@@ -1333,7 +1419,8 @@ class LaneDInputsSource:
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs, aug=aug,
             king=None if kd == str(house.get("digest")) else kd,
-            disguise_extra=self._disguise_extra(state, house, ctxs, b))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b),
+            disguise_seeds=self._disguise_seeds(state, b))
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
@@ -1449,7 +1536,8 @@ class LaneDInputsSource:
         forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs,
-            disguise_extra=self._disguise_extra(state, house, ctxs, b))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b),
+            disguise_seeds=self._disguise_seeds(state, b))
         # W3b6a: the bench host sweeps each digest at the context it is
         # forecast at (the same map, once per settlement).
         set_contexts = getattr(self._bench_host, "set_contexts", None)

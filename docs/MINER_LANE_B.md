@@ -90,6 +90,29 @@ Add any of the lever flags above to the `fund` line, for example
 declared target (or give them comma-separated with `--targets`). One
 commitment funds one leg. Re-funding a spent commitment returns `spent`.
 
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
+
 ## How it is scored
 
 Every judged leg is tested on **every** slot, not only the ones you declared.

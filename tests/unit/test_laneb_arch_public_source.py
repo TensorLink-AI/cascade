@@ -326,7 +326,8 @@ def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
                      code_bundle=lambda: (b"bundle", "a" * 40), live=live, public=pub,
                      block_hash=BH, work=tmp_path,
                      extra={"entry_dir": _entry(tmp_path / "entry"),
-                            "disguise_dir": str(tmp_path / "dis")})
+                            "disguise_dir": str(tmp_path / "dis"),
+                            "dis_reference": _fake_reference})
     key = job_key(9680400, "1" * 64, KD)
     Ledger(state).ensure(key, hotkey="hk", uid=5, reveal_ts=100, king_kind="lane_d")
     seen: dict = {}
@@ -335,7 +336,24 @@ def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
 
 
 CUT = replace(CFG, public_source="lane_d_cut", aug_guard_mode="shadow", aug_windows=30,
-              aug_min_windows=10, disguise_min_per_family=10)
+              aug_min_windows=10, disguise_min_per_family=10, disguise_hidden_k=0)
+
+
+def _fake_reference(wins):
+    """The lane D eval host's Timestral forecasts on the copies (owner
+    2026-12-29 ~13:00, host_reference), played as the fake pod plays a copy:
+    around its own last value."""
+    from cascade.laneb_arch.stats import window_h
+
+    rng = np.random.default_rng(3)
+    out = []
+    for w in wins:
+        h = np.asarray(w["history"], dtype=np.float64)
+        hz = window_h(w, 16)
+        t = np.full(np.atleast_2d(h).shape[:-1] + (hz,), float(np.nanmean(h[..., -8:])))
+        t = t[0] if np.ndim(h) == 1 else t
+        out.append((t + rng.normal(0, 0.3, t.shape))[..., None] + (LEVELS - .5) * .5)
+    return out
 
 
 def test_a_lane_d_cut_job_scores_every_kept_window_with_lane_d_s_aug_rules(tmp_path,
@@ -392,7 +410,9 @@ def test_a_lane_d_cut_job_scores_every_kept_window_with_lane_d_s_aug_rules(tmp_p
     assert {w["window_id"] for w in made["dis_pool"]} == in_req - parents
     assert all(np.shape(w["history"])[-1] == DR.PARENT_MAX_HISTORY for w in made["dis_pool"])
     counts = DR.family_counts(made["dis"], ("tsmix", "tirex"))
-    assert counts["tirex"] >= 80 and counts["tsmix"] >= 80
+    # owner review 2026-12-29: ONE disguise per parent, the parents dealt in turn
+    assert counts["tirex"] >= 40 and counts["tsmix"] >= 40
+    assert len({w["parent"] for w in made["dis"]}) == len(made["dis"])
     # the fresh launch never re-runs a parent next to its copies
     fresh = spec["fresh"]
     pos_of = {}

@@ -91,3 +91,12 @@ scripts/laneb_disguise_memory.py
 # half = lane D's kept public cut, read lazily; lane D's aug rules); box memory measured by this script.
 scripts/laneb_public_cut_memory.py
 tests/unit/test_laneb_arch_public_source.py
+# Owner 2026-12-29 ~13:00 (the duel rule): Timestral units on the eval host,
+# 3%, hidden disguises, the 3-seed majority retro and the review fixes
+cascade/shared/disguise_hidden.py
+cascade/laneb_arch/host_reference.py
+cascade/laneb_arch/stats.py
+cascade/laneb_arch/service.py
+cascade/laneb_arch/dispatch.py
+cascade/laneb_arch/aug_adaptive.py
+tests/unit/test_disguise_duel_rule.py

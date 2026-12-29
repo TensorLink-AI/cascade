@@ -123,6 +123,12 @@ LAUNCH_CANDIDATES = 4
 # a host that passes it also passes the handshake's host_memory check.
 LIUM_POD_RAM_FRACTION = 0.75
 HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (shared)
+# owner review 2026-12-29: the artifact refusals that mean a past king CANNOT
+# RUN (a retro crash: its crown fails); any other refusal is a rule that may
+# have changed since its crown (retried and alerted, never a failed crown)
+RETRO_CANNOT_RUN = frozenset({"missing_file", "files_mismatch", "weights_malformed",
+                              "weights_dtype", "config_malformed", "entry_malformed",
+                              "no_build_model", "unknown_format"})
 REMOTE_KILL_GRACE_S = 30
 STATE_FILE = "laneb_arch_dispatch.json"
 MAX_BOUNDARY_FAILURES = 3
@@ -468,6 +474,76 @@ class HostWindows:
             arrays.close()
             raise DispatchError("eval host windows: npz does not match the reply")
         return reply, arrays
+
+    def reference(self, windows: Sequence[Mapping], horizon: int | None,
+                  reference: str = "timestral-209m"):
+        """Owner 2026-12-29 ~13:00 (the duel rule): the pinned reference's
+        forecasts on ``windows`` (the disguised copies), from the lane D eval
+        host (:mod:`.host_reference`; histories only go out, one at a time
+        from a box file). Returns per-window arrays read lazily
+        (:class:`.stats.LazyRows`). Raises :class:`DispatchError`
+        (infrastructure: ours, retried)."""
+        import tempfile
+
+        from .host_reference import request_items
+        from .service import savez_streamed
+        from .stats import LazyRows, unpack, window_h, window_shapes
+
+        host = self._host()
+        shapes = window_shapes(list(windows), horizon)
+        horizons = [window_h(w, horizon) for w in windows]
+        d = Path(self.cfg.work_dir)
+        d.mkdir(parents=True, exist_ok=True)
+        fd, req = tempfile.mkstemp(prefix="laneb_ref_req_", suffix=".npz", dir=str(d))
+        os.close(fd)
+        try:
+            savez_streamed(Path(req), request_items(windows, horizons, reference))
+            tag = hashlib.sha256(Path(req).name.encode()).hexdigest()[:16]
+            base = f"{self.cfg.eval_cache_dir.rstrip('/')}/laneb_arch"
+            rin, rout = f"{base}/ref_{tag}_in.npz", f"{base}/ref_{tag}_out.npz"
+            bound = max(60, int(self.cfg.host_timeout_s) - REMOTE_KILL_GRACE_S)
+            lock = f"{self.cfg.eval_cache_dir.rstrip('/')}/{HOST_LOCK_NAME}"
+            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "flock", lock,
+                    host.remote_python, "-P", "-m", "cascade.laneb_arch.host_reference",
+                    "--in", rin, "--out", rout]
+            cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p {shlex.quote(base)} && "
+                   f"cat > {shlex.quote(rin)} && "
+                   + " ".join(shlex.quote(a) for a in argv)
+                   + f"; rc=$?; rm -f {shlex.quote(rin)}; exit $rc")
+            from ..trainer.remote import build_ssh_argv
+
+            with open(req, "rb") as fh:
+                proc = self._run(build_ssh_argv(host, cmd), stdin=fh, capture_output=True,
+                                 timeout=float(self.cfg.host_timeout_s), check=False)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(req)
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+                 if ln.strip()]
+        try:
+            rep = json.loads(lines[-1])
+        except (IndexError, ValueError):
+            err = (proc.stderr or b"")[-400:].decode("utf-8", "replace")
+            raise DispatchError(f"eval host reference: rc={proc.returncode} {err}") from None
+        if not rep.get("ok") or int(rep.get("windows", -1)) != len(horizons):
+            raise DispatchError(f"eval host reference: {rep.get('error') or 'window count'}")
+        fd, name = tempfile.mkstemp(prefix="laneb_ref_", suffix=".npz", dir=str(d))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                got = self._ssh_to(host, f"cat {shlex.quote(rout)} && rm -f {shlex.quote(rout)}",
+                                   fh=fh, timeout=1800.0)
+            if got.returncode != 0:
+                raise DispatchError(f"eval host reference: npz fetch rc={got.returncode}")
+            q = LazyRows.open(name, "ref_q", shapes)
+            if q is None:
+                with np.load(name, allow_pickle=False) as z:
+                    q = unpack(np.array(z["ref_q"]), shapes)
+            if q is None:
+                raise DispatchError("eval host reference: forecasts do not match the windows")
+            return q
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(name)
 
     def _fetch_npz(self, host, remote: str):
         """The reply's npz streamed into a box file (``ssh cat > file``) and
@@ -1531,9 +1607,15 @@ class Dispatcher:
                 with self.access.lock:
                     st = self.access.state()
                     if out.get("state") == SD.COMPLETE:
-                        DR.decide(st, settlement=int(boundary), outcome=out)
-                        emit("dispatch", "info", DR.RUN_KEY, retro="decided",
-                             survivor=str(out["survivor"])[:16], failed=len(out["failed"]))
+                        try:
+                            DR.decide(st, settlement=int(boundary), outcome=out)
+                            emit("dispatch", "info", DR.RUN_KEY, retro="decided",
+                                 survivor=str(out["survivor"])[:16],
+                                 failed=len(out["failed"]))
+                        except ValueError as e:
+                            # owner review 2026-12-29: nothing to restore: retried
+                            log.error("laneb_disguise_retro_undecidable %s", e)
+                            DR.note_try(st, settlement=int(boundary), why=str(e))
                     else:
                         DR.note_try(st, settlement=int(boundary), why=str(out.get("why")))
                     self.v._persist_lane_b()
@@ -1605,15 +1687,33 @@ class Dispatcher:
         pool = dis_public_windows(reply, arrays)
         del reply, arrays
         fams = tuple(cfg.disguise_families)
-        wins = DR.build_windows(pool, taken=set(), seed=DR.seed_of(p.block_hash, p.boundary,
-                                                                    "retro"),
-                                block_hash=p.block_hash, settlement=p.boundary, families=fams,
-                                per_family=int(cfg.disguise_windows_per_family),
-                                horizon=int(p.lane_d_cfg.horizon))
+        # owner 2026-12-29 ~13:00: disguise_retro_seeds salted seeds of private
+        # transforms; the registry is FROZEN for the retro (owner review)
+        from ..shared import disguise_hidden as HD
+
+        hidden, why = HD.plan(cfg, block_hash=str(p.block_hash),
+                              seeds=int(cfg.disguise_retro_seeds), lane="lane_b")
+        if int(cfg.disguise_hidden_k) > 0:
+            if hidden is None:
+                return incomplete(f"no hidden draw ({why})")
+            frozen = self._retro_registry(str(hidden["registry_sha256"]))
+            if frozen:
+                return incomplete(f"retro refused: {frozen}")
+        try:
+            wins = DR.build_windows(pool, taken=set(),
+                                    seed=DR.seed_of(p.block_hash, p.boundary, "retro"),
+                                    block_hash=p.block_hash, settlement=p.boundary,
+                                    families=fams,
+                                    per_family=int(cfg.disguise_windows_per_family),
+                                    horizon=int(p.lane_d_cfg.horizon), hidden=hidden)
+        except HD.HiddenBuildError as e:
+            return incomplete(str(e))
         del pool
-        short = DR.short_families(wins, fams, int(cfg.disguise_min_per_family))
+        groups = DR.groups_of(wins, fams)
+        short = DR.short_families(wins, groups, int(cfg.disguise_min_per_family))
         if short:
-            return incomplete(f"disguise_short {DR.family_counts(wins, fams)}")
+            return incomplete(f"disguise_short {DR.family_counts(wins, groups)}")
+        commitment = HD.commitment(hidden)
         kings, crash = [], {}
         for c in crowns:
             d = str(c["challenger"])
@@ -1629,6 +1729,12 @@ class Dispatcher:
                 art = check_entry(kdir, cfg, param_cap=10 ** 12,
                                   contexts=tuple(int(x) for x in p.lane_d_cfg.contexts))
             except ArtifactRefused as e:
+                if str(e.code) not in RETRO_CANNOT_RUN:
+                    # owner review 2026-12-29: a refusal under TODAY's rules (config
+                    # change since its crown) never fails a crown: retried, alerted
+                    log.error("laneb_disguise_retro_refusal king=%s code=%s (a rule changed "
+                              "since its crown? not a crown failure)", d[:16], e.code)
+                    return incomplete(f"artifact_refused:{e.code} for {d[:16]} (retry)")
                 crash[d] = {"crash": f"artifact_refused:{e.code}"}
                 continue
             kings.append((f"k{len(kings)}", d, kdir, art))
@@ -1669,13 +1775,24 @@ class Dispatcher:
                                             [(s, d) for s, d, _kd, _a in kings],
                                             horizon=int(p.lane_d_cfg.horizon), genesis=ref)
             fc.update(crash)
+            try:
+                # the reference (Timestral) on the same copies: infrastructure
+                ref_q = self.host.reference(ordered, int(p.lane_d_cfg.horizon),
+                                            str(cfg.disguise_floor_reference or
+                                                "timestral-209m"))
+            except Exception as e:  # noqa: BLE001 — ours: retried
+                return incomplete(f"reference: {type(e).__name__}: {e}"[:300])
             checks = DR.run_checks(rep, [(s, d) for s, d, _kd, _a in kings], fc)
             checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
                                "audit_max_rel": None} for d, c in crash.items()})
+            capped = self._retro_capped()
             out = DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
                             forecasts=fc, base_q=base_q, horizon=int(p.lane_d_cfg.horizon),
-                            seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns)
+                            seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns,
+                            ref_q=ref_q, absent_is_crash=capped)
             out["run_checks"] = checks
+            out["registry_sha256"] = (hidden or {}).get("registry_sha256")
+            out["draw_commitment"] = commitment
             return out
         except (PodInfraError, ValueError, OSError) as e:
             return incomplete(f"{type(e).__name__}: {e}"[:300])
@@ -1697,6 +1814,42 @@ class Dispatcher:
                 except Exception as e:  # noqa: BLE001 — the startup sweep retries it
                     emit("terminate", "fail", key, err=type(e).__name__)
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _retro_capped(self) -> bool:
+        """Owner review 2026-12-29: the enforce retro's attempt cap
+        (``disguise_retro_max_attempts``): past it a past king with no
+        forecasts at all fails its crown, and every attempt is alerted."""
+        from . import disguise as DR
+
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+            n = int((rec or {}).get("n_tries") or 0)
+        cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
+        if rec is not None and n >= cap:
+            log.error("laneb_disguise_retro_stuck tries=%d cap=%d (absent kings now fail "
+                      "their crown)", n, cap)
+            return True
+        return False
+
+    def _retro_registry(self, sha: str) -> str:
+        """Owner review 2026-12-29: the private registry is FROZEN for the
+        retro. The enforce run record keeps the registry sha256 of its first
+        attempt; a later attempt under another one is refused (``""`` =
+        fine). Shadow has no run record: nothing is pinned."""
+        from . import disguise as DR
+
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+            if rec is None:
+                return ""
+            pinned = rec.get("registry_sha256")
+            if pinned is None:
+                rec["registry_sha256"] = str(sha)
+                self.v._persist_lane_b()
+                return ""
+        if str(pinned) != str(sha):
+            return f"private registry changed mid-retro ({str(pinned)[:12]} -> {sha[:12]})"
+        return ""
 
     def _retro_pod(self, pod, *, alive: bool) -> None:
         """Enforce: the retro pod on the run record (the startup sweep
@@ -2029,10 +2182,19 @@ class Dispatcher:
                    # owner 2026-12-28 ~23:40: the disguised half's parents and
                    # records (main-only, beside the validator state)
                    **({"dis_public": tuple(p.extra.get("dis_public") or ()),
-                       "disguise_dir": str(Path(self.rt.state_dir))}
+                       "disguise_dir": str(Path(self.rt.state_dir)),
+                       # owner 2026-12-29 ~13:00: the reference (Timestral)
+                       # forecasts on the copies, from the lane D eval host
+                       "dis_reference": self._dis_reference(int(p.lane_d_cfg.horizon))}
                       if getattr(self.rt.cfg, "disguise_mode", "off") != "off" else {})},
             pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
+
+    def _dis_reference(self, horizon: int) -> Callable:
+        """The disguised half's reference forecaster (``windows ->
+        per-window arrays``; :meth:`HostWindows.reference`)."""
+        ref = str(getattr(self.rt.cfg, "disguise_floor_reference", "") or "timestral-209m")
+        return lambda wins: self.host.reference(list(wins), horizon, ref)
 
     def _bundle_once(self, root: Path) -> Callable[[], tuple[bytes, str]]:
         """The release git bundle, built once per boundary and shared by its

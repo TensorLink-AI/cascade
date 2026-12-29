@@ -57,7 +57,10 @@ adaptive guard's public transforms and the disguised public half of both
 lanes) therefore computes every level from the HISTORY only (the first
 ``hist_len`` points; a ``tsmix`` partner's from its points that land in the
 history, end-aligned). The transformed history is then a function of the
-history alone (and the draws), whatever the target is. ``levels="whole"``
+history alone (and the draws), whatever the target is; a ``tsmix`` partner
+whose own target is longer than the copy's is cut to its history plus the
+copy's horizon, so no partner TARGET point lands in the copy's history
+either (audit 2026-12-29, :func:`_partner`). ``levels="whole"``
 (``hist_len=None`` on the per-series functions) is the 12-26 build exactly,
 kept for the offline manifest replay.
 
@@ -160,9 +163,9 @@ def tsmix(a: np.ndarray, pool: Sequence[np.ndarray], rng: np.random.Generator,
     k_eff = min(k, len(pool) + 1)
     partners = [int(x) for x in rng.choice(len(pool), size=k_eff - 1, replace=False)]
     lam = rng.dirichlet([ALPHA] * k_eff)
-    comps = [a] + [np.asarray(pool[j], dtype=np.float64) for j in partners]
     T = a.shape[1]
     h = None if hist_len is None else T - int(hist_len)
+    comps = [a] + [_partner(pool, j, h) for j in partners]
     y = np.zeros(a.shape)
     for c, w in zip(comps, lam, strict=True):
         L = min(T, c.shape[1])
@@ -172,6 +175,22 @@ def tsmix(a: np.ndarray, pool: Sequence[np.ndarray], rng: np.random.Generator,
         y = y + w * seg
     y = y * mean_abs(_head(a, hist_len))[:, None]
     return y, {"k": k_eff, "partners": partners, "weights": [float(x) for x in lam]}
+
+
+def _partner(pool: Sequence[np.ndarray], j: int, h: int | None) -> np.ndarray:
+    """Partner ``j``'s series for a copy whose target is its last ``h``
+    points (``None``: ``levels="whole"``, the partner's whole series as on
+    12-26). Audit 2026-12-29 (finding 6), history levels only: a partner whose
+    own target is LONGER than ``h`` is cut to its history plus its first
+    ``h`` target points (:meth:`WindowPool.series`), so end-aligned only its
+    HISTORY lands in the copy's history region (and so in the mean scale) and
+    its first ``h`` target points land in the copy's target. A partner whose
+    target is no longer than ``h`` is used whole: end-aligned, its target
+    lands inside the copy's target already. A plain sequence of arrays (no
+    cut known) is used as given."""
+    if h is not None and hasattr(pool, "series"):
+        return np.asarray(pool.series(int(j), int(h)), dtype=np.float64)
+    return np.asarray(pool[j], dtype=np.float64)
 
 
 def amplitude_mod(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
@@ -322,6 +341,13 @@ class WindowPool(Sequence):
     def __getitem__(self, j):
         return window_series(self._w[int(j)], None, self._mh)[0]
 
+    def series(self, j: int, h: int) -> np.ndarray:
+        """Partner ``j``'s history and at most its first ``h`` target points
+        (audit 2026-12-29, finding 6: :func:`_partner`)."""
+        w = self._w[int(j)]
+        hb = int(np.shape(w["target"])[-1])
+        return window_series(w, max(1, min(int(h), hb)), self._mh)[0]
+
 
 def _first_observed(a: np.ndarray) -> int:
     seen = np.flatnonzero(np.isfinite(a).any(axis=0))
@@ -370,20 +396,35 @@ def history_problem(out: np.ndarray, S: np.ndarray, L: int, min_finite_history: 
     return None
 
 
+# audit 2026-12-29 (finding 8): a copy whose target is near zero against its
+# history (tsmix cancellation, amplitude knots near 0) has an exploding CRPS
+# (divided by sum |y|) and only adds clamp-saturating noise; dropped when
+# mean |target| < TARGET_SCALE_EPS x mean |history| (finite points; history
+# levels only: the whole-window 12-26 build is unchanged)
+TARGET_SCALE_EPS = 1e-3
+
+
 def target_problem(out: np.ndarray, L: int) -> str | None:
     """``levels="history"``: why a kept draw gives NO copy (never redrawn:
     a redraw on the target would make the kept history depend on it): the
     public half's own target rules (a finite point and scale, no dead
-    channel). A CONSTANT target is kept here (the 12-26 guard redrew it): a
-    flat truth is a legitimate TiRex censor outcome, and keying the copy on
-    it would key the copy on the target (synthetic trending windows lost
-    10-28 % of their tirex copies to that rule)."""
+    channel), and a target scale below :data:`TARGET_SCALE_EPS` x the
+    history's (``target_near_zero``, model-independent). A CONSTANT target is
+    kept here (the 12-26 guard redrew it): a flat truth is a legitimate TiRex
+    censor outcome, and keying the copy on it would key the copy on the
+    target (synthetic trending windows lost 10-28 % of their tirex copies to
+    that rule)."""
     tgt = out[:, L:]
     seen = np.isfinite(tgt)
     if not seen.any() or not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
         return "target_unscorable"
     if tgt.shape[0] >= 2 and not seen.any(axis=1).all():
         return "target_unscorable"
+    hist = out[:, :L]
+    hf = hist[np.isfinite(hist)]
+    if hf.size and float(np.mean(np.abs(tgt[seen]))) < TARGET_SCALE_EPS * float(
+            np.mean(np.abs(hf))):
+        return "target_near_zero"
     return None
 
 
@@ -474,7 +515,8 @@ def make_copy(family: str, S: np.ndarray, L: int, rng: np.random.Generator,
     return None
 
 
-__all__ = ["ALPHA", "FAMILIES", "K_MAX", "LEVELS", "PARAMS", "SOURCE_SCRIPT_SHA256", "WindowPool",
+__all__ = ["ALPHA", "FAMILIES", "K_MAX", "LEVELS", "PARAMS", "SOURCE_SCRIPT_SHA256",
+           "TARGET_SCALE_EPS", "WindowPool",
            "amplitude_mod", "applies", "apply", "aug_problem", "censor", "channels",
            "copy_problem", "family_order", "history_problem", "level_len", "make_copy",
            "mean_abs", "mvmix", "obs_std", "spikes", "target_problem", "tirex", "tsmix",

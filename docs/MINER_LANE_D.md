@@ -35,6 +35,29 @@ the value in force.
 windows and the king's score on each one is public. Score your checkpoint
 on it before you submit.
 
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
+
 ## What you submit
 
 - **A directory of exactly four files:** `config.json`, `weights.safetensors`,
@@ -432,7 +455,7 @@ no keys needed):
 | Spent pools index | [`lane-d/spent/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json) | Every published spent `pool_d` snapshot (`pools[]`: `as_of_ts`, `windows`, `windows_sha256`, `manifest_url`, `windows_url`, `readme_url`). Updated hourly; append-only |
 | One spent pool | `lane-d/spent/pool-preview-<as_of_ts>/` | `windows.npz` (history as the judge used it, up to 131072 points; target, both clocks, the house's 9 quantiles, CRPS and MASE per window), `manifest.json` (sha256s, counts, the spent rule's `cut_ts`), `README.md` (load snippet). Every window of the snapshot, not a settlement's draw; consecutive pools overlap, dedupe by `window_id` |
 | Settlement eval sets index | [`lane-d/evals/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json) | Every published settlement eval set (`items[]`: `boundary`, `windows`, `windows_sha256`, `cut_ts`, `report_url`, `manifest_url`, `windows_url`, `readme_url`) and the settlements still `waiting` to retire. Updated hourly |
-| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` |
+| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` (under the disguise duel rule the PUBLIC rows of a report are encoded Timestral units, `crps = mase = exp(y)`; the real CRPS / MASE are in `extensions.disguise.real`, docs/LANE_D.md "The duel rule") |
 | Live lane D board | `status/lane_d.json` | King, prior kings, queue, latest board and verdicts |
 
 A boundary is a block number that is a multiple of 900 (`epoch_blocks`,

@@ -20,11 +20,16 @@ guard adds a PRIVATE pool of transforms that miners cannot read or predict:
 A private directory holds ``*.py`` plugin modules and a ``manifest.json``.
 Each module defines ``TRANSFORMS``, a list of dicts::
 
-    {"name": "jitter",                      # [a-z][a-z0-9_]*, not a public name
+    {"name": "example_warp",                # [a-z][a-z0-9_]*, not a public name
      "fn": fn,                              # fn(S, rng, pool) -> (X, rec)
      "needs_pool": False,                   # True: needs same-dataset partners
      "min_channels": 1, "min_length": 0,
      "history_levels": False}               # True: fn(S, rng, pool, hist_len=L)
+
+A transform NAME never leaves the box and our own eval host: logs and
+records name it by :func:`public_label` (the manifest's ``"label"``, a
+P-label ``P<dd>``, else an opaque hash id), and :func:`scrub_names`
+replaces any name in free text.
 
 ``fn`` receives the WHOLE window as one ``(C, N)`` float64 series (history
 and target concatenated) and never the cut point, so every transform is one
@@ -131,16 +136,44 @@ PUBLIC: dict[str, Transform] = {n: _public(n) for n in T.FAMILIES}
 class PrivateRegistry:
     """A loaded private directory: its transforms, its manifest and the
     sha256 of its files (box and eval host compare it, so both run the same
-    transform code)."""
+    transform code). ``leaky``: transforms that DECLARE history-only levels
+    but failed the load-time leak test (:func:`leaks_target`); they are
+    loaded with ``history_levels = False``, so every history-level build
+    refuses them."""
 
     root: str
     sha256: str
     transforms: Mapping[str, Transform]
     manifest: Mapping
+    leaky: tuple = ()
 
 
 _CACHE: dict[tuple[str, str], PrivateRegistry] = {}
 _LOCK = threading.Lock()
+_LABELS: dict[str, str] = {}             # private name -> its public label
+_LABEL_RE = re.compile(r"^P\d{2}$")
+
+
+def public_label(name) -> str:
+    """What logs and records call a transform: a public family's own name;
+    a private one's manifest ``"label"`` (``P<dd>``) or an opaque id
+    ``x<sha256[:8]>`` (never the name)."""
+    n = str(name)
+    if n in PUBLIC:
+        return n
+    got = _LABELS.get(n)
+    if got:
+        return got
+    return "x" + hashlib.sha256(f"cascade-aug-label/1:{n}".encode()).hexdigest()[:8]
+
+
+def scrub_names(text) -> str:
+    """``text`` with every loaded private transform name replaced by its
+    :func:`public_label`."""
+    out = str(text)
+    for n in sorted(_LABELS, key=len, reverse=True):
+        out = re.sub(rf"\b{re.escape(n)}\b", _LABELS[n], out)
+    return out
 
 
 def _check_private_path(p: Path, *, is_dir: bool) -> None:
@@ -251,8 +284,22 @@ def load_private(root: str | Path) -> PrivateRegistry:
                 if t.name in out:
                     raise PrivateDirError(f"{f.name}: {t.name!r} defined twice")
                 out[t.name] = t
+        # owner review 2026-12-29: a declared history_levels is TESTED at load
+        # (perturb the target, the history must not move); a transform that
+        # fails is demoted, so no history-level build ever uses it
+        leaky = tuple(sorted(n for n, t in out.items() if t.history_levels
+                             and leaks_target(t)))
+        for n in leaky:
+            out[n] = Transform(name=out[n].name, origin=out[n].origin, fn=out[n].fn,
+                               needs_pool=out[n].needs_pool, min_channels=out[n].min_channels,
+                               min_length=out[n].min_length, history_levels=False)
         reg = PrivateRegistry(root=str(p), sha256=sha, transforms=dict(sorted(out.items())),
-                              manifest=manifest)
+                              manifest=manifest, leaky=leaky)
+        man_t = manifest.get("transforms") or {}
+        for n in out:
+            lab = (man_t.get(n) or {}).get("label") if isinstance(man_t.get(n), dict) else None
+            _LABELS[n] = str(lab) if isinstance(lab, str) and _LABEL_RE.match(lab) \
+                else public_label(n)
         _CACHE[key] = reg
         return reg
 
@@ -275,6 +322,75 @@ def entry_passes(entry: Mapping | None, rule) -> bool:
 
     test = entry.get("entry_test") if isinstance(entry, Mapping) else None
     return bool(entry_verdict(test, rule)["pass"])
+
+
+def leaks_target(t: Transform, *, trials: int = 12, length: int = 512, horizon: int = 64,
+                 seed: int = 20261229) -> bool:
+    """The load-time admission test of a transform that declares
+    history-only levels (owner review 2026-12-29): on synthetic series, the
+    SAME draw (same generator state) on the series and on the series with
+    its target replaced must give the SAME history. True = it leaks (or the
+    test could not run it at all)."""
+    rng = np.random.default_rng(seed)
+    ran = 0
+    for k in range(int(trials)):
+        C = max(1, int(t.min_channels)) + (k % 2 if t.min_channels <= 1 else 0)
+        N = max(int(length), int(t.min_length) + int(horizon))
+        L = N - int(horizon)
+        tt = np.arange(N, dtype=np.float64)
+        S = (10.0 + 3.0 * np.sin(2 * np.pi * tt / 24.0)[None, :]
+             * np.arange(1, C + 1)[:, None] + rng.normal(0, 0.5, (C, N)))
+        S2 = S.copy()
+        S2[:, L:] = S[:, L:][:, ::-1] * 3.0 + 7.0 + rng.normal(0, 2.0, (C, N - L))
+        pool = [10.0 + rng.normal(0, 1.0, (C, N)) for _ in range(3)] if t.needs_pool else ()
+        X1, _r1 = apply_checked(t, S, np.random.default_rng(1000 + k), pool, L)
+        X2, _r2 = apply_checked(t, S2, np.random.default_rng(1000 + k), pool, L)
+        if X1 is None or X2 is None:
+            continue
+        ran += 1
+        if not np.array_equal(X1[:, :L], X2[:, :L], equal_nan=True):
+            return True
+    return ran == 0
+
+
+def history_only(transforms: Mapping[str, Transform], names: Sequence[str]) -> None:
+    """Owner 2026-12-29 (the hidden disguises): refuse any transform that does
+    not DECLARE history-only levels (``"history_levels": True``: every
+    data-dependent level from the history, so a disguised history never
+    carries the target). Raises :class:`PrivateDirError` naming only the
+    transform's position (private names never reach a log)."""
+    for i, n in enumerate(names):
+        t = transforms.get(n)
+        if t is None:
+            raise PrivateDirError(f"hidden transform #{i} is not in the registry")
+        if not t.history_levels:
+            raise PrivateDirError(f"hidden transform #{i} does not declare history_levels "
+                                  f"(refused: its levels may read the target)")
+
+
+def disguise_pool(reg: PrivateRegistry, rule) -> list[str]:
+    """The private transforms the hidden disguises may draw (owner
+    2026-12-29): admitted as FAIR (:func:`admitted`, the honest panel's entry
+    test) AND declared history-only (a transform that leaks, e.g. a
+    whole-window spectrum change, does not declare it and never enters)."""
+    return [n for n in admitted(reg, rule) if reg.transforms[n].history_levels]
+
+
+def hidden_draws(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str], k: int,
+                 seeds: int) -> list[dict]:
+    """``seeds`` independent salted draws of ``k`` transforms each from
+    ``pool`` (seed ``i`` uses tag ``<tag>#<i>``; seed 0 is the settlement's
+    own): ``[{"index", "seed" (the parent order), "transforms": [{"name",
+    "seed", "set"}]}]``. Box only (the salt never leaves it)."""
+    out = []
+    for i in range(int(seeds)):
+        t = f"{tag}#{i}"
+        names = draw_transforms(salt, tag=t, block_hash=block_hash, pool=pool, k=k)
+        out.append({"index": i, "seed": settlement_seed(salt, tag=t, block_hash=block_hash),
+                    "transforms": [{"name": n, "set": "main",
+                                    "seed": transform_seed(salt, tag=t, block_hash=block_hash,
+                                                           name=n)} for n in names]})
+    return out
 
 
 def admitted(reg: PrivateRegistry, rule) -> list[str]:
@@ -404,7 +520,8 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
                  horizon_of: Callable[[Mapping], int | None], max_history: int | None,
                  min_finite_history: int, max_draws: int, dataset_key: Callable,
                  series_id: Callable, partners: Sequence[Mapping] | None = None,
-                 label: str = "augx", levels: str = "history") -> list[dict]:
+                 label: str = "augx", levels: str = "history",
+                 require_history_levels: bool = False) -> list[dict]:
     """A settlement's adaptive copies. ``transforms``: ``[{"name", "seed",
     "set"}]`` (the salted draw, :func:`draw_transforms` /
     :func:`transform_seed`). Every parent gives at most ONE copy (no parent
@@ -415,11 +532,20 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     transforms take their partners from ``partners`` (default the parents):
     other series of the same dataset and channel count, never the parent's
     own series. Deterministic in its inputs. Window id
-    ``<label>|<parent id>|<name>``. ``levels``: :func:`make_copy`'s."""
+    ``<label>|<parent id>|<name>``. ``levels``: :func:`make_copy`'s.
+    ``require_history_levels`` (the hidden disguises): every transform must
+    declare history-only levels (:func:`history_only`), else nothing is
+    built."""
     ts = [(str(d["name"]), str(d["seed"]), str(d.get("set") or "main")) for d in transforms]
     for n, _s, _set in ts:
         if n not in registry_of:
             raise ValueError(f"unknown augmentation transform {n!r}")
+    if require_history_levels and levels != "history":
+        raise ValueError("history-only transforms need levels=\"history\"")
+    if levels == "history":
+        # owner review 2026-12-29: a history-level build REFUSES any transform
+        # that does not declare (and pass the load test for) history levels
+        history_only(registry_of, [n for n, _s, _set in ts])
     groups: dict[tuple, list[Mapping]] = {}
     for w in sorted(partners if partners is not None else parents,
                     key=lambda w: str(w["window_id"])):
@@ -465,7 +591,9 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
 
 __all__ = ["MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC", "REGISTRY_SCHEMA",
            "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError", "Transform",
-           "admitted", "apply_checked", "build_copies", "copy_rng", "dir_sha256",
-           "draw_transforms", "entry_passes", "hmac_hex", "load_private",
-           "load_salt", "make_copy", "parent_rank", "registry", "salt_id", "settlement_seed",
+           "admitted", "apply_checked", "build_copies", "copy_rng", "dir_sha256", "leaks_target",
+           "disguise_pool", "draw_transforms", "entry_passes", "hidden_draws", "history_only",
+           "hmac_hex", "load_private",
+           "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",
+           "scrub_names", "settlement_seed",
            "transform_seed"]

@@ -56,8 +56,12 @@ from tests.accept.w_hz.helpers import (
 DAY = 24 * HOUR
 BOUND = T0 + 7 * HOUR
 B2 = BOUNDARY_1 + SETTLEMENT
-PUB = {"public_weight": 0.5, "window_ratio_floor": 0.5}
-DIS = {"disguise_windows_per_family": 200, "disguise_min_per_family": 5}
+# owner 2026-12-29 ~13:00 (the duel rule): a flat 3% crown bar (the deployed
+# overlays' d_margin = d_margin_start = 0.03), the bar the rule signs
+PUB = {"public_weight": 0.5, "window_ratio_floor": 0.5, "d_margin": 0.03,
+       "d_margin_start": 0.03}
+DIS = {"disguise_windows_per_family": 200, "disguise_min_per_family": 5,
+       "disguise_hidden_k": 0}
 UID = {"alice": 6, "king": 7, "p0": 8, "p1": 9}
 FAMS = ("tsmix", "tirex")             # owner 2026-12-29: the default (mvmix dropped)
 
@@ -165,7 +169,17 @@ def _base(wid: str) -> float:
     return 0.5 + (sum(map(ord, wid)) % 97) / 97.0
 
 
-def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg) -> dict:
+def _hidden_spec(seeds: int, k: int = 2) -> dict:
+    """A hidden spec as the box sends it (synthetic: no private dir is read
+    on the box side of these tests; the copies' rows are played below)."""
+    return {"private_dir": "/nonexistent/private", "registry_sha256": "ab" * 32, "k": k,
+            "seeds": [{"index": i, "seed": f"{i:064x}",
+                       "transforms": [{"name": f"tx{j}", "seed": f"{j:064x}", "set": "main"}
+                                      for j in range(k)]} for i in range(seeds)]}
+
+
+def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
+            hidden: dict | None = None, hidden_level: dict | None = None) -> dict:
     """The public half (two in-memory sources) at ``level[digest]`` x a
     per-window base and, with ``dis``, every digest's disguised copies (one
     per parent and family) at ``dis[digest]`` x the parent's base."""
@@ -191,16 +205,27 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg) ->
               for dg, lv in level.items()}
     out = {"scores": scores, "dropped": {d["source"]: [] for d in draws}}
     if dis is not None:
+        from cascade.shared.disguise_hidden import labels
+
         replies = {}
+        labs = labels(hidden)
         for dg, f in dis.items():
             rr = [{"window_id": LD.copy_id(w["window_id"], fam), "parent": w["window_id"],
                    "source": d["source"], "family": w["family"], "aug_family": fam,
-                   "crps": _base(w["window_id"]) * f, "mase": _base(w["window_id"]) * f}
+                   "crps": None if f is None else _base(w["window_id"]) * f,
+                   "mase": None if f is None else _base(w["window_id"]) * f}
                   for d in draws for w in d["windows"] for fam in FAMS]
+            for lab in labs:
+                hf = (hidden_level or {}).get(dg, {}).get(lab, f)
+                rr += [{"window_id": LD.copy_id(w["window_id"], lab),
+                        "parent": w["window_id"], "source": d["source"],
+                        "family": w["family"], "aug_family": lab,
+                        "crps": _base(w["window_id"]) * hf, "mase": _base(w["window_id"]) * hf}
+                       for d in draws for w in d["windows"]]
             replies[dg] = {"schema": A.AUG_REPLY_SCHEMA, "ok": True, "windows": len(rr),
                            "rows": rr}
-        out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA}, "replies": replies,
-                           "errors": {}, "codes": {}}
+        out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
+                           "replies": replies, "errors": {}, "codes": {}}
     return {"public_indexes": {src: src for src in PUBLIC_SOURCES}, "public_scores": out}
 
 
@@ -211,10 +236,11 @@ DIS_LEVEL = {"house": 2.0, "p1": 1.5, "p0": 1.2, "king": 1.4, "alice": 1.4}
 
 def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), boundary=BOUNDARY_1,
          block_hash=HASH_A, write_state=True, dis_level=None, drop=(), entries=("alice",),
-         held=None, offloaded=False, host_defers=True, **over):
+         held=None, offloaded=False, host_defers=True, hidden=None, hidden_level=None,
+         **over):
     from cascade.validator.lane_d import load_pool_for
 
-    cfg = band_cfg(**PUB, **{**DIS, **over}, disguise_mode=mode)
+    cfg = band_cfg(**{**PUB, **DIS, **over}, disguise_mode=mode)
     state = Path(tmp) / "state.json"
     if write_state:
         _prior_state(state, list(court), held)
@@ -231,7 +257,11 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
         dis = {(h["digest"] if n == "house" else e[n]["digest"]): f for n, f in lv.items()
                if n not in drop}
         dis[_floor()] = 1.3
-    kw = _public(monkeypatch, block_hash, level, dis, cfg)
+    hl = None
+    if hidden_level:
+        hl = {(h["digest"] if n == "house" else e[n]["digest"]): v
+              for n, v in hidden_level.items()}
+    kw = _public(monkeypatch, block_hash, level, dis, cfg, hidden=hidden, hidden_level=hl)
     uid_of = {e[n]["hotkey"]: u for n, u in UID.items()}
     ents = [e[n] for n in entries]
     if offloaded:
@@ -573,3 +603,103 @@ def test_k_shadow_and_off_never_defer(tmp_path, monkeypatch):
              "state": {}, "entries": [], "uid_of": {}, "pub": None, "crown_bar": 0.03}
     assert RETRO_DEFER_KEY not in judge_request(phase)
     assert judge_request({**phase, RETRO_DEFER_KEY: True})[RETRO_DEFER_KEY] is True
+
+
+# ── owner 2026-12-29 ~13:00: the duel rule (Timestral units, 3%, hidden, majority) ──
+
+
+def _labels(seeds, k=2):
+    from cascade.shared.disguise_hidden import labels
+
+    return labels(_hidden_spec(seeds, k))
+
+
+@pytest.mark.parametrize("bad_seeds, stands", [((2,), True), ((1, 2), False)])
+def test_l_the_retro_crown_stands_on_a_majority_of_hidden_seeds(tmp_path, monkeypatch,
+                                                                bad_seeds, stands):
+    """Three seeds at the flip, each = the public copies + that seed's hidden
+    draw: KING_D keeps its crown over p0 only when it wins on >= 2 of 3."""
+    labs = _labels(3)
+    bad = {lab: 3.0 for lab in labs if int(lab[1:].split(".")[0]) in bad_seeds}
+    s1, st, e = _run(tmp_path, monkeypatch, dis_level={"king": 1.0, "alice": 1.0},
+                     disguise_hidden_k=2, hidden=_hidden_spec(3),
+                     hidden_level={"king": bad})
+    rr = s1.report["extensions"]["disguise_retro"]
+    out = rr["outcome"]
+    K, P0 = e["king"]["digest"], e["p0"]["digest"]
+    step = next(x for x in out["steps"] if x["challenger"] == K)
+    assert step["n_seeds"] == 3 and step["seeds_won"] == 3 - len(bad_seeds)
+    assert step["wins"] is stands and step["margin"] == pytest.approx(0.03)
+    assert out["survivor"] == (K if stands else P0)
+    assert rr["registry_sha256"] == "ab" * 32 and out["draw_commitment"]
+    got = _old(tmp_path / "o", s1.report)
+    if stands:
+        assert got["burn"] is None, got
+    else:
+        assert got["burn"] is not None and got["burn"][0] == "ld_crown", got
+
+
+def test_m_hidden_copies_in_the_signed_rows_rederive_on_the_frozen_checker(tmp_path,
+                                                                          monkeypatch):
+    """After the flip one seed per settlement: the public rows are the public
+    families' AND the hidden transforms' copies (opaque h<seed>.<j> ids, the
+    same count each), ENCODED in Timestral units; 09f19baa re-derives every
+    verdict from them; our own audit decodes them back to the real scores."""
+    from cascade.shared.disguise import encoded_rows_problems
+
+    lv = {"king": 1.0, "alice": 1.0}
+    _run(tmp_path, monkeypatch, dis_level=lv, disguise_hidden_k=2, hidden=_hidden_spec(3))
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.9},
+                     disguise_hidden_k=2, hidden=_hidden_spec(1))
+    rep = s1.report
+    ext = rep["extensions"]["disguise"]
+    assert set(ext["families"]) == {"tsmix", "tirex", "h0.0", "h0.1"}
+    assert len(set(ext["families"].values())) == 1
+    ids = {r["window_id"] for r in rep["public"]["rows"]}
+    assert any(i.endswith("|h0.0") for i in ids) and not any("tx" in i for i in ids)
+    # the rows are the encoded units, not CRPS: alice at 0.9 of Timestral's 1.3
+    a = next(r for r in rep["public"]["rows"] if r["digest"] == e["alice"]["digest"])
+    assert a["crps"] == a["mase"] == pytest.approx(np.exp(0.9 / 1.3 - 1.0))
+    assert encoded_rows_problems(rep) == []
+    v = rep["verdicts"][0]
+    # (1.0 - 0.9) / 1.3 per copy: the public half favours alice (the live half
+    # is a coin flip here, so the clear itself is the old checker's to re-derive)
+    assert v["halves"]["public"]["gain"] > 0.05
+    got = _old(tmp_path / "o", rep)
+    assert got["burn"] is None and got["transient"] == "", got
+    assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
+    bad = json.loads(json.dumps(rep))
+    bad["public"]["rows"][0]["crps"] *= 1.01
+    assert encoded_rows_problems(bad)
+
+
+def test_n_a_king_that_cannot_score_its_copies_loses_them_and_never_stops_the_lane(
+        tmp_path, monkeypatch):
+    """Owner review 2026-12-29: KING_D's unscored copies are signed as its
+    loss (the clip), the settlement verifies, alice is judged, a strike is
+    kept."""
+    lv = {"king": 1.0, "alice": 1.0}
+    _run(tmp_path, monkeypatch, dis_level=lv)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": None, "alice": 1.0})
+    rep = s1.report
+    (v,) = rep["verdicts"]
+    assert v["halves"]["public"]["gain"] > 0.3            # every copy won at the clip
+    assert rep["extensions"]["disguise"]["real"]["blamed"]
+    assert st["disguise_bar_faults"][e["king"]["digest"]] == 1
+    got = _old(tmp_path / "o", rep)
+    assert got["burn"] is None, got
+
+
+def test_o_the_enforce_settle_refuses_a_bar_that_is_not_the_rules(tmp_path, monkeypatch):
+    """Owner review 2026-12-29: the EFFECTIVE crown bar must be
+    disguise_margin at the report's tenure, else a released checker would
+    re-derive other clears: refused before anything is written."""
+    from cascade.validator.lane_d import LaneDPublicError
+
+    lv = {"king": 1.0, "alice": 1.0}
+    _run(tmp_path, monkeypatch, dis_level=lv)
+    with pytest.raises(LaneDPublicError, match="crown bar"):
+        _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+             write_state=False, dis_level=lv, d_margin=0.01)

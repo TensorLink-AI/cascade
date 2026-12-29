@@ -593,13 +593,14 @@ def _settle(*, cfg, boundary, block_hash, judged, pub, pub_of, public_scores, ki
 def _log_alerts(evs: Sequence[Mapping]) -> None:
     for e in evs:
         if e.get("kind") == "alert":
+            # owner review 2026-12-29: P-labels only, never a private name
             log.warning("lane_d_aug_adaptive_alert boundary=%s alert=%s transform=%s %s",
-                        e.get("boundary"), e.get("alert"), e.get("transform"),
-                        str(e.get("detail") or "")[:240])
+                        e.get("boundary"), e.get("alert"), R.public_label(e.get("transform")),
+                        R.scrub_names(str(e.get("detail") or ""))[:240])
         elif e.get("kind") == "status":
             log.info("lane_d_aug_adaptive_status boundary=%s transform=%s %s->%s reason=%s",
-                     e.get("boundary"), e.get("transform"), e.get("old"), e.get("new"),
-                     e.get("reason"))
+                     e.get("boundary"), R.public_label(e.get("transform")), e.get("old"),
+                     e.get("new"), R.scrub_names(str(e.get("reason"))))
 
 
 def log_record(rec: Mapping) -> None:
@@ -607,10 +608,12 @@ def log_record(rec: Mapping) -> None:
     the reference, one for the surprise check."""
     b = rec.get("boundary")
     if rec.get("error"):
-        log.warning("lane_d_aug_adaptive_unscored boundary=%s %s", b, rec["error"])
+        log.warning("lane_d_aug_adaptive_unscored boundary=%s %s", b,
+                    R.scrub_names(rec["error"]))
     for name, v in sorted((rec.get("king_vs_ref") or {}).items()):
         log.info("lane_d_aug_adaptive boundary=%s transform=%s set=%s n=%d edge_parent=%.5f "
-                 "edge_aug=%.5f retention=%s", b, name, v["set"], v["n"], v["edge_parent"],
+                 "edge_aug=%.5f retention=%s", b, R.public_label(name), v["set"], v["n"],
+                 v["edge_parent"],
                  v["edge_aug"], None if v["retention"] is None else round(v["retention"], 4))
     s = rec.get("surprise")
     if isinstance(s, Mapping):

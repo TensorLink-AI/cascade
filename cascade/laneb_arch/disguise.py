@@ -146,15 +146,20 @@ def seed_of(*parts) -> int:
 
 def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash: str,
                   settlement: int, families: Sequence[str], per_family: int,
-                  horizon: int | None = None) -> list[dict]:
-    """One copy per family of EVERY parent drawn from ``pool`` (owner
-    2026-12-29: every scored public window is disguised, one copy per
-    family): the parents one per series and none in ``taken``, in the
-    seeded draw order; ``per_family`` > 0 caps each family's copies (0 =
+                  horizon: int | None = None, hidden: Mapping | None = None) -> list[dict]:
+    """One copy per group (family) from the parents drawn from ``pool``,
+    each parent under ONE group only (owner review 2026-12-29: one disguise
+    per parent per launch; the groups take the parents in turn): the parents
+    one per series and none in ``taken``, in the seeded draw order;
+    ``per_family`` > 0 caps each family's copies (0 =
     :data:`~cascade.shared.disguise.ALL_WINDOWS`, every parent). A parent a
     family cannot copy is skipped for that family. Window id
     ``dis|<parent window id>|<family>``. Deterministic in (pool, taken,
-    seed, block hash, settlement)."""
+    seed, block hash, settlement). ``hidden`` (owner 2026-12-29 ~13:00, a
+    :func:`cascade.shared.disguise_hidden.plan` spec): each seed's private
+    copies of the same parents too, at most one per parent per seed, id
+    ``dis|<parent>|h<seed>.<j>`` (opaque: the pod and every record see no
+    transform name)."""
     from .augment import augment_windows
     from .windows import draw, series_key
 
@@ -165,22 +170,69 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     parents = draw(cands, len(cands), seed=int(seed), per_source_cap=1.0, taken=set(taken))
     cap = None if int(per_family) == SD.ALL_WINDOWS else int(per_family)
     out: list[dict] = []
-    for f in family_order(fams):
-        got = augment_windows(parents, cands, block_hash=str(block_hash),
+    # owner review 2026-12-29: ONE disguise per parent per launch (a model must
+    # never see a parent under two disguises side by side): every group takes
+    # the next parents no earlier group used
+    # the parents are dealt in draw order over the groups (each public family
+    # one share, each hidden transform one share), so every group gets its
+    # fair part of the parents
+    order = family_order(fams)
+    seeds_h = list((hidden or {}).get("seeds") or [])
+    n_hid = len(seeds_h[0].get("transforms") or ()) if seeds_h else 0
+    shares = len(order) + int(n_hid)
+    dealt: dict[str, list] = {f: [] for f in order}
+    hid_parents: list = []
+    for i, p in enumerate(parents):
+        j = i % shares
+        (dealt[order[j]] if j < len(order) else hid_parents).append(p)
+    for f in order:
+        got = augment_windows(dealt[f], cands, block_hash=str(block_hash),
                               settlement=int(settlement), families=(f,), horizon=horizon,
                               limit=cap)
         for w in got:
             w["window_id"] = f"{HALF}|{w['parent']}|{f}"
             out.append(w)
+    if hidden is not None:
+        parents = hid_parents
+        from ..shared import disguise_hidden as HD
+        from .augment import MAX_DRAWS, MIN_FINITE_HISTORY, dataset_key
+        from .augment import _series_id as aug_series_id
+        from .stats import window_h
+
+        out += HD.build(parents, hidden, copy_id=lambda pid, lab: f"{HALF}|{pid}|{lab}",
+                        horizon_of=lambda w: window_h(w, horizon), max_history=None,
+                        min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
+                        dataset_key=dataset_key, series_id=aug_series_id,
+                        per_transform=0 if cap is None else int(cap))
     return out
 
 
+def groups_of(windows: Sequence[Mapping], families: Sequence[str]) -> tuple[str, ...]:
+    """The copy groups: the public families, then each hidden seed's group
+    present in ``windows`` (owner 2026-12-29 ~13:00)."""
+    hid = sorted({str(w.get("aug_family")) for w in windows
+                  if SD.is_hidden(w.get("aug_family"))},
+                 key=lambda g: tuple(int(x) for x in g[1:].split(".")))
+    return tuple(families) + tuple(hid)
+
+
+def seed_groups(groups: Sequence[str], seed: int) -> tuple[str, ...]:
+    """One seed's groups: the public families plus that seed's hidden
+    transforms."""
+    return tuple(g for g in groups if not SD.is_hidden(g) or SD.hidden_seed(g) == int(seed))
+
+
+def n_seeds(groups: Sequence[str]) -> int:
+    return max(1, len({SD.hidden_seed(g) for g in groups if SD.is_hidden(g)}))
+
+
 def family_counts(windows: Sequence[Mapping], families: Sequence[str]) -> dict[str, int]:
+    """Copies per group (a hidden copy counts in its seed's group)."""
     out = {f: 0 for f in families}
     for w in windows:
-        f = str(w.get("aug_family") or "")
-        if f in out:
-            out[f] += 1
+        g = str(w.get("aug_family") or "")
+        if g in out:
+            out[g] += 1
     return out
 
 
@@ -192,26 +244,27 @@ def short_families(windows: Sequence[Mapping], families: Sequence[str],
 # ── the statistic ───────────────────────────────────────────────────────────
 
 
-def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent, fc_base, *,
+def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent, fc_ref, *,
                   cfg, horizon: int, families: Sequence[str]) -> dict:
-    """``{family: HalfScores}`` of the entry over the bar on the copies at
+    """``{group: HalfScores}`` of the entry over the bar on the copies at
     positions ``idx`` of the forecasts (``windows[i]`` is position
-    ``idx[i]``), the verdict's own statistic."""
-    from .stats import score_half, take
+    ``idx[i]``). Owner 2026-12-29 ~13:00 (the duel rule, both lanes): the
+    per-window statistic is the difference in Timestral units against the
+    reference's forecasts ``fc_ref`` (one per ``windows[i]``, in that order);
+    ``families`` are the groups (:func:`groups_of`)."""
+    from .stats import TIMESTRAL, score_half, take
 
     out = {}
     for f in families:
-        ix = [j for j, w in enumerate(windows) if str(w.get("aug_family")) == f]
+        ix = [j for j, w in enumerate(windows)
+              if SD.group_of(str(w.get("aug_family"))) == f]
         if not ix:
             continue
         pos = [idx[j] for j in ix]
-        kw = {}
-        if cfg.statistic == "base_skill":
-            kw = {"statistic": "base_skill", "fc_base": take(fc_base, pos),
-                  "base_floor": cfg.base_floor, "base_clip": cfg.base_clip}
         out[f] = score_half([windows[j] for j in ix], take(fc_bar, pos),
                             take(fc_ent, pos), horizon=horizon, public=True,
-                            floor=cfg.window_ratio_floor, **kw)
+                            floor=cfg.window_ratio_floor, statistic=TIMESTRAL,
+                            fc_base=None if fc_ref is None else take(fc_ref, ix))
     return out
 
 
@@ -275,14 +328,17 @@ def SD_seed(s: str) -> int:
 
 def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: float,
                     live_guard_tau: float | None = None, families: Sequence[str] = (),
-                    min_per_family: int = 1):
+                    min_per_family: int = 1, margin: float | None = None):
     """``(verdict, stat)``: the arch verdict under the rule (module
     docstring) as a :class:`.stats.Verdict` in the frozen single-target
     shape, and :func:`disguised_stat`'s numbers (None when the floors are
     short: inconclusive, as :func:`.stats.judge`). Raises
     :class:`.stats.JobFailed` ``disguise_short`` (ours, retried) when a
     configured family has fewer than ``min_per_family`` scored copies, and
-    ``no_live_windows`` on ``n = 0`` live windows."""
+    ``no_live_windows`` on ``n = 0`` live windows. ``margin`` (owner
+    2026-12-29 ~13:00): the crown bar, ``disguise_margin`` (3%; default the
+    signed ``gain_margin``); the frozen 890fe6d1 ``passed => LCB >=
+    gain_margin`` holds since the bar is never below it."""
     from .stats import JobFailed, Verdict, half_stat
 
     if live.x.size == 0:
@@ -309,7 +365,9 @@ def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: flo
         guard_ok = False
         why = f"live LCB {llcb:.4f} < -{float(live_guard_tau)}"
         reason = f"{reason}; {why}" if reason else why
-    passed = bool(st["lcb"] >= terms.gain_margin and st["point"] > 0.0 and guard_ok)
+    bar = float(terms.gain_margin) if margin is None else max(float(margin),
+                                                               float(terms.gain_margin))
+    passed = bool(st["lcb"] >= bar and st["point"] > 0.0 and guard_ok)
     v = Verdict(passed, float(st["lcb"]), float(lgain), float(st["pub_lcb"]),
                 float(st["pub_point"]), n, k, n_pub, "", reason, faults, live_lcb=float(llcb),
                 public_weight=float(public_weight))
@@ -556,7 +614,8 @@ def direct_live(state, entry: str, king: str) -> tuple[float, float, int] | None
 
 
 def live_for(state, crowns: Sequence[Mapping], crown: Mapping, king: str, *, genesis: str,
-             R: Mapping[str, float]) -> dict | None:
+             R: Mapping[str, float], paths: Mapping | None = None,
+             var_of: Mapping | None = None) -> dict | None:
     """The step's live half (module docstring): ``{"how", "mean", "se", ...}``
     or None (the crown has no signed live half)."""
     if crown.get("live_gain") is None:
@@ -567,9 +626,38 @@ def live_for(state, crowns: Sequence[Mapping], crown: Mapping, king: str, *, gen
     d = direct_live(state, str(crown["challenger"]), king)
     if d is not None:
         return {"how": "direct", "mean": d[0], "se": d[1], "settlement": d[2]}
-    shift = float(R.get(str(crown["opponent"]), 0.0)) - float(R.get(king, 0.0))
+    op = str(crown["opponent"])
+    if op not in R or king not in R:
+        # owner review 2026-12-29: never a silent 0 for an unknown king
+        raise KeyError(f"no chained live mean for {op[:16] if op not in R else king[:16]}")
+    shift = float(R[op]) - float(R[king])
+    se = float(crown["live_se"])
+    extra = 0.0
+    if paths is not None and var_of is not None:
+        # the chain's own sampling error, in quadrature (owner review 12-29)
+        extra = SD.shift_var(paths, var_of, op, king)
     return {"how": SD.LIVE_CHAINED, "mean": float(crown["live_gain"]) + shift,
-            "se": float(crown["live_se"]), "shift": shift}
+            "se": math.sqrt(se * se + extra), "se_crown": se, "shift": shift,
+            "shift_var": extra}
+
+
+def chain_var(state, crowns: Sequence[Mapping], *, genesis: str) -> tuple[dict, dict]:
+    """``(paths, var_of)`` of the chained live half (owner review 2026-12-29):
+    each king's chain measurements and each one's variance (a crown's signed
+    ``live_se`` squared; a direct signed job against the genesis, its se)."""
+    usable = [c for c in crowns if c.get("live_gain") is not None]
+
+    def direct(dg: str):
+        return direct_live(state, dg, str(genesis))
+
+    paths = SD.chain_paths(usable, genesis=str(genesis), direct=direct)
+    var_of: dict[str, float] = {str(c["challenger"]): float(c["live_se"]) ** 2
+                                for c in usable}
+    for dg in paths:
+        d = direct(dg) if dg != str(genesis) else None
+        if d is not None:
+            var_of[f"direct:{dg}"] = float(d[1]) ** 2
+    return paths, var_of
 
 
 def chain_R(state, crowns: Sequence[Mapping], *, genesis: str) -> dict[str, float]:
@@ -588,17 +676,25 @@ def chain_R(state, crowns: Sequence[Mapping], *, genesis: str) -> dict[str, floa
 
 def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
            forecasts: Mapping[str, object], base_q, horizon: int, seed: str,
-           crowns: Sequence[Mapping] | None = None) -> dict:
+           crowns: Sequence[Mapping] | None = None, ref_q=None,
+           absent_is_crash: bool = False) -> dict:
     """Walk the chain (:func:`cascade.shared.disguise.walk`). ``forecasts``:
     ``{digest: per-window arrays}`` for every scored model (the genesis
     reference under ``genesis``), or ``{"crash": code}`` for a king that
     could not run / gave a non-finite forecast (its crown fails); a model
-    absent is RETRY (ours)."""
+    absent is RETRY (ours). Owner 2026-12-29 ~13:00 (the duel rule): every
+    step is judged on EACH seed of ``windows`` (the public families + that
+    seed's hidden group) in Timestral units against the reference's
+    forecasts ``ref_q`` (``windows`` order; None = RETRY, ours) and
+    ``disguise_margin``; the crown stands on a majority (``>= 2/3``)."""
     crowns = list(crown_chain(state, genesis=genesis) if crowns is None else crowns)
     vac = vacate_events(state, crowns, strikes=int(cfg.bar_fault_strikes),
                         recheck=not bool(genesis))
     R = chain_R(state, crowns, genesis=genesis)
-    fams = tuple(cfg.disguise_families)
+    paths, var_of = chain_var(state, crowns, genesis=genesis)
+    groups = groups_of(windows, tuple(cfg.disguise_families))
+    seeds = list(range(n_seeds(groups)))
+    bar = max(float(cfg.disguise_margin), float(terms.gain_margin))
     idx = list(range(len(windows)))
 
     def judge(crown: Mapping, king: str) -> dict:
@@ -607,37 +703,53 @@ def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
         if isinstance(cq, Mapping) and cq.get("crash"):
             return {"status": SD.CRASH, "why": f"challenger crash: {cq['crash']}"}
         if cq is None:
+            if absent_is_crash:
+                return {"status": SD.CRASH, "why": "challenger absent (attempt cap)"}
             return {"status": SD.RETRY, "why": f"{c[:16]} not scored"}
         if kq is None or (isinstance(kq, Mapping) and kq.get("crash")):
             return {"status": SD.RETRY, "why": f"king {king[:16]} not scored"}
-        live = live_for(state, crowns, crown, king, genesis=genesis, R=R)
+        try:
+            live = live_for(state, crowns, crown, king, genesis=genesis, R=R, paths=paths,
+                            var_of=var_of)
+        except KeyError as e:
+            return {"status": SD.RETRY, "why": str(e)[:200]}
         if live is None:
             return {"status": SD.JUDGED, "wins": False, "why": "no signed live half"}
-        halves = family_halves(windows, idx, kq, cq, base_q, cfg=cfg, horizon=horizon,
-                               families=fams)
-        short = [f for f in fams if f not in halves
+        if ref_q is None:
+            return {"status": SD.RETRY, "why": "no reference forecasts"}
+        halves = family_halves(windows, idx, kq, cq, ref_q, cfg=cfg, horizon=horizon,
+                               families=groups)
+        short = [f for f in groups if f not in halves
                  or int(halves[f].x.size) < int(cfg.disguise_min_per_family)]
         if short:
             return {"status": SD.RETRY, "why": f"disguise_short {short}"}
-        st = disguised_stat(("normal", live["mean"], live["se"]), halves,
-                            w=float(cfg.public_weight), alpha=terms.alpha, B=terms.bootstrap_B,
-                            seed=f"{seed}|{c}|{king}")
         live_lcb = float(live["mean"]) - Z95 * float(live["se"])
         tau = getattr(cfg, "live_guard_tau", None)
         live_ok = tau is None or float(tau) < 0.0 or live_lcb >= -float(tau)
-        pub_ok = st["pub_lcb"] >= -terms.tau_public
-        wins = bool(st["lcb"] >= terms.gain_margin and st["point"] > 0.0 and pub_ok and live_ok)
-        return {"status": SD.JUDGED, "wins": wins, "lcb": st["lcb"], "point": st["point"],
-                "margin": float(terms.gain_margin), "live": {**live, "lcb": live_lcb},
-                "disguised": {"point": st["pub_point"], "lcb": st["pub_lcb"],
-                              "by_family": st["by_family"]},
-                "public_guard_ok": bool(pub_ok), "live_guard_ok": bool(live_ok)}
+        runs = []
+        for j in seeds:
+            st = disguised_stat(("normal", live["mean"], live["se"]),
+                                {g: halves[g] for g in seed_groups(groups, j)},
+                                w=float(cfg.public_weight), alpha=terms.alpha,
+                                B=terms.bootstrap_B, seed=f"{seed}|{c}|{king}|{j}")
+            pub_ok = st["pub_lcb"] >= -terms.tau_public
+            runs.append({"seed": j, "wins": bool(st["lcb"] >= bar and st["point"] > 0.0
+                                                 and pub_ok and live_ok),
+                         "lcb": st["lcb"], "point": st["point"],
+                         "disguised": {"point": st["pub_point"], "lcb": st["pub_lcb"],
+                                       "by_family": st["by_family"]},
+                         "public_guard_ok": bool(pub_ok)})
+        wins = SD.majority([r["wins"] for r in runs])
+        return {"status": SD.JUDGED, "wins": bool(wins), "seeds": runs,
+                "seeds_won": int(sum(r["wins"] for r in runs)), "n_seeds": len(runs),
+                "lcb": float(np.median([r["lcb"] for r in runs])), "margin": bar,
+                "live": {**live, "lcb": live_lcb}, "live_guard_ok": bool(live_ok)}
 
     got = SD.walk(crowns, genesis=str(genesis), judge=judge, vacates=vac)
     got.update(crowns=[{k: c[k] for k in ("challenger", "opponent", "block", "job_key",
                                           "live_gain", "live_se", "opponent_outside_chain")}
                        for c in crowns],
-               vacates=vac, genesis=str(genesis))
+               vacates=vac, genesis=str(genesis), margin=bar, n_seeds=len(seeds))
     return json.loads(json.dumps(got, default=_plain, allow_nan=False))
 
 
@@ -674,6 +786,10 @@ def decide(state, *, settlement: int, outcome: Mapping) -> dict:
     if rec is None or rec.get("state") != TESTING:
         raise ValueError("no disguise retro run is testing")
     surv = str(outcome["survivor"])
+    if surv != str(rec["genesis"]) and reinstate_win(state, surv) is None:
+        # owner review 2026-12-29: a survivor with no original win to restore
+        # would vacate the slot and restore nothing under a "reinstated" row
+        raise ValueError(f"the survivor {surv[:16]} has no original win to restore")
     rec.update(state=DECIDED, decided_at=int(settlement), survivor=surv,
                reinstate="" if surv == rec["genesis"] else surv,
                failed=list(outcome["failed"]), passed=list(outcome["passed"]),
@@ -687,6 +803,7 @@ def note_try(state, *, settlement: int, why: str) -> None:
     if rec is not None and rec.get("state") == TESTING:
         rec["tries"] = (list(rec.get("tries") or []) + [{"settlement": int(settlement),
                                                           "why": str(why)[:300]}])[-32:]
+        rec["n_tries"] = int(rec.get("n_tries") or 0) + 1
 
 
 def pending(state) -> dict | None:
@@ -922,11 +1039,11 @@ def shadow_retro_done(state_dir, boundary: int) -> None:
 
 
 __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RUN_KEY",
-           "RUN_ROLE", "SCHEMA", "TESTING", "VACATE", "apply_in_fold", "begin",
-           "build_windows", "chain_R", "crown_chain", "decide", "direct_live",
-           "disguised_stat", "effective_win", "family_counts", "family_halves",
-           "family_order", "floor_record", "job_record", "judge_disguised", "live_for",
-           "log_job_record", "log_retro", "mode", "note_try", "on", "pending", "reinstate_win",
-           "replay", "retro_forecasts", "retro_request", "row_record", "run_checks", "run_record",
-           "shadow_retro_done", "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
+           "RUN_ROLE", "SCHEMA", "TESTING", "VACATE", "apply_in_fold", "begin", "build_windows",
+           "chain_R", "chain_var", "crown_chain", "decide", "direct_live", "disguised_stat",
+           "effective_win", "family_counts", "family_halves", "family_order", "floor_record",
+           "job_record", "judge_disguised", "live_for", "log_job_record", "log_retro", "mode",
+           "note_try", "on", "pending", "reinstate_win", "replay", "retro_forecasts",
+           "retro_request", "row_record", "run_checks", "run_record", "shadow_retro_done",
+           "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
            "write_retro_record"]

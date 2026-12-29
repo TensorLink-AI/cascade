@@ -264,7 +264,9 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
                                            per_family=int(spec["per_family"]),
                                            families=list(spec["families"]),
                                            max_history=int(spec["max_history"]),
-                                           levels=str(spec["levels"]))
+                                           levels=str(spec["levels"]),
+                                           # owner 2026-12-29 ~13:00: the hidden draws
+                                           hidden=spec.get("hidden"))
         else:
             wins = build_aug_windows(parents, block_hash=str(block_hash),
                                      n=int(spec["windows"]), families=list(spec["families"]),
