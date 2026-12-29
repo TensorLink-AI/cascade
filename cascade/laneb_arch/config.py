@@ -170,6 +170,18 @@ class ArchConfig:
     # The data lives on the lane D eval host under public_bench_root.
     public_suites: tuple = ()
     public_bench_root: str = "/data/bench"
+    # owner 2026-12-29 ~07:45 ("move lane B's whole public scoring to
+    # GIFT/rmisc"; "lane B and lane D should be the same for augmentations"):
+    # where the NORMAL public half comes from. "bench" (default, unchanged) =
+    # public_suites when set, else lane D's draw cut to public_windows.
+    # "lane_d_cut" = lane D's public eval itself: EVERY window lane D keeps at
+    # the boundary block hash (GIFT-Eval pretrain + rmisc, ~5,000; the same
+    # draw, keep rule and windows lane D scores; public_windows is not used),
+    # and the aug guard / disguise / adaptive parents are those same windows,
+    # by lane D's rules (twins NOT withheld, copies in the fresh launch only,
+    # never next to their parent: public_source_rules). Needs public_suites
+    # = [] (one source of the public half).
+    public_source: str = "bench"
     forward_margin_hours: float = 1.0   # every target point after reveal + margin
     # owner 2026-12-28 ("lane B: more live target windows"), lane B ONLY (lane
     # D's pool, pins and [lane_d] terms are untouched; main-only, the frozen
@@ -443,6 +455,7 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("reinstate_reason must be a string of at most 200 characters")
     out += live_rule_problems(c)
     out += public_suite_problems(c)
+    out += public_source_problems(c)
     out += aug_config_problems(c)
     out += side_config_problems(c)
     out += base_config_problems(c)
@@ -505,6 +518,26 @@ def public_suite_problems(c: ArchConfig) -> list[str]:
     return out
 
 
+PUBLIC_SOURCES = ("bench", "lane_d_cut")
+
+
+def lane_d_cut(c) -> bool:
+    """Owner 2026-12-29 ~07:45: the normal public half (and every copy's
+    parents) is lane D's kept public cut (``public_source = "lane_d_cut"``).
+    A config object without the field (a test double) is ``"bench"``."""
+    return str(getattr(c, "public_source", "bench") or "bench") == "lane_d_cut"
+
+
+def public_source_problems(c: ArchConfig) -> list[str]:
+    if c.public_source not in PUBLIC_SOURCES:
+        return [f"public_source must be one of {PUBLIC_SOURCES}"]
+    if c.public_source == "lane_d_cut" and isinstance(c.public_suites, (tuple, list)) \
+            and c.public_suites:
+        return ['public_source = "lane_d_cut" takes the public half from lane D\'s public '
+                "eval cut: set public_suites = [] (one source of the public half)"]
+    return []
+
+
 def aug_from_other_suites(c: ArchConfig) -> bool:
     """Owner 2026-12-27: with the guard on and two or more ``public_suites``,
     the aug parents come from the suites the settlement did NOT draw
@@ -519,6 +552,12 @@ def public_keep(c: ArchConfig) -> int:
     its aug twins come from, which the half never holds (owner 2026-12-26
     red team: twins withheld). With :func:`aug_from_other_suites` the half's
     request is exactly the guard-off one."""
+    if lane_d_cut(c):
+        # owner 2026-12-29: lane D's whole kept cut (its keep total), the
+        # windows lane D scores; the copies' parents are those same windows
+        from ..validator.lane_d_public import PUBLIC_KEEP_TOTAL
+
+        return int(PUBLIC_KEEP_TOTAL)
     if c.aug_guard_mode == "off" or aug_from_other_suites(c):
         return int(c.public_windows)
     return int(c.public_windows) + int(c.aug_windows)
@@ -558,12 +597,12 @@ def aug_config_problems(c: ArchConfig) -> list[str]:
         out.append("aug_guard_mode shadow / enforce needs statistic = \"base_skill\" "
                    "(x is in base-model CRPS units)")
     if c.aug_guard_mode != "off" and isinstance(c.public_windows, int) \
-            and c.public_windows < AUG_MIN_PUBLIC:
+            and not lane_d_cut(c) and c.public_windows < AUG_MIN_PUBLIC:
         out.append(f"aug_guard_mode {c.aug_guard_mode!r} needs public_windows >= "
                    f"{AUG_MIN_PUBLIC} (the public half the aug twins are withheld from)")
-    if c.aug_guard_mode == "enforce" and not c.public_suites:
+    if c.aug_guard_mode == "enforce" and not c.public_suites and not lane_d_cut(c):
         out.append("aug_guard_mode = \"enforce\" needs public_suites (the benchmark-suite "
-                   "public half)")
+                   "public half) or public_source = \"lane_d_cut\"")
     out += aug_adaptive_problems(c)
     out += disguise_problems(c)
     return out

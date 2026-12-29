@@ -846,3 +846,61 @@ def test_g1_box_modules_never_import_torch_at_module_level(path):
     names = [a.name for n in top if isinstance(n, ast.Import) for a in n.names]
     names += [n.module or "" for n in top if isinstance(n, ast.ImportFrom)]
     assert not any(x.split(".")[0] in ("torch", "safetensors") for x in names), path.name
+
+
+def _lane_d_cut_rows(tmp_path):
+    """Rows the REAL job driver signs with the public half on lane D's public
+    eval cut (owner 2026-12-29 ~07:45, ``public_source = "lane_d_cut"``):
+    the aug guard in shadow and the disguised half in enforce (a pass and
+    a memoriser's fail), and the plain off-disguise row."""
+    from cascade.laneb_arch.service import run_job
+    from tests.unit.test_laneb_arch_public_source import CUT, _cut_ctx
+
+    out = {}
+    for name, hk, mode, memo in (("cut_pass", "hk_win", "enforce", False),
+                                 ("cut_memoriser", "hk_lose", "enforce", True),
+                                 ("cut_off", "hk_inc", "off", False)):
+        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=replace(CUT, disguise_mode=mode),
+                               memoriser=memo)
+        assert run_job(ctx, key) == "judged"
+        row = dict(Ledger(ctx.state).get(key)["row"])
+        row.update(hotkey=hk, uid=UIDS[hk])
+        out[name] = row
+    return out
+
+
+def test_g2_frozen_passes_rows_judged_on_the_lane_d_cut(tmp_path):
+    """Satellites never update: rows judged on lane D's public cut (the whole
+    kept cut, lane D's aug rules, the disguised half) keep the frozen row
+    shape, PASS the frozen checker and pay exactly the crowned pass."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r = _lane_d_cut_rows(tmp_path)
+    assert r["cut_pass"]["passed"] and not r["cut_memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+        # the frozen verdict fields, and no new one for the public source
+        assert {"passed", "target_lcb", "public_lcbs", "guard_reason", "inconclusive",
+                "n_public", "domain", "hotkey", "uid"} <= set(x)
+        assert not [k for k in x if "source" in k or "lane_d_cut" in k]
+        json.dumps(x, allow_nan=False)
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["cut_pass"])
+    _judge(st, B1, "2" * 64, KD, r["cut_memoriser"])
+    recs = [_receipt("cut_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    _judge(st, B2, "4" * 64, "1" * 64, r["cut_off"], "arch")
+    recs.append(_receipt("cut_next", st, cfg, B2,
+                         fold(st, boundary=B2, round_id="r2", lane_d_king_digest=KD,
+                              terms=TERMS), "r2"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {x["name"]: x for x in res["results"]}
+    for name, x in by.items():
+        assert x["status"] == "PASS", (name, x)
+        assert x["pay_why"] is None, (name, x)
+    assert by["cut_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    want = UIDS["hk_inc"] if r["cut_off"]["passed"] else UIDS["hk_win"]
+    assert by["cut_next"]["paid_wins"] == [[want, SLOT, 1.0]]

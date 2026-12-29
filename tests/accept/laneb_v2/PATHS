@@ -86,3 +86,8 @@ tests/unit/test_laneb_arch_disguise.py
 # (GIFT-Eval pretrain + rmisc) served by the eval host (host_windows dis_public); the retro
 # fetches only them, streamed and read lazily (box memory measured by this script).
 scripts/laneb_disguise_memory.py
+# Owner 2026-12-29 ~07:45 ("move lane B's whole public scoring to GIFT/rmisc"; "lane B and lane D
+# should be the same for augmentations"): [lane_b_arch] public_source = "lane_d_cut" (the public
+# half = lane D's kept public cut, read lazily; lane D's aug rules); box memory measured by this script.
+scripts/laneb_public_cut_memory.py
+tests/unit/test_laneb_arch_public_source.py
