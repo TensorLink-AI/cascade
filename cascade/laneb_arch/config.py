@@ -278,6 +278,31 @@ class ArchConfig:
     # the honest panel (owner ~23:10): built-in pin names or pin tables
     # (cascade/shared/aug_panel.py); the loader resolves a TOML list
     aug_honest_panel: tuple = ("chronos-3", "timestral-209m")
+    # the DISGUISED public half + the one-time retro chain replay (owner
+    # 2026-12-28 ~23:40 "we need to get rid of the overfitting kings";
+    # cascade/shared/disguise.py, laneb_arch/disguise.py). Main-only, never a
+    # row field: "off" (nothing), "shadow" (every job also gets
+    # disguise_windows_per_family copies per family of withheld public
+    # series, the verdict under the rule is computed and written beside the
+    # state, the signed row is the off row; the retro replay runs on ONE
+    # judge pod at the first shadow settlement, then every
+    # disguise_retro_shadow_every settlements when > 0, outcome logged), "enforce" (the verdict's public half is the disguised copies,
+    # averaged per family; the retro replay runs once at the first enforce
+    # settlement and its outcome is applied by the next fold). A family
+    # short of disguise_min_per_family copies is "disguise_short" (ours,
+    # retried, never charged). disguise_floor_reference: the floor
+    # diagnostic's model (record only; lane B's judge image has no Timestral
+    # runner, so it is recorded "not computed" with the base model Chronos-3
+    # as the recorded proxy; "" = no floor record). The shadow retro
+    # interval exists because lane B's retro needs a judge pod (owner rule
+    # 2026-12-03: judge pods on demand); 0 (default) = once, 1 = every
+    # settlement.
+    disguise_mode: str = "off"
+    disguise_windows_per_family: int = 300
+    disguise_min_per_family: int = 100
+    disguise_families: tuple = ("tsmix", "tirex", "mvmix")
+    disguise_floor_reference: str = "timestral-209m"
+    disguise_retro_shadow_every: int = 0
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -492,7 +517,51 @@ def aug_config_problems(c: ArchConfig) -> list[str]:
         out.append("aug_guard_mode = \"enforce\" needs public_suites (the benchmark-suite "
                    "public half)")
     out += aug_adaptive_problems(c)
+    out += disguise_problems(c)
     return out
+
+
+def disguise_problems(c: ArchConfig) -> list[str]:
+    """The disguised public half's knobs (owner 2026-12-28 ~23:40)."""
+    from ..shared.disguise import check_families, check_floor_reference, check_mode
+
+    out = []
+    for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
+                  (check_floor_reference, "disguise_floor_reference")):
+        try:
+            fn(getattr(c, k))
+        except ValueError as e:
+            out.append(str(e))
+    for k, lo, hi in (("disguise_windows_per_family", 1, 5000),
+                      ("disguise_min_per_family", 1, 5000),
+                      ("disguise_retro_shadow_every", 0, 10_000)):
+        v = getattr(c, k)
+        if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+            out.append(f"{k} must be an integer in [{lo}, {hi}]")
+    if isinstance(c.disguise_windows_per_family, int) \
+            and isinstance(c.disguise_min_per_family, int) \
+            and c.disguise_min_per_family > c.disguise_windows_per_family:
+        out.append("disguise_min_per_family must be <= disguise_windows_per_family")
+    if c.disguise_mode != "off" and c.statistic != "base_skill":
+        out.append("disguise_mode shadow / enforce needs statistic = \"base_skill\"")
+    if c.disguise_mode == "enforce" and len(set(c.public_suites or ())) < 2:
+        out.append("disguise_mode = \"enforce\" needs two or more public_suites (the "
+                   "disguised copies' parents come from the suites a settlement does not "
+                   "draw)")
+    return out
+
+
+def disguise_on(c) -> bool:
+    return str(getattr(c, "disguise_mode", "off") or "off") != "off"
+
+
+def disguise_parent_keep(c) -> int:
+    """The withheld public candidates the eval host is asked for (``dis_n_keep``)
+    when the disguised half is on: two parents per wanted copy (a parent no
+    family can copy is skipped; mvmix needs a multivariate one)."""
+    if not disguise_on(c):
+        return 0
+    return 2 * len(tuple(c.disguise_families)) * int(c.disguise_windows_per_family)
 
 
 AUG_ADAPTIVE_MODES = ("off", "shadow")
@@ -703,6 +772,9 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "aug_families" in table and isinstance(table["aug_families"], list):
         # owner 2026-12-26: the augmentation guard's families (a TOML array)
         table = {**table, "aug_families": tuple(table["aug_families"])}
+    if "disguise_families" in table and isinstance(table["disguise_families"], list):
+        # owner 2026-12-28 ~23:40: the disguised half's families (a TOML array)
+        table = {**table, "disguise_families": tuple(table["disguise_families"])}
     if "aug_honest_panel" in table and isinstance(table["aug_honest_panel"], list):
         # owner 2026-12-28 ~23:10: names / pin tables -> pinned models (hashable)
         from ..shared.aug_panel import resolve

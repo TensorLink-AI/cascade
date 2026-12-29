@@ -1,0 +1,900 @@
+"""Lane B's DISGUISED public half and its one-time RETRO chain replay (owner
+2026-12-28 ~23:40 UTC: "we need to get rid of the overfitting kings"; the
+rule both lanes share is :mod:`cascade.shared.disguise`). Box side, numpy
+only (the pod part of the retro job is :func:`.pod_job.run_job`'s ``retro``
+request).
+
+THE STATISTIC (``[lane_b_arch] disguise_mode``; default ``off``). Every
+challenger job gets, beside its live and public halves, up to
+``disguise_windows_per_family`` copies per family (``tsmix``, ``tirex``,
+``mvmix``, the owner's 2026-12-26 transforms, :func:`.augment.augment_windows`
+with one family) of public series WITHHELD from the job (the parents come
+from the suites the settlement did not draw, the host's ``dis_public``;
+never a series the job scores elsewhere, never an aug-guard parent; one
+copy per parent, the scarce ``mvmix`` served first). ``enforce``: the copies are
+scored windows and ride the aug windows' FRESH sandbox launch after every
+existing batch, with every check. ``shadow``: they never enter the job's
+request; the pod runs them AFTER the job's whole flow in SEPARATE launches
+(``pod_job._shadow_dis``) whose faults, timeouts and walls are recorded only,
+so a shadow job's request, walls and row are the off ones. Each copy is scored with the verdict's own
+per-window statistic (``base_skill``), the entry and its bar paired on the
+SAME copy. The disguised half's point is the AVERAGE OVER FAMILIES of each
+family's mean; the combined statistic is ``(1 - w) live + w disguised``
+(``w = public_weight``), its LCB ONE joint cluster bootstrap
+(:func:`.stats.joint_boot`): the live half one draw, the families one
+joint draw over the parents' shared dataset clusters (a copy is resampled
+with its parent's cluster; every family of one dataset moves together).
+A pass needs ``target_lcb >= gain_margin``, a positive combined point, the
+disguised half's own LCB ``>= -tau_public`` (the public guard, so the
+frozen 890fe6d1 ``passed => target_lcb >= gain_margin and every public LCB
+>= -tau_public`` still holds on the row) and the live guard as before.
+
+* ``enforce``: the signed row's ``target_lcb`` / ``public_lcbs`` /
+  ``public_gain`` / ``n_public`` are the disguised half's (the row keeps its
+  frozen single-target shape; no new field). A family short of
+  ``disguise_min_per_family`` copies is ``disguise_short`` before any
+  rental (ours: retried, never charged).
+* ``shadow``: the row is the off row, field for field; the rule's verdict
+  is written beside the state (``<state_dir>/laneb_disguise/<settlement>/
+  <job>.json``, :func:`write_job_record`) with one ``laneb_disguise`` log
+  line per job.
+
+FLOOR DIAGNOSTIC (record only, never decides): lane B's judge image has no
+Timestral-209M runner, so the floor against it is recorded ``not computed``
+with the reason; the entry's disguised-half edge over the pinned BASE model
+(Chronos-3, already forecast on every job, ``base_q``) is recorded as the
+proxy.
+
+THE RETRO REPLAY (:func:`replay`, :func:`crown_chain`). The crown chain is
+``LaneBState.history``'s arch wins in crown order (``merge_block``), each
+with its crowning job's signed row; the genesis bar is the pinned
+reference. Vacates for a king's OWN cause (could not run, window faults in
+``bar_fault_strikes`` jobs, a lost re-check, the lineage rule) are walk
+events at the settlement of their cause (:func:`vacate_events`): a vacated
+survivor gives the throne back to the reference from then on. Every past
+king and the reference are scored on ONE judge pod (:func:`retro_request`)
+on fresh disguised copies drawn at that settlement (no live, no public
+window). LIVE HALF: lane B stores no per-window live rows, so each step's
+live half is the crown's ORIGINAL signed ``live_gain`` / ``live_lcb`` as a
+normal draw ``N(live_gain, se)``, ``se = (live_gain - live_lcb) / 1.645``,
+independent of the disguised draw (the 2026-12-28 crown replay's
+approximation; it reproduced all six signed target LCBs within 0.001).
+A pair that never duelled takes a DIRECT signed job of the challenger
+against that king when one exists, else the CHAINED mean
+(:func:`cascade.shared.disguise.chained_means`: the signed live means along
+the actual chain, a direct signed job against the reference preferred);
+every step records ``exact`` / ``direct`` / ``chained``. A king's own crash
+on the pod (it cannot run, a non-finite forecast) fails its crown; anything
+else (the pod, the reference, the base model, a fetch) leaves the replay
+incomplete and it is retried at the next settlement.
+
+``enforce``: the run record ``disguise_retro:run`` (lane B's state, beside
+the job ledger, :func:`begin`) is written at the first enforce boundary and
+holds the outcome; once ``decided`` the next fold applies it
+(:func:`apply_in_fold`): the sitting king is vacated (``vacated =
+"disguise_retro_failed"``) unless it is the survivor, and the survivor is
+put back with its ORIGINAL crown (``merge_block``), so the frozen checker
+sees a held slot; no crown survives = the slot reopens against the
+reference. Never again once ``applied``. ``shadow``: the replay runs at the first
+shadow settlement (then every ``disguise_retro_shadow_every`` settlements
+when > 0) and only its record is
+written (``<state_dir>/laneb_disguise/retro/<settlement>.json``) and logged.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import logging
+import math
+import os
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+
+import numpy as np
+
+from ..shared import disguise as SD
+from . import SLOT
+
+log = logging.getLogger("cascade.laneb_arch.disguise")
+
+HALF = "dis"                          # the request's half label of a disguised copy
+SCHEMA = "laneb-arch-disguise/1"      # a job's shadow / enforce record
+RETRO_SCHEMA = "laneb-arch-disguise-retro/1"
+RUN_KEY = "disguise_retro:run"
+RUN_ROLE = "disguise_retro_run"
+VACATE = "disguise_retro_failed"      # the stale row's ``vacated`` (crown.fold)
+INFO = "disguise_retro"               # the info row's ``stale_reason`` / record field
+SIDE_DIR = "laneb_disguise"
+TESTING, DECIDED, APPLIED, NO_CHAIN = "testing", "decided", "applied", "no_chain"
+Z95 = 1.6448536269514722
+FLOOR_REASON = ("no Timestral-209M runner on the lane B judge image; the entry's "
+                "disguised edge over the pinned base model (Chronos-3) is the recorded proxy")
+
+
+def mode(cfg) -> str:
+    return str(getattr(cfg, "disguise_mode", "off") or "off")
+
+
+def on(cfg) -> bool:
+    return mode(cfg) != "off"
+
+
+def family_order(families: Sequence[str]) -> list[str]:
+    """The families in serving order: the scarce ``mvmix`` (multivariate
+    parents only) first, then the rest as configured."""
+    fams = list(families)
+    return [f for f in fams if f == "mvmix"] + [f for f in fams if f != "mvmix"]
+
+
+def seed_of(*parts) -> int:
+    s = ":".join(["laneb-arch-disguise/1", *[str(p) for p in parts]])
+    return int.from_bytes(hashlib.sha256(s.encode()).digest()[:8], "big")
+
+
+# ── the copies ──────────────────────────────────────────────────────────────
+
+
+def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash: str,
+                  settlement: int, families: Sequence[str], per_family: int,
+                  horizon: int | None = None) -> list[dict]:
+    """Up to ``per_family`` copies per family of parents drawn from ``pool``
+    (one per series, none in ``taken``), one family per parent, ``mvmix``
+    served first. Window id ``dis|<parent window id>|<family>``.
+    Deterministic in (pool, taken, seed, block hash, settlement)."""
+    from .augment import augment_windows
+    from .windows import draw, series_key
+
+    fams = SD.check_families(tuple(families))
+    cands = [w for w in pool if series_key(w) not in taken]
+    if not cands or int(per_family) <= 0:
+        return []
+    parents = draw(cands, 2 * len(fams) * int(per_family), seed=int(seed),
+                   per_source_cap=1.0, taken=set(taken))
+    out: list[dict] = []
+    used: set[str] = set()
+    for f in family_order(fams):
+        rest = [p for p in parents if str(p["window_id"]) not in used]
+        got = augment_windows(rest, cands, block_hash=str(block_hash),
+                              settlement=int(settlement), families=(f,), horizon=horizon,
+                              limit=int(per_family))
+        for w in got:
+            used.add(str(w["parent"]))
+            w["window_id"] = f"{HALF}|{w['parent']}|{f}"
+            out.append(w)
+    return out
+
+
+def family_counts(windows: Sequence[Mapping], families: Sequence[str]) -> dict[str, int]:
+    out = {f: 0 for f in families}
+    for w in windows:
+        f = str(w.get("aug_family") or "")
+        if f in out:
+            out[f] += 1
+    return out
+
+
+def short_families(windows: Sequence[Mapping], families: Sequence[str],
+                   min_per_family: int) -> list[str]:
+    return [f for f, n in family_counts(windows, families).items() if n < int(min_per_family)]
+
+
+# ── the statistic ───────────────────────────────────────────────────────────
+
+
+def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent, fc_base, *,
+                  cfg, horizon: int, families: Sequence[str]) -> dict:
+    """``{family: HalfScores}`` of the entry over the bar on the copies at
+    positions ``idx`` of the forecasts (``windows[i]`` is position
+    ``idx[i]``), the verdict's own statistic."""
+    from .stats import score_half
+
+    out = {}
+    for f in families:
+        ix = [j for j, w in enumerate(windows) if str(w.get("aug_family")) == f]
+        if not ix:
+            continue
+        pos = [idx[j] for j in ix]
+        kw = {}
+        if cfg.statistic == "base_skill":
+            kw = {"statistic": "base_skill", "fc_base": [fc_base[i] for i in pos],
+                  "base_floor": cfg.base_floor, "base_clip": cfg.base_clip}
+        out[f] = score_half([windows[j] for j in ix], [fc_bar[i] for i in pos],
+                            [fc_ent[i] for i in pos], horizon=horizon, public=True,
+                            floor=cfg.window_ratio_floor, **kw)
+    return out
+
+
+def _fam_replicates(fams: Mapping, *, B: int, seed: str) -> tuple[float, np.ndarray, dict]:
+    """The disguised half's point (average over families of the family
+    means), its ``(B,)`` replicates from ONE joint cluster draw over the
+    families' shared dataset clusters, and ``{family: [n, mean]}``."""
+    from .stats import joint_boot
+
+    names = sorted(f for f, h in fams.items() if h.x.size)
+    if not names:
+        raise ValueError("no disguised copy was scored")
+    (res,) = joint_boot([[(fams[f].x, fams[f].clusters) for f in names]], B=B, seed=seed)
+    t = float(np.mean([m for m, _T in res]))
+    T = np.mean(np.stack([Tm for _m, Tm in res]), axis=0)
+    by = {f: [int(fams[f].x.size), float(np.mean(fams[f].x))] for f in names}
+    return t, T, by
+
+
+def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed: str) -> dict:
+    """``{"lcb", "point", "pub_lcb", "pub_point", "live_point", "by_family"}``:
+    the combined ``(1 - w) live + w disguised`` with ONE joint bootstrap (the
+    live half one draw, then the families one joint draw), and the disguised
+    half alone (its own seed). ``live``: a :class:`.stats.HalfScores` (the
+    job's live rows) or ``("normal", mean, se)`` (the retro replay's signed
+    live half)."""
+    from .stats import joint_boot, studentised_lcb
+
+    names = sorted(f for f, h in fams.items() if h.x.size)
+    if not names:
+        raise ValueError("no disguised copy was scored")
+    w = float(w)
+    if isinstance(live, tuple):
+        _k, lm, lse = live
+        rng = np.random.default_rng(SD_seed(seed + "|live"))
+        Tl = float(lm) + float(lse) * rng.standard_normal(int(B))
+        tl = float(lm)
+        (res,) = joint_boot([[(fams[f].x, fams[f].clusters) for f in names]], B=B,
+                            seed=seed + "|dis")
+    else:
+        boot = joint_boot([[(live.x, live.clusters)],
+                           [(fams[f].x, fams[f].clusters) for f in names]], B=B, seed=seed)
+        (tl, Tl), = boot[0]
+        res = boot[1]
+        tl = float(tl)
+    tp = float(np.mean([m for m, _T in res]))
+    Tp = np.mean(np.stack([Tm for _m, Tm in res]), axis=0)
+    t = (1.0 - w) * tl + w * tp
+    T = (1.0 - w) * np.asarray(Tl, dtype=np.float64) + w * Tp
+    pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public")
+    return {"lcb": studentised_lcb(t, T, alpha), "point": float(t),
+            "pub_lcb": studentised_lcb(pt, PT, alpha), "pub_point": float(pt),
+            "live_point": float(tl), "by_family": by}
+
+
+def SD_seed(s: str) -> int:
+    from ..eval.bootstrap import _seed_to_int
+
+    return int(_seed_to_int(s))
+
+
+def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: float,
+                    live_guard_tau: float | None = None, families: Sequence[str] = (),
+                    min_per_family: int = 1):
+    """``(verdict, stat)``: the arch verdict under the rule (module
+    docstring) as a :class:`.stats.Verdict` in the frozen single-target
+    shape, and :func:`disguised_stat`'s numbers (None when the floors are
+    short: inconclusive, as :func:`.stats.judge`). Raises
+    :class:`.stats.JobFailed` ``disguise_short`` (ours, retried) when a
+    configured family has fewer than ``min_per_family`` scored copies, and
+    ``no_live_windows`` on ``n = 0`` live windows."""
+    from .stats import JobFailed, Verdict, half_stat
+
+    if live.x.size == 0:
+        raise JobFailed("no_live_windows", "n = 0 after scoring")
+    short = [f for f in (families or sorted(fams))
+             if f not in fams or int(fams[f].x.size) < int(min_per_family)]
+    if short:
+        raise JobFailed("disguise_short", f"families {short} below {int(min_per_family)} "
+                                          f"scored copies")
+    llcb, lgain, n, k = half_stat(live, alpha=terms.alpha, B=terms.bootstrap_B,
+                                  seed=f"{seed}|live")
+    faults = int(live.bar_faults) + sum(int(h.bar_faults) for h in fams.values())
+    n_pub = sum(int(h.x.size) for h in fams.values())
+    if n < terms.min_target_windows or k < terms.min_target_clusters:
+        return Verdict(False, None, None, None, None, n, k, n_pub,
+                       f"floors: {n} windows / {k} sources < {terms.min_target_windows} / "
+                       f"{terms.min_target_clusters}", "", faults), None
+    st = disguised_stat(live, fams, w=public_weight, alpha=terms.alpha, B=terms.bootstrap_B,
+                        seed=f"{seed}|disguise")
+    guard_ok = st["pub_lcb"] >= -terms.tau_public
+    reason = "" if guard_ok else f"disguised public LCB {st['pub_lcb']:.4f} < -{terms.tau_public}"
+    if live_guard_tau is not None and float(live_guard_tau) >= 0.0 \
+            and not llcb >= -float(live_guard_tau):
+        guard_ok = False
+        why = f"live LCB {llcb:.4f} < -{float(live_guard_tau)}"
+        reason = f"{reason}; {why}" if reason else why
+    passed = bool(st["lcb"] >= terms.gain_margin and st["point"] > 0.0 and guard_ok)
+    v = Verdict(passed, float(st["lcb"]), float(lgain), float(st["pub_lcb"]),
+                float(st["pub_point"]), n, k, n_pub, "", reason, faults, live_lcb=float(llcb),
+                public_weight=float(public_weight))
+    return v, st
+
+
+# ── the job record (shadow / enforce) and the floor diagnostic ──────────────
+
+
+def floor_record(cfg, *, windows: Sequence[Mapping], idx: Sequence[int], ent_q, base_q,
+                 horizon: int, terms, seed: str) -> dict | None:
+    """The floor diagnostic (record only): Timestral not computed (no runner
+    on the judge image), the entry's disguised edge over the pinned base
+    model as the proxy. ``None`` when ``disguise_floor_reference`` is ""."""
+    ref = str(getattr(cfg, "disguise_floor_reference", "") or "")
+    if not ref:
+        return None
+    out: dict = {"reference": ref, "status": "not_computed", "reason": FLOOR_REASON}
+    if base_q is None:
+        out["base_model"] = {"status": "no_base_forecasts"}
+        return out
+    try:
+        fams = family_halves(windows, idx, base_q, ent_q, base_q, cfg=cfg, horizon=horizon,
+                             families=tuple(cfg.disguise_families))
+        t, T, by = _fam_replicates(fams, B=terms.bootstrap_B, seed=f"{seed}|floor")
+        from .stats import studentised_lcb
+
+        out["base_model"] = {"name": "chronos-3 (the [lane_b_arch.base_model] pin)",
+                             "point": t, "lcb": studentised_lcb(t, T, terms.alpha),
+                             "by_family": by}
+    except Exception as e:  # noqa: BLE001 — record only
+        out["base_model"] = {"status": f"error: {type(e).__name__}: {e}"[:200]}
+    return out
+
+
+def _v(v) -> dict | None:
+    if v is None:
+        return None
+    return {"passed": bool(v.passed), "target_lcb": _f(v.target_lcb),
+            "live_gain": _f(v.live_gain), "live_lcb": _f(v.live_lcb),
+            "public_lcb": _f(v.public_lcb), "public_gain": _f(v.public_gain),
+            "n_live": int(v.n_live), "n_public": int(v.n_public),
+            "inconclusive": v.inconclusive, "guard_reason": v.guard_reason}
+
+
+def _f(x):
+    if x is None:
+        return None
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def job_record(*, mode_: str, key: str, job: Mapping, signed, rule, stat: Mapping | None,
+               counts: Mapping, floor: Mapping | None, error: str = "") -> dict:
+    """One job's record (plain JSON): the signed verdict, the rule's verdict,
+    the per-family numbers, the copy counts and the floor diagnostic."""
+    return {"schema": SCHEMA, "mode": mode_, "job_key": key,
+            "settlement": int(job["settlement"]), "entry_digest": str(job["entry_digest"]),
+            "king_digest": str(job["king_digest"]), "signed": _v(signed), "rule": _v(rule),
+            "would_change": (None if rule is None or signed is None
+                             else bool(rule.passed) != bool(signed.passed)),
+            "stat": None if stat is None else {k: (_f(v) if k != "by_family" else
+                                                   {f: [int(a), _f(b)] for f, (a, b) in
+                                                    sorted(v.items())})
+                                               for k, v in stat.items()},
+            "copies": {str(k): int(v) for k, v in sorted(counts.items())},
+            "floor": floor, "error": error}
+
+
+def record_dir(state_dir) -> Path:
+    return Path(state_dir) / SIDE_DIR
+
+
+def _atomic(path: Path, obj) -> Path | None:
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(obj, sort_keys=True, allow_nan=False, default=_plain),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError) as e:
+        log.warning("laneb_disguise_write_failed %s (%s)", path, e)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        return None
+    return path
+
+
+def _plain(o):
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.bool_):
+        return bool(o)
+    raise TypeError(f"{type(o).__name__} is not JSON")
+
+
+def write_job_record(state_dir, rec: Mapping) -> Path | None:
+    """``<state_dir>/laneb_disguise/<settlement>/<sha256(job key)[:16]>.json``
+    (atomic); a write failure is a log line, never a job failure."""
+    name = hashlib.sha256(str(rec["job_key"]).encode()).hexdigest()[:16]
+    return _atomic(record_dir(state_dir) / str(int(rec["settlement"])) / f"{name}.json", rec)
+
+
+def log_job_record(rec: Mapping) -> None:
+    s, r = rec.get("signed") or {}, rec.get("rule") or {}
+    st = rec.get("stat") or {}
+    by = st.get("by_family") or {}
+    log.info("laneb_disguise mode=%s key=%s signed_passed=%s signed_lcb=%s rule_passed=%s "
+             "rule_lcb=%s rule_pub_gain=%s rule_pub_lcb=%s by_family=%s copies=%s "
+             "would_change=%s error=%s", rec.get("mode"), str(rec.get("job_key"))[:40],
+             s.get("passed"), _r(s.get("target_lcb")), r.get("passed"), _r(r.get("target_lcb")),
+             _r(r.get("public_gain")), _r(r.get("public_lcb")),
+             {f: [n, _r(m)] for f, (n, m) in sorted(by.items())}, rec.get("copies"),
+             rec.get("would_change"), rec.get("error") or "")
+
+
+def _r(v):
+    return None if v is None else round(float(v), 5)
+
+
+# ── the retro replay: the chain ─────────────────────────────────────────────
+
+
+def _row_live(row: Mapping | None) -> tuple[float, float] | None:
+    """``(live_gain, se)`` of a signed row, else None."""
+    if not isinstance(row, Mapping):
+        return None
+    g, lo = _f(row.get("live_gain")), _f(row.get("live_lcb"))
+    if g is None or lo is None:
+        return None
+    return g, max((g - lo) / Z95, 1e-9)
+
+
+def crown_chain(state, *, genesis: str) -> list[dict]:
+    """The arch crowns in crown order (``merge_block``), each ``{challenger,
+    opponent, block, hotkey, uid, round_id, target_lcb, job_key, live_gain,
+    live_se, n_live}``: the history's wins and the sitting one (one entry per
+    crown), with the signed live half of the job that crowned it. An
+    opponent outside the chain (neither the genesis nor a crowned king: the
+    lane D king of the pre-reference rule) is recorded and chained as the
+    genesis."""
+    wins = [w for w in list(getattr(state, "history", []) or [])
+            if getattr(w, "domain", None) == SLOT and w.rebased_pointer]
+    sit = state.wins.get(SLOT)
+    if sit is not None and sit.rebased_pointer and sit not in wins:
+        wins.append(sit)
+    seen: set = set()
+    crowned = {str(w.rebased_pointer) for w in wins}
+    out = []
+    for w in sorted(wins, key=lambda w: (int(w.merge_block), str(w.round_id))):
+        k = (str(w.rebased_pointer), int(w.merge_block))
+        if k in seen:
+            continue
+        seen.add(k)
+        opp = str(w.king_pointer or "")
+        outside = opp != str(genesis) and opp not in crowned
+        best = None
+        for key, j in sorted(state.arch_jobs.items()):
+            if j.get("role") or j.get("voided"):
+                continue
+            row = j.get("row") or {}
+            if (j.get("entry_digest") == k[0] and j.get("king_digest") == opp
+                    and j.get("status") == "folded" and row.get("passed")):
+                rank = (int(j.get("folded_at") or 0) == k[1], int(j.get("folded_at") or 0))
+                if best is None or rank > best[0]:
+                    best = (rank, key, row)
+        live = _row_live(best[2]) if best else None
+        out.append({"challenger": k[0], "opponent": str(genesis) if outside else opp,
+                    "opponent_signed": opp, "opponent_outside_chain": bool(outside),
+                    "block": k[1], "hotkey": str(w.hotkey), "uid": int(w.uid),
+                    "round_id": str(w.round_id), "target_lcb": float(w.target_lcb),
+                    "job_key": best[1] if best else None,
+                    "live_gain": None if live is None else live[0],
+                    "live_se": None if live is None else live[1],
+                    "n_live": int((best[2] if best else {}).get("n_live") or 0)})
+    return out
+
+
+def vacate_events(state, crowns: Sequence[Mapping], *, strikes: int, recheck: bool) -> list[dict]:
+    """Each crowned king's vacate for a cause of its OWN (the causes of
+    :func:`.crown.vacate_reason`), at the settlement of its cause, never
+    before the king's first crown: ``[{block, digest, reason}]``."""
+    from .jobs import Ledger, is_defence, lineage_key, subject_of
+
+    led = Ledger(state)
+    first: dict[str, int] = {}
+    for c in crowns:
+        first.setdefault(str(c["challenger"]), int(c["block"]))
+    out = []
+    for d, at in first.items():
+        cands = []
+        faults = []
+        for _k, j in sorted(state.arch_jobs.items(), key=lambda kv: int(kv[1].get("settlement")
+                                                                      or 0)):
+            if j.get("role") not in (None, "", "defence"):
+                continue
+            try:
+                if subject_of(j) != d:
+                    continue
+            except KeyError:
+                continue
+            s = int(j.get("settlement") or 0)
+            if j.get("status") == "bar_fault":
+                cands.append((s, "king_could_not_run"))
+            elif j.get("status") in ("judged", "folded") and int((j.get("row") or {})
+                                                                 .get("bar_faults") or 0) > 0:
+                faults.append(s)
+            if recheck and is_defence(j) and j.get("status") in ("judged", "folded") \
+                    and (j.get("row") or {}).get("lost"):
+                cands.append((s, "lost_recheck_vs_lane_d"))
+        if len(faults) >= int(strikes):
+            cands.append((faults[int(strikes) - 1], f"king_window_faults_in_{len(faults)}_jobs"))
+        lin = led.jobs.get(lineage_key(d)) if len(d) == 64 else None
+        if lin is not None and lin.get("vacate"):
+            cands.append((int(lin.get("settlement") or 0), "derived_from_private"))
+        cands = [(max(s, at), why) for s, why in cands]
+        if cands:
+            s, why = min(cands)
+            out.append({"block": int(s), "digest": d, "reason": why})
+    return out
+
+
+def direct_live(state, entry: str, king: str) -> tuple[float, float, int] | None:
+    """The newest signed challenger row of ``entry`` against ``king`` with a
+    live half: ``(live_gain, se, settlement)``."""
+    best = None
+    for _k, j in state.arch_jobs.items():
+        if j.get("role") or j.get("voided") or j.get("entry_digest") != entry \
+                or j.get("king_digest") != king or j.get("status") not in ("judged", "folded"):
+            continue
+        got = _row_live(j.get("row"))
+        if got is not None and (best is None or int(j["settlement"]) > best[2]):
+            best = (got[0], got[1], int(j["settlement"]))
+    return best
+
+
+def live_for(state, crowns: Sequence[Mapping], crown: Mapping, king: str, *, genesis: str,
+             R: Mapping[str, float]) -> dict | None:
+    """The step's live half (module docstring): ``{"how", "mean", "se", ...}``
+    or None (the crown has no signed live half)."""
+    if crown.get("live_gain") is None:
+        return None
+    if king == str(crown["opponent"]):
+        return {"how": SD.LIVE_EXACT, "mean": float(crown["live_gain"]),
+                "se": float(crown["live_se"]), "job_key": crown.get("job_key")}
+    d = direct_live(state, str(crown["challenger"]), king)
+    if d is not None:
+        return {"how": "direct", "mean": d[0], "se": d[1], "settlement": d[2]}
+    shift = float(R.get(str(crown["opponent"]), 0.0)) - float(R.get(king, 0.0))
+    return {"how": SD.LIVE_CHAINED, "mean": float(crown["live_gain"]) + shift,
+            "se": float(crown["live_se"]), "shift": shift}
+
+
+def chain_R(state, crowns: Sequence[Mapping], *, genesis: str) -> dict[str, float]:
+    usable = [c for c in crowns if c.get("live_gain") is not None]
+
+    def direct(dg: str):
+        got = direct_live(state, dg, str(genesis))
+        return None if got is None else got[0]
+
+    return SD.chained_means(usable, genesis=str(genesis),
+                            live_mean=lambda c: float(c["live_gain"]), direct=direct)
+
+
+# ── the retro replay: judging and walking ───────────────────────────────────
+
+
+def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
+           forecasts: Mapping[str, object], base_q, horizon: int, seed: str,
+           crowns: Sequence[Mapping] | None = None) -> dict:
+    """Walk the chain (:func:`cascade.shared.disguise.walk`). ``forecasts``:
+    ``{digest: per-window arrays}`` for every scored model (the genesis
+    reference under ``genesis``), or ``{"crash": code}`` for a king that
+    could not run / gave a non-finite forecast (its crown fails); a model
+    absent is RETRY (ours)."""
+    crowns = list(crown_chain(state, genesis=genesis) if crowns is None else crowns)
+    vac = vacate_events(state, crowns, strikes=int(cfg.bar_fault_strikes),
+                        recheck=not bool(genesis))
+    R = chain_R(state, crowns, genesis=genesis)
+    fams = tuple(cfg.disguise_families)
+    idx = list(range(len(windows)))
+
+    def judge(crown: Mapping, king: str) -> dict:
+        c = str(crown["challenger"])
+        cq, kq = forecasts.get(c), forecasts.get(king)
+        if isinstance(cq, Mapping) and cq.get("crash"):
+            return {"status": SD.CRASH, "why": f"challenger crash: {cq['crash']}"}
+        if cq is None:
+            return {"status": SD.RETRY, "why": f"{c[:16]} not scored"}
+        if kq is None or (isinstance(kq, Mapping) and kq.get("crash")):
+            return {"status": SD.RETRY, "why": f"king {king[:16]} not scored"}
+        live = live_for(state, crowns, crown, king, genesis=genesis, R=R)
+        if live is None:
+            return {"status": SD.JUDGED, "wins": False, "why": "no signed live half"}
+        halves = family_halves(windows, idx, kq, cq, base_q, cfg=cfg, horizon=horizon,
+                               families=fams)
+        short = [f for f in fams if f not in halves
+                 or int(halves[f].x.size) < int(cfg.disguise_min_per_family)]
+        if short:
+            return {"status": SD.RETRY, "why": f"disguise_short {short}"}
+        st = disguised_stat(("normal", live["mean"], live["se"]), halves,
+                            w=float(cfg.public_weight), alpha=terms.alpha, B=terms.bootstrap_B,
+                            seed=f"{seed}|{c}|{king}")
+        live_lcb = float(live["mean"]) - Z95 * float(live["se"])
+        tau = getattr(cfg, "live_guard_tau", None)
+        live_ok = tau is None or float(tau) < 0.0 or live_lcb >= -float(tau)
+        pub_ok = st["pub_lcb"] >= -terms.tau_public
+        wins = bool(st["lcb"] >= terms.gain_margin and st["point"] > 0.0 and pub_ok and live_ok)
+        return {"status": SD.JUDGED, "wins": wins, "lcb": st["lcb"], "point": st["point"],
+                "margin": float(terms.gain_margin), "live": {**live, "lcb": live_lcb},
+                "disguised": {"point": st["pub_point"], "lcb": st["pub_lcb"],
+                              "by_family": st["by_family"]},
+                "public_guard_ok": bool(pub_ok), "live_guard_ok": bool(live_ok)}
+
+    got = SD.walk(crowns, genesis=str(genesis), judge=judge, vacates=vac)
+    got.update(crowns=[{k: c[k] for k in ("challenger", "opponent", "block", "job_key",
+                                          "live_gain", "live_se", "opponent_outside_chain")}
+                       for c in crowns],
+               vacates=vac, genesis=str(genesis))
+    return json.loads(json.dumps(got, default=_plain, allow_nan=False))
+
+
+# ── the run record (enforce) ────────────────────────────────────────────────
+
+
+def run_record(state) -> dict | None:
+    rec = (getattr(state, "arch_jobs", None) or {}).get(RUN_KEY)
+    return rec if isinstance(rec, dict) and rec.get("role") == RUN_ROLE else None
+
+
+def begin(state, *, settlement: int, genesis: str) -> dict:
+    """The run record at the first ``enforce`` boundary (idempotent). Its
+    ledger fields make every ledger walk skip it (role, status
+    ``refused``)."""
+    rec = run_record(state)
+    if rec is not None:
+        return rec
+    sit = state.wins.get(SLOT)
+    rec = {"settlement": int(settlement), "entry_digest": "", "king_digest": "",
+           "hotkey": "", "coldkey": "", "uid": 0, "reveal_ts": 0, "king_kind": "arch",
+           "status": "refused", "attempts": 0, "stage": "", "error": "", "row": None,
+           "pod": {}, "role": RUN_ROLE, "schema": RETRO_SCHEMA, "state": TESTING,
+           "started_at": int(settlement), "genesis": str(genesis),
+           "sitting_at_start": str(getattr(sit, "rebased_pointer", "") or ""), "tries": []}
+    state.arch_jobs[RUN_KEY] = rec
+    return rec
+
+
+def decide(state, *, settlement: int, outcome: Mapping) -> dict:
+    """Record a COMPLETE replay (``decided``): the survivor, the kings with no
+    standing crown and every step; the next fold applies it."""
+    rec = run_record(state)
+    if rec is None or rec.get("state") != TESTING:
+        raise ValueError("no disguise retro run is testing")
+    surv = str(outcome["survivor"])
+    rec.update(state=DECIDED, decided_at=int(settlement), survivor=surv,
+               reinstate="" if surv == rec["genesis"] else surv,
+               failed=list(outcome["failed"]), passed=list(outcome["passed"]),
+               steps=list(outcome["steps"]), vacates=list(outcome.get("vacates") or []),
+               run_checks=dict(outcome.get("run_checks") or {}))
+    return rec
+
+
+def note_try(state, *, settlement: int, why: str) -> None:
+    rec = run_record(state)
+    if rec is not None and rec.get("state") == TESTING:
+        rec["tries"] = (list(rec.get("tries") or []) + [{"settlement": int(settlement),
+                                                          "why": str(why)[:300]}])[-32:]
+
+
+def pending(state) -> dict | None:
+    rec = run_record(state)
+    return rec if rec is not None and rec.get("state") == DECIDED else None
+
+
+def reinstate_win(state, digest: str):
+    """The survivor's ORIGINAL win (its newest crown in the history)."""
+    got = [w for w in list(getattr(state, "history", []) or []) + [state.wins.get(SLOT)]
+           if w is not None and w.domain == SLOT and str(w.rebased_pointer) == str(digest)]
+    return max(got, key=lambda w: (int(w.merge_block), str(w.round_id))) if got else None
+
+
+def effective_win(state):
+    """With a decided, not yet applied run: ``(True, win | None)`` (the
+    survivor's win, None = the reference); else ``(False, None)``."""
+    rec = pending(state)
+    if rec is None:
+        return False, None
+    d = str(rec.get("reinstate") or "")
+    return True, (reinstate_win(state, d) if d else None)
+
+
+def row_record(rec: Mapping) -> dict:
+    """The receipt row field ``disguise_retro`` (plain JSON, finite numbers)."""
+    return {"schema": RETRO_SCHEMA, "survivor": rec.get("survivor"),
+            "reinstated": rec.get("reinstate") or None, "failed": list(rec.get("failed") or []),
+            "passed": list(rec.get("passed") or []), "started_at": rec.get("started_at"),
+            "decided_at": rec.get("decided_at"), "genesis": rec.get("genesis")}
+
+
+def apply_in_fold(state, boundary: int) -> list[dict]:
+    """The decided outcome at the fold (crown.fold, before anything else):
+    vacate the sitting king unless it survives, put the survivor back with
+    its original crown, close the run. Returns the receipt rows (a ``stale``
+    vacate row and / or a ``stale`` info row, each carrying
+    ``disguise_retro``)."""
+    rec = pending(state)
+    if rec is None:
+        return []
+    out = []
+    info = row_record(rec)
+    sit = state.wins.get(SLOT)
+    cur = str(getattr(sit, "rebased_pointer", "") or "")
+    surv = str(rec.get("reinstate") or "")
+    if cur and cur != surv:
+        old = state.wins.pop(SLOT)
+        out.append({"domain": SLOT, "stage": "stale", "passed": False, "hotkey": old.hotkey,
+                    "track": "arch", "vacated": VACATE, "king_digest": old.rebased_pointer,
+                    INFO: info})
+    if surv and cur != surv:
+        back = reinstate_win(state, surv)
+        if back is not None:
+            state.wins[SLOT] = back
+            if not out:
+                out.append({"domain": SLOT, "stage": "stale", "passed": False,
+                            "hotkey": back.hotkey, "track": "arch", "stale_reason": INFO,
+                            "king_digest": surv, INFO: info})
+    if not out:
+        out.append({"domain": SLOT, "stage": "stale", "passed": False,
+                    "hotkey": str(getattr(sit, "hotkey", "") or ""), "track": "arch",
+                    "stale_reason": INFO, "king_digest": cur, INFO: info})
+    rec.update(state=APPLIED, applied_at=int(boundary))
+    log.warning("laneb_disguise_retro applied boundary=%d survivor=%s failed=%s", boundary,
+                (surv or "reference")[:16], [d[:16] for d in rec.get("failed") or []])
+    return out
+
+
+# ── the retro job's pod request ─────────────────────────────────────────────
+
+
+def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
+                  ctx, ref_dir: Path, seed: int) -> dict:
+    """Write the retro job's pod request under ``req`` (histories only,
+    never a target): every window in one shuffled order, batched by
+    horizon, the reference in ``ref/``, each king in ``kings/<slot>/``
+    (``kings``: ``[(slot, entry dir, artifact)]``). Returns ``{"order":
+    windows in the shuffled order}``."""
+    from .pod_job import REQUEST_SCHEMA
+    from .service import _copy_entry, _place, _ref_spec, _sub_batches
+    from .side import side_request
+    from .stats import window_h
+    from .windows import audit_indices, opaque_ids
+
+    perm = np.random.default_rng(int(seed)).permutation(len(windows))
+    ordered = [(HALF, windows[int(i)]) for i in perm]
+    horizons = [window_h(w, ctx.horizon) for _h, w in ordered]
+    order = _sub_batches(list(range(len(ordered))), horizons, int(ctx.cfg.batch_windows))
+    req.mkdir(parents=True, exist_ok=True)
+    np.savez(req / "histories.npz", **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
+                                       for i, (_h, w) in enumerate(ordered)})
+    channels = sorted({c for _s, _d, a in kings for c in a.side_inputs})
+    if channels:
+        from .config import effective_pins
+
+        side = side_request(ordered, channels, effective_pins(ctx.cfg))
+        side["device"] = ctx.cfg.encoder_device
+        (req / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+    spec = {"schema": REQUEST_SCHEMA, "job_key": key, "n": len(ordered), "horizons": horizons,
+            "contexts": list(ctx.contexts), "order": order, "smoke": [], "smoke_horizon": None,
+            "defence": False, "audit": [], "audit_tol": float(ctx.cfg.singleton_tol),
+            "ref": _ref_spec(ctx), "king": None, "entry": None,
+            # the RUN CHECK (owner direction 2026-12-29 ~00:20): every king
+            # re-forecasts these hidden windows one at a time after its pass,
+            # the window-independence audit a sitting king gets (batch_coupled)
+            "retro": {"kings": [{"slot": s, "context": int(a.context),
+                                 "side_inputs": list(a.side_inputs)} for s, _d, a in kings],
+                      "audit": audit_indices(len(ordered), seed=int(seed) ^ 0x5A5A,
+                                             fraction=float(ctx.cfg.singleton_audit_fraction))},
+            "base_moe": ctx.base_moe, "param_cap": int(ctx.param_cap),
+            "pyramid_sha256": ctx.pyramid_sha256, "k_arch": ctx.cfg.k_arch,
+            "batch_slack": ctx.cfg.batch_slack, "min_batch_timeout": ctx.cfg.min_batch_timeout,
+            "gpu_mem_cap_mb": ctx.cfg.gpu_mem_cap_mb, "host_mem_cap_mb": ctx.cfg.host_mem_cap_mb,
+            "verify": {}, "ids": opaque_ids([w for _h, w in ordered], int(seed)),
+            "base": (dict(ctx.cfg.base_model)
+                     if ctx.cfg.statistic == "base_skill" and ctx.cfg.base_model else None)}
+    (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
+    (req / "ref").mkdir()
+    for f in ("config.json", "weights.safetensors"):
+        src = Path(ref_dir) / f
+        if src.is_file():
+            _place(src, req / "ref" / f)
+    (req / "kings").mkdir()
+    for s, d, _a in kings:
+        _copy_entry(Path(d), req / "kings" / s)
+    return {"order": [w for _h, w in ordered]}
+
+
+def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings: Sequence[tuple],
+                    *, horizon: int, genesis: str) -> tuple[dict, object]:
+    """``({digest: per-window arrays | {"crash": code}}, base_q)`` of a retro
+    reply (``kings``: ``[(slot, digest)]``). A missing / malformed reference
+    or base forecast is ours (``ValueError``: retried)."""
+    from .service import _forecasts
+    from .stats import entry_forecast_problem, window_shapes
+
+    shapes = window_shapes(list(ordered), horizon)
+    keys = ["ref_q", "base_q", *[f"{s}_q" for s, _d in kings]]
+    got = dict(zip(keys, _forecasts(out, shapes, *keys), strict=True))
+    if not got["ref_q"] or entry_forecast_problem(got["ref_q"], shapes) is not None:
+        raise ValueError("the reference's forecasts are missing or unusable")
+    if got["base_q"] is False:
+        raise ValueError("the base model's forecast shape")
+    fc: dict = {str(genesis): got["ref_q"]}
+    per = reply.get("kings") or {}
+    for s, d in kings:
+        r = per.get(s) or {}
+        if not r.get("ok"):
+            fc[d] = {"crash": str(r.get("code") or "could_not_run")}
+            continue
+        q = got[f"{s}_q"]
+        why = "forecast_malformed" if not q else entry_forecast_problem(q, shapes)
+        fc[d] = {"crash": why} if why is not None else q
+    return fc, got["base_q"]
+
+
+def run_checks(reply: Mapping, kings: Sequence[tuple], forecasts: Mapping) -> dict:
+    """``{digest: {"ok", "code", "audit_n", "audit_max_rel"}}``: each king's
+    RUN CHECK on the judge image (it built, ran every batch, forecast finite
+    and well-formed, and passed the hidden singleton audit: batch_coupled).
+    A failed check is a crash in the walk (its crown fails)."""
+    per = reply.get("kings") or {}
+    out = {}
+    for s, d in kings:
+        r = per.get(s) or {}
+        f = forecasts.get(d)
+        crash = f.get("crash") if isinstance(f, Mapping) else None
+        out[d] = {"ok": crash is None, "code": crash or "", "slot": s,
+                  "audit_n": r.get("audit_n"), "audit_max_rel": _f(r.get("audit_max_rel"))}
+    return out
+
+
+def write_retro_record(state_dir, settlement: int, rec: Mapping) -> Path | None:
+    return _atomic(record_dir(state_dir) / "retro" / f"{int(settlement)}.json", rec)
+
+
+def log_retro(boundary: int, mode_: str, out: Mapping) -> None:
+    if out.get("state") != SD.COMPLETE:
+        log.warning("laneb_disguise_retro mode=%s boundary=%s state=%s why=%s", mode_, boundary,
+                    out.get("state"), out.get("why"))
+        return
+    for s in out.get("steps") or []:
+        if s.get("event"):
+            log.info("laneb_disguise_retro mode=%s boundary=%s event=%s digest=%s reason=%s",
+                     mode_, boundary, s["event"], str(s["digest"])[:16], s.get("reason"))
+            continue
+        lv = s.get("live") or {}
+        log.info("laneb_disguise_retro mode=%s boundary=%s step=%s vs=%s wins=%s lcb=%s live=%s "
+                 "live_how=%s disguised=%s status=%s", mode_, boundary,
+                 str(s["challenger"])[:16], str(s["vs"])[:16], s.get("wins"), _r(s.get("lcb")),
+                 _r(lv.get("mean")), lv.get("how"), _r((s.get("disguised") or {}).get("point")),
+                 s.get("status"))
+    log.warning("laneb_disguise_retro mode=%s boundary=%s survivor=%s would_vacate_or_burn=%s",
+                mode_, boundary, str(out.get("survivor"))[:16],
+                [str(d)[:16] for d in out.get("failed") or []])
+
+
+def shadow_retro_due(state_dir, boundary: int, every: int) -> bool:
+    """Shadow: the retro runs at the FIRST shadow settlement (the owner's
+    review needs one outcome), then once per ``every`` settlements when
+    ``every > 0`` (``0``, the default: never again; owner rule 2026-12-03,
+    judge pods on demand). A counter of the boundaries seen, beside the
+    state."""
+    p = record_dir(state_dir) / "retro_shadow.json"
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    seen = int(doc.get("seen") or 0)
+    if int(doc.get("last_boundary") or 0) == int(boundary):
+        return False
+    due = seen == 0 or (int(every) > 0 and seen % int(every) == 0)
+    _atomic(p, {"seen": seen + 1, "last_boundary": int(boundary)})
+    return due
+
+
+__all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RUN_KEY",
+           "RUN_ROLE", "SCHEMA", "TESTING", "VACATE", "apply_in_fold", "begin",
+           "build_windows", "chain_R", "crown_chain", "decide", "direct_live",
+           "disguised_stat", "effective_win", "family_counts", "family_halves",
+           "family_order", "floor_record", "job_record", "judge_disguised", "live_for",
+           "log_job_record", "log_retro", "mode", "note_try", "on", "pending", "reinstate_win",
+           "replay", "retro_forecasts", "retro_request", "row_record", "run_checks", "run_record",
+           "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
+           "write_retro_record"]

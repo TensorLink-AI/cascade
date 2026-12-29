@@ -57,6 +57,7 @@ from .config import (
     timing_in_force,
 )
 from .crown import sitting_bar
+from .disguise import HALF as DIS
 from .events import emit
 from .handshake import HandshakeRefused, check_hello
 from .jobs import Ledger, defence_key, is_defence, job_key
@@ -359,6 +360,29 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
                                        int(ctx.cfg.batch_windows)),
                  "decoys": decoys, "audit": audit}
         audit = []
+    # owner 2026-12-28 ~23:40 (.disguise). ENFORCE: the disguised copies are
+    # scored windows: appended AFTER the shuffled windows, they ride the fresh
+    # launch after its own batches with every check. SHADOW: they never enter
+    # the job's request: they travel in ``shadow_dis/`` and the pod runs them
+    # in SEPARATE launches after the job's whole flow (faults recorded only,
+    # walls never counted), so the request, batches, audits, decoys, walls
+    # and verdict are the off ones
+    dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence)
+    shadow_ws: list = []
+    if dis_ws and getattr(ctx.cfg, "disguise_mode", "off") == "shadow":
+        shadow_ws, dis_ws = dis_ws, []
+    if dis_ws:
+        at = len(ordered)
+        ordered = ordered + [(DIS, w) for w in dis_ws]
+        horizons = horizons + [window_h(w, ctx.horizon) for w in dis_ws]
+        dis_b = _sub_batches(list(range(at, len(ordered))), horizons,
+                             int(ctx.cfg.batch_windows))
+        if fresh:
+            fresh = {**fresh, "order": list(fresh["order"]) + dis_b}
+        else:
+            fresh = {"order": dis_b, "decoys": [], "audit": audit}
+            audit = []
+        n = len(ordered)
     req.mkdir(parents=True, exist_ok=True)
     np.savez(req / "histories.npz",
              **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
@@ -366,7 +390,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     king_side = tuple(king_art.side_inputs) if king_art is not None else ()
     channels = sorted(set(art.side_inputs) | set(king_side))
     facts: dict = {"audit_n": len(fresh["audit"] if fresh else audit)}
-    if fresh:
+    if augs:
         facts.update(aug_n=len(augs), aug_decoys=len(fresh["decoys"]))
     if channels:
         try:
@@ -396,6 +420,8 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
                        "ablate_seed": int(seed % (2 ** 31))},
             "ids": opaque_ids([w for _h, w in ordered], seed),
             **({"fresh": fresh} if fresh else {}),
+            **({"shadow_dis": _shadow_dis_spec(ctx, req, shadow_ws, channels, seed)}
+               if shadow_ws else {}),
             # owner 2026-12-10 (option A): the pinned base model, run by the
             # pod in its own runtime image; the box's base_skill needs base_q
             "base": (dict(ctx.cfg.base_model)
@@ -414,7 +440,40 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     _copy_entry(_entry_dir(ctx, job), req / "entry")
     live_idx = [i for i, (h, _w) in enumerate(ordered) if h == "live"]
     pub_idx = [i for i, (h, _w) in enumerate(ordered) if h == "public"]
+    if shadow_ws:
+        facts[SHADOW_FACT] = shadow_ws          # popped by run_job: never a row field
     return ordered, live_idx, pub_idx, facts
+
+
+# the shadow copies ride back from _request under this facts key (run_job pops
+# it before the facts reach the row's provenance)
+SHADOW_FACT = "_shadow_dis_windows"
+
+
+def _shadow_dis_spec(ctx: JobContext, req: Path, wins: list, channels: Sequence[str],
+                     seed: int) -> dict:
+    """The shadow disguised copies' pod request (owner direction 2026-12-29):
+    ``req/shadow_dis/histories.npz`` (+ its own ``side.json``) and the spec's
+    ``shadow_dis`` (``n``, ``horizons``, ``order``, opaque ``ids`` and the
+    pod-side ``deadline_s`` after which it is skipped). Never a target."""
+    d = req / "shadow_dis"
+    d.mkdir(parents=True, exist_ok=True)
+    np.savez(d / "histories.npz", **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
+                                     for i, w in enumerate(wins)})
+    hz = [window_h(w, ctx.horizon) for w in wins]
+    if channels:
+        try:
+            side = side_request([(DIS, w) for w in wins], channels, effective_pins(ctx.cfg))
+            side["device"] = ctx.cfg.encoder_device
+            (d / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+        except (SideLeak, ValueError) as e:     # shadow: the pod records it
+            _log.warning("lane B arch: shadow disguised side request failed (%s)", e)
+    return {"n": len(wins), "horizons": hz,
+            "order": _sub_batches(list(range(len(wins))), hz, int(ctx.cfg.batch_windows)),
+            "ids": opaque_ids(wins, int(seed) ^ 0x2C2C),
+            # the pod skips the shadow launches past this point of the job (its
+            # whole flow inside job_timeout_seconds is never put at risk)
+            "deadline_s": 0.8 * float(ctx.cfg.job_timeout_seconds)}
 
 
 def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
@@ -458,6 +517,46 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
         return []
     if mode == "enforce" and len(out) < int(cfg.aug_min_windows):
         raise JobFailed("aug_short", f"{len(out)} aug windows < {cfg.aug_min_windows}")
+    return out
+
+
+def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: list,
+                 defence: bool) -> list[dict]:
+    """The disguised public half's copies (owner 2026-12-28 ~23:40,
+    :mod:`.disguise`; none when off or for a defence job): parents from the
+    host's ``dis_public`` (the suites the settlement did not draw), else the
+    aug parents' pool; never a series the job scores or an aug parent.
+    Under ``enforce`` a family short of ``disguise_min_per_family`` is
+    ``disguise_short`` before any rental (ours: retried, never charged);
+    ``shadow`` never fails the job here."""
+    from . import disguise as DR
+
+    cfg = ctx.cfg
+    m = DR.mode(cfg)
+    if m == "off" or defence:
+        return []
+    fams = tuple(cfg.disguise_families)
+    try:
+        pool = (list((ctx.extra or {}).get("dis_public") or ())
+                or list(getattr(ctx, "aug_public", ()) or ()) or list(ctx.public))
+        taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
+        taken |= {f"w:{w['parent']}" for w in aug_ws}
+        out = DR.build_windows(
+            pool, taken=taken, block_hash=ctx.block_hash, settlement=int(job["settlement"]),
+            seed=DR.seed_of(ctx.block_hash, job["settlement"], job["entry_digest"],
+                            job["king_digest"], "parents"),
+            families=fams, per_family=int(cfg.disguise_windows_per_family),
+            horizon=ctx.horizon)
+    except Exception as e:  # noqa: BLE001 — shadow is log-only
+        if m == "enforce":
+            raise
+        _log.warning("lane B arch: disguised copies failed in shadow (%s: %s)",
+                     type(e).__name__, e)
+        return []
+    short = DR.short_families(out, fams, int(cfg.disguise_min_per_family))
+    if m == "enforce" and short:
+        raise JobFailed("disguise_short", f"{DR.family_counts(out, fams)} < "
+                                          f"{cfg.disguise_min_per_family} per family")
     return out
 
 
@@ -811,6 +910,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         with _box(ctx):
             ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
                                                          tmp / "req", king_art=king_art)
+            shadow_ws = facts.pop(SHADOW_FACT, [])
         if pod is None:
             try:
                 pod = ctx.provider.rent(sku=ctx.cfg.pod_sku, image=ctx.cfg.pod_image,
@@ -840,17 +940,22 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("push", "ok", key)
         led.stage(key, "run")
         ctx.persist()
-        tr.run_job(timeout=ctx.cfg.job_timeout_seconds)
+        # shadow disguised copies (owner direction 2026-12-29): the pod skips
+        # them past 0.8 x the job timeout; the extra half lets them finish, so
+        # a job that completes in off can never time out because of them
+        tr.run_job(timeout=ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0))
         emit("run", "ok", key)
         # the pull holds the tar in memory and the scoring loads every
         # forecast array: one parallel job at a time on the box
         with _box(ctx):
             tr.pull(tmp / "out")
             emit("pull", "ok", key)
+            if shadow_ws:
+                _shadow_off_timeout(tmp / "out", float(ctx.cfg.job_timeout_seconds))
             if defence:
                 return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx)
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
-                           pub_idx, facts)
+                           pub_idx, facts, shadow_ws=shadow_ws)
     except (PodInfraError, JobFailed) as e:
         code = getattr(e, "code", None) or "infra"
         st = led.fail(key, f"{code}: {e}"[:200], max_attempts=ctx.cfg.max_attempts)
@@ -955,7 +1060,7 @@ def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx) -> str:
 
 
 def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_idx,
-            facts) -> str:
+            facts, shadow_ws=()) -> str:
     reply = _reply(out, key)
     king = reply.get("king")
     if job["king_kind"] == "arch" and isinstance(king, dict) and not king.get("ok"):
@@ -990,6 +1095,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     pub_w = [ordered[i][1] for i in pub_idx]
     floor = ctx.cfg.window_ratio_floor
     halves: dict = {}
+    dis = _Disguise(ctx, key, job, ordered, ent_q, base_q, shadow_ws=shadow_ws, out=out,
+                    reply=reply)
 
     def verdict_vs(bq, tag):
         lh = score_half(live_w, _at(bq, live_idx), _at(ent_q, live_idx), horizon=ctx.horizon,
@@ -999,10 +1106,13 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         emit("score", "ok", key, vs=tag, live=int(lh.x.size), public=int(ph.x.size),
              bar_faults=lh.bar_faults + ph.bar_faults)
         halves[tag] = (lh, ph, bq)               # the augmentation guard reuses them
-        return judge(lh, ph, ctx.terms, seed=f"laneb-arch|{key}" + ("" if tag == "bar" else
-                                                                    f"|{tag}"),
-                     public_expected=len(pub_w), public_weight=ctx.cfg.public_weight,
-                     live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None))
+        seed = f"laneb-arch|{key}" + ("" if tag == "bar" else f"|{tag}")
+        old = judge(lh, ph, ctx.terms, seed=seed,
+                    public_expected=len(pub_w), public_weight=ctx.cfg.public_weight,
+                    live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None))
+        # owner 2026-12-28 ~23:40: the disguised public half (enforce: the
+        # verdict; shadow: recorded only)
+        return dis.verdict(tag, lh, bq, seed, old)
 
     v = verdict_vs(bar_q, "bar")
     extra = {}
@@ -1013,8 +1123,10 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         if not ref_q or entry_forecast_problem(ref_q, shapes) is not None:
             raise PodInfraError("lane D king forecasts missing / unusable")
         v, extra = judge_both(v, verdict_vs(ref_q, "lane_d"))
+        dis.both()
     v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
                          bar_q, base_q, v)
+    dis.record(v)
     _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, live_idx,
                  pub_idx)
     row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
@@ -1022,6 +1134,148 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     led.judged(key, row)
     emit("verdict", "ok", key, passed=v.passed, lcb=v.target_lcb)
     return "judged"
+
+
+def _shadow_off_timeout(out: Path, timeout_s: float) -> None:
+    """Shadow disguise (owner 2026-12-28 ~23:40): the box waited past the off
+    timeout only so the shadow launches could finish. A job whose OWN flow
+    (the pod's ``main_elapsed_s``, measured before any shadow launch) ran
+    past ``job_timeout_seconds`` is refused as off refuses it (a timeout:
+    infrastructure, retried), so shadow never decides a job off would not."""
+    try:
+        rep = json.loads((Path(out) / "reply.json").read_text(encoding="utf-8"))
+        main_s = float((rep.get("shadow_dis") or {})["main_elapsed_s"])
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise PodInfraError(f"shadow disguise: no main_elapsed_s in the reply ({e})") from e
+    if not main_s <= float(timeout_s):
+        raise PodInfraError(f"ssh timeout: the job's own flow took {main_s:.0f} s > "
+                            f"job_timeout_seconds {timeout_s:.0f} (as off)")
+
+
+class _Disguise:
+    """One job's disguised public half (owner 2026-12-28 ~23:40,
+    :mod:`.disguise`). ``verdict(tag, ...)`` returns the verdict the row
+    carries against one bar: the off verdict unless ``enforce``; the rule's
+    verdict is kept for the record either way. ``record(v)`` writes the
+    job's record beside the state and logs it (shadow and enforce).
+
+    ENFORCE: the copies are windows of the job (``ordered``, the fresh
+    launch), scored from the main forecasts; ``disguise_short`` / a scoring
+    error is ours (retried). SHADOW: the copies are ``shadow_ws``, forecast
+    by the pod's SEPARATE shadow launches (``reply["shadow_dis"]``,
+    ``shadow_dis.npz``); a fault there is recorded only. Nothing here can
+    fail a shadow job or change its row."""
+
+    def __init__(self, ctx, key, job, ordered, ent_q, base_q, *, shadow_ws=(), out=None,
+                 reply=None) -> None:
+        from . import disguise as DR
+
+        self.DR, self.ctx, self.key, self.job = DR, ctx, key, job
+        self.mode = DR.mode(ctx.cfg)
+        self.signed: dict = {}
+        self.rules: dict = {}
+        self.stats: dict = {}
+        self.rule = None
+        self.error = ""
+        self.pod: dict | None = None
+        self.bars: dict = {}
+        if self.mode == "shadow":
+            self.wins = list(shadow_ws or ())
+            self.idx = list(range(len(self.wins)))
+            self.ent_q = self.base_q = None
+            if self.wins:
+                self._load_shadow(out, reply or {})
+        else:
+            self.idx = [i for i, (h, _w) in enumerate(ordered) if h == DIS]
+            self.wins = [ordered[i][1] for i in self.idx]
+            self.ent_q, self.base_q = ent_q, base_q
+
+    def _load_shadow(self, out, reply) -> None:
+        """The shadow launches' forecasts (each ``None`` when its launch
+        faulted or was skipped; the fault is recorded)."""
+        rec = reply.get("shadow_dis")
+        if not isinstance(rec, dict):
+            self.error = "shadow launches: no shadow_dis in the pod reply"
+            return
+        self.pod = {k: (dict(v) if isinstance(v, dict) else v) for k, v in rec.items()}
+        shapes = window_shapes(self.wins, self.ctx.horizon)
+        f = Path(out) / "shadow_dis.npz" if out is not None else None
+        got: dict = {}
+        if f is not None and f.is_file():
+            with np.load(f, allow_pickle=False) as z:
+                for k in z.files:
+                    u = unpack(np.array(z[k]), shapes)
+                    if u is not None:
+                        got[k] = u
+        ent = got.get("entry_q")
+        if ent is not None and entry_forecast_problem(ent, shapes) is not None:
+            self.pod["entry_check"] = entry_forecast_problem(ent, shapes)
+            ent = None
+        self.ent_q, self.base_q = ent, got.get("base_q")
+        self.bars = {"bar": got.get("king_q") if self.job.get("king_kind") == "arch"
+                     else got.get("ref_q"), "lane_d": got.get("ref_q")}
+        if ent is None:
+            self.error = f"shadow entry launch: {(rec.get('entry') or {}).get('code') or 'no forecast'}"
+
+    def verdict(self, tag, lh, bq, seed, old):
+        self.signed[tag] = old
+        if self.mode == "off" or self.job.get("role") or not self.wins:
+            return old
+        if self.mode == "shadow":
+            bq = self.bars.get(tag)
+            if self.ent_q is None or bq is None or (self.ctx.cfg.statistic == "base_skill"
+                                                    and self.base_q is None):
+                self.error = self.error or f"{tag}: shadow forecasts missing"
+                return old
+        try:
+            cfg = self.ctx.cfg
+            fams = self.DR.family_halves(self.wins, self.idx, bq, self.ent_q, self.base_q,
+                                         cfg=cfg, horizon=self.ctx.horizon,
+                                         families=tuple(cfg.disguise_families))
+            rv, st = self.DR.judge_disguised(
+                lh, fams, self.ctx.terms, seed=seed, public_weight=cfg.public_weight,
+                live_guard_tau=getattr(cfg, "live_guard_tau", None),
+                families=tuple(cfg.disguise_families),
+                min_per_family=int(cfg.disguise_min_per_family))
+            self.rules[tag], self.stats[tag] = rv, st
+            self.rule = rv if self.rule is None else self.rule
+        except Exception as e:  # noqa: BLE001 — shadow: recorded, never a job failure
+            if self.mode == "enforce":
+                raise
+            self.error = f"{tag}: {type(e).__name__}: {e}"[:300]
+            return old
+        return rv if self.mode == "enforce" else old
+
+    def both(self) -> None:
+        if "bar" in self.rules and "lane_d" in self.rules:
+            self.rule, _ = judge_both(self.rules["bar"], self.rules["lane_d"])
+
+    def record(self, v) -> None:
+        if self.mode == "off":
+            return
+        try:
+            cfg = self.ctx.cfg
+            floor = self.DR.floor_record(cfg, windows=self.wins, idx=self.idx,
+                                         ent_q=self.ent_q, base_q=self.base_q,
+                                         horizon=self.ctx.horizon, terms=self.ctx.terms,
+                                         seed=f"laneb-arch-disguise|{self.key}") \
+                if self.wins and self.ent_q is not None else None
+            rec = self.DR.job_record(
+                mode_=self.mode, key=self.key, job=self.job, signed=v, rule=self.rule,
+                stat=self.stats.get("bar"),
+                counts=self.DR.family_counts(self.wins, tuple(cfg.disguise_families)),
+                floor=floor, error=self.error or ("" if self.wins else "no disguised copies"))
+            if self.pod is not None:
+                rec["shadow_launches"] = self.pod
+            self.DR.log_job_record(rec)
+            d = (self.ctx.extra or {}).get("disguise_dir")
+            if d:
+                self.DR.write_job_record(d, rec)
+            emit("score", "ok", self.key, vs="disguise", mode=self.mode, n=len(self.wins),
+                 lcb=None if self.rule is None else self.rule.target_lcb)
+        except Exception as e:  # noqa: BLE001 — a record never fails a job
+            _log.warning("lane B arch: %s disguise record failed (%s: %s)", self.key,
+                         type(e).__name__, e)
 
 
 def _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q, bar_q,

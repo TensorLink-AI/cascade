@@ -463,6 +463,184 @@ def test_g2_frozen_passes_rows_judged_on_lane_b_s_own_live_rules(tmp_path):
     assert by["live_rules_held"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
 
 
+def _disguised_rows():
+    """Rows the ENFORCE verdict signs (owner 2026-12-28 ~23:40): the
+    disguised public half's verdict (laneb_arch/disguise.judge_disguised)
+    in the frozen single-target row, a pass and a memoriser's fail."""
+    import numpy as np
+
+    from cascade.laneb_arch.disguise import judge_disguised
+    from cascade.laneb_arch.stats import HalfScores, verdict_row
+
+    rng = np.random.default_rng(11)
+
+    def half(m, n, k, pre):
+        return HalfScores(rng.normal(m, 0.05, n), [f"{pre}{i % k}" for i in range(n)], 0, 0,
+                          "base_skill")
+
+    out = {}
+    for name, hk, dm in (("dis_pass", "hk_win", 0.09), ("dis_memoriser", "hk_lose", -0.08)):
+        fams = {f: half(dm, 120, 12, "s|d") for f in ("tsmix", "tirex", "mvmix")}
+        v, _st = judge_disguised(half(0.05, 200, 20, "l"), fams, TERMS, seed=name,
+                                 public_weight=0.8, live_guard_tau=0.01,
+                                 families=("tsmix", "tirex", "mvmix"), min_per_family=100)
+        row = verdict_row(v, hotkey=hk, uid=UIDS[hk], provenance={
+            k: x for k, x in _row(hk, True, 0.05).items()
+            if k not in verdict_row(v, hotkey=hk, uid=1, provenance={})})
+        out[name] = row
+    return out
+
+
+def test_g2_frozen_passes_the_disguised_verdict_rows(tmp_path):
+    """Satellites never update: the enforce verdict's rows (target_lcb /
+    public_lcbs from the disguised half) PASS the frozen checker and pay
+    exactly the crowned pass."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r = _disguised_rows()
+    assert r["dis_pass"]["passed"] and not r["dis_memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["dis_pass"])
+    _judge(st, B1, "2" * 64, KD, r["dis_memoriser"])
+    rows = fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+    res = _run_frozen(tmp_path, ov, [_receipt("dis_crown", st, cfg, B1, rows, "r1")])
+    (x,) = res["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+def test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger(tmp_path):
+    """Owner direction 2026-12-29 ~00:20: the slot is VACANT (the sitting
+    king could not run and was vacated); the replay's survivor K1 is
+    RESTORED through the fold with its ORIGINAL crown block (a ``stale``
+    info row carries the record), and the queue is then judged against it:
+    the restore receipt and the first receipt judging a challenger against
+    the restored king both PASS the frozen checker and pay exactly that."""
+    from cascade.laneb_arch import disguise as DR
+
+    ref = "9" * 64
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e1, e2, ec, ed = "1" * 64, "2" * 64, "3" * 64, "4" * 64
+    kw = {"reference_digest": ref}
+    _judge(st, B1, e1, ref, _row("hk_win", True, 0.05, **kw), "reference")
+    fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+         reference_digest=ref)
+    _judge(st, B2, e2, e1, _row("hk_lose", True, 0.06, **kw), "arch")
+    recs = [_receipt("k2_crowned", st, cfg, B2,
+                     fold(st, boundary=B2, round_id="r2", lane_d_king_digest="", terms=TERMS,
+                          reference_digest=ref), "r2")]
+    led = Ledger(st)                          # K2 cannot run on a job: vacated
+    k = job_key(B2 + 900, "6" * 64, e2)
+    led.ensure(k, hotkey="hk_late", uid=15, reveal_ts=100, king_kind="arch")
+    led.start(k, max_attempts=3)
+    led.bar_faulted(k, "batch_coupled")
+    recs.append(_receipt("k2_vacated", st, cfg, B2 + 1800,
+                         fold(st, boundary=B2 + 1800, round_id="r3", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref), "r3"))
+    assert SLOT not in st.wins
+    flip = B2 + 2700
+    DR.begin(st, settlement=flip, genesis=ref)
+    DR.decide(st, settlement=flip, outcome={"survivor": e1, "passed": [e1], "failed": [e2],
+                                            "steps": []})
+    rows = fold(st, boundary=flip + 900, round_id="r4", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref)
+    assert len(rows) == 1 and rows[0]["stale_reason"] == DR.INFO
+    assert st.wins[SLOT].rebased_pointer == e1 and st.wins[SLOT].merge_block == B1
+    recs.append(_receipt("restored", st, cfg, flip + 900, rows, "r4"))
+    # the queue, judged against the RESTORED king: a fail, then a crown
+    _judge(st, flip + 900, ec, e1, _row("hk_inc", False, -0.01, **kw), "arch")
+    recs.append(_receipt("vs_restored_fail", st, cfg, flip + 1800,
+                         fold(st, boundary=flip + 1800, round_id="r5", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref), "r5"))
+    _judge(st, flip + 1800, ed, e1, _row("hk_late", True, 0.07, **kw), "arch")
+    recs.append(_receipt("vs_restored_crown", st, cfg, flip + 2700,
+                         fold(st, boundary=flip + 2700, round_id="r6", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref), "r6"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)
+        assert r["pay_why"] is None, (name, r)
+    assert by["k2_vacated"]["paid_wins"] == []
+    assert by["restored"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["vs_restored_fail"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["vs_restored_crown"]["paid_wins"] == [[UIDS["hk_late"], SLOT, 1.0]]
+
+
+@pytest.mark.parametrize("outcome", ["reinstate", "reopen", "kept", "shadow"])
+def test_g2_frozen_passes_the_disguise_retro_outcomes(tmp_path, outcome):
+    """Owner 2026-12-28 ~23:40: the one-time retro replay. K1 beat the
+    reference, K2 beat K1. ``reinstate``: the replay keeps K1 only, so K2 is
+    vacated (``disguise_retro_failed``) and K1 returns with its ORIGINAL
+    crown block; ``reopen``: no crown survives, the slot burns; ``kept``: K2
+    survives (an info row, K2 still paid); ``shadow``: no run record, so
+    the fold (and the receipt) is the off one. A challenger judged against
+    K2 before the fold folds stale when K2 is gone. Every receipt PASSes
+    the frozen checker and pays exactly that."""
+    from cascade.laneb_arch import disguise as DR
+
+    ref = "9" * 64
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e1, e2, ec = "1" * 64, "2" * 64, "3" * 64
+    kw = {"reference_digest": ref}
+    _judge(st, B1, e1, ref, _row("hk_win", True, 0.05, **kw), "reference")
+    fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+         reference_digest=ref)
+    _judge(st, B2, e2, e1, _row("hk_lose", True, 0.06, **kw), "arch")
+    recs = [_receipt("k2_crowned", st, cfg, B2,
+                     fold(st, boundary=B2, round_id="r2", lane_d_king_digest="", terms=TERMS,
+                          reference_digest=ref), "r2")]
+    flip = B2 + 900
+    if outcome != "shadow":
+        DR.begin(st, settlement=flip, genesis=ref)
+        surv = {"reinstate": e1, "reopen": ref, "kept": e2}[outcome]
+        DR.decide(st, settlement=flip, outcome={
+            "survivor": surv, "passed": [d for d in (e1, e2) if d == surv],
+            "failed": [d for d in (e1, e2) if d != surv], "steps": []})
+    # a challenger judged against K2 before the outcome was folded
+    _judge(st, flip, ec, e2, _row("hk_inc", False, -0.01, **kw), "arch")
+    rows = fold(st, boundary=B3, round_id="r3", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref)
+    json.dumps(rows, allow_nan=False)
+    recs.append(_receipt(outcome, st, cfg, B3, rows, "r3"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["k2_crowned"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+    info = [r for r in rows if DR.INFO in r]
+    chal = next(r for r in rows if r.get("job_key", "").split(":")[1:2] == [ec])
+    if outcome == "shadow":
+        assert info == [] and DR.run_record(st) is None
+        assert chal["stage"] == "verdict"
+        assert by["shadow"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+        return
+    assert len(info) == 1 and info[0]["stage"] == "stale" and not info[0]["passed"]
+    assert DR.run_record(st)["state"] == DR.APPLIED
+    if outcome == "kept":
+        assert info[0]["stale_reason"] == DR.INFO and "vacated" not in info[0]
+        assert by["kept"]["paid_wins"] == [[UIDS["hk_lose"], SLOT, 1.0]]
+        return
+    assert info[0]["vacated"] == DR.VACATE and info[0]["king_digest"] == e2
+    assert chal["stage"] == "stale" and chal["passed"] is False
+    if outcome == "reinstate":
+        assert info[0][DR.INFO]["reinstated"] == e1
+        assert st.wins[SLOT].rebased_pointer == e1 and st.wins[SLOT].merge_block == B1
+        assert by["reinstate"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    else:
+        assert SLOT not in st.wins
+        assert by["reopen"]["paid_wins"] == []
+
+
 # ── G1 invariants ───────────────────────────────────────────────────────────
 
 
