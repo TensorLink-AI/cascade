@@ -49,7 +49,9 @@ REF = "f" * 64
 
 KNOBS = {"disguise_mode": "enforce", "disguise_windows_per_family": 120,
          "disguise_min_per_family": 40, "disguise_families": ["tirex", "tsmix"],
-         "disguise_floor_reference": "", "disguise_retro_shadow_every": 3}
+         "disguise_floor_reference": "timestral-209m", "disguise_retro_shadow_every": 3,
+         # owner 2026-12-29 ~13:00: the duel rule's knobs
+         "disguise_margin": 0.03, "disguise_hidden_k": 4, "disguise_retro_seeds": 3}
 
 
 def _toml(d: dict) -> str:
@@ -86,8 +88,9 @@ def test_defaults_are_off_and_cost_nothing():
     assert c.disguise_mode == "off" and disguise_parent_keep(c) == 0
     assert c.disguise_families == SD.DEFAULT_FAMILIES == ("tsmix", "tirex")
     assert c.disguise_floor_reference == "timestral-209m"
+    # owner 2026-12-29 ~13:40 (the GPU budget): 1,000 per group by default
     assert (c.disguise_windows_per_family, c.disguise_min_per_family,
-            c.disguise_retro_shadow_every) == (SD.ALL_WINDOWS, 100, 0) == (0, 100, 0)
+            c.disguise_retro_shadow_every) == (SD.DEFAULT_PER_FAMILY, 100, 0) == (1000, 100, 0)
     # enforce no longer needs two public suites (the parents are lane D's cut)
     from cascade.laneb_arch.config import disguise_problems
 
@@ -237,8 +240,12 @@ def test_every_parent_gets_one_copy_per_family_withheld_deterministic():
         by.setdefault(w["aug_family"], set()).add(w["parent"])
     withheld = {w["window_id"] for w in pool} - {w["window_id"] for w in pool
                                                   if f"p:{w['series_id']}" in taken}
-    assert by["tirex"] == withheld                     # tirex always applies: every parent
-    assert by["tsmix"] <= withheld and len(by["tsmix"]) >= 0.9 * len(withheld)
+    # owner review 2026-12-29: ONE disguise per parent, the parents dealt
+    # over the families (tirex always applies: every parent dealt to it)
+    assert not by["tirex"] & by["tsmix"]
+    assert by["tirex"] | by["tsmix"] <= withheld
+    assert len(by["tirex"]) >= len(withheld) // 2 - 1
+    assert len(by["tsmix"]) >= 0.9 * (len(withheld) // 2)
     assert not {f"p:{p.split(':')[1]}" for p in by["tirex"]} & taken  # withheld
     capped = DR.build_windows(pool, **{**kw, "per_family": 12})
     assert DR.family_counts(capped, ("tsmix", "tirex")) == {"tsmix": 12, "tirex": 12}
@@ -269,7 +276,8 @@ def test_a_copy_history_never_depends_on_the_target():
 
 
 DKW = {"disguise_windows_per_family": 10, "disguise_min_per_family": 5,
-       "disguise_families": ("tsmix", "tirex"), "public_suites": ("boom", "time")}
+       "disguise_families": ("tsmix", "tirex"), "public_suites": ("boom", "time"),
+       "disguise_hidden_k": 0}
 
 
 def _det(ctx):
@@ -341,6 +349,24 @@ def _fake_shadow(req, local, sd, targets, fault):
     (local / "reply.json").write_text(json.dumps(reply))
 
 
+def _fake_reference(targets, noise=0.5):
+    """The lane D eval host's reference forecasts (host_reference), played:
+    per window, from its target (looked up by its history)."""
+    from .test_laneb_arch_service import LEVELS
+
+    def fetch(wins):
+        out = []
+        for w in wins:
+            h = np.asarray(w["history"])
+            hz = int(w.get("h") or np.shape(w["target"])[-1])
+            t = np.asarray(targets[_hk(h)], dtype=np.float64)[..., :hz]
+            r = np.random.default_rng(int(_hk(h)[:8], 16) + 99)
+            out.append((t + r.normal(0, noise, t.shape))[..., None] + (LEVELS - .5) * .5)
+        return out
+
+    return fetch
+
+
 def _job_ctx(tmp_path, monkeypatch, *, mode, fault=None):
     ctx, key, prov = _svc_ctx(tmp_path)
     ctx.cfg = replace(CFG, disguise_mode=mode, **DKW)
@@ -365,7 +391,9 @@ def _job_ctx(tmp_path, monkeypatch, *, mode, fault=None):
         return out
 
     monkeypatch.setattr(A, "augment_windows", spy)
-    ctx.extra = {**ctx.extra, "disguise_dir": str(tmp_path / "state")}
+    ctx.extra = {**ctx.extra, "disguise_dir": str(tmp_path / "state"),
+                 # owner 2026-12-29 ~13:00: the eval host's Timestral forecasts
+                 "dis_reference": _fake_reference(targets)}
     ctx.shadow_fault = fault
     _det(ctx)
     return ctx, key, prov
@@ -617,7 +645,8 @@ def _fc(wins, noise, seed):
 
 
 RCFG = replace(ArchConfig(), disguise_mode="enforce", disguise_families=("tsmix", "tirex"),
-               disguise_min_per_family=20, public_suites=("boom", "time"))
+               disguise_min_per_family=20, public_suites=("boom", "time"),
+               disguise_hidden_k=0)
 
 
 def _chain():
@@ -638,9 +667,10 @@ def _forecasts(wins, A, B, C, **over):
     return fc
 
 
-def _replay(st, wins, fc):
-    return DR.replay(st, cfg=RCFG, terms=TERMS, genesis=REF, windows=wins, forecasts=fc,
-                     base_q=_fc(wins, 0.5, 9), horizon=16, seed="t")
+def _replay(st, wins, fc, cfg=RCFG):
+    # owner 2026-12-29 ~13:00: the Timestral reference's forecasts on the copies
+    return DR.replay(st, cfg=cfg, terms=TERMS, genesis=REF, windows=wins, forecasts=fc,
+                     base_q=_fc(wins, 0.5, 9), horizon=16, seed="t", ref_q=_fc(wins, 0.5, 19))
 
 
 def test_the_retro_walk_removes_the_memoriser_and_chains_the_live_half():
@@ -651,7 +681,7 @@ def test_the_retro_walk_removes_the_memoriser_and_chains_the_live_half():
     assert out["passed"] == [A, C] and out["failed"] == [B] and out["survivor"] == C
     steps = {s["challenger"]: s for s in out["steps"]}
     assert steps[A]["live"]["how"] == "exact" and steps[A]["vs"] == REF
-    assert steps[B]["wins"] is False and steps[B]["disguised"]["point"] < 0
+    assert steps[B]["wins"] is False and steps[B]["seeds"][0]["disguised"]["point"] < 0
     # C never duelled A: its live half is chained through B (0.10 + R(B) - R(A))
     assert steps[C]["vs"] == A and steps[C]["live"]["how"] == "chained"
     assert steps[C]["live"]["mean"] == pytest.approx(0.10 + 0.04)
@@ -819,7 +849,7 @@ def _disp(tmp_path, mode, every=2):
     tmp_path.mkdir(parents=True, exist_ok=True)
     v = FakeValidator(tmp_path)
     cfg = replace(ArchConfig(), disguise_mode=mode, disguise_retro_shadow_every=every,
-                  public_suites=("boom", "time"),
+                  public_suites=("boom", "time"), disguise_hidden_k=0,
                   reference={"label": "ref", "key": "k", "config_sha256": "1" * 64,
                              "weights_sha256": "2" * 64})
     rt = SimpleNamespace(cfg=cfg, state_dir=tmp_path)
@@ -1147,7 +1177,8 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
         return ({"ok": True, "dis_public": [H.split_record(w, f"d.{i}", arrays)
                                             for i, w in enumerate(wins)]}, arrays)
 
-    d.host = SimpleNamespace(windows=windows)
+    # re-audit 2 (M3): the reference is fetched before the rental
+    d.host = SimpleNamespace(windows=windows, reference=lambda wins, h, r="": [])
     monkeypatch.setattr(d, "host_request", lambda p, jobs, **kw: asked.append(kw) or {
         "public": None, "dis_public": {"draws": []}})
 
@@ -1206,5 +1237,6 @@ def test_the_retro_fetch_is_the_lane_d_parents_only_small_run():
     res = json.loads(out.stdout.decode().strip().splitlines()[-1])
     assert res["release_has_fix"] and res["asked_dis_public"] and not res["asked_public"]
     assert res["sources"] == ["gift_eval_pretrain"] and res["parents"] == 120
-    assert res["copies"] == {"tsmix": 120, "tirex": 120}           # every parent, per family
+    # one disguise per parent (owner review 2026-12-29): the parents dealt in turn
+    assert res["copies"] == {"tsmix": 60, "tirex": 60}
     assert res["copy_history_max"] == DR.PARENT_MAX_HISTORY

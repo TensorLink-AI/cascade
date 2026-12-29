@@ -49,6 +49,20 @@ LENGTHS = ((40, 2048), (30, 8192), (20, 32768), (8, 65536), (2, 131072))
 HORIZONS = (48, 64, 336, 480, 720)
 
 
+def _fake_reference(wins):
+    """The lane D eval host's Timestral forecasts (host_reference), faked:
+    each window's last finite value with a small spread (finite, scorable)."""
+    import numpy as np
+
+    from cascade.laneb_arch.stats import window_shapes
+
+    out = []
+    for w, sh in zip(wins, window_shapes(list(wins), 64), strict=True):
+        h = np.asarray(w["history"], dtype=np.float64)
+        last = float(np.nanmean(h[..., -8:])) if np.isfinite(h).any() else 0.0
+        out.append(np.full(sh, last) + np.linspace(-0.5, 0.5, sh[-1]))
+    return out
+
 def _length(i: int) -> int:
     k = i % 100
     for share, n in LENGTHS:
@@ -278,7 +292,8 @@ def box(argv) -> int:
     D.live_rules_needed = lambda rules, ld: False
     cfg = ArchConfig(public_source="lane_d_cut", aug_guard_mode="shadow", aug_windows=a.aug,
                      aug_min_windows=min(300, a.aug), live_windows=a.live, batch_windows=64, smoke_windows=4, max_attempts=1,
-                     disguise_mode=a.disguise, disguise_min_per_family=1)
+                     disguise_mode=a.disguise, disguise_min_per_family=1,
+                     disguise_hidden_k=0)
 
     class V:
         def __init__(self):
@@ -375,7 +390,9 @@ def box(argv) -> int:
                          code_bundle=lambda: (b"bundle", "a" * 40), live=live, public=public,
                          block_hash=BH, work=work / "jobs",
                          extra={"entry_dir": _entry(work / "entry"),
-                                "disguise_dir": str(work / "dis")})
+                                "disguise_dir": str(work / "dis"),
+                                # the lane D eval host's reference forecasts, faked
+                                "dis_reference": _fake_reference})
         k = job_key(9680400, "1" * 64, "d" * 64)
         Ledger(state).ensure(k, hotkey="hk", uid=5, reveal_ts=100, king_kind="lane_d")
         status = run_job(ctx, k)

@@ -68,3 +68,10 @@ cascade/eval/lane_d_settle.py
 cascade/audit/lane_d.py
 tests/accept/w_hz/test_lane_d_disguise.py
 tests/unit/test_lane_d_disguise.py
+# Owner 2026-12-29 ~13:00 (the duel rule): Timestral units, 3%, hidden disguises,
+# the 3-seed majority retro and the review fixes
+cascade/shared/disguise_hidden.py
+tests/unit/test_disguise_duel_rule.py
+tests/unit/test_disguise_reaudit.py
+tests/unit/test_disguise_wall.py
+tests/unit/test_retro_half_cap.py

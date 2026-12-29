@@ -750,9 +750,13 @@ def _copy_problem(w: dict, drawn: dict) -> str | None:
     """A disguised copy's public window (owner 2026-12-28 ~23:40): its id
     names a drawn window of the source and a disguise family, and every
     other field is its parent's."""
+    from ..shared.disguise import is_hidden
+
     parts = str(w["window_id"]).split("|")
-    if len(parts) != 3 or parts[2] not in _COPY_FAMILIES or parts[1] not in drawn:
-        return "a copy must be aug|<drawn window id of this source>|<family>"
+    # owner 2026-12-29 ~13:00: a hidden copy's family is opaque, h<seed>.<j>
+    if len(parts) != 3 or not (parts[2] in _COPY_FAMILIES or is_hidden(parts[2])) \
+            or parts[1] not in drawn:
+        return "a copy must be aug|<drawn window id of this source>|<family or h<seed>.<j>>"
     parent = drawn[parts[1]]
     if {k: v for k, v in w.items() if k != "window_id"} != \
             {k: v for k, v in parent.items() if k != "window_id"}:

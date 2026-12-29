@@ -246,11 +246,42 @@ class LaneDConfig:
     # forecast on the cohorts' live windows (eval host). Main validator only,
     # never signed.
     disguise_mode: str = "off"
-    disguise_windows_per_family: int = 0           # 0 = every kept public window
+    # owner 2026-12-29 ~13:40: 1,000 per group by default (0 = every kept window)
+    disguise_windows_per_family: int = 1000
     disguise_min_per_family: int = 100
     disguise_families: tuple[str, ...] = ("tsmix", "tirex")
     disguise_floor_reference: str = "timestral-209m"
     disguise_floor_live: bool = True
+    # Owner 2026-12-29 ~13:00 UTC (the duel rule, cascade/shared/disguise.py):
+    # the disguised half's per-window statistic is in Timestral units
+    # (disguise_floor_reference must name the reference when the disguise is
+    # on), the crown bar is disguise_margin (3%, both lanes; enforce needs the
+    # EFFECTIVE crown bar = disguise_margin and window_ratio_floor = 0.5 so the
+    # frozen satellite checker re-derives every verdict), the half
+    # pools disguise_hidden_k private transforms per settlement (one salted
+    # seed; 0 = public families only; > 0 needs aug_private_dir) and the
+    # one-time retro replays the chain on disguise_retro_seeds seeds, a crown
+    # standing on >= 2/3 of them.
+    disguise_margin: float = 0.03
+    disguise_hidden_k: int = 4
+    disguise_retro_seeds: int = 3
+    # owner review 2026-12-29 (GPU budget): the SHADOW retro runs once (at the
+    # first shadow settlement, retried until complete), then every N > 0
+    # settlements; the enforce retro runs once regardless
+    disguise_retro_shadow_every: int = 0
+    # owner review 2026-12-29: incomplete enforce retro attempts before a chain
+    # king with no scores fails its crown (alerted: lane_d_disguise_retro_stuck)
+    disguise_retro_max_attempts: int = 8
+    # re-audit 4 (2026-12-29, the global backstop): a retro is decided within
+    # this many settlements of its first one; at the wall whatever is
+    # undecided keeps its original verdict (lane_d_disguise_retro_stuck
+    # cause=wall) and the lane un-holds
+    disguise_retro_max_boundaries: int = 4
+    # re-audit N3: the retro is scored in chunks of copy groups per eval-host
+    # call, at most disguise_retro_step_seconds of eval-host time (lock waits
+    # included) per settlement, resumed from the box's reply cache next step
+    disguise_retro_chunk_groups: int = 4
+    disguise_retro_step_seconds: int = 2400
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -513,25 +544,45 @@ def _aug_adaptive(ld: dict) -> dict:
 
 
 def _disguise(ld: dict) -> dict:
-    """The disguised public half's keys (owner 2026-12-28 ~23:40), parsed
-    and guarded (:mod:`cascade.shared.disguise`)."""
+    """The disguised public half's keys (owner 2026-12-28 ~23:40; the duel
+    rule 2026-12-29 ~13:00), parsed and guarded (:mod:`cascade.shared.disguise`)."""
     from ..disguise import (
         ALL_WINDOWS,
         DEFAULT_FAMILIES,
+        DEFAULT_PER_FAMILY,
+        DISGUISE_MARGIN,
+        HIDDEN_K,
         MAX_WINDOWS_PER_FAMILY,
+        RETRO_SEEDS,
         check_families,
         check_floor_reference,
+        check_hidden_k,
+        check_margin,
         check_mode,
+        check_retro_seeds,
     )
 
     try:
         mode = check_mode(ld.get("disguise_mode", "off"))
         fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)))
         ref = check_floor_reference(ld.get("disguise_floor_reference", "timestral-209m"))
+        margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
+        hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
+        seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
     except ValueError as e:
         raise ValueError(f"[lane_d] {e}") from e
+    if mode != "off" and not ref:
+        raise ValueError("[lane_d] disguise_mode shadow / enforce needs "
+                         "disguise_floor_reference (the statistic is in its units)")
+    # disguise_hidden_k > 0 without a usable private dir / salt is refused at
+    # RUNTIME (fail closed, retried; never a public-only stand-in)
+    # The enforce bar / clip agreement with the satellites (d_margin_start =
+    # d_margin = disguise_margin, window_ratio_floor = 0.5) is checked on the
+    # EFFECTIVE config at each settlement (lane_d_disguise.bar_problem): the
+    # base file's d_margin is overlaid (live-seq overlays set 0.03).
     # owner 2026-12-29: 0 = every kept public window (the default), > 0 a cap
-    n = _int(ld.get("disguise_windows_per_family", ALL_WINDOWS), "disguise_windows_per_family",
+    n = _int(ld.get("disguise_windows_per_family", DEFAULT_PER_FAMILY),
+             "disguise_windows_per_family",
              lo=0, hi=MAX_WINDOWS_PER_FAMILY)
     lo = _int(ld.get("disguise_min_per_family", 100), "disguise_min_per_family", lo=1)
     if n != ALL_WINDOWS and lo > n:
@@ -542,7 +593,23 @@ def _disguise(ld: dict) -> dict:
         raise ValueError(f"[lane_d] disguise_floor_live must be a bool; got {live!r}")
     return {"disguise_mode": mode, "disguise_windows_per_family": n,
             "disguise_min_per_family": lo, "disguise_families": fams,
-            "disguise_floor_reference": ref, "disguise_floor_live": live}
+            "disguise_floor_reference": ref, "disguise_floor_live": live,
+            "disguise_margin": margin, "disguise_hidden_k": hidden_k,
+            "disguise_retro_seeds": seeds,
+            "disguise_retro_shadow_every": _int(ld.get("disguise_retro_shadow_every", 0),
+                                                "disguise_retro_shadow_every", lo=0,
+                                                hi=10_000),
+            "disguise_retro_max_attempts": _int(ld.get("disguise_retro_max_attempts", 8),
+                                                "disguise_retro_max_attempts", lo=1,
+                                                hi=1_000),
+            "disguise_retro_max_boundaries": _int(ld.get("disguise_retro_max_boundaries", 4),
+                                                  "disguise_retro_max_boundaries", lo=1,
+                                                  hi=1_000),
+            "disguise_retro_chunk_groups": _int(ld.get("disguise_retro_chunk_groups", 4),
+                                                "disguise_retro_chunk_groups", lo=1, hi=64),
+            "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),
+                                                "disguise_retro_step_seconds", lo=60,
+                                                hi=10_800)}
 
 
 def _honest_panel(raw) -> tuple:

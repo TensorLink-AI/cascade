@@ -465,6 +465,14 @@ class HostJudge:
         return judged
 
 
+# re-audit 3 (M-b): in the retro only a past king's non-finite / malformed
+# output on the copies is its OWN fault; an ingest refusal under today's
+# contract is retried (kept past the cap), never a failed crown
+RETRO_OWN_FAULT_CODES = ("forecast_malformed",)
+# > lane B's lock poll (laneb_arch.dispatch.REFERENCE_LOCK_POLL_S = 15)
+RETRO_YIELD_S = 20.0
+
+
 class LaneDInputsSource:
     """``source(boundary) -> LaneDInputs`` (W8b's ``inputs``) and
     ``source.bench(boundary)`` (W8b's ``bench``); see the module docstring."""
@@ -481,6 +489,10 @@ class LaneDInputsSource:
                  box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
                  guard_vm=None):
         self.cfg = cfg
+        # dry run 2026-12-29: between the retro's chunk CALLS lane D lets go of
+        # the shared eval-host lock long enough for lane B's non-blocking poll
+        # (15 s) to get one chunk in; lane D keeps priority while a call waits
+        self._retro_yield_s = RETRO_YIELD_S
         # owner 2026-12-08: the archive host (builder VM) the guard draws on
         self._guard_vm = guard_vm
         # W-OFFBOX: the pools, windows, forecasts and scores on the eval host
@@ -998,8 +1010,8 @@ class LaneDInputsSource:
 
     def _public(self, reader: Any, boundary: int, need: dict[str, int],
                 bars: frozenset[str], armed: Sequence[int], aug: dict | None = None,
-                king: str | None = None, disguise_extra: Mapping[str, int] | None = None
-                ) -> tuple[dict | None, dict | None]:
+                king: str | None = None, disguise_extra: Mapping[str, int] | None = None,
+                disguise_retro: tuple | None = None) -> tuple[dict | None, dict | None]:
         """rev6.18 A3 (F4): ``(public_indexes, public_scores)`` (module
         docstring, item 7); ``(None, None)`` at ``public_weight = 0``.
 
@@ -1115,7 +1127,10 @@ class LaneDInputsSource:
         from .lane_d_disguise import disguise_request
 
         augx = adaptive_mode(self.cfg.lane_d) != "off"
-        dspec = disguise_request(self.cfg.lane_d, contexts=armed)
+        # owner 2026-12-29 ~13:00: the settlement's hidden draw (ONE seed) rides
+        # the spec; the retro's seeds are its own pinned spec (_retro_half)
+        dspec = disguise_request(self.cfg.lane_d, contexts=armed, block_hash=block_hash,
+                                 seeds=1)
         if aug is None and not augx and dspec is None:
             return idx, {"scores": scores, "dropped": dropped}
         out = {"scores": scores, "dropped": dropped}
@@ -1140,12 +1155,29 @@ class LaneDInputsSource:
                 rec = self._aug_half(spec, scored + hon, {**need, **hneed}, horizon=horizon,
                                      draws=draws, block_hash=block_hash, cap=cap, keep=keep)
                 out["aug_adaptive"] = {**rec, "info": info}
-        if dspec is not None:
+        if dspec is not None and dspec.get("hidden") is None \
+                and int(getattr(self.cfg.lane_d, "disguise_hidden_k", 0) or 0) > 0:
+            # re-audit N5: no hidden draw = the rule cannot be computed: nothing
+            # is scored (no GPU spent); enforce holds the duels (lane_d_disguise
+            # hold_problem), shadow records it
+            from .lane_d_disguise import host_spec
+
+            log.error("lane_d_disguise_hidden_off %s: nothing scored",
+                      dspec.get("hidden_why"))
+            out["disguise"] = {"spec": host_spec(dspec), "replies": {}, "errors": {},
+                               "codes": {}, "skipped": str(dspec.get("hidden_why") or "")}
+        elif dspec is not None:
             # owner 2026-12-28 ~23:40: the disguised public half (shadow: never
             # raises; enforce: a judged model's infrastructure failure refuses)
             out["disguise"] = self._disguise_half(
                 dspec, scored, faulted, need, dict(disguise_extra or {}), bars=bars,
                 horizon=horizon, draws=draws, block_hash=block_hash, cap=cap, keep=keep)
+        if disguise_retro is not None:
+            # re-audit N3: the retro replay's own copies, pinned to its first
+            # boundary and scored in time-boxed chunks across settlements
+            out["disguise_retro"] = self._retro_half(
+                disguise_retro, boundary=int(boundary), block_hash=block_hash, draws=draws,
+                keep=keep, cap=cap, horizon=horizon, armed=armed)
         return idx, out
 
     def _disguise_half(self, spec: dict, scored: Sequence[str], faulted: Sequence[str],
@@ -1159,10 +1191,13 @@ class LaneDInputsSource:
         ``enforce`` any other failure of a JUDGED digest refuses the inputs
         (``public_unavailable``, retried); extra models and shadow only
         record it."""
-        from .lane_d_disguise import enforced
+        from .lane_d_disguise import enforced, floor_digest, host_spec
 
         enforce = enforced(self.cfg.lane_d)
         ask = getattr(self._eval_host, "aug_scores", None)
+        sent = host_spec(spec)
+        if spec.get("hidden") is None and spec.get("hidden_why") not in (None, "off"):
+            log.warning("lane_d_disguise_hidden_off %s", spec.get("hidden_why"))
         replies: dict[str, dict] = {}
         errors: dict[str, str] = {}
         codes: dict[str, str] = {}
@@ -1174,9 +1209,16 @@ class LaneDInputsSource:
             if not callable(ask):
                 errors[dg], codes[dg] = "the eval host cannot score aug windows", "unsupported"
                 continue
+            ckey = self._dis_cache_key(dg, int(ctx[dg]), horizon, draws, block_hash, cap,
+                                       keep, sent)
+            got = self._dis_cache_load(block_hash, ckey)
             try:
-                got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
-                          block_hash=block_hash, max_channels=cap, keep=keep, aug=spec)
+                if got is None:
+                    got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
+                              block_hash=block_hash, max_channels=cap, keep=keep, aug=sent)
+                    if isinstance(got, dict) and got.get("ok") \
+                            and isinstance(got.get("rows"), list):
+                        self._dis_cache_store(block_hash, ckey, got)
             except Exception as e:  # noqa: BLE001 — recorded (enforce: refused below)
                 errors[dg], codes[dg] = f"{type(e).__name__}: {e}"[:300], "transport"
                 continue
@@ -1191,8 +1233,10 @@ class LaneDInputsSource:
         template = next((replies[d] for d in scored if d in replies), None) \
             or next(iter(replies.values()), None)
         for dg in [*faulted, *[d for d in scored if d not in replies
-                                and codes.get(d) in MINER_FAULT_CODES and d not in bars]]:
-            # the entry's own fault: no finite score (closed checkpoint_fault)
+                                and codes.get(d) in MINER_FAULT_CODES]]:
+            # the entry's own fault: no finite score (closed checkpoint_fault);
+            # owner review 2026-12-29: a BAR's own fault too (KING_D / the
+            # house: its copies are then signed as its loss, never a refusal)
             if template is not None:
                 replies[dg] = {**template, "rows": [{**r, "crps": None, "mase": None}
                                                     for r in template["rows"]]}
@@ -1201,11 +1245,206 @@ class LaneDInputsSource:
             log.warning("lane_d_disguise_unscored digest=%s %s", dg[:16], why)
         if enforce:
             lost = [d for d in scored if d not in replies]
+            ref = floor_digest(self.cfg.lane_d)
+            if scored and ref is not None and ref not in replies:
+                # owner 2026-12-29 ~13:00: the statistic is in Timestral units
+                lost.append(ref)
             if lost:
                 raise LaneDInputsError("public_unavailable",
                                        f"disguised public half: no scores for "
                                        f"{[d[:16] for d in lost]} ({errors.get(lost[0])})")
         return {"spec": dict(spec), "replies": replies, "errors": errors, "codes": codes}
+
+    # owner review 2026-12-29 (the GPU budget): a disguise reply is kept on the
+    # box per (digest, context, copies key), so a retried settlement never
+    # re-forecasts a model it already has; only the boundary's own dir is kept
+    def _dis_cache_dir(self, block_hash: str):
+        from .lane_d_disguise import record_dir
+
+        sp = getattr(self, "state_path", None)
+        if not sp:
+            return None
+        return record_dir(sp) / "replies" / str(block_hash).lower().removeprefix("0x")[:24]
+
+    @staticmethod
+    def _dis_cache_key(dg, ctx, horizon, draws, block_hash, cap, keep, spec) -> str:
+        import hashlib
+        import json
+
+        body = {"digest": str(dg), "context": int(ctx), "horizon": int(horizon),
+                "draws": draws, "block_hash": str(block_hash), "cap": cap, "keep": keep,
+                "spec": spec}
+        return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()
+                              ).hexdigest()
+
+    def _dis_cache_load(self, block_hash: str, key: str) -> dict | None:
+        import json
+
+        d = self._dis_cache_dir(block_hash)
+        if d is None:
+            return None
+        try:
+            got = json.loads((d / f"{key}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) and got.get("ok") else None
+
+    def _dis_cache_store(self, block_hash: str, key: str, reply: dict) -> None:
+        import json
+        import os
+        import shutil
+
+        d = self._dis_cache_dir(block_hash)
+        if d is None:
+            return
+        try:
+            if d.parent.is_dir():
+                for old in d.parent.iterdir():
+                    if old.is_dir() and old.name != d.name:
+                        shutil.rmtree(old, ignore_errors=True)
+            d.mkdir(parents=True, exist_ok=True)
+            tmp = d / f".{key}.tmp"
+            tmp.write_text(json.dumps(reply, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, d / f"{key}.json")
+        except (OSError, TypeError, ValueError) as e:
+            log.warning("lane_d_disguise_cache_write_failed %s", type(e).__name__)
+
+    def _retro_half(self, retro: tuple, *, boundary: int, block_hash: str, draws, keep,
+                    cap: int, horizon: int, armed: Sequence[int]) -> dict:
+        """Re-audit N3 (2026-12-29): the retro replay's scores, RESUMABLE. The
+        copies are pinned to the retro's first boundary (its draws, block hash
+        and 3-seed spec, :func:`.lane_d_disguise.retro_pin`); each settlement
+        scores what is missing in chunks of ``disguise_retro_chunk_groups``
+        copy groups per call, until ``disguise_retro_step_seconds`` of eval-host
+        time (lock waits included) are spent; every reply is cached on the box
+        per (digest, copies key, code version), so nothing is scored twice. The
+        record is ``complete`` once every chain model and the reference have
+        every group. Never raises."""
+        import time
+
+        from . import lane_d_disguise as LDD
+
+        ld = self.cfg.lane_d
+        models, absent = retro[0], retro[1]
+        # re-audit 3 (H1-r): the kings already KEPT past the cap are never asked
+        # again; previous failures are asked LAST (never starve the others)
+        # re-audit 4 (N1): a king is skipped on its king_tries ONLY (run_retro's
+        # keep set); fails.json only orders the asks
+        tries = dict(retro[2]) if len(retro) > 2 else {}
+        tries_cap = int(getattr(ld, "disguise_retro_max_attempts", 8))  # NOT `cap` (that is max_channels)
+        fails = LDD.retro_fails(self.state_path)       # consecutive failed steps, ours
+        ref = LDD.floor_digest(ld)
+        rec: dict = {"replies": {}, "errors": {}, "codes": {}, "absent": dict(absent),
+                     "complete": False, "pending": [], "fresh": 0}
+        try:
+            pin = LDD.retro_pin(self.state_path, ld, boundary=boundary, block_hash=block_hash,
+                                draws=draws, keep=keep, cap=cap, horizon=horizon, armed=armed)
+        except Exception as e:  # noqa: BLE001 — retried
+            rec["error"] = f"pin: {type(e).__name__}"
+            log.error("lane_d_disguise_retro_stuck boundary=%s cause=pin %s", boundary,
+                      type(e).__name__)
+            return rec
+        if pin.get("error"):
+            rec["error"] = str(pin["error"])
+            log.error("lane_d_disguise_retro_stuck boundary=%s cause=%s", boundary,
+                      rec["error"])
+            return rec
+        spec = dict(pin["spec"])
+        rec.update(spec=spec, pin={"boundary": int(pin["boundary"]),
+                                   "block_hash": str(pin["block_hash"])})
+        groups = list(LDD.groups_of(ld, spec))
+        size = max(1, int(getattr(ld, "disguise_retro_chunk_groups", 4)))
+        chunks = [groups[i:i + size] for i in range(0, len(groups), size)]
+        todo = {str(d): int(c) for d, c in models.items()
+                if int(tries.get(str(d), 0)) < tries_cap}
+        if ref is not None:
+            todo[str(ref)] = int(LDD.floor_model(ld).context)
+        rec["kept"] = sorted(str(d) for d in models if str(d) not in todo)
+        ask = getattr(self._eval_host, "aug_scores", None)
+        budget = float(getattr(ld, "disguise_retro_step_seconds", 2400))
+        spent = last = 0.0
+        order = sorted(todo, key=lambda d: (d != str(ref), int(fails.get(d, 0)) > 0
+                                            or int(tries.get(d, 0)) > 0, d))
+        for dg in order:
+            got_rows: list = []
+            done = True
+            failed = False
+            for ch in chunks:
+                key = LDD.retro_cache_key(pin, dg, todo[dg], ch)
+                hit = LDD.retro_cache_load(self.state_path, key)
+                if hit is None and not failed and callable(ask) and spent + last <= budget:
+                    t0 = time.monotonic()
+                    try:
+                        got = ask(dg, context=int(todo[dg]), horizon=int(pin["horizon"]),
+                                  draws=pin["draws"], block_hash=str(pin["block_hash"]),
+                                  max_channels=int(pin["cap"]), keep=pin["keep"],
+                                  aug={**spec, "score_groups": list(ch)})
+                    except Exception as e:  # noqa: BLE001 — retried next step
+                        got = {"ok": False, "code": "transport", "detail": type(e).__name__}
+                    took = time.monotonic() - t0
+                    y = float(getattr(self, "_retro_yield_s", 0.0) or 0.0)
+                    if y > 0.0:
+                        time.sleep(y)               # lane B's turn between chunks
+                        took += y
+                    spent += took
+                    last = max(last, took)
+                    if isinstance(got, dict) and got.get("ok") \
+                            and isinstance(got.get("rows"), list):
+                        LDD.retro_cache_store(self.state_path, key, got)
+                        hit = got
+                        rec["fresh"] += 1           # re-audit 4: scored this step
+                    else:
+                        code = str((got or {}).get("code") or "malformed")
+                        rec["codes"][dg] = code
+                        rec["errors"][dg] = code + ": " + str(
+                            (got or {}).get("detail") or "")[:200]
+                        if code == "aug_failed" and "aug_no_cut" in rec["errors"][dg]:
+                            # the eval host lost the pinned cut: the retro starts
+                            # over on fresh copies (never mixes two copy sets);
+                            # re-audit 3 (M-a): an infra try (run_retro counts it)
+                            log.error("lane_d_disguise_retro_stuck boundary=%s cause=cut_lost "
+                                      "(re-pinned next step)", boundary)
+                            LDD.clear_retro_pin(self.state_path)
+                            rec["error"] = "cut lost (re-pinned)"
+                            return rec
+                        if code in RETRO_OWN_FAULT_CODES and dg != ref:
+                            # the king's own fault: its copies are non-finite.
+                            # re-audit 3 (M-b): an ingest refusal under TODAY's
+                            # contract is not (its crown was under its own rules):
+                            # retried, kept past the cap
+                            hit = {"ok": True, "rows": [], "fault": code}
+                            rec["fresh"] += 1
+                        else:
+                            failed = True       # this digest waits for the next step
+                if hit is None:
+                    done = False
+                    continue
+                got_rows += list(hit.get("rows") or [])
+                if hit.get("fault"):
+                    rec["codes"][dg] = str(hit["fault"])
+            if failed:
+                fails[dg] = int(fails.get(dg, 0)) + 1
+            elif done:
+                fails.pop(dg, None)
+            if done:
+                rec["replies"][dg] = {"ok": True, "rows": got_rows}
+            else:
+                rec["pending"].append(dg)
+        faults = [d for d, c in rec["codes"].items() if c in RETRO_OWN_FAULT_CODES
+                  and d in rec["replies"]]
+        if faults:
+            tmpl = next((rec["replies"][d] for d in sorted(rec["replies"]) if d not in faults),
+                        None)
+            for d in faults:
+                rec["replies"][d] = {"ok": True, "rows": [
+                    {**r, "crps": None, "mase": None} for r in (tmpl or {}).get("rows") or []]}
+        LDD.retro_fails_store(self.state_path, fails)
+        rec["complete"] = not rec["pending"]
+        rec["seconds"] = round(spent, 1)
+        log.warning("lane_d_disguise_retro_progress boundary=%s pinned=%s complete=%s "
+                    "pending=%d absent=%d seconds=%.0f", boundary, pin["boundary"],
+                    rec["complete"], len(rec["pending"]), len(absent), spent)
+        return rec
 
     def _floor_need(self) -> dict[str, int]:
         """The floor reference on the live windows (``disguise_floor_live``)."""
@@ -1229,13 +1468,7 @@ class LaneDInputsSource:
         ``boundary`` already settled (dry run 2026-12-29: a re-call re-scored
         the floor and re-fetched purged kings; the persisted report is
         returned, nothing is scored). Never raises."""
-        from .lane_d_disguise import (
-            chain_digests,
-            crown_index,
-            disguise_on,
-            floor_model,
-            pending,
-        )
+        from .lane_d_disguise import disguise_on, floor_model
 
         ld = self.cfg.lane_d
         if not disguise_on(ld):
@@ -1244,27 +1477,56 @@ class LaneDInputsSource:
             return {}
         out: dict[str, int] = {}
         try:
-            from ..eval.lane_d_scorer import effective_context
             from ..shared.aug_panel import panel_id
 
             m = floor_model(ld)
             if m is not None:
                 out[panel_id(m)] = int(m.context)
-            if getattr(ld, "disguise_mode", "off") == "shadow" or pending(state, ld):
-                arm = [int(c) for c in armed]
-                houses = {str(state["house"]["digest"]), str(house["digest"])}
-                hctx = (effective_context(HOUSE_TRAINED_CONTEXT, arm)
-                        if any(c <= HOUSE_TRAINED_CONTEXT for c in arm) else min(arm))
-                records = state.get("entries") or {}
-                for dg in chain_digests(crown_index(self.state_path)):
-                    rec = records.get(dg)
-                    if dg in houses or rec is None:
-                        out[dg] = int(hctx)
-                    elif any(c <= int(rec["context"]) for c in arm):
-                        out[dg] = int(effective_context(int(rec["context"]), arm))
         except Exception as e:  # noqa: BLE001 — the extras are never a refusal
             log.warning("lane_d_disguise_extra_failed %s: %s", type(e).__name__, e)
         return out
+
+    def _retro_models(self, state: Mapping, house: Mapping, armed: Sequence[int],
+                      boundary: int | None = None) -> tuple | None:
+        """``(models {digest: context}, absent {digest: why})`` of the crown
+        chain while the retro replay runs (:func:`.lane_d_disguise.retro_runs`),
+        else None (and the retro's pin and replies are cleared). Re-audit N2: a
+        chain king that cannot be asked (no armed context at or below its own)
+        is RECORDED absent, never silently left out. Never raises."""
+        from .lane_d_disguise import chain_digests, clear_retro_pin, crown_index, retro_runs
+
+        ld = self.cfg.lane_d
+        try:
+            if boundary is not None and already_settled(state, int(boundary)):
+                return None
+            if not retro_runs(state, ld, state_path=self.state_path, boundary=boundary):
+                clear_retro_pin(self.state_path)
+                return None
+            from ..eval.lane_d_scorer import effective_context
+
+            arm = [int(c) for c in armed]
+            houses = {str(state["house"]["digest"]), str(house["digest"])}
+            hctx = (effective_context(HOUSE_TRAINED_CONTEXT, arm)
+                    if any(c <= HOUSE_TRAINED_CONTEXT for c in arm) else min(arm))
+            records = state.get("entries") or {}
+            models: dict[str, int] = {}
+            absent: dict[str, str] = {}
+            for dg in chain_digests(crown_index(self.state_path)):
+                rec = records.get(dg)
+                if dg in houses or rec is None:
+                    models[dg] = int(hctx)
+                elif any(c <= int(rec["context"]) for c in arm):
+                    models[dg] = int(effective_context(int(rec["context"]), arm))
+                else:
+                    absent[dg] = f"no armed context <= its {int(rec['context'])}"
+                    log.error("lane_d_disguise_retro_absent digest=%s %s", dg[:16],
+                              absent[dg])
+            from .lane_d_disguise import retro_tries
+
+            return models, absent, retro_tries(state, ld, self.state_path)
+        except Exception as e:  # noqa: BLE001 — the retro is retried, never a refusal
+            log.error("lane_d_disguise_retro_stuck models failed %s: %s", type(e).__name__, e)
+            return {}, {"*": f"{type(e).__name__}"}
 
     def _aug_half(self, spec: dict, digests: Sequence[str], need: Mapping[str, int], *,
                   horizon: int, draws, block_hash: str, cap: int, keep: dict) -> dict:
@@ -1333,7 +1595,8 @@ class LaneDInputsSource:
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs, aug=aug,
             king=None if kd == str(house.get("digest")) else kd,
-            disguise_extra=self._disguise_extra(state, house, ctxs, b))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b),
+            disguise_retro=self._retro_models(state, house, ctxs, b))
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
@@ -1449,7 +1712,8 @@ class LaneDInputsSource:
         forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs,
-            disguise_extra=self._disguise_extra(state, house, ctxs, b))
+            disguise_extra=self._disguise_extra(state, house, ctxs, b),
+            disguise_retro=self._retro_models(state, house, ctxs, b))
         # W3b6a: the bench host sweeps each digest at the context it is
         # forecast at (the same map, once per settlement).
         set_contexts = getattr(self._bench_host, "set_contexts", None)

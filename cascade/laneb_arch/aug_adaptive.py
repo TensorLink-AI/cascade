@@ -152,7 +152,8 @@ def per_transform_x(idx_of: Mapping[str, list[int]], score: Callable) -> dict[st
         try:
             out[name] = np.asarray(score(ix), dtype=np.float64)
         except Exception as e:  # noqa: BLE001 — shadow: left out, logged
-            _log.info("lane B arch: adaptive %s not scored (%s: %s)", name, type(e).__name__, e)
+            _log.info("lane B arch: adaptive %s not scored (%s)", R.public_label(name),
+                      type(e).__name__)
     return out
 
 
@@ -290,12 +291,14 @@ def _job_record(cfg, *, key, job, ordered, entry_score, king_score, x_pub_entry,
 def _log_events(evs: Sequence[Mapping]) -> None:
     for e in evs:
         if e.get("kind") == "alert":
+            # owner review 2026-12-29: P-labels only, never a private name
             _log.warning("laneb_aug_adaptive_alert settlement=%s alert=%s transform=%s %s",
-                         e.get("boundary"), e.get("alert"), e.get("transform"),
-                         str(e.get("detail") or "")[:240])
+                         e.get("boundary"), e.get("alert"), R.public_label(e.get("transform")),
+                         R.scrub_names(str(e.get("detail") or ""))[:240])
         elif e.get("kind") == "status":
             _log.info("laneb_aug_adaptive_status transform=%s %s->%s reason=%s",
-                      e.get("transform"), e.get("old"), e.get("new"), e.get("reason"))
+                      R.public_label(e.get("transform")), e.get("old"), e.get("new"),
+                      R.scrub_names(str(e.get("reason"))))
 
 
 def record_dir(state_path) -> Path:

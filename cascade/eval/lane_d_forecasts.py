@@ -708,8 +708,10 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
             else check_disguise_request(raw_spec) if disguise else check_aug_request(raw_spec))
     cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
                           king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
+    # re-audit N3: ``score_groups`` picks what one call scores, never the copies
     key = aug_key(draws=draws, block_hash=block_hash, max_channels=max_channels,
-                  contexts=contexts, keep=keep, spec=spec)
+                  contexts=contexts, keep=keep,
+                  spec={k: v for k, v in spec.items() if k != "score_groups"})
     try:
         contract = None
         if grant is not None and digest not in cache.entries():

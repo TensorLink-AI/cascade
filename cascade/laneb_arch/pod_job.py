@@ -93,12 +93,14 @@ torch 2.4.1 environment.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -374,7 +376,8 @@ def other_batch(i: int, batches, horizons: list[int]) -> list[int]:
 def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, horizons,
              flags: list, batches, q, singles: dict, *, limits, gpu_mem_cap_mb: int,
              side_arrays, timeout, audit_n: int, tol: float, gross_tol: float,
-             max_fraction: float, min_windows: int) -> dict:
+             max_fraction: float, min_windows: int,
+             deadline_at: float | None = None) -> dict:
     """Owner 2026-12-29 (:mod:`.coupling`): every flagged window (up to
     ``CONFIRM_MAX``, largest first) is re-run after the model's other
     launches are closed (the GPU to itself; no wall recorded) in TWO new
@@ -385,9 +388,21 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
     by input hash inside a launch cannot answer its own re-run. Returns the
     coupling record when the flags are noise (``clean`` / ``flip``); raises
     ``batch_coupled`` (``e.coupling`` = the record) when they are
-    ``systematic`` or ``gross``. No flag = no launch."""
+    ``systematic`` or ``gross``. No flag = no launch. ``deadline_at``
+    (re-audit 4, N2: a retro king's total deadline): every confirm call's
+    timeout and both launches' boots are bounded by the time left;
+    overrunning it is the king's own ``retro_deadline``."""
     from .coupling import CONFIRM_MAX, classify, coupled, detail
-    from .sandbox import EntryFault, launch
+    from .sandbox import EntryFault
+    from .sandbox import launch as _launch
+
+    def launch(work, **kw):
+        if deadline_at is not None:
+            lim = kw.get("limits")
+            boot = _left(deadline_at, float(getattr(lim, "boot_seconds", 600.0)))
+            if lim is not None and boot < float(lim.boot_seconds):
+                kw["limits"] = dataclasses.replace(lim, boot_seconds=float(boot))
+        return _launch(work, **kw)
 
     flags = [dict(f) for f in flags]
     if flags:
@@ -400,7 +415,8 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
         try:                                  # the second singleton launch
             for k in pick:
                 i = int(flags[k]["i"])
-                one = sess.forecast([hists[i]], horizons[i], timeout=timeout,
+                one = sess.forecast([hists[i]], horizons[i],
+                                    timeout=_left(deadline_at, timeout),
                                     record_wall=False,
                                     side=model_side(side_arrays or {}, side_inputs, [i]))
                 ref = np.asarray(q[i])
@@ -415,7 +431,8 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
                 i = int(f["i"])
                 h = horizons[i]
                 b2 = other_batch(i, batches, horizons)
-                out = sess.forecast([hists[j] for j in b2], h, timeout=timeout,
+                out = sess.forecast([hists[j] for j in b2], h,
+                                    timeout=_left(deadline_at, timeout),
                                     record_wall=False,
                                     side=model_side(side_arrays or {}, side_inputs, b2))
                 got = split_batch(out, [hists[j] for j in b2], h)
@@ -640,10 +657,23 @@ def split_batch(out: np.ndarray, hists, h: int) -> list[np.ndarray] | None:
     return res
 
 
+def _left(deadline_at: float | None, t):
+    """The call's timeout under a total deadline (re-audit 3, H-A): past the
+    deadline the KING's own ``retro_deadline`` fault."""
+    if deadline_at is None:
+        return t
+    from .sandbox import EntryFault
+
+    rem = float(deadline_at) - time.monotonic()
+    if rem <= 0.0:
+        raise EntryFault("retro_deadline", "past its retro deadline (its own wall)")
+    return rem if t is None else min(float(t), rem)
+
+
 def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, order,
                horizons: list[int], *, limits, gpu_mem_cap_mb: int, timeouts=None,
                side_arrays: dict | None = None, audit=(), audit_tol: float = 0.0,
-               audit_timeout: float | None = None, q0=None):
+               audit_timeout: float | None = None, q0=None, deadline_at: float | None = None):
     from .sandbox import EntryFault, launch
     from .stats import window_shapes
 
@@ -657,7 +687,7 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
         q = ([np.array(x, dtype=np.float64) for x in q0] if q0 is not None
              else [np.full(s, np.nan) for s in shapes])
         for j, b in enumerate(order):
-            t = None if timeouts is None else timeouts[j]
+            t = _left(deadline_at, None if timeouts is None else timeouts[j])
             h = horizons[b[0]]
             out = sess.forecast([hists[i] for i in b], h, timeout=t,
                                 side=model_side(side_arrays or {}, side_inputs, b))
@@ -669,8 +699,8 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
         worst = 0.0
         flags, singles = [], {}
         for i in audit:                     # hidden singleton re-runs (window independence)
-            one = sess.forecast([hists[i]], horizons[i], timeout=audit_timeout,
-                                record_wall=False,
+            one = sess.forecast([hists[i]], horizons[i],
+                                timeout=_left(deadline_at, audit_timeout), record_wall=False,
                                 side=model_side(side_arrays or {}, side_inputs, [i]))
             one = one.reshape(q[i].shape) if one.size == q[i].size else one
             d = audit_problem(q[i], one, audit_tol)
@@ -1067,13 +1097,18 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
             return _write(out, reply, arrays)
         kspec = {**common, "which": "entry", "context": int(k["context"]),
                  "side_inputs": list(k.get("side_inputs") or ())}
+        # re-audit 3 (H-A): each king has its OWN total deadline (the box's,
+        # from the job's wall cap for this many windows); overrunning it is the
+        # king's own fault, never the pod's
+        kd = float(spec["retro"].get("king_deadline_s") or 0.0)
+        dl = time.monotonic() + kd if kd > 0.0 else None
         try:
             sess, q = _run_model(work, code_root, req / "kings" / slot, kspec, hists, order,
                                  horizons, limits=lim,
                                  gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
                                  timeouts=[2.0 * float(t) for t in timeouts],
                                  side_arrays=side_arrays, audit=audit, audit_tol=tol,
-                                 audit_timeout=a_to)
+                                 audit_timeout=a_to, deadline_at=dl)
             walls, peak = list(sess.walls), int(sess.peak_mb)
             amr = getattr(sess, "audit_max_rel", None)
             flags, singles = _flags_of(sess, "retro")
@@ -1084,8 +1119,8 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
             coup = _confirm(work, code_root, req / "kings" / slot, kspec, hists, horizons, flags,
                             order, q, singles, limits=lim,
                             gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
-                            side_arrays=side_arrays, timeout=a_to, audit_n=len(audit),
-                            **coupling_terms(spec))
+                            side_arrays=side_arrays, timeout=a_to, deadline_at=dl,
+                            audit_n=len(audit), **coupling_terms(spec))
             arrays[f"{slot}_q"] = pack(q)
             reply["kings"][slot] = {"ok": True, "walls": walls, "peak_mb": peak,
                                     "audit_n": len(audit), "audit_max_rel": amr,

@@ -20,7 +20,8 @@ REPO = Path(__file__).resolve().parents[2]
 HASH = "0x" + "44" * 32
 KEYS = {"disguise_mode": "shadow", "disguise_windows_per_family": 120,
         "disguise_min_per_family": 30, "disguise_families": ("tsmix", "tirex"),
-        "disguise_floor_reference": "", "disguise_floor_live": False}
+        "disguise_floor_reference": "timestral-209m", "disguise_floor_live": False,
+        "disguise_margin": 0.03, "disguise_hidden_k": 0, "disguise_retro_seeds": 3}
 
 
 # ── config ───────────────────────────────────────────────────────────────────
@@ -32,13 +33,15 @@ def test_the_defaults_are_off():
     d = LaneDConfig()
     assert (d.disguise_mode, d.disguise_windows_per_family, d.disguise_min_per_family,
             d.disguise_families, d.disguise_floor_reference, d.disguise_floor_live) == (
-        "off", D.ALL_WINDOWS, 100, D.DEFAULT_FAMILIES, "timestral-209m", True)
+        "off", D.DEFAULT_PER_FAMILY, 100, D.DEFAULT_FAMILIES, "timestral-209m", True)
+    # owner 2026-12-29 ~13:40 (the GPU budget): 1,000 per group by default
     # owner 2026-12-29: mvmix dropped; every kept public window disguised (0 = all)
     assert D.DEFAULT_FAMILIES == ("tsmix", "tirex") and D.ALL_WINDOWS == 0
     cfg = parse_lane_d({"public_weight": 0.8})
     assert not LD.disguise_on(cfg) and LD.disguise_request(cfg, contexts=[4096]) is None
     # on, but no public half: nothing runs
-    assert not LD.disguise_on(parse_lane_d({"public_weight": 0.0, "disguise_mode": "enforce"}))
+    assert not LD.disguise_on(parse_lane_d({"public_weight": 0.0, "disguise_mode": "enforce",
+                                            "disguise_hidden_k": 0}))
 
 
 def test_every_knob_parses_through_the_chain_loader_and_round_trips():
@@ -63,7 +66,14 @@ def test_every_knob_parses_through_the_chain_loader_and_round_trips():
                                  {"disguise_families": []}, {"disguise_families": ["x"]},
                                  {"disguise_families": ["tsmix", "tsmix"]},
                                  {"disguise_floor_reference": "chronos-3"},
-                                 {"disguise_floor_live": "yes"}])
+                                 {"disguise_floor_live": "yes"},
+                                 # owner 2026-12-29 ~13:00: the duel rule's knobs
+                                 {"disguise_margin": 1.5}, {"disguise_margin": "3%"},
+                                 {"disguise_hidden_k": -1}, {"disguise_hidden_k": 17},
+                                 {"disguise_retro_seeds": 0}, {"disguise_retro_seeds": 2.0},
+                                 {"disguise_mode": "shadow", "disguise_floor_reference": "",
+                                  "disguise_hidden_k": 0},
+                                 ])
 def test_bad_keys_are_refused(bad):
     from cascade.shared.config.lane_d import parse_lane_d
 
@@ -152,14 +162,18 @@ def test_a_copy_is_the_12_26_aug_guards_copy_of_that_parent_and_family():
 def test_the_spec_round_trips_through_the_eval_hosts_check():
     from cascade.shared.config.lane_d import parse_lane_d
 
-    cfg = parse_lane_d({"public_weight": 0.8, "disguise_mode": "shadow"})
-    spec = LD.disguise_request(cfg, contexts=[4096, 8192])
+    cfg = parse_lane_d({"public_weight": 0.8, "disguise_mode": "shadow",
+                        "disguise_hidden_k": 0})
+    spec = LD.host_spec(LD.disguise_request(cfg, contexts=[4096, 8192]))
     assert LD.check_disguise_request(json.loads(json.dumps(spec))) == spec
     assert [m.name for m in LD.spec_panel(spec)] == ["timestral-209m"]
     assert LD.floor_digest(cfg).startswith("honest:timestral-209m@9874d252ab0a")
-    assert spec["schema"] == "lane-d-disguise-request/2" and spec["levels"] == "history"
-    assert spec["per_family"] == 0 and spec["families"] == ["tsmix", "tirex"]   # all, 2 fams
-    for bad in ({**spec, "schema": "x"}, {**spec, "schema": "lane-d-disguise-request/1"},
+    assert spec["schema"] == "lane-d-disguise-request/3" and spec["levels"] == "history"
+    assert spec["hidden"] is None
+    assert spec["per_family"] == 1000 and spec["families"] == ["tsmix", "tirex"]
+    for bad in ({**spec, "schema": "x"}, {**spec, "schema": "lane-d-disguise-request/2"},
+                {**spec, "hidden": {"private_dir": "rel", "registry_sha256": "a" * 64,
+                                    "seeds": []}},
                 {**spec, "per_family": -1}, {**spec, "levels": "whole2"},
                 {k: v for k, v in spec.items() if k != "levels"},
                 {**spec, "families": ["x"]}):
@@ -203,8 +217,12 @@ def _pub(n=24):
             "_pos": {w["window_id"]: i for i, w in enumerate(wins)}}
 
 
-def _dis(pub, levels, fams=D.DISGUISE_FAMILIES, nan=()):
+def _dis(pub, levels, fams=D.DISGUISE_FAMILIES, nan=(), ref=1.0):
+    """Every digest's copy rows at ``levels[digest]`` x a per-parent base;
+    the floor reference (the statistic's unit) at ``ref`` unless ``None``."""
     replies = {}
+    if ref is not None:
+        levels = {**levels, LD.floor_digest(_cfg()): ref}
     for dg, lv in levels.items():
         rows = []
         for w in pub["windows"]:
@@ -223,7 +241,7 @@ def _cfg(**kw):
     return parse_lane_d({"public_weight": 0.8, "disguise_mode": "enforce",
                          "disguise_min_per_family": 5, "disguise_windows_per_family": 300,
                          "disguise_families": list(D.DISGUISE_FAMILIES),
-                         "window_ratio_floor": 0.5, **kw})
+                         "window_ratio_floor": 0.5, "disguise_hidden_k": 0, **kw})
 
 
 def test_the_disguised_half_reads_as_a_public_half_and_signs_the_copies():
@@ -261,6 +279,7 @@ def test_the_disguised_half_reads_as_a_public_half_and_signs_the_copies():
 
 def test_the_old_checkers_pooled_statistic_is_the_per_family_average():
     from cascade.eval.bootstrap import clamped_log_ratios
+    from cascade.validator.lane_d import _public_arrays
 
     pub = _pub()
     dis = _dis(pub, {"k": 1.0, "e": 0.9})
@@ -272,7 +291,12 @@ def test_the_old_checkers_pooled_statistic_is_the_per_family_average():
     copies = dp["_copies"]
     k = LD.arrays(dis, "k", copies)
     e = LD.arrays(dis, "e", copies)
-    x = clamped_log_ratios(*k, *e, floor=0.5)
+    r = LD.arrays(dis, LD.floor_digest(_cfg()), copies)
+    # owner 2026-12-29 ~13:00: the Timestral-units statistic, which a
+    # released checker re-derives BIT FOR BIT from the encoded signed rows
+    x = D.timestral_x(k, e, r)
+    assert np.array_equal(x, clamped_log_ratios(*_public_arrays(dp, "k"),
+                                                *_public_arrays(dp, "e"), floor=0.5))
     per = np.mean([np.mean(x[[c["aug_family"] == f for c in copies]])
                    for f in D.DISGUISE_FAMILIES])
     assert float(np.mean(x)) == pytest.approx(per, abs=1e-12)
@@ -464,7 +488,7 @@ def test_the_eval_host_scores_the_disguise_spec_and_the_floor_reference(tmp_path
 
     cfg = _cfg(disguise_mode="shadow", disguise_windows_per_family=6,
                disguise_min_per_family=2)
-    spec = LD.disguise_request(cfg, contexts=[4096])
+    spec = LD.host_spec(LD.disguise_request(cfg, contexts=[4096]))
     ps = _parents(30)
     fc = honest_forecaster(BUILTIN[TIMESTRAL], device="cpu", forecast=_fake)
     body = A.aug_scores_entry(fc, parents_of=lambda: ps, spec=spec, block_hash=HASH,
@@ -535,12 +559,18 @@ def test_the_box_asks_judged_models_first_and_refuses_only_under_enforce():
     assert all(r["crps"] is None for r in rec["replies"]["f"]["rows"])
     assert "x" in rec["errors"] and "x" not in rec["replies"]
     # enforce: a judged model's infrastructure failure refuses; an extra's never
+    ref = {LD.floor_digest(_cfg()): 4096}
     src = _src(_cfg(), _Host(fail={"k": "aug_failed"}))
     with pytest.raises(LaneDInputsError, match="public_unavailable"):
-        src._disguise_half({}, ["e", "k"], [], {"e": 4096, "k": 4096}, {}, **kw)
+        src._disguise_half({}, ["e", "k"], [], {"e": 4096, "k": 4096}, ref, **kw)
     src = _src(_cfg(), _Host(fail={"old": "aug_failed"}))
     assert "old" in src._disguise_half({}, ["e", "k"], [], {"e": 4096, "k": 4096},
-                                       {"old": 4096}, **kw)["errors"]
+                                       {"old": 4096, **ref}, **kw)["errors"]
+    # owner 2026-12-29 ~13:00: the reference is the statistic's unit; under
+    # enforce its loss refuses (infrastructure), never a model's fault
+    src = _src(_cfg(), _Host(fail={LD.floor_digest(_cfg()): "aug_failed"}))
+    with pytest.raises(LaneDInputsError, match="public_unavailable"):
+        src._disguise_half({}, ["e", "k"], [], {"e": 4096, "k": 4096}, ref, **kw)
 
 
 def test_a_recall_at_a_settled_boundary_scores_no_extra_model(monkeypatch):
@@ -557,10 +587,15 @@ def test_a_recall_at_a_settled_boundary_scores_no_extra_model(monkeypatch):
     state = {"boundary": 100, "house": {"digest": "h" * 64}, "entries": {}}
     house = {"digest": "h" * 64}
     fresh = src._disguise_extra(state, house, [4096], 101)
-    assert LD.floor_digest(src.cfg.lane_d) in fresh and "c" * 64 in fresh
+    assert LD.floor_digest(src.cfg.lane_d) in fresh
     assert src._disguise_extra(state, house, [4096], 100) == {}        # settled
     assert src._disguise_extra(state, house, [4096], 99) == {}
     assert src._floor_need()                                          # asked when fresh only
+    # re-audit N3: the chain kings are the retro's own models (its pinned copies)
+    monkeypatch.setattr(LDm, "retro_runs", lambda *a, **k: True)
+    models, absent, _tries = src._retro_models(state, house, [4096], 101)
+    assert "c" * 64 in models and absent == {}
+    assert src._retro_models(state, house, [4096], 100) is None        # settled
 
 
 def test_disguised_pub_keeps_the_drawn_half_when_nobody_is_judged():

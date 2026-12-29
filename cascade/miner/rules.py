@@ -126,6 +126,8 @@ HEADLINES: dict[str, tuple[tuple[str, str, str], ...]] = {
         ("lane_d", "min_clusters", "fewest source clusters before a verdict"),
         ("lane_d", "max_windows_per_settlement", "windows judged per settlement on each half (live and public)"),
         ("lane_d", "public_weight", "weight of the public half in the score (the live half has the rest)"),
+        ("lane_d", "disguise_mode", "public half judged on disguised copies: off / shadow / enforce (the switch-over will be announced)"),
+        ("lane_d", "disguise_margin", "crown bar of the disguised duel (LCB, in Timestral units)"),
         ("lane_d", "max_source_share", "largest share of the judged live windows one source may hold"),
         ("lane_d", "min_fresh_window_share", "least share of judged live windows that are not embargo-held"),
         ("lane_d", "min_unseen_window_share", "least share of judged live windows no miner could have seen; 1 = unseen only (must stay 1 until every validator updates)"),

@@ -2093,6 +2093,19 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             pub_arr[dg] = _public_arrays(pub, dg)
         return pub_arr[dg]
 
+    # owner review 2026-12-29 (the duel rule): under disguise enforce the
+    # verdict's public rows are ENCODED; the guards read the real scores
+    guard_pub = pub.get("_real_view") if isinstance(pub, dict) and pub.get("_real_view") \
+        else pub
+    guard_arr: dict[str, object] = {}
+
+    def guard_pub_of(dg: str):
+        if guard_pub is pub:
+            return pub_of(dg)
+        if dg not in guard_arr:
+            guard_arr[dg] = _public_arrays(guard_pub, dg)
+        return guard_arr[dg]
+
     # rev6.18 A4 (F2): multichannel windows reduced to their scored channels
     # (a no-op on a univariate pool).
     picks = _pick_channels(pools, boundary_block_hash, max_channels)
@@ -2363,7 +2376,13 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # public half, so the judge never reads them)
                                 "disguise_mode", "disguise_windows_per_family",
                                 "disguise_min_per_family", "disguise_families",
-                                "disguise_floor_reference", "disguise_floor_live"})
+                                "disguise_floor_reference", "disguise_floor_live",
+                                # owner 2026-12-29 ~13:00: the duel rule (box side)
+                                "disguise_margin", "disguise_hidden_k",
+                                "disguise_retro_seeds", "disguise_retro_shadow_every",
+                                "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
+                                "disguise_retro_step_seconds",
+                                "disguise_retro_max_boundaries"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -2623,13 +2642,30 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        int(cfg.horizon), sorted(forecasts))
     from . import lane_d_disguise as disguise
 
-    if pub is not None and disguise.enforced(cfg):
+    # re-audit N5 (2026-12-29): the rule cannot be signed (the EFFECTIVE crown
+    # bar / clamp is not the rule's, or the hidden draw is missing): HOLD, i.e.
+    # duel nobody (the retro deferral's path, uncharged) and sign a normal
+    # no-duel report, so KING_D's court keeps being paid; alerted. Never a
+    # refused settlement (an abandoned boundary burns lane D)
+    disguise_hold = disguise.hold_problem(
+        cfg, int(state.get(KING_TENURE_KEY, 0)),
+        public_scores.get("disguise") if isinstance(public_scores, dict) else None) \
+        if pub is not None else None
+    if disguise_hold:
+        disguise.log.error("lane_d_disguise_hold settlement %d: %s (nothing duelled; the "
+                           "court is paid as it stands)", boundary, disguise_hold)
+    if pub is not None and disguise.enforced(cfg) and not disguise_hold:
         # owner 2026-12-28 ~23:40: the public half IS the disguised copies
         # (signed as the public rows; a released checker re-derives the same
         # verdicts). Missing copies: infrastructure, refused before any write.
         pub = disguise.disguised_pub(
             pub, public_scores.get("disguise") if isinstance(public_scores, dict) else None,
-            cfg=cfg, block_hash=str(boundary_block_hash), digests=sorted(forecasts))
+            cfg=cfg, block_hash=str(boundary_block_hash), digests=sorted(forecasts),
+            # owner review 2026-12-29: a bar's unscored copy is the bar's loss;
+            # re-audit 2 (M5): the cohort's REAL bars, KING_D only (lane D
+            # cohorts' bars = [KING_D], DEC-CA-0076), so the house as a
+            # challenger never moves another pair's unit
+            bars=(str(state["king"]["digest"]),))
     pub_arr: dict[str, object] = {}
 
     def pub_of(dg: str):
@@ -2638,6 +2674,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         if dg not in pub_arr:
             pub_arr[dg] = _public_arrays(pub, dg)
         return pub_arr[dg]
+
+    # owner review 2026-12-29 (the duel rule): under disguise enforce the
+    # verdict's public rows are ENCODED; the guards read the real scores
+    guard_pub = pub.get("_real_view") if isinstance(pub, dict) and pub.get("_real_view") \
+        else pub
+    guard_arr: dict[str, object] = {}
+
+    def guard_pub_of(dg: str):
+        if guard_pub is pub:
+            return pub_of(dg)
+        if dg not in guard_arr:
+            guard_arr[dg] = _public_arrays(guard_pub, dg)
+        return guard_arr[dg]
 
     # A report file without its state: a crash between the two writes. RV7
     # B1: recovery ADOPTS it, never re-sweeps the bench. It is parsed
@@ -2664,7 +2713,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     crown_bar = cfg.crown_bar(tenure)
     # dry run 2026-12-29: the pending disguise retro defers every duel
     # (retro_defers; decided on the prior state, so a recovery re-derives it)
-    retro_defer = retro_defers(state, cfg)
+    retro_defer = retro_defers(state, cfg) or bool(disguise_hold)
     phase = {"cfg": cfg, "boundary": boundary, "boundary_ts": boundary_ts,
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,
@@ -2745,8 +2794,9 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         from .lane_d_aug_guard import settlement_folds
 
         aug_folds = settlement_folds(cfg=cfg, boundary=boundary,
-                                     block_hash=boundary_block_hash, judged=judged, pub=pub,
-                                     pub_of=pub_of, public_scores=public_scores,
+                                     block_hash=boundary_block_hash, judged=judged,
+                                     pub=guard_pub, pub_of=guard_pub_of,
+                                     public_scores=public_scores,
                                      crown_bar=crown_bar, king_d=str(king_before["digest"]),
                                      house=hd, candidates=candidates, state_path=state_path)
     # owner 2026-12-28: the adaptive augmentation guard (lane_d_aug_adaptive).
@@ -2756,7 +2806,8 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         from .lane_d_aug_adaptive import settlement_adaptive
 
         settlement_adaptive(cfg=cfg, boundary=boundary, block_hash=boundary_block_hash,
-                            judged=judged, pub=pub, pub_of=pub_of, public_scores=public_scores,
+                            judged=judged, pub=guard_pub, pub_of=guard_pub_of,
+                            public_scores=public_scores,
                             king_d=str(king_before["digest"]), house=hd, state_path=state_path)
     # owner 2026-12-28 ~23:40 (lane_d_disguise): shadow: the would-be verdicts,
     # the Timestral floor diagnostic and the retro chain replay are logged and

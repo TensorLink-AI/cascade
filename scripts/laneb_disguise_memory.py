@@ -184,7 +184,8 @@ def box(argv) -> int:
     cfg = ArchConfig()
     for k, v in (("public_suites", ("boom", "time")), ("public_windows", int(a.public)),
                  ("aug_guard_mode", "shadow"), ("aug_windows", int(a.aug)),
-                 ("disguise_mode", "enforce"), ("disguise_min_per_family", 1)):
+                 ("disguise_mode", "enforce"), ("disguise_min_per_family", 1),
+                 ("disguise_hidden_k", 0)):
         object.__setattr__(cfg, k, v)        # the deployed shape, any size (no validation)
 
     class V:

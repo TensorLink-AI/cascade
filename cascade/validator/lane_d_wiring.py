@@ -245,14 +245,15 @@ def _own_retro_swap(pay, report: Mapping, b: int) -> bool:
     stop at the first burn), and the signed ``extensions["disguise_retro"]``
     records the swap at exactly this boundary: follow it, so a restart at
     that boundary does not burn lane D on the main too."""
-    from .lane_d_disguise import RETRO_EXTENSION, RETRO_SCHEMA
+    from .lane_d_disguise import RETRO_EXTENSION, RETRO_SCHEMA_PREFIX
 
     if pay.court is None or pay.transient or pay.code != "lane_d_report_unverified" \
             or not str(pay.detail).startswith("ld_crown"):
         return False
     ext = (report.get("extensions") or {}).get(RETRO_EXTENSION)
-    swap = ext.get("swap") if isinstance(ext, Mapping) and ext.get("schema") == RETRO_SCHEMA \
-        else None
+    ok = isinstance(ext, Mapping) and str(ext.get("schema") or "").startswith(
+        RETRO_SCHEMA_PREFIX)
+    swap = ext.get("swap") if ok else None
     return (isinstance(swap, Mapping) and ext.get("applied_at") == int(b)
             and (report.get("king_after") or {}).get("digest") == swap.get("to")
             and (report.get("king_before") or {}).get("digest") == swap.get("from"))

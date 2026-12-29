@@ -102,6 +102,7 @@ from pathlib import Path
 import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain, parts_maxt_lcbs
+from ..shared.disguise import encoded_rows_problems
 from ..shared.lane_d_horizons import (
     band_slots,
     bands_for,
@@ -2041,6 +2042,10 @@ REFUSAL_CODES: dict[str, str] = {
     "ld_snapshot": ALERT,
     "ld_public_index": ALERT,
     "ld_bench": ALERT,
+    # owner 2026-12-29 ~13:00 (the duel rule): an enforce report's encoded
+    # public rows are not its signed real scores encoded (ours only; the
+    # verdict is re-derived from the rows themselves under ld_cohort)
+    "ld_disguise": ALERT,
     # rev6.18 B5/B7 (F5): the signed host's environment is not qualified at
     # the boundary (not one of the four pay-stopping checks).
     "ld_host": ALERT,
@@ -2232,6 +2237,7 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         # index (``public_indexes``) and the block hash; the pinned revision
         # and the index / file-list hashes. Both alert class.
         alert("ld_public_index", lambda: _public_index_problems(report, public_indexes))
+        alert("ld_disguise", lambda: encoded_rows_problems(report))
         alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes))
         # owner 2026-11-30: the public half's judged set (exactly 5000, split
         # by series count), re-derived when the report records the rule.

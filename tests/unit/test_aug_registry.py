@@ -141,8 +141,9 @@ def test_copies_one_per_parent_whole_window_truth_exact(tmp_path):
     d = write_private(tmp_path / "p")
     parents = [_win(i) for i in range(30)] + [_win(100 + i, C=2) for i in range(10)]
     names = ["scale_noise", "offset", "flip", "trend", "borrow", "mvmix"]
-    out = _build(parents, names, d)
-    again = _build(parents, names, d)                          # deterministic
+    # the framework's whole-window mechanics (levels="whole", the 12-26 build)
+    out = _build(parents, names, d, levels="whole")
+    again = _build(parents, names, d, levels="whole")          # deterministic
     assert [w["window_id"] for w in out] == [w["window_id"] for w in again]
     assert all(np.array_equal(a["target"], b["target"], equal_nan=True)
                and np.array_equal(a["history"], b["history"], equal_nan=True)
@@ -169,10 +170,10 @@ def test_copies_one_per_parent_whole_window_truth_exact(tmp_path):
 def test_a_broken_or_inapplicable_transform_yields_no_copy(tmp_path):
     d = write_private(tmp_path / "p")
     parents = [_win(i) for i in range(10)]
-    assert _build(parents, ["boom"], d) == []
-    assert _build(parents, ["mvmix"], d) == []                   # univariate only
+    assert _build(parents, ["boom"], d, levels="whole") == []
+    assert _build(parents, ["mvmix"], d, levels="whole") == []   # univariate only
     one = [_win(1, src="s", fam="solo")]
-    assert _build(one, ["borrow"], d) == []                      # no partner
+    assert _build(one, ["borrow"], d, levels="whole") == []      # no partner
     with pytest.raises(ValueError):
         _build(parents, ["nope"], d)
 
