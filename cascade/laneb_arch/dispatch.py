@@ -1841,7 +1841,7 @@ class Dispatcher:
         from .aug_adaptive import STATE_FILE as AUG_STATE_FILE
         from .moe_rule import pyramid_sha256
         from .pod import Transport
-        from .service import JobContext
+        from .service import REPLY_DIR, JobContext
 
         root = Path(self.release_root())
         hello = self.release_identity()
@@ -1863,6 +1863,9 @@ class Dispatcher:
             extra={"entry_dir": entry_dir,
                    **({"live_rules": p.extra["live_rules"]}
                       if p.extra.get("live_rules") else {}),
+                   # owner 2026-12-29 (.coupling): faulted / flagged replies
+                   # are kept beside the validator state
+                   "reply_dir": str(Path(self.rt.state_dir) / REPLY_DIR),
                    # owner 2026-12-28: the adaptive guard's pool / records
                    # (shadow, main-only; beside the validator state)
                    **({"aug_state_path": str(Path(self.rt.state_dir) / AUG_STATE_FILE)}

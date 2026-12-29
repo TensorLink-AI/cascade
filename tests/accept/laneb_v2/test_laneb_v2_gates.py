@@ -641,6 +641,109 @@ def test_g2_frozen_passes_the_disguise_retro_outcomes(tmp_path, outcome):
         assert by["reopen"]["paid_wins"] == []
 
 
+def test_g2_frozen_passes_the_owner_reinstate_receipt_and_the_next_one(tmp_path):
+    """Owner 2026-12-29 ~04:15 ("Put uid 209 back as lane B king ... hold
+    challenger queue"): K1 holds the slot; a batch_coupled bar fault (the
+    old routing-flip check) vacates it; ``[lane_b_arch] reinstate_king``
+    restores K1's ORIGINAL crown at the next fold while ``judging_paused``
+    stays on (a ``stale`` info row, the held slot); the following receipt
+    (still paused, a judged challenger row held) pays K1 in full; after
+    unpause the held row folds against K1. Every receipt PASSes the frozen
+    checker and pays exactly K1's uid."""
+    from cascade.laneb_arch import reinstate as RI
+
+    ref = "9" * 64
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    e1, ec = "1" * 64, "3" * 64
+    kw = {"reference_digest": ref}
+    _judge(st, B1, e1, ref, _row("hk_win", True, 0.16, **kw), "reference")
+    recs = [_receipt("k1_crowned", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+                          reference_digest=ref), "r1")]
+    led = Ledger(st)                          # a routing flip on a challenger's job
+    k = job_key(B2, "6" * 64, e1)
+    led.ensure(k, hotkey="hk_late", uid=15, reveal_ts=100, king_kind="arch")
+    led.start(k, max_attempts=3)
+    led.bar_faulted(k, "batch_coupled")
+    recs.append(_receipt("k1_vacated", st, cfg, B2 + 900,
+                         fold(st, boundary=B2 + 900, round_id="r2", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref, paused=True), "r2"))
+    assert SLOT not in st.wins
+    _judge(st, B2 + 900, ec, e1, _row("hk_inc", False, -0.01, **kw), "arch")   # held
+    at = B2 + 1800
+    rows = fold(st, boundary=at, round_id="r3", lane_d_king_digest="", terms=TERMS,
+                reference_digest=ref, paused=True, reinstate=e1)
+    assert len(rows) == 1 and rows[0]["stale_reason"] == RI.REASON
+    assert st.wins[SLOT].rebased_pointer == e1 and st.wins[SLOT].merge_block == B1
+    recs.append(_receipt("reinstated", st, cfg, at, rows, "r3"))
+    recs.append(_receipt("held_paused", st, cfg, at + 900,
+                         fold(st, boundary=at + 900, round_id="r4", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref, paused=True,
+                              reinstate=e1), "r4"))
+    recs.append(_receipt("unpaused_held_row", st, cfg, at + 1800,
+                         fold(st, boundary=at + 1800, round_id="r5", lane_d_king_digest="",
+                              terms=TERMS, reference_digest=ref, reinstate=e1), "r5"))
+    assert recs[-1]["rows"][0]["stage"] == "verdict"
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["k1_vacated"]["paid_wins"] == []
+    for name in ("k1_crowned", "reinstated", "held_paused", "unpaused_held_row"):
+        assert by[name]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]], name
+    # the weights put lane B's whole share on the restored king's uid
+    w = combined_weights([1], N_UIDS, king_decay=1.0, burn_uid=0, state=st, block=at,
+                         era_blocks=int(recs[2]["pay"]["era_blocks"]), cfg=cfg.lane_b,
+                         uid_of=UIDS)
+    assert w[UIDS["hk_win"]] > 0 and all(
+        x == 0 for u, x in enumerate(w) if u not in (1, 0, UIDS["hk_win"]))
+
+
+def test_g1_validator_hands_the_reinstate_knob_to_the_fold(tmp_path):
+    """``[lane_b_arch] reinstate_king`` in the validator's laneb_arch.toml
+    (with ``judging_paused = true``) reaches the fold: the vacated king is
+    restored once, a receipt row carries the record."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch import reinstate as RI
+    from cascade.shared.lane_b import DomainWin
+    from cascade.validator.lane_b import LaneBMixin
+
+    k1 = "1" * 64
+    cfg = _current_cfg(read_overrides(DRAFT))
+    (tmp_path / "laneb_arch.toml").write_text(
+        '[lane_b_arch]\nenabled = true\njudging_paused = true\n'
+        f'reinstate_king = "{k1}"\nreinstate_reason = "test"\n'
+        'pod_image = "ghcr.io/x@sha256:' + "e" * 64 + '"\n'
+        '[lane_b_arch.base_model]\nrepo = "amazon/chronos-3-small"\n'
+        'runtime = "ghcr.io/x/chronos3@sha256:' + "f" * 64 + '"\n'
+        '[lane_b_arch.base_model.files]\n"model.safetensors" = "' + "c" * 64 + '"\n')
+    (tmp_path / "lane_d_state.json").write_text(json.dumps({"king": {"digest": KD}}))
+
+    class Stub(LaneBMixin):
+        _lane_b_state = None
+
+        def _settlement_cfg(self, block):
+            return contextlib.nullcontext()
+
+    s = Stub()
+    s.cfg = SimpleNamespace(lane_b=cfg.lane_b,
+                            validator=SimpleNamespace(state_db_path=str(tmp_path / "v.db")))
+    st = s._lane_b()
+    st.history.append(DomainWin(domain=SLOT, hotkey="hk_win", uid=11, round_id="r0",
+                                merge_block=B1, gen_ref="c", target_lcb=0.16,
+                                rebased_pointer=k1, king_pointer=KD, targets=(SLOT,)))
+    rows = s._laneb_arch_fold("r2", B2)
+    assert [r.get("stale_reason") for r in rows] == [RI.REASON]
+    assert rows[0][RI.FIELD]["reason"] == "test"
+    assert st.wins[SLOT].rebased_pointer == k1 and st.wins[SLOT].merge_block == B1
+    assert s._laneb_arch_fold("r3", B3) == []            # one shot
+
+
 # ── G1 invariants ───────────────────────────────────────────────────────────
 
 

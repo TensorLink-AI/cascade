@@ -76,7 +76,9 @@ def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
     the same pinned stack), or it faulted on windows in ``strikes`` judged
     jobs, or (``recheck``, the lane D king rule) it lost a defence, or the
     lineage rule recorded it as derived from another coldkey's private entry
-    (:data:`LINEAGE_VACATE`, owner 2026-12-26). With a pinned reference
+    (:data:`LINEAGE_VACATE`, owner 2026-12-26). A soft bar fault (owner
+    2026-12-29: a non-gross batch_coupled) counts toward ``strikes``; a
+    bar fault an owner reinstate forgave counts for nothing. With a pinned reference
     ``recheck`` is False: a defence never vacates."""
     w = state.wins.get(SLOT)
     if w is None or not w.rebased_pointer:
@@ -159,7 +161,7 @@ def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3,
 
 def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
          terms: ConsensusTerms, strikes: int = 3, reference_digest: str = "",
-         paused: bool = False) -> list[dict]:
+         paused: bool = False, reinstate: str = "", reinstate_reason: str = "") -> list[dict]:
     """Fold every judged job into ``state`` at ``boundary``; returns the rows
     for this settlement's receipt (``[]`` when nothing was judged). The
     caller persists ``state`` atomically right after (crash between fold and
@@ -173,13 +175,21 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
     stays ``judged`` and unfolded (no receipt row, no state change), so it
     folds normally at the first fold after unpause. A decided disguise retro
     (owner 2026-12-28 ~23:40, :mod:`.disguise`) is applied even while paused:
-    it is a restore, not a crown."""
+    it is a restore, not a crown.
+
+    ``reinstate`` (``[lane_b_arch] reinstate_king``, owner 2026-12-29,
+    :mod:`.reinstate`): a one-shot restore of that king's original crown into
+    the vacant slot, applied before the vacate check (paused or not), with
+    its batch_coupled bar faults forgiven."""
     from . import disguise as DR
+    from . import reinstate as RI
 
     ref = str(reference_digest or "")
     led = Ledger(state)
     # owner 2026-12-28 ~23:40: a decided disguise retro is applied first
     rows: list[dict] = DR.apply_in_fold(state, boundary)
+    # owner 2026-12-29 ~04:15: the one-shot owner reinstate (a restore)
+    rows += RI.apply_in_fold(state, boundary, digest=reinstate, reason=reinstate_reason)
     why = vacate_reason(state, strikes=strikes, recheck=not ref)
     if why is not None:
         rec = led.lineage_vacate(str(state.wins[SLOT].rebased_pointer)) \

@@ -182,20 +182,40 @@ class Ledger:
             raise LedgerError(f"{key}: refuse on a {job['status']} job")
         job.update(status="refused", error=str(code), stage="")
 
-    def bar_faulted(self, key: str, code: str) -> None:
+    def bar_faulted(self, key: str, code: str, *, soft: bool = False, detail: str = "",
+                    coupling: Mapping | None = None) -> None:
+        """The sitting king could not be this job's bar. ``soft`` (owner
+        2026-12-29, :mod:`.coupling`: a non-gross ``batch_coupled``) counts
+        as a window-fault strike, not ``king_could_not_run``. The fault's
+        detail and coupling record are kept on the job."""
         job = self._job(key)
         if job["status"] != "running":
             raise LedgerError(f"{key}: bar_fault on a {job['status']} job")
         job.update(status="bar_fault", error=str(code), stage="")
+        if soft:
+            job["soft"] = True
+        if detail:
+            job["detail"] = str(detail)[:300]
+        if coupling:
+            job["coupling"] = dict(coupling)
 
     def bar_strikes(self, king_digest: str) -> tuple[int, int]:
         """``(jobs where the king could not run, judged jobs where it faulted
-        on >= 1 window)`` against ``king_digest``."""
+        on >= 1 window)`` against ``king_digest``. A SOFT bar fault (owner
+        2026-12-29) counts with the second; a bar fault an owner reinstate
+        forgave (:func:`.reinstate.forgiven`) counts with neither."""
+        from .reinstate import forgiven
+
+        skip = forgiven(self.state, king_digest)
         hard = soft = 0
-        for j in self.jobs.values():
+        for k, j in self.jobs.items():
+            if j.get("role") not in (None, "", DEFENCE) or k in skip:
+                continue
             if subject_of(j) != king_digest:
                 continue
-            if j["status"] == "bar_fault":
+            if j["status"] == "bar_fault" and j.get("soft"):
+                soft += 1
+            elif j["status"] == "bar_fault":
                 hard += 1
             elif j["status"] in ("judged", "folded") and int((j.get("row") or {})
                                                              .get("bar_faults") or 0) > 0:

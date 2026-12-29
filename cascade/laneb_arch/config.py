@@ -211,6 +211,23 @@ class ArchConfig:
     # windows; a mismatch beyond singleton_tol (relative) is a charged loss
     singleton_audit_fraction: float = 0.05
     singleton_tol: float = 1e-3        # owner 2026-12-10; dry run 12-11: honest lane D entries drift up to 1.4e-4
+    # owner 2026-12-29 ~04:15 ("fix the check", .coupling): a mismatch beyond
+    # singleton_tol only FLAGS a window; it is re-run in a second launch
+    # (alone, then a batch of another composition, two new launches) and is
+    # batch_coupled only when a reproduced window differs beyond
+    # coupled_gross_tol (~4x the honest routing-flip max 2.4e-2) or at least
+    # max(coupled_min_windows, ceil(coupled_max_fraction x audited)) windows
+    # reproduce (flip rate 2.5e-4 .. 7.5e-4 per window). A king's non-gross
+    # batch_coupled is a SOFT strike (bar_fault_strikes), never king_could_not_run
+    coupled_gross_tol: float = 0.1
+    coupled_max_fraction: float = 0.01
+    coupled_min_windows: int = 3
+    # owner 2026-12-29 ~04:15 ("Put uid 209 back as lane B king"): a ONE-SHOT,
+    # receipted restore of this arch king's ORIGINAL crown at the next fold
+    # (.reinstate), applied while judging_paused stays on; only into a
+    # vacant slot; its batch_coupled bar faults are forgiven. "" = off
+    reinstate_king: str = ""
+    reinstate_reason: str = ""
     # lane D timing (owner 2026-12-09 "scoring like lane D"): the forward
     # margin / eval delay / per-source cap in force are max(these, the
     # [lane_d] in force at the settlement), re-read every settlement
@@ -402,6 +419,22 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append("singleton_audit_fraction must be in (0, 1]")
     if not 0.0 < c.singleton_tol <= 1e-2:
         out.append("singleton_tol must be in (0, 0.01]")
+    v = c.coupled_gross_tol
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+            or not float(c.singleton_tol) < float(v) <= 1.0:
+        out.append("coupled_gross_tol must be a number in (singleton_tol, 1]")
+    v = c.coupled_max_fraction
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+            or not 0.0 <= float(v) <= 0.5:
+        out.append("coupled_max_fraction must be a number in [0, 0.5]")
+    v = c.coupled_min_windows
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 100:
+        out.append("coupled_min_windows must be an integer in [1, 100]")
+    if not isinstance(c.reinstate_king, str) or (
+            c.reinstate_king and not re.fullmatch(r"[0-9a-f]{64}", c.reinstate_king)):
+        out.append('reinstate_king must be "" or a 64-hex arch king digest')
+    if not isinstance(c.reinstate_reason, str) or len(c.reinstate_reason) > 200:
+        out.append("reinstate_reason must be a string of at most 200 characters")
     out += live_rule_problems(c)
     out += public_suite_problems(c)
     out += aug_config_problems(c)

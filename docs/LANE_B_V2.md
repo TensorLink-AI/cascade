@@ -613,6 +613,53 @@ Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
 `test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger`,
 `test_g2_frozen_passes_the_disguise_retro_outcomes`.
 
+## Window independence: flips vs coupling (owner 2026-12-29)
+
+The hidden singleton audit (and the fresh launch's decoys) compares a window's
+batched forecast with its singleton re-run (relative mean-absolute difference
+over the h x 9 quantiles). The base CascadeMoE network fails that on ~2.5e-4 to
+7.5e-4 of windows: 1 - 5 of a window's ~130 tokens take a different top-k expert
+set when the batch composition changes (a routing near-tie; max 2.4e-2; also in
+the plain repo pyramid, no miner code). Under the old rule one such window was
+`batch_coupled`, which vacated kings 462dd07f (9814500) and 1e4f581e (9823500)
+and charged entries. Now (`cascade/laneb_arch/coupling.py`):
+
+- a difference above `singleton_tol` (1e-3, unchanged; unflipped windows stay
+  <= 2.6e-5) only FLAGS the window;
+- after the model's launches close, every flagged window (up to 32, largest
+  first) is re-run in two NEW launches: alone (`s2`), then in a batch of another
+  composition (`b2`); across launches, so a cache by input hash cannot answer;
+- a window is reproduced when `rel(b2, s2)` or `rel(s1, s2)` > `singleton_tol`;
+  **gross** when either is > `coupled_gross_tol` (0.1, ~4x the largest flip) or
+  the finite pattern / shape differs (at once, no re-run);
+  **systematic** at >= `max(coupled_min_windows, ceil(coupled_max_fraction x
+  audited))` = max(3, 1 %) reproduced windows; otherwise **flip** (noise);
+- entry: gross / systematic = the charged `batch_coupled` loss; flip = nothing.
+  Sitting king: gross = the hard strike (`king_could_not_run`); systematic = a
+  SOFT strike (counts toward `bar_fault_strikes`, the job closes uncharged);
+  flip = nothing, the job is judged on its batched forecasts;
+- every reply carries `coupling` (values `d1` / `d2` / `s_rel`, phase, verdict);
+  the box adds each flagged window's half and window id plus the pod GPU / SKU
+  to the job record (and the row's `coupling` extension), keeps the fault
+  detail on a bar fault, and keeps any faulted or flagged `reply.json` under
+  `<state dir>/laneb_replies/<settlement>/`.
+
+## Owner reinstate (`reinstate_king`, owner 2026-12-29)
+
+`[lane_b_arch] reinstate_king = "<64-hex king digest>"` (optional
+`reinstate_reason`) restores that king's ORIGINAL crown record (hotkey, uid,
+round, `merge_block`, `target_lcb`, from the lane B history) into the VACANT
+slot at the next fold, once (`cascade/laneb_arch/reinstate.py`), also while
+`judging_paused = true`. Its `batch_coupled` bar faults settled before then are
+forgiven (no strike). It never vacates a sitting king (recorded `refused`), never
+re-queues, un-charges or re-judges a challenger. The record `reinstate:<digest>`
+sits in lane B's state (`status = "refused"`, empty digests: every ledger walk
+skips it); the receipt carries one `stale` row (`stale_reason =
+"owner_reinstate"`, `reinstate` = the record) and the held slot, which the
+frozen 890fe6d1 checker passes and pays in full. Remove the key once applied
+(a later fold with it set does nothing). The intakes refuse unknown keys, so
+the release that knows it must be on both intakes before the key is added.
+
 ## Pinned reference (`[lane_b_arch.reference]`)
 
 **Live since 2026-12-22 08:04 UTC** (owner "push this model live as baseline

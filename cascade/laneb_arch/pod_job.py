@@ -59,7 +59,12 @@ Owner 2026-12-09 additions:
   and arch king) re-forecasts the box-chosen hidden ``audit`` windows one at
   a time; a relative difference above ``audit_tol`` (or a different
   finite / non-finite pattern) is ``batch_coupled`` — a charged loss for the
-  entry, a bar fault for the king.
+  entry, a bar fault for the king. Owner 2026-12-29 (:mod:`.coupling`): a
+  mismatch only FLAGS the window; :func:`_confirm` re-runs every flagged
+  window in a second launch (alone and in a batch of another composition)
+  and only a ``systematic`` or ``gross`` result is ``batch_coupled``
+  (routing-flip noise is recorded as ``flip``, no fault). The reply's
+  ``coupling`` record carries the numbers.
 * ``defence``: the entry slot holds the sitting arch king (re-check against
   the lane D king): its window faults are kept as rows, no wall cap / export
   / verifier (all passed when it was crowned).
@@ -90,6 +95,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import sys
@@ -323,17 +329,142 @@ def _run_base(root: Path, st: Path, base: dict, hists, row_h: list[int], *, run,
 def audit_problem(batch_q: np.ndarray, single_q: np.ndarray, tol: float) -> float | None:
     """Relative mean-absolute difference of a window's batched forecast vs
     its singleton re-run; ``inf`` when the finite pattern differs; None
-    when both are entirely non-finite (nothing to compare). Pure."""
-    a, b = np.asarray(batch_q, dtype=np.float64), np.asarray(single_q, dtype=np.float64)
-    if a.shape != b.shape:
-        return float("inf")
-    fa, fb = np.isfinite(a), np.isfinite(b)
-    if not np.array_equal(fa, fb):
-        return float("inf")
-    if not fa.any():
-        return None
-    den = float(np.mean(np.abs(a[fa]))) or 1e-12
-    return float(np.mean(np.abs(a[fa] - b[fb])) / den)
+    when both are entirely non-finite (nothing to compare). Pure
+    (:func:`.coupling.rel_diff`)."""
+    from .coupling import rel_diff
+
+    return rel_diff(batch_q, single_q)
+
+
+def _gross(what: str, i: int, kind: str):
+    """A finite-pattern / shape mismatch: ``batch_coupled`` at once, never
+    noise (:mod:`.coupling`, verdict ``gross``); the record names the window."""
+    from .coupling import classify
+    from .sandbox import EntryFault
+
+    e = EntryFault("batch_coupled", f"gross: {what} (window {int(i)})")
+    e.coupling = classify([{"i": int(i), "kind": kind, "d1": float("inf")}], audit_n=0,
+                          tol=0.0, gross_reason=what)
+    return e
+
+
+def other_batch(i: int, batches, horizons: list[int]) -> list[int]:
+    """A batch of a DIFFERENT composition holding window ``i`` (the confirm
+    re-run, :mod:`.coupling`): the next batch of the same horizon that does
+    not hold ``i`` (cyclic, in ``batches`` order), ``i`` placed in its
+    middle and one member dropped to keep the size; without another batch of
+    that horizon, ``i``'s own batch-mates reversed, half of them. Pure."""
+    h = horizons[i]
+    own_at = next((k for k, b in enumerate(batches) if i in b), None)
+    own = list(batches[own_at]) if own_at is not None else [i]
+    n = len(batches)
+    start = 0 if own_at is None else own_at + 1
+    for k in range(n):
+        b = list(batches[(start + k) % n])
+        if b and i not in b and horizons[b[0]] == h:
+            keep = b[:max(1, len(own) - 1)]
+            mid = len(keep) // 2
+            return keep[:mid] + [i] + keep[mid:]
+    mates = [j for j in own if j != i][::-1]
+    mates = mates[:max(1, len(mates) // 2)] if mates else []
+    mid = len(mates) // 2
+    return mates[:mid] + [i] + mates[mid:]
+
+
+def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, horizons,
+             flags: list, batches, q, singles: dict, *, limits, gpu_mem_cap_mb: int,
+             side_arrays, timeout, audit_n: int, tol: float, gross_tol: float,
+             max_fraction: float, min_windows: int) -> dict:
+    """Owner 2026-12-29 (:mod:`.coupling`): every flagged window (up to
+    ``CONFIRM_MAX``, largest first) is re-run after the model's other
+    launches are closed (the GPU to itself; no wall recorded) in TWO new
+    sandbox launches: a SECOND SINGLETON launch (``s2``, alone) and then a
+    SECOND BATCH launch, the window inside a batch of a different
+    composition (:func:`other_batch`, ``b2``). ``d2 = rel(b2, s2)`` and
+    ``s_rel = rel(s1, s2)`` compare ACROSS launches, so a model that caches
+    by input hash inside a launch cannot answer its own re-run. Returns the
+    coupling record when the flags are noise (``clean`` / ``flip``); raises
+    ``batch_coupled`` (``e.coupling`` = the record) when they are
+    ``systematic`` or ``gross``. No flag = no launch."""
+    from .coupling import CONFIRM_MAX, classify, coupled, detail
+    from .sandbox import EntryFault, launch
+
+    flags = [dict(f) for f in flags]
+    if flags:
+        pick = sorted(range(len(flags)), key=lambda k: (-float(flags[k]["d1"]),
+                                                        int(flags[k]["i"])))[:CONFIRM_MAX]
+        side_inputs = tuple(mspec.get("side_inputs") or ())
+        s2: dict = {}
+        sess = launch(work, code_root=code_root, model_dir=model_dir, spec=mspec,
+                      limits=limits, gpu_mem_cap_mb=gpu_mem_cap_mb)
+        try:                                  # the second singleton launch
+            for k in pick:
+                i = int(flags[k]["i"])
+                one = sess.forecast([hists[i]], horizons[i], timeout=timeout,
+                                    record_wall=False,
+                                    side=model_side(side_arrays or {}, side_inputs, [i]))
+                ref = np.asarray(q[i])
+                s2[i] = one.reshape(ref.shape) if one.size == ref.size else one
+        finally:
+            sess.close()
+        sess = launch(work, code_root=code_root, model_dir=model_dir, spec=mspec,
+                      limits=limits, gpu_mem_cap_mb=gpu_mem_cap_mb)
+        try:                                  # the second batch launch
+            for k in pick:
+                f = flags[k]
+                i = int(f["i"])
+                h = horizons[i]
+                b2 = other_batch(i, batches, horizons)
+                out = sess.forecast([hists[j] for j in b2], h, timeout=timeout,
+                                    record_wall=False,
+                                    side=model_side(side_arrays or {}, side_inputs, b2))
+                got = split_batch(out, [hists[j] for j in b2], h)
+                if got is None:
+                    raise EntryFault("forecast_malformed", f"confirm batch: shape {out.shape}")
+                f["d2"] = audit_problem(got[b2.index(i)], s2[i], tol) or 0.0
+                f["b2_n"] = len(b2)
+                if i in singles:
+                    f["s_rel"] = audit_problem(singles[i], s2[i], tol) or 0.0
+        finally:
+            sess.close()
+    rec = classify(flags, audit_n=audit_n, tol=tol, gross_tol=gross_tol,
+                   max_fraction=max_fraction, min_windows=min_windows)
+    if coupled(rec):
+        e = EntryFault("batch_coupled", detail(rec))
+        e.coupling = rec
+        raise e
+    return rec
+
+
+def coupling_terms(spec: dict) -> dict:
+    """The request's coupling thresholds (absent = the module defaults)."""
+    from .coupling import GROSS_TOL, MAX_FRACTION, MIN_WINDOWS
+
+    mf = spec.get("coupled_max_fraction")
+    return {"tol": float(spec.get("audit_tol") or 0.0),
+            "gross_tol": float(spec.get("coupled_gross_tol") or GROSS_TOL),
+            "max_fraction": float(MAX_FRACTION if mf is None else mf),
+            "min_windows": int(spec.get("coupled_min_windows") or MIN_WINDOWS)}
+
+
+def _phase(flags, phase: str) -> list:
+    """The flags of one launch, tagged with its phase (main audit, the
+    fresh launch's audits and decoys, the retro run check)."""
+    return [{**f, "phase": phase} for f in flags]
+
+
+def _flags_of(sess, phase: str) -> tuple[list, dict]:
+    """``(flags tagged with phase, first singletons)`` of a closed pass."""
+    return (_phase(getattr(sess, "audit_flags", ()), phase),
+            dict(getattr(sess, "audit_singles", {}) or {}))
+
+
+def _fault(e) -> dict:
+    """A model's fault record in the reply (with its coupling record)."""
+    rec = {"ok": False, "code": e.code, "detail": e.detail}
+    if getattr(e, "coupling", None) is not None:
+        rec["coupling"] = e.coupling
+    return rec
 
 
 def _stage_encoders(side: dict, dest: Path, cache: Path) -> None:
@@ -459,10 +590,11 @@ def _fresh_pass(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists
     input hash gains nothing): the aug windows mixed with the decoys, then
     every singleton audit re-run (against the main pass's forecasts for a
     plain window, this launch's for an aug one). A decoy whose fresh
-    forecast differs from its main one beyond ``audit_tol`` is
-    ``batch_coupled``. Returns ``(merged forecasts, walls, peak_mb,
-    audit_max_rel)``: aug windows from this launch, the rest from main."""
-    from .sandbox import EntryFault
+    forecast differs from its main one beyond ``audit_tol`` is FLAGGED
+    (owner 2026-12-29, :mod:`.coupling`: confirmed in a second launch by
+    :func:`_confirm`; a finite-pattern change is ``batch_coupled`` at once).
+    Returns ``(merged forecasts, walls, peak_mb, audit_max_rel, flags,
+    singles)``: aug windows from this launch, the rest from main."""
 
     sess, fq = _run_model(work, code_root, model_dir, mspec, hists, fresh["order"], horizons,
                           limits=limits, gpu_mem_cap_mb=gpu_mem_cap_mb, timeouts=timeouts,
@@ -470,17 +602,22 @@ def _fresh_pass(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists
                           audit_timeout=audit_timeout, q0=q_main)
     try:
         worst = sess.audit_max_rel or 0.0
+        flags, _ = _flags_of(sess, "fresh")
         for i in fresh["decoys"]:
             d = audit_problem(q_main[i], fq[i], audit_tol)
             if d is None:
                 continue
+            if not math.isfinite(d):
+                raise _gross("a decoy's finite pattern depends on its launch", i, "decoy")
             worst = max(worst, d)
             if not d <= audit_tol:
-                raise EntryFault("batch_coupled", f"a window's forecast depends on its launch "
-                                                  f"({d:.3g} > {audit_tol})")
+                # owner 2026-12-29: a flag, confirmed in a second launch
+                # (.coupling), never batch_coupled on its own
+                flags.append({"i": int(i), "kind": "decoy", "phase": "fresh", "d1": d})
         aug = set(fresh["aug"])
         merged = [fq[i] if i in aug else q_main[i] for i in range(len(q_main))]
-        return merged, list(sess.walls), int(sess.peak_mb), worst
+        return (merged, list(sess.walls), int(sess.peak_mb), worst, flags,
+                dict(getattr(sess, "audit_singles", {})))
     finally:
         sess.close()
 
@@ -530,19 +667,25 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
             for i, g in zip(b, got, strict=True):
                 q[i] = g
         worst = 0.0
+        flags, singles = [], {}
         for i in audit:                     # hidden singleton re-runs (window independence)
             one = sess.forecast([hists[i]], horizons[i], timeout=audit_timeout,
                                 record_wall=False,
                                 side=model_side(side_arrays or {}, side_inputs, [i]))
-            d = audit_problem(q[i], one.reshape(q[i].shape) if one.size == q[i].size else one,
-                              audit_tol)
+            one = one.reshape(q[i].shape) if one.size == q[i].size else one
+            d = audit_problem(q[i], one, audit_tol)
             if d is None:
                 continue
+            if not math.isfinite(d):
+                raise _gross("a window's finite pattern / shape depends on its batch", i, "audit")
             worst = max(worst, d)
             if not d <= audit_tol:
-                raise EntryFault("batch_coupled", f"a window's forecast depends on its batch "
-                                                  f"({d:.3g} > {audit_tol})")
+                # owner 2026-12-29 (.coupling): a FLAG, confirmed by
+                # _confirm in a second launch; never batch_coupled on its own
+                flags.append({"i": int(i), "kind": "audit", "d1": d})
+                singles[int(i)] = np.array(one, dtype=np.float64)
         sess.audit_max_rel = worst if len(audit) else None
+        sess.audit_flags, sess.audit_singles = flags, singles
         return sess, q
     except BaseException:
         sess.close()
@@ -593,6 +736,12 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
     # walls line up with the miner models' main + fresh walls)
     ref_order = order + (fresh["order"] if fresh else [])
     audit_tol = float(spec.get("audit_tol") or 0.0)
+    # owner 2026-12-29 (.coupling): the confirm thresholds, every batch a
+    # window was forecast in (the confirm picks another composition) and the
+    # number of windows each miner model is audited on (audits + decoys)
+    cterms = coupling_terms(spec)
+    all_batches = order + (fresh["order"] if fresh else [])
+    audit_n = len(audit) + (len(fresh["audit"]) + len(fresh["decoys"]) if fresh else 0)
     lim = Limits(mem_mb=int(spec["host_mem_cap_mb"]))
     common = {"pyramid_sha256": spec["pyramid_sha256"], "base_moe": spec["base_moe"],
               "contexts": spec["contexts"], "device": "cuda", "param_cap": spec["param_cap"]}
@@ -652,22 +801,30 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
                                   audit_timeout=a_timeout)
             reply["king"] = {"ok": True, "walls": sess.walls, "peak_mb": sess.peak_mb,
                              "audit_max_rel": sess.audit_max_rel}
+            kflags, ksingles = _flags_of(sess, "main")
             sess.close()
             if fresh:
-                kq, fw, fpk, famr = _fresh_pass(
+                kq, fw, fpk, famr, fflags, fsingles = _fresh_pass(
                     work, code_root, req / "king", king_spec, hists, horizons, fresh, kq,
                     limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=t_fresh,
                     side_arrays=side_arrays, audit_tol=audit_tol, audit_timeout=a_timeout)
                 reply["king"].update(walls=list(reply["king"]["walls"]) + fw,
                                      peak_mb=max(int(reply["king"]["peak_mb"]), fpk),
                                      audit_max_rel=famr, fresh_walls=fw)
+                kflags, ksingles = kflags + fflags, {**ksingles, **fsingles}
+            # owner 2026-12-29 (.coupling): flagged windows confirmed in a
+            # second launch; noise (flip) is recorded and the king stands
+            reply["king"]["coupling"] = _confirm(
+                work, code_root, req / "king", king_spec, hists, horizons, kflags, all_batches,
+                kq, ksingles, limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
+                side_arrays=side_arrays, timeout=a_timeout, audit_n=audit_n, **cterms)
             arrays["bar_q"] = pack(kq)            # non-finite rows = the bar's window faults
             arrays["ref_q"] = pack(rq)            # the entry must beat BOTH kings
         except SandboxInfraError as e:
             reply["infra"] = f"king: {e}"
             return _write(out, reply, arrays)
         except EntryFault as e:
-            reply["king"] = {"ok": False, "code": e.code, "detail": e.detail}
+            reply["king"] = _fault(e)
             return _write(out, reply, arrays)
     else:
         arrays["bar_q"] = pack(rq)
@@ -685,6 +842,7 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         fresh_walls: list = []
         try:
             ew_main, peak, amr = list(sess.walls), int(sess.peak_mb), sess.audit_max_rel
+            eflags, esingles = _flags_of(sess, "main")
             report = sess.report
             if fresh:
                 # the fresh launch needs the GPU to itself (one model at a time):
@@ -695,11 +853,12 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
             raise
         if fresh:
             sess.close()
-            eq, fresh_walls, fpk, amr = _fresh_pass(
+            eq, fresh_walls, fpk, amr, fflags, fsingles = _fresh_pass(
                 work, code_root, req / "entry", ent_spec, hists, horizons, fresh, eq,
                 limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]), timeouts=t_fresh,
                 side_arrays=side_arrays, audit_tol=audit_tol, audit_timeout=a_timeout)
             peak = max(peak, fpk)
+            eflags, esingles = eflags + fflags, {**esingles, **fsingles}
         try:
             ew = np.asarray(ew_main + fresh_walls, dtype=np.float64)
             ratio = float(ew.sum() / max(kw.sum(), 1e-9))
@@ -724,6 +883,14 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         finally:
             if not fresh:
                 sess.close()
+        # owner 2026-12-29 (.coupling): every model launch of the entry is
+        # closed; its flagged windows are confirmed in a second launch
+        # (systematic / gross = the charged batch_coupled loss; a flip is
+        # recorded only)
+        reply["entry"]["coupling"] = _confirm(
+            work, code_root, req / "entry", ent_spec, hists, horizons, eflags, all_batches, eq,
+            esingles, limits=lim, gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
+            side_arrays=side_arrays, timeout=a_timeout, audit_n=audit_n, **cterms)
         arrays["entry_q"] = pack(eq)
         if graph is not None:
             # 3. the trusted verifier (no miner code)
@@ -758,8 +925,7 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         if e.code == "infra_pyramid":
             reply["infra"] = f"verify: {e}"
         else:
-            reply["entry"] = {**reply.get("entry", {}), "ok": False, "code": e.code,
-                              "detail": e.detail}
+            reply["entry"] = {**reply.get("entry", {}), **_fault(e)}
             arrays.pop("entry_q", None)
     _write(out, reply, arrays)
     # owner direction 2026-12-29 (.disguise shadow): AFTER the job's whole
@@ -910,17 +1076,25 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
                                  audit_timeout=a_to)
             walls, peak = list(sess.walls), int(sess.peak_mb)
             amr = getattr(sess, "audit_max_rel", None)
+            flags, singles = _flags_of(sess, "retro")
             sess.close()
             if not all(np.isfinite(x).all() for x in q):
                 raise EntryFault("forecast_nonfinite", "the king's own forecast")
+            # owner 2026-12-29 (.coupling): a flip is noise, never a failed crown
+            coup = _confirm(work, code_root, req / "kings" / slot, kspec, hists, horizons, flags,
+                            order, q, singles, limits=lim,
+                            gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
+                            side_arrays=side_arrays, timeout=a_to, audit_n=len(audit),
+                            **coupling_terms(spec))
             arrays[f"{slot}_q"] = pack(q)
             reply["kings"][slot] = {"ok": True, "walls": walls, "peak_mb": peak,
-                                    "audit_n": len(audit), "audit_max_rel": amr}
+                                    "audit_n": len(audit), "audit_max_rel": amr,
+                                    "coupling": coup}
         except SandboxInfraError as e:
             reply["infra"] = f"retro {slot}: {e}"
             return _write(out, reply, arrays)
         except EntryFault as e:
-            reply["kings"][slot] = {"ok": False, "code": e.code, "detail": e.detail}
+            reply["kings"][slot] = _fault(e)
     return _write(out, reply, arrays)
 
 

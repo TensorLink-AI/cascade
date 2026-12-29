@@ -487,16 +487,18 @@ def vacate_events(state, crowns: Sequence[Mapping], *, strikes: int, recheck: bo
     :func:`.crown.vacate_reason`), at the settlement of its cause, never
     before the king's first crown: ``[{block, digest, reason}]``."""
     from .jobs import Ledger, is_defence, lineage_key, subject_of
+    from .reinstate import forgiven
 
     led = Ledger(state)
     first: dict[str, int] = {}
     for c in crowns:
         first.setdefault(str(c["challenger"]), int(c["block"]))
+    skip = {d: forgiven(state, d) for d in first}
     out = []
     for d, at in first.items():
         cands = []
         faults = []
-        for _k, j in sorted(state.arch_jobs.items(), key=lambda kv: int(kv[1].get("settlement")
+        for jk, j in sorted(state.arch_jobs.items(), key=lambda kv: int(kv[1].get("settlement")
                                                                       or 0)):
             if j.get("role") not in (None, "", "defence"):
                 continue
@@ -506,7 +508,11 @@ def vacate_events(state, crowns: Sequence[Mapping], *, strikes: int, recheck: bo
             except KeyError:
                 continue
             s = int(j.get("settlement") or 0)
-            if j.get("status") == "bar_fault":
+            if jk in skip.get(d, ()):
+                continue                      # owner reinstate forgave it (.reinstate)
+            if j.get("status") == "bar_fault" and j.get("soft"):
+                faults.append(s)              # owner 2026-12-29: a soft strike (.coupling)
+            elif j.get("status") == "bar_fault":
                 cands.append((s, "king_could_not_run"))
             elif j.get("status") in ("judged", "folded") and int((j.get("row") or {})
                                                                  .get("bar_faults") or 0) > 0:
