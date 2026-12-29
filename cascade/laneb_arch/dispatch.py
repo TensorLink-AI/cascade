@@ -126,6 +126,7 @@ HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (sh
 # re-audit N6: the lane B reference forecasts go to the lane D eval host in
 # chunks of this many windows, the shared request lock released between them
 REFERENCE_CHUNK = 1000
+REFERENCE_LOCK_POLL_S = 15
 
 
 class _Chunks(Sequence):
@@ -538,9 +539,17 @@ class HostWindows:
             rin, rout = f"{base}/ref_{tag}_in.npz", f"{base}/ref_{tag}_out.npz"
             bound = max(60, int(self.cfg.host_timeout_s) - REMOTE_KILL_GRACE_S)
             lock = f"{self.cfg.eval_cache_dir.rstrip('/')}/{HOST_LOCK_NAME}"
-            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "flock", lock,
-                    host.remote_python, "-P", "-m", "cascade.laneb_arch.host_reference",
-                    "--in", rin, "--out", rout]
+            # lane D has PRIORITY on the shared lock (lanes B and D flip at the
+            # same boundary): lane B never waits in the lock's queue; it polls
+            # it NON-blocking (flock -n, exit 75 = busy) every 15 s, so a lane D
+            # call that is waiting always gets the lock first; the whole wait
+            # stays inside ``bound``
+            run = " ".join(shlex.quote(a) for a in [
+                "flock", "-n", "-E", "75", lock, host.remote_python, "-P", "-m",
+                "cascade.laneb_arch.host_reference", "--in", rin, "--out", rout])
+            loop = (f"while :; do {run}; rc=$?; [ $rc -ne 75 ] && break; "
+                    f"sleep {REFERENCE_LOCK_POLL_S}; done; exit $rc")
+            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "sh", "-c", loop]
             cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p {shlex.quote(base)} && "
                    f"cat > {shlex.quote(rin)} && "
                    + " ".join(shlex.quote(a) for a in argv)

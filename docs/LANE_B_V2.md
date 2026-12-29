@@ -667,8 +667,11 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
   the box scores those forecasts with lane B's own scorer, exactly as the
   entry's and the bar's. A failure is ours (`reference_unavailable`,
   retried, never charged). The calls go in chunks of 1,000 windows, with the
-  host's shared lock released between them, so a lane D step waits at most
-  one chunk. The floor's scale is the job's bar.
+  host's shared lock released between them, and lane D has priority on that
+  lock: lane B polls it non-blocking every 15 s (`flock -n`), so a waiting
+  lane D call always goes first and waits at most one chunk (~2 min). This
+  holds with lanes B and D flipped at the same boundary and several lane B
+  pods. The floor's scale is the job's bar.
 - **Rows.** A disguised verdict passes only at `LCB >= disguise_margin`
   (3%): a row with `1% <= LCB < 3%` is signed `passed = false`, so the
   frozen 890fe6d1 rule `passed => LCB >= gain_margin` holds.
