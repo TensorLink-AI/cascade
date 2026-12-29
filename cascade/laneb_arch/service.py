@@ -408,6 +408,10 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             "contexts": list(ctx.contexts), "order": order, "smoke": smoke,
             "smoke_horizon": smoke_h,
             "defence": defence, "audit": audit, "audit_tol": float(ctx.cfg.singleton_tol),
+            # owner 2026-12-29 (.coupling): the confirm thresholds
+            "coupled_gross_tol": float(getattr(ctx.cfg, "coupled_gross_tol", 0.1)),
+            "coupled_max_fraction": float(getattr(ctx.cfg, "coupled_max_fraction", 0.01)),
+            "coupled_min_windows": int(getattr(ctx.cfg, "coupled_min_windows", 3)),
             "ref": _ref_spec(ctx),
             "king": ({"context": int(ctx.bar.arch_context), "side_inputs": list(king_side)}
                      if job["king_kind"] == "arch" else None),
@@ -953,10 +957,12 @@ def run_job(ctx: JobContext, key: str) -> str:
         with _box(ctx):
             tr.pull(tmp / "out")
             emit("pull", "ok", key)
+            _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
                 _shadow_off_timeout(tmp / "out", float(ctx.cfg.job_timeout_seconds))
             if defence:
-                return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx)
+                return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx,
+                                       ident=ident)
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
                            pub_idx, facts, shadow_ws=shadow_ws)
     except (PodInfraError, JobFailed) as e:
@@ -1030,16 +1036,111 @@ def _at(q: list, idx) -> list:
     return [q[i] for i in idx]
 
 
-def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx) -> str:
+def _coupling(ctx, key, job, reply, ordered, ident, *slots) -> dict | None:
+    """Owner 2026-12-29 (.coupling): each model's coupling record with the
+    flagged windows' half and window id, plus the judge pod's GPU; None when
+    every record is clean. Written on the job (and the row's ``coupling``
+    extension) and logged in full (an event line is cut to 120 chars)."""
+    from .coupling import with_window_ids
+
+    out = {}
+    for name, slot in slots:
+        rec = with_window_ids((reply.get(slot) or {}).get("coupling"), ordered)
+        if rec is not None:
+            out[name] = rec
+    if not out:
+        return None
+    out["gpu"] = str((ident or {}).get("pod_gpu") or "")
+    out["sku"] = str((job.get("pod") or {}).get("sku") or "")
+    for name, rec in out.items():
+        if isinstance(rec, dict):
+            _log.warning("lane B arch job %s %s coupling %s: %s; windows %s (gpu %s)", key,
+                         name, rec.get("verdict"), _coupling_line(rec),
+                         [(w.get("window_id"), w.get("d1"), w.get("d2"), w.get("s_rel"))
+                          for w in rec.get("windows") or ()][:8], out["gpu"])
+    return out
+
+
+REPLY_DIR = "laneb_replies"
+
+
+def keep_reply_wanted(reply: Mapping) -> bool:
+    """Owner 2026-12-29 (.coupling): a reply with any model fault or any
+    flagged audit window is kept beside the state (the evidence used to be
+    lost with the job's temp dir)."""
+    for slot in ("king", "entry"):
+        m = reply.get(slot)
+        if not isinstance(m, Mapping):
+            continue
+        if not m.get("ok"):
+            return True
+        if ((m.get("coupling") or {}).get("verdict") or "clean") != "clean":
+            return True
+    return any(not (v or {}).get("ok") or ((v or {}).get("coupling") or {}).get(
+        "verdict", "clean") != "clean" for v in (reply.get("kings") or {}).values())
+
+
+def _keep_reply(ctx, key: str, out: Path) -> Path | None:
+    """Copy the pod's ``reply.json`` to ``<state dir>/laneb_replies/<settlement>/
+    <job key with ":" -> "_">.json`` when :func:`keep_reply_wanted`. Never fails
+    a job (a write error is logged)."""
+    d = (getattr(ctx, "extra", None) or {}).get("reply_dir")
+    if not d:
+        return None
+    try:
+        src = Path(out) / "reply.json"
+        reply = json.loads(src.read_text(encoding="utf-8"))
+        if not keep_reply_wanted(reply):
+            return None
+        dest = Path(d) / key.split(":")[0] / (key.replace(":", "_") + ".json")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        shutil.copyfile(src, tmp)
+        tmp.replace(dest)
+        _log.warning("lane B arch job %s: reply kept at %s", key, dest)
+        return dest
+    except Exception as e:  # noqa: BLE001 — evidence only
+        _log.warning("lane B arch job %s: keeping the reply failed (%s: %s)", key,
+                     type(e).__name__, e)
+        return None
+
+
+def _coupling_line(rec) -> str:
+    from .coupling import detail
+
+    return detail(rec)
+
+
+def _bar_fault(ctx, led, key, job, model: dict, *, ordered, ident, outcome: str,
+               reply: dict, slot: str) -> str:
+    """The sitting king could not be the bar on this job. Owner 2026-12-29
+    (.coupling): a ``systematic`` (non-gross) batch_coupled is a SOFT strike
+    (counted toward ``bar_fault_strikes``); anything else keeps the hard
+    rule (vacated at the next fold). The code, detail and coupling record
+    are kept on the job (they used to be dropped)."""
+    from .coupling import soft_king_fault
+
+    code = str(model.get("code") or "bar_fault")
+    soft = soft_king_fault(model)
+    coup = _coupling(ctx, key, job, reply, ordered, ident, ("king", slot))
+    led.bar_faulted(key, code, soft=soft, detail=str(model.get("detail") or ""),
+                    coupling=coup)
+    emit("verdict", "info", key, outcome=outcome, code=code, soft=soft)
+    _log.warning("lane B arch job %s: %s (%s strike) %s: %s", key, outcome,
+                 "soft" if soft else "hard", code, str(model.get("detail") or "")[:300])
+    return "bar_fault"
+
+
+def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx, ident=None) -> str:
     """The arch king's re-check: the king sat in the entry slot, the lane D
     king is the reference. A king that cannot run (entry slot fault) is a
-    bar fault (vacated at the next fold, the existing fault path)."""
+    bar fault (vacated at the next fold, the existing fault path; a
+    non-gross batch_coupled is a soft strike, owner 2026-12-29)."""
     reply = _reply(out, key)
     ent = reply.get("entry") or {}
     if not ent.get("ok"):
-        led.bar_faulted(key, str(ent.get("code") or "bar_fault"))
-        emit("verdict", "info", key, outcome="defence_bar_fault", code=ent.get("code"))
-        return "bar_fault"
+        return _bar_fault(ctx, led, key, job, ent, ordered=ordered, ident=ident,
+                          outcome="defence_bar_fault", reply=reply, slot="entry")
     shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
     ref_q, king_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "base_q")
     if ref_q is None or entry_forecast_problem(ref_q, shapes) is not None:
@@ -1057,7 +1158,12 @@ def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx) -> str:
                draw_seed=(job.get("pins") or {}).get("draw_seed"),
                window_ids_sha256=(job.get("pins") or {}).get("window_ids_sha256"),
                audit_max_rel=ent.get("audit_max_rel"))
+    coup = _coupling(ctx, key, job, reply, ordered, ident, ("king", "entry"))
+    if coup is not None:
+        row["coupling"] = coup
     led.judged(key, row)
+    if coup is not None:
+        led.get(key)["coupling"] = coup
     emit("verdict", "ok", key, outcome="defence", lost=row["lost"])
     return "judged"
 
@@ -1067,11 +1173,16 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     reply = _reply(out, key)
     king = reply.get("king")
     if job["king_kind"] == "arch" and isinstance(king, dict) and not king.get("ok"):
-        led.bar_faulted(key, str(king.get("code") or "bar_fault"))
-        emit("verdict", "info", key, outcome="bar_fault", code=king.get("code"))
-        return "bar_fault"
+        return _bar_fault(ctx, led, key, job, king, ordered=ordered, ident=ident,
+                          outcome="bar_fault", reply=reply, slot="king")
     ent = reply.get("entry") or {}
     prov = _provenance(ctx, key, job, art, ident, reply, facts)
+    # owner 2026-12-29 (.coupling): the entry's and the king's flagged
+    # windows (measured values, window ids, the GPU), on the row and the job
+    coup = _coupling(ctx, key, job, reply, ordered, ident, ("entry", "entry"), ("king", "king"))
+    if coup is not None:
+        prov["coupling"] = coup
+        led.get(key)["coupling"] = coup
     if not ent.get("ok"):
         code = str(ent.get("code") or "entry_fault")
         row = verdict_row(entry_fault_verdict(code), hotkey=job["hotkey"], uid=job["uid"],

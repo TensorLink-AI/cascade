@@ -503,6 +503,11 @@ class LaneBMixin:
             # owner 2026-12-28: [lane_b_arch] judging_paused = no crown; judged
             # rows stay judged and fold after unpause (crown.fold ``paused``)
             paused = bool(getattr(rt.cfg, "judging_paused", False))
+            # owner 2026-12-29 ~04:15: the one-shot owner reinstate (applied
+            # once, while paused too; crown.fold / .reinstate)
+            reinstate = {"reinstate": str(getattr(rt.cfg, "reinstate_king", "") or ""),
+                         "reinstate_reason": str(getattr(rt.cfg, "reinstate_reason", "")
+                                                 or "")}
             if paused:
                 held = len(Ledger(self._lane_b()).to_fold(int(block)))
                 emit("fold", "info", "", reason="judging_paused", held=held)
@@ -514,7 +519,7 @@ class LaneBMixin:
                 rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
                             lane_d_king_digest="", terms=rt.terms(self.cfg.lane_b),
                             strikes=rt.cfg.bar_fault_strikes, reference_digest=ref_d,
-                            paused=paused)
+                            paused=paused, **reinstate)
             else:
                 king_d = rt.lane_d_king_digest()
                 if not king_d:
@@ -522,7 +527,7 @@ class LaneBMixin:
                     return []
                 rows = fold(self._lane_b(), boundary=int(block), round_id=str(round_id),
                             lane_d_king_digest=king_d, terms=rt.terms(self.cfg.lane_b),
-                            strikes=rt.cfg.bar_fault_strikes, paused=paused)
+                            strikes=rt.cfg.bar_fault_strikes, paused=paused, **reinstate)
         if rows:
             emit("fold", "ok", "", rows=len(rows),
                  crowned=sum(1 for r in rows if r.get("crowned")))
