@@ -268,6 +268,11 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
         hl = {(h["digest"] if n == "house" else e[n]["digest"]): v
               for n, v in hidden_level.items()}
     kw = _public(monkeypatch, block_hash, level, dis, cfg, hidden=hidden, hidden_level=hl)
+    if dis is not None and hidden is None:
+        # re-audit 2 (L5): the retro's record through the box's own resumable
+        # _retro_half (a fake eval host answering from the same replies)
+        kw["public_scores"]["disguise_retro"] = _retro_record(
+            cfg, state, kw["public_scores"]["disguise"]["replies"], boundary, block_hash)
     uid_of = {e[n]["hotkey"]: u for n, u in UID.items()}
     ents = [e[n] for n in entries]
     if offloaded:
@@ -275,6 +280,34 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
     out = settle(cfg, boundary, d, ents, h, fc, uid_of, state, block_hash, **kw)
     assert out.report is not None
     return out, json.loads(state.read_text()), e
+
+
+class _RetroHost:
+    def __init__(self, replies):
+        self.replies = replies
+
+    def aug_scores(self, dg, **kw):
+        rep = self.replies.get(dg)
+        if rep is None:
+            return {"ok": False, "code": "aug_failed", "detail": "no forecast"}
+        want = set(kw["aug"]["score_groups"])
+        rows = [r for r in rep["rows"] if r["aug_family"] in want]
+        return {"ok": True, "rows": rows, "windows": len(rows)}
+
+
+def _retro_record(cfg, state, replies, boundary, block_hash):
+    from types import SimpleNamespace
+
+    from cascade.validator import lane_d_disguise as LD
+    from cascade.validator.lane_d_inputs import LaneDInputsSource
+
+    src = LaneDInputsSource.__new__(LaneDInputsSource)
+    src.cfg = SimpleNamespace(lane_d=cfg)
+    src.state_path = str(state)
+    src._eval_host = _RetroHost(replies)
+    models = {d: 4096 for d in LD.chain_digests(LD.crown_index(state))}
+    return src._retro_half((models, {}), boundary=int(boundary), block_hash=block_hash,
+                           draws=[], keep=None, cap=4, horizon=64, armed=[4096])
 
 
 def _host(cfg, boundary, pool_dir, ents, h, fc_all, uid_of, state, defers=True):
@@ -455,9 +488,9 @@ def test_e_a_missing_chain_king_leaves_the_replay_incomplete_and_retried(tmp_pat
     rr = st["disguise_retro"]
     assert rr["state"] == "testing" and rr["outcome"] is None
     # re-audit N2: a king missing once everything else is scored counts a try
-    assert rr["attempts"][-1]["state"] == "incomplete" and "absent" in \
+    assert rr["attempts"][-1]["state"] == "incomplete" and "unscored" in \
         rr["attempts"][-1]["why"]
-    assert rr["king_tries"] == {e["p1"]["digest"]: 1}
+    assert rr["counters"]["king_tries"] == {e["p1"]["digest"]: 1}
     assert rep_court_paid(s1.report)
     got = _old(tmp_path / "o", s1.report)
     assert got["burn"] is None, got
@@ -718,3 +751,10 @@ def test_o_a_bar_that_is_not_the_rules_holds_the_duels_and_keeps_paying(tmp_path
     assert st["entries"][A]["status"] == "pending"
     assert rep["king_after"]["digest"] == s0.report["king_after"]["digest"]
     assert all(s["uid"] is not None for s in rep["pay"]["court"])
+    # re-audit 2 (L5): the frozen checker on the held report (its own config
+    # carries the same d_margin, as a satellite's would)
+    _has("09f19baa")
+    tree = old_tree(tmp_path / "o")
+    got = run_old_checker(tree, rep, old_raw(**{**PUB, "d_margin": 0.01}),
+                          fixture_key("signer").ss58_address, tmp_path / "o")
+    assert got["burn"] is None and got["transient"] == "", got

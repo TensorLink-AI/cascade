@@ -2660,8 +2660,11 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         pub = disguise.disguised_pub(
             pub, public_scores.get("disguise") if isinstance(public_scores, dict) else None,
             cfg=cfg, block_hash=str(boundary_block_hash), digests=sorted(forecasts),
-            # owner review 2026-12-29: a bar's unscored copy is the bar's loss
-            bars=(str(state["king"]["digest"]), str(state["house"]["digest"])))
+            # owner review 2026-12-29: a bar's unscored copy is the bar's loss;
+            # re-audit 2 (M5): the cohort's REAL bars, KING_D only (lane D
+            # cohorts' bars = [KING_D], DEC-CA-0076), so the house as a
+            # challenger never moves another pair's unit
+            bars=(str(state["king"]["digest"]),))
     pub_arr: dict[str, object] = {}
 
     def pub_of(dg: str):

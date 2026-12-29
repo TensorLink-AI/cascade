@@ -509,6 +509,34 @@ def savez_streamed(path: Path, items) -> None:
                 npf.write_array(fh, np.asanyarray(arr), allow_pickle=False)
 
 
+def _prefetch_reference(ctx, key: str, job: Mapping, ordered, shadow_ws, defence: bool
+                        ) -> None:
+    """The disguised copies' reference forecasts, before the rental (re-audit
+    2, M3); kept in ``ctx.extra["dis_ref_q"][key]`` for :class:`_Disguise`.
+    Enforce: a failure is ``reference_unavailable`` (ours, retried before
+    any pod); shadow: recorded by the rule (no copies scored)."""
+    from . import disguise as DR
+
+    mode = DR.mode(ctx.cfg)
+    if mode == "off" or defence or job.get("role"):
+        return
+    wins = list(shadow_ws) if mode == "shadow" else [w for h, w in ordered if h == DIS]
+    fetch = (ctx.extra or {}).get("dis_reference")
+    if not wins or not callable(fetch):
+        return
+    try:
+        got = fetch(wins)
+    except Exception as e:  # noqa: BLE001 — infrastructure, never the entry's
+        if mode == "enforce":
+            raise JobFailed("reference_unavailable", f"{type(e).__name__}: {e}"[:200]) \
+                from None
+        _log.warning("lane B arch: %s reference prefetch failed in shadow (%s)", key,
+                     type(e).__name__)
+        ctx.extra.setdefault("dis_ref_q", {})[key] = False      # never refetched late
+        return
+    ctx.extra.setdefault("dis_ref_q", {})[key] = got
+
+
 def _rerun_pool(ctx, ordered, plain: list, copies: Sequence[Mapping]) -> list:
     """The plain positions the fresh launch may re-run as decoys / audits.
     ``public_source = "lane_d_cut"`` (owner 2026-12-29): every plain window
@@ -1080,6 +1108,11 @@ def run_job(ctx: JobContext, key: str) -> str:
             ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
                                                          tmp / "req", king_art=king_art)
             shadow_ws = facts.pop(SHADOW_FACT, [])
+        # re-audit 2 (M3): the reference (Timestral) forecasts on the copies are
+        # fetched HERE, before any pod is rented and outside the box lock, so a
+        # lane D step holding the eval host never keeps a paid pod idle; a
+        # failure is ours (reference_unavailable: retried, never charged)
+        _prefetch_reference(ctx, key, job, ordered, shadow_ws, defence)
         if pod is None:
             try:
                 pod = ctx.provider.rent(sku=ctx.cfg.pod_sku, image=ctx.cfg.pod_image,
@@ -1494,6 +1527,13 @@ class _Disguise:
         """The reference (Timestral) forecasts on the copies. Infrastructure
         only: enforce raises :class:`JobFailed` ``reference_unavailable``
         (ours: retried, never charged); shadow records it."""
+        pre = ((self.ctx.extra or {}).get("dis_ref_q") or {}).pop(self.key, None)
+        if pre is False:
+            self.error = self.error or "reference: the prefetch failed"
+            return
+        if pre is not None and len(pre) == len(self.wins):
+            self.ref_q = pre                     # fetched before the rental (M3)
+            return
         fetch = (self.ctx.extra or {}).get("dis_reference")
         try:
             if not callable(fetch):

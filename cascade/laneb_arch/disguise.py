@@ -676,7 +676,8 @@ def chain_R(state, crowns: Sequence[Mapping], *, genesis: str) -> dict[str, floa
 
 def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
            forecasts: Mapping[str, object], base_q, horizon: int, seed: str,
-           crowns: Sequence[Mapping] | None = None, ref_q=None) -> dict:
+           crowns: Sequence[Mapping] | None = None, ref_q=None,
+           keep: set | frozenset = frozenset()) -> dict:
     """Walk the chain (:func:`cascade.shared.disguise.walk`). ``forecasts``:
     ``{digest: per-window arrays}`` for every scored model (the genesis
     reference under ``genesis``), or ``{"crash": code}`` for a king that
@@ -698,6 +699,10 @@ def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
 
     def judge(crown: Mapping, king: str) -> dict:
         c = str(crown["challenger"])
+        if c in keep or king in keep:
+            # re-audit 2: unscorable for a cause not its own: the original verdict
+            return {"status": SD.JUDGED, "wins": True, "kept": "original verdict",
+                    "margin": bar}
         cq, kq = forecasts.get(c), forecasts.get(king)
         if isinstance(cq, Mapping) and cq.get("crash"):
             return {"status": SD.CRASH, "why": f"challenger crash: {cq['crash']}"}
@@ -776,20 +781,20 @@ def begin(state, *, settlement: int, genesis: str) -> dict:
     return rec
 
 
-def decide(state, *, settlement: int, outcome: Mapping, reopen: bool = False) -> dict:
+def decide(state, *, settlement: int, outcome: Mapping, status_quo: bool = False) -> dict:
     """Record a COMPLETE replay (``decided``): the survivor, the kings with no
-    standing crown and every step; the next fold applies it. ``reopen``
-    (re-audit N6, the attempt cap): a survivor whose original win cannot be
-    restored fails too and the slot reopens against the reference."""
+    standing crown and every step; the next fold applies it. ``status_quo``
+    (re-audit 2, the attempt cap for a cause that is not a king's): nothing
+    changes; the sitting king (or the vacant slot) stays, nothing fails."""
     rec = run_record(state)
     if rec is None or rec.get("state") != TESTING:
         raise ValueError("no disguise retro run is testing")
+    if status_quo:
+        sit = (getattr(state, "wins", None) or {}).get(SLOT)
+        cur = str(getattr(sit, "rebased_pointer", "") or "")
+        outcome = {**dict(outcome), "survivor": cur or str(rec["genesis"]), "failed": [],
+                   "status_quo": True}
     surv = str(outcome["survivor"])
-    if reopen and surv != str(rec["genesis"]) and reinstate_win(state, surv) is None:
-        outcome = {**dict(outcome), "survivor": str(rec["genesis"]),
-                   "failed": list(outcome.get("failed") or []) + [surv],
-                   "passed": [d for d in outcome.get("passed") or [] if d != surv]}
-        surv = str(rec["genesis"])
     if surv != str(rec["genesis"]) and reinstate_win(state, surv) is None:
         # owner review 2026-12-29: a survivor with no original win to restore
         # would vacate the slot and restore nothing under a "reinstated" row

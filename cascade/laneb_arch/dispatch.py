@@ -127,6 +127,19 @@ HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (sh
 # chunks of this many windows, the shared request lock released between them
 REFERENCE_CHUNK = 1000
 REFERENCE_LOCK_POLL_S = 15
+# re-audit 2 (M3): a lane B call may wait out a whole lane D step for the lock
+# (its retro budget, disguise_retro_step_seconds 2400, plus the settlement's
+# own calls); the wait is added to the call's bound
+LANE_D_STEP_WAIT_S = 4800
+
+
+def _priority_poll(lock: str, argv: Sequence[str]) -> str:
+    """``argv`` under the shared eval-host lock with lane D's PRIORITY: a
+    non-blocking poll (``flock -n``, exit 75 = busy) every
+    :data:`REFERENCE_LOCK_POLL_S`, so a waiting lane D call always goes first."""
+    run = " ".join(shlex.quote(a) for a in ["flock", "-n", "-E", "75", lock, *argv])
+    return (f"while :; do {run}; rc=$?; [ $rc -ne 75 ] && break; "
+            f"sleep {REFERENCE_LOCK_POLL_S}; done; exit $rc")
 
 
 class _Chunks(Sequence):
@@ -478,13 +491,15 @@ class HostWindows:
             args += ["--public-cache-dir", self.cfg.eval_public_cache_dir]
         if self.cfg.eval_public_cache_budget_bytes:
             args += ["--public-cache-budget-bytes", str(self.cfg.eval_public_cache_budget_bytes)]
-        argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "flock", lock,
-                host.remote_python, "-m", "cascade.laneb_arch.host_windows", *args]
+        # re-audit 2 (M3): lane D's priority on the shared lock here too
+        argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + LANE_D_STEP_WAIT_S),
+                "sh", "-c", _priority_poll(lock, [host.remote_python, "-m",
+                                                  "cascade.laneb_arch.host_windows", *args])]
         cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p "
                f"{shlex.quote(self.cfg.eval_cache_dir.rstrip('/') + '/laneb_arch')} && "
                + " ".join(shlex.quote(a) for a in argv))
         proc = self._ssh(host, cmd, payload=json.dumps(request, sort_keys=True).encode(),
-                         timeout=float(self.cfg.host_timeout_s))
+                         timeout=float(self.cfg.host_timeout_s) + LANE_D_STEP_WAIT_S)
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
                  if ln.strip()]
         try:
@@ -544,12 +559,11 @@ class HostWindows:
             # it NON-blocking (flock -n, exit 75 = busy) every 15 s, so a lane D
             # call that is waiting always gets the lock first; the whole wait
             # stays inside ``bound``
-            run = " ".join(shlex.quote(a) for a in [
-                "flock", "-n", "-E", "75", lock, host.remote_python, "-P", "-m",
-                "cascade.laneb_arch.host_reference", "--in", rin, "--out", rout])
-            loop = (f"while :; do {run}; rc=$?; [ $rc -ne 75 ] && break; "
-                    f"sleep {REFERENCE_LOCK_POLL_S}; done; exit $rc")
-            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound), "sh", "-c", loop]
+            loop = _priority_poll(lock, [host.remote_python, "-P", "-m",
+                                         "cascade.laneb_arch.host_reference", "--in", rin,
+                                         "--out", rout])
+            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + LANE_D_STEP_WAIT_S),
+                    "sh", "-c", loop]
             cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p {shlex.quote(base)} && "
                    f"cat > {shlex.quote(rin)} && "
                    + " ".join(shlex.quote(a) for a in argv)
@@ -558,7 +572,8 @@ class HostWindows:
 
             with open(req, "rb") as fh:
                 proc = self._run(build_ssh_argv(host, cmd), stdin=fh, capture_output=True,
-                                 timeout=float(self.cfg.host_timeout_s), check=False)
+                                 timeout=float(self.cfg.host_timeout_s) + LANE_D_STEP_WAIT_S,
+                                 check=False)
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(req)
@@ -1667,17 +1682,33 @@ class Dispatcher:
                             log.error("laneb_disguise_retro_undecidable %s tries=%d cap=%d",
                                       e, n, cap)
                             if n >= cap:
+                                # re-audit 2 (M4): the record gap is ours: past the
+                                # cap the STATUS QUO stands (the sitting king keeps
+                                # the slot; nothing fails, nothing reopens)
                                 DR.decide(st, settlement=int(boundary), outcome=out,
-                                          reopen=True)
-                                log.error("laneb_disguise_retro_stuck cause=cap: the slot "
-                                          "reopens against the reference")
+                                          status_quo=True)
+                                log.error("laneb_disguise_retro_stuck cause=cap: survivor "
+                                          "not restorable; the status quo stands")
                             else:
                                 DR.note_try(st, settlement=int(boundary), why=str(e))
                     else:
-                        # re-audit N2: every incomplete retro is alerted
-                        log.error("laneb_disguise_retro_stuck boundary=%s cause=%s", boundary,
-                                  str(out.get("why"))[:200])
-                        DR.note_try(st, settlement=int(boundary), why=str(out.get("why")))
+                        # re-audit N2: every incomplete retro is alerted; re-audit 2:
+                        # past the cap the retro completes with the STATUS QUO
+                        rec_ = DR.run_record(st) or {}
+                        n = int(rec_.get("infra_tries") or 0) + 1
+                        rec_["infra_tries"] = n
+                        cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
+                        log.error("laneb_disguise_retro_stuck boundary=%s cause=%s tries=%d "
+                                  "cap=%d", boundary, str(out.get("why"))[:200], n, cap)
+                        if n >= cap and DR.run_record(st) is not None:
+                            DR.decide(st, settlement=int(boundary), outcome={
+                                "survivor": ref, "failed": [], "passed": [], "steps": []},
+                                status_quo=True)
+                            log.error("laneb_disguise_retro_stuck cause=cap: the retro "
+                                      "completes with the status quo")
+                        else:
+                            DR.note_try(st, settlement=int(boundary),
+                                        why=str(out.get("why")))
                     self.v._persist_lane_b()
         except Exception as e:  # noqa: BLE001 — retried at the next boundary
             log.error("lane B arch: disguise retro at %d failed (%s: %s); retried", boundary,
@@ -1774,10 +1805,10 @@ class Dispatcher:
         if short:
             return incomplete(f"disguise_short {DR.family_counts(wins, groups)}")
         commitment = HD.commitment(hidden)
-        kings, crash = [], {}
+        kings, crash, keep = [], {}, set()
         for c in crowns:
             d = str(c["challenger"])
-            if any(k[1] == d for k in kings) or d in crash:
+            if any(k[1] == d for k in kings) or d in crash or d in keep:
                 continue
             try:
                 kdir = fetch_entry(self.arch_vault, str(c["hotkey"]), d,
@@ -1802,8 +1833,13 @@ class Dispatcher:
                               d[:16], e.code, n, cap)
                     if n < cap:
                         return incomplete(f"artifact_refused:{e.code} for {d[:16]} (retry)")
-                    log.error("laneb_disguise_retro_stuck cause=cap king=%s fails its crown",
-                              d[:16])
+                    # re-audit 2 (M4): a rule changed since its crown is never a
+                    # failed crown: past the cap that crown keeps its original
+                    # verdict (CRIT)
+                    log.error("laneb_disguise_retro_stuck cause=cap king=%s keeps its original "
+                              "verdict (refused under today's rules)", d[:16])
+                    keep.add(d)
+                    continue
                 crash[d] = {"crash": f"artifact_refused:{e.code}"}
                 continue
             kings.append((f"k{len(kings)}", d, kdir, art))
@@ -1818,6 +1854,14 @@ class Dispatcher:
                                    seed=DR.seed_of(p.block_hash, p.boundary, "retro_order"))
             ordered = got["order"]
             del wins
+            try:
+                # re-audit 2 (M3): the reference BEFORE any pod is rented (a
+                # reference failure is ours: retried, never a pod re-rent)
+                ref_q = self.host.reference(ordered, int(p.lane_d_cfg.horizon),
+                                            str(cfg.disguise_floor_reference or
+                                                "timestral-209m"))
+            except Exception as e:  # noqa: BLE001 — ours: retried
+                return incomplete(f"reference: {type(e).__name__}: {e}"[:300])
             label = f"laneb-dretro-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
             try:
                 pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label)
@@ -1844,20 +1888,13 @@ class Dispatcher:
                                             [(s, d) for s, d, _kd, _a in kings],
                                             horizon=int(p.lane_d_cfg.horizon), genesis=ref)
             fc.update(crash)
-            try:
-                # the reference (Timestral) on the same copies: infrastructure
-                ref_q = self.host.reference(ordered, int(p.lane_d_cfg.horizon),
-                                            str(cfg.disguise_floor_reference or
-                                                "timestral-209m"))
-            except Exception as e:  # noqa: BLE001 — ours: retried
-                return incomplete(f"reference: {type(e).__name__}: {e}"[:300])
             checks = DR.run_checks(rep, [(s, d) for s, d, _kd, _a in kings], fc)
             checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
                                "audit_max_rel": None} for d, c in crash.items()})
             out = DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
                             forecasts=fc, base_q=base_q, horizon=int(p.lane_d_cfg.horizon),
                             seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns,
-                            ref_q=ref_q)
+                            ref_q=ref_q, keep=keep)
             out["run_checks"] = checks
             out["registry_sha256"] = (hidden or {}).get("registry_sha256")
             out["draw_commitment"] = commitment

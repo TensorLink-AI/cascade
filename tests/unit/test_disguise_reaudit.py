@@ -127,31 +127,77 @@ def test_every_stuck_retro_path_is_alerted_and_never_fails_a_crown(tmp_path, cap
                        king_d=B, state_path=state_path)
     assert got["cause"] == "registry" and alerted("registry")
     # scoring in progress: not stuck, never a try
-    out = run(_retro_in(pub, {H: 1.0, A: 0.9, B: 0.8}, complete=False)[1])
-    assert out["cause"] == "progress" and not LD.record(st).get("king_tries")
-    # infra never counted a try
-    assert not LD.record(st).get("king_tries")
+    ps2 = _retro_in(pub, {H: 1.0, A: 0.9, B: 0.8}, drop=(A,), complete=False)[1]
+    ps2["disguise_retro"]["pending"] = [A]                 # not reached yet, no failure
+    out = run(ps2)
+    assert out["cause"] == "progress"
+    # infra never counted a king's try
+    assert not (LD.record(st).get("counters") or {}).get("king_tries")
 
 
-def test_an_absent_chain_king_fails_its_crown_only_past_the_cap(tmp_path, caplog):
+def test_an_unscorable_chain_king_keeps_its_original_verdict_past_the_cap(tmp_path, caplog):
+    """Coordinator policy 2026-12-29: a king that is absent or that the eval
+    host keeps failing to score (not its own fault) counts a try per step;
+    past the cap the retro COMPLETES with that crown's ORIGINAL verdict and a
+    CRIT alert; it never fails the crown, never stalls."""
     caplog.set_level(logging.ERROR, logger="cascade.validator.lane_d_disguise")
     pub = _pub(30)
     state_path = _write_chain(tmp_path, [_crown(A, H, 1), _crown(B, A, 2)], H)
-    cfg, ps = _retro_in(pub, {H: 1.0, A: 0.9, B: 0.8}, drop=(A,))
     cfg = _cfg(disguise_hidden_k=0, disguise_retro_max_attempts=3, bootstrap_B=200)
+    for case in ("absent", "host_fails"):
+        _cfg_, ps = _retro_in(pub, {H: 1.0, A: 0.9, B: 0.8}, drop=(A,),
+                              complete=case == "absent")
+        if case == "absent":
+            ps["disguise_retro"]["absent"] = {A: "no armed context <= its 2048"}
+        else:
+            ps["disguise_retro"].update(pending=[A], errors={A: "checkpoint_unavailable: x"})
+        st = _state()
+        LD.begin(st, cfg, 9)
+        for n in (1, 2):
+            out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=9,
+                               public_scores=ps, king_d=B, state_path=state_path)
+            assert out["state"] == D.INCOMPLETE and out["cause"] == "unscored", case
+            assert LD.record(st)["counters"]["king_tries"] == {A: n}
+        out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=9, public_scores=ps,
+                           king_d=B, state_path=state_path)
+        assert out["state"] == D.COMPLETE and A not in out["failed"], case
+        assert out["kept_unscorable"] == [A]
+        step = next(x for x in out["steps"] if x["challenger"] == A)
+        assert step["wins"] is True and step["kept"]
+        assert any("cause=cap" in r.getMessage() for r in caplog.records)
+
+
+def test_a_house_king_with_no_crown_store_completes_at_once(tmp_path):
+    state_path = _write_chain(tmp_path, [], None)
+    st = _state(king=H)
+    st["king"]["house"] = True
+    out = LD.run_retro(cfg=_cfg(), state=st, mode="enforce", boundary=9, public_scores={},
+                       king_d=H, state_path=state_path)
+    assert out["state"] == D.COMPLETE and out["failed"] == [] and out["steps"] == []
+
+
+def test_infra_repins_after_two_and_completes_with_the_status_quo_past_the_cap(tmp_path):
+    state_path = _write_chain(tmp_path, [_crown(A, H, 1), _crown(B, A, 2)], H)
+    cfg = _cfg(disguise_hidden_k=0, disguise_retro_max_attempts=3)
     st = _state()
     LD.begin(st, cfg, 9)
-    for n in (1, 2):
-        out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=9,
-                           public_scores=ps, king_d=B, state_path=state_path)
-        assert out["state"] == D.INCOMPLETE and out["cause"] == "absent"
-        assert LD.record(st)["king_tries"] == {A: n}
-    out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=9, public_scores=ps,
-                       king_d=B, state_path=state_path)
-    assert out["state"] == D.COMPLETE and A in out["failed"]
-    step = next(s for s in out["steps"] if s["challenger"] == A)
-    assert step["status"] == D.CRASH
-    assert any("cause=cap" in r.getMessage() for r in caplog.records)
+    pin = LD.record_dir(state_path) / "retro_pin.json"
+    pin.write_text("{}")
+    outs = []
+    for _ in range(3):
+        outs.append(LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=9,
+                                 public_scores={"disguise_retro": {"error": "no hidden draw"}},
+                                 king_d=B, state_path=state_path))
+        if len(outs) == 1:
+            assert pin.exists()                       # one failure: kept
+    assert not pin.exists()                           # two in a row: re-pinned
+    assert [o["state"] for o in outs] == [D.INCOMPLETE, D.INCOMPLETE, D.COMPLETE]
+    sq = outs[-1]
+    assert sq["survivor"] == B and sq["failed"] == [] and sq["status_quo"]
+    # applied, nothing moves and nothing burns
+    LD.evaluate(st, outcome=sq, boundary=9)
+    assert LD.apply(st, boundary=9, crowned=False, reward_prior_kings=2) is None
+    assert LD.burned(st) == {} and st["king"]["digest"] == B
 
 
 def test_a_chain_king_with_no_armed_context_is_recorded_absent(tmp_path, monkeypatch):
@@ -278,7 +324,10 @@ def test_the_signed_extension_carries_no_hidden_count():
 # ── N6: lane B exits by rule; the reference goes in chunks ──────────────────
 
 
-def test_lane_b_an_undecidable_survivor_reopens_the_slot_past_the_cap():
+def test_lane_b_past_the_cap_the_status_quo_stands():
+    """Re-audit 2 (M4): an undecidable survivor (our missing record) or a
+    retro that infrastructure keeps stopping completes with the STATUS QUO:
+    nothing fails, nothing reopens."""
     from cascade.laneb_arch import disguise as DR
     from cascade.shared.lane_b import LaneBState
 
@@ -287,11 +336,26 @@ def test_lane_b_an_undecidable_survivor_reopens_the_slot_past_the_cap():
     with pytest.raises(ValueError):
         DR.decide(st, settlement=900, outcome={"survivor": "x" * 64, "failed": [],
                                               "passed": ["x" * 64], "steps": []})
-    rec = DR.decide(st, settlement=900, outcome={"survivor": "x" * 64, "failed": [],
+    rec = DR.decide(st, settlement=900, outcome={"survivor": "x" * 64, "failed": ["y" * 64],
                                                 "passed": ["x" * 64], "steps": []},
-                    reopen=True)
-    assert rec["state"] == DR.DECIDED and rec["reinstate"] == ""
-    assert rec["survivor"] == "r" * 64 and "x" * 64 in rec["failed"]
+                    status_quo=True)
+    assert rec["state"] == DR.DECIDED and rec["failed"] == [] and rec["reinstate"] == ""
+    assert rec["survivor"] == "r" * 64                 # a vacant slot stays vacant
+
+
+def test_lane_b_a_kept_king_keeps_its_crown_in_the_walk():
+    from cascade.laneb_arch import disguise as DR
+
+    from .test_laneb_arch_disguise import RCFG, TERMS, _chain, _copies, _fc, _forecasts
+
+    st, A_, B_, C_ = _chain()
+    wins = _copies()
+    fc = _forecasts(wins, A_, B_, C_)
+    fc.pop(B_)                                         # B (the memoriser) not scorable
+    out = DR.replay(st, cfg=RCFG, terms=TERMS, genesis="f" * 64, windows=wins, forecasts=fc,
+                    base_q=_fc(wins, 0.5, 9), horizon=16, seed="t", ref_q=_fc(wins, 0.5, 19),
+                    keep={B_})
+    assert out["state"] == D.COMPLETE and B_ in out["passed"] and B_ not in out["failed"]
 
 
 def test_lane_b_reference_calls_go_in_chunks(monkeypatch):

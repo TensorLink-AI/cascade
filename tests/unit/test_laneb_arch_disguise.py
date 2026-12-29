@@ -1177,7 +1177,8 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
         return ({"ok": True, "dis_public": [H.split_record(w, f"d.{i}", arrays)
                                             for i, w in enumerate(wins)]}, arrays)
 
-    d.host = SimpleNamespace(windows=windows)
+    # re-audit 2 (M3): the reference is fetched before the rental
+    d.host = SimpleNamespace(windows=windows, reference=lambda wins, h, r="": [])
     monkeypatch.setattr(d, "host_request", lambda p, jobs, **kw: asked.append(kw) or {
         "public": None, "dis_public": {"draws": []}})
 

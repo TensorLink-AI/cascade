@@ -668,8 +668,11 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
   entry's and the bar's. A failure is ours (`reference_unavailable`,
   retried, never charged). The calls go in chunks of 1,000 windows, with the
   host's shared lock released between them, and lane D has priority on that
-  lock: lane B polls it non-blocking every 15 s (`flock -n`), so a waiting
-  lane D call always goes first and waits at most one chunk (~2 min). This
+  lock: lane B polls it non-blocking every 15 s (`flock -n`, the windows
+  request too), so a waiting lane D call always goes first and waits at most
+  one chunk (~2 min). A lane B call may wait out a whole lane D step (its
+  bound gains 4,800 s). A job's reference is fetched before its pod is
+  rented and outside the box lock, so no paid pod idles on it. This
   holds with lanes B and D flipped at the same boundary and several lane B
   pods. The floor's scale is the job's bar.
 - **Rows.** A disguised verdict passes only at `LCB >= disguise_margin`
@@ -682,12 +685,19 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
 - **Retro.** Hidden seeds as lane D, the registry pinned in the run record,
   a chained live half's se widened by the chain's own signed se (an unknown
   king is a retry, never a silent 0).
-  - An artifact refusal other than "cannot run" is retried and alerted. After
-    `disguise_retro_max_attempts` for that king it fails that crown by rule.
-  - A survivor with no original win to restore is never decided. After the
-    cap, the slot reopens against the reference.
+  - A rule changed since a crown is never a failed crown (owner 2026-12-29):
+    an artifact refusal other than "cannot run" is retried and alerted; past
+    `disguise_retro_max_attempts` for that king its crown KEEPS its original
+    verdict (CRIT alert) and the replay goes on.
+  - A survivor with no original win to restore is never decided; past the
+    cap the STATUS QUO stands (the sitting king keeps the slot; nothing
+    fails, nothing reopens).
   - Infrastructure (the vault, the pod, the reference, no hidden draw) is
-    alerted and retried, never a failed crown. Between `decided` and the
+    alerted and retried, never a failed crown; past the cap the retro
+    completes with the status quo. The reference is fetched before any pod
+    is rented, so a reference failure never re-rents a pod.
+  - A retro never stalls forever and never fails a crown for a cause that is
+    not the king's own (coordinator policy 2026-12-29). Between `decided` and the
   next fold the slot still pays the sitting king for that one settlement
   while new jobs already pair against the survivor (`effective_win`).
 

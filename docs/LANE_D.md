@@ -844,8 +844,8 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   clamped log-ratio (its clamp `+-log(1/window_ratio_floor) = +-log 2`) of
   two rows IS `x`, bit for bit (the box computes every verdict, shadow
   record and retro step through the same arithmetic). The floor's scale is
-  the bars' (`real.bars`), the same in the retro (the surviving king) and in
-  lane B (the job's bar). The
+  the bars' (`real.bars`: KING_D, the cohorts' only bar), the same in shadow,
+  in the retro (the surviving king) and in lane B (the job's bar). The
   REAL CRPS / MASE ride `extensions.disguise.real` (`models`, `reference`,
   `window_ids`), and our own audit re-encodes them to the signed rows
   (`ld_disguise`, alert class). Anything that reads `public.rows` of an
@@ -920,10 +920,16 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     unreadable crown report, crowns without a house genesis, a miner KING_D
     with no crown chain, KING_D off the chain, a registry change and nothing
     pinned yet.
-  - A chain king that cannot be scored for a cause of its own adds a try:
-    recorded absent (no armed context), or still missing once everything
-    else is scored. After `disguise_retro_max_attempts` (8) it fails its
-    crown (alerted).
+  - A retro never stalls forever and never fails a crown for a cause that is
+    not the king's own (coordinator policy 2026-12-29). A chain king the eval
+    host keeps failing to score (a non-miner code), or recorded absent (no
+    armed context), adds a try per step; past `disguise_retro_max_attempts`
+    (8) it is UNSCORABLE and keeps its original verdict (CRIT alert), and the
+    replay goes on. Infrastructure re-pins fresh copies after 2 failures in a
+    row and, past the cap, completes the retro with every original verdict.
+    A house KING_D with no crown chain completes at once (nothing to
+    replay). Only a king's own fault (a typed miner fault, non-finite copies)
+    fails its crown.
   - The shadow retro runs once, then every `disguise_retro_shadow_every`
     settlements when > 0. Every past run record schema is accepted, so a
     schema bump never re-runs an applied retro.
