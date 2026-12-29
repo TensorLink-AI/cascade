@@ -829,11 +829,12 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
 - **Per-window statistic, Timestral units.** On a disguised copy every
   model's score is `s = sqrt(CRPS * MASE)`; the statistic is
   `x = clip(y_opponent - y_challenger, +-log 2)` with
-  `y = min(s / d, 20) - 1` and `d = max(s_T, 0.1 * max s)`: `s_T` is
+  `y = min(s / d, 20) - 1` and `d = max(s_T, 0.1 * s_bar)`: `s_T` is
   mistralai/Timestral-209M on the same copy (the pin in
   `cascade/shared/retest_reference.py`, scored on every copy by the eval
-  host), and the floor `0.1 * max s` (the largest score of the compared
-  models on that copy; lane B's `base_floor`) stops a copy Timestral nails
+  host), and the floor `0.1 * s_bar` (the BARS' score on that copy: KING_D
+  and the house; never a challenger or a third entrant, so no entrant can
+  move anyone's unit; lane B's `base_floor`) stops a copy Timestral nails
   from turning a hair's difference into a full clip. A copy without a
   finite, positive Timestral score is dropped for every model (never a
   model's fault); Timestral missing altogether is infrastructure (the
@@ -842,9 +843,9 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   rows: `crps = mase = exp(y)` per model and copy, so the released checker's
   clamped log-ratio (its clamp `+-log(1/window_ratio_floor) = +-log 2`) of
   two rows IS `x`, bit for bit (the box computes every verdict, shadow
-  record and retro step through the same arithmetic). The floor's `max s` is
-  over every model with signed public rows on that copy (a per-model row
-  cannot carry a pairwise floor; the retro and lane B use the pair). The
+  record and retro step through the same arithmetic). The floor's scale is
+  the bars' (`real.bars`), the same in the retro (the surviving king) and in
+  lane B (the job's bar). The
   REAL CRPS / MASE ride `extensions.disguise.real` (`models`, `reference`,
   `window_ids`), and our own audit re-encodes them to the signed rows
   (`ld_disguise`, alert class). Anything that reads `public.rows` of an
@@ -853,9 +854,12 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
 - **Bar.** `disguise_margin = 0.03` in both lanes, for duels after the flip
   and for the retro. Lane D enforce needs the EFFECTIVE (overlaid) crown bar
   to equal it at every tenure (`d_margin_start = d_margin = disguise_margin`,
-  live overlays set 0.03) and `window_ratio_floor = 0.5`; otherwise every
-  enforce settlement is refused before anything is written (shadow records
-  `enforce_blocker`). Tenure is inherited across a retro swap (the frozen
+  live overlays set 0.03) and `window_ratio_floor = 0.5`; otherwise (and
+  when the hidden draw is missing) an enforce settlement HOLDS: nobody is
+  duelled (uncharged, the retro deferral's path) and a normal no-duel
+  report is signed, so the court keeps being paid (alert
+  `lane_d_disguise_hold`; shadow records `enforce_blocker`). Our own
+  misconfiguration never burns lane D. Tenure is inherited across a retro swap (the frozen
   checker requires it to continue); moot while the bar is flat.
 - **Bar faults.** A copy that KING_D (or the house as a second bar) did not
   score is signed as its loss (`y = 19`): every challenger wins that copy at
@@ -871,7 +875,12 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   entry test) AND declared history-only (`"history_levels": True`) AND
   passing the registry's load-time leak test (the target perturbed, the
   history must not move). The registry refuses every other transform for a
-  history-level build.
+  history-level build. Fewer eligible transforms than `disguise_hidden_k`
+  fails closed (`hidden pool short`), never a smaller draw. In shadow with
+  no hidden draw nothing is scored. Accepted risk (owner 2026-12-29): the
+  private transform code and the drawn names / seeds live on our own lane D
+  eval host, which builds the copies; a rented host's operator could read
+  them.
   A hidden copy's id is opaque, `aug|<parent>|h<seed>.<j>`; transform names
   stay on the box and our own eval host. No private dir, no salt or no
   eligible transform is refused (enforce: retried; shadow: nothing
@@ -883,19 +892,41 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   average over the groups. Disguise replies are cached on the box per
   (digest, context, copies key), so a retried settlement never forecasts a
   model twice and a crash recovery re-builds the same report.
-- **The retro.** On `disguise_retro_seeds = 3` seeds at the flip, each seed
-  = the public copies + that seed's hidden draw; a crown stands only on a
-  majority (`>= 2/3`). After the flip, one seed per settlement. The private
-  registry is frozen for the retro (its sha256 pinned in the signed run
-  record, a draw commitment per attempt; a changed registry is refused). The
-  surviving king's unscored copies are its loss; a chained live half carries
-  the chain's own sampling variance; an unreadable crown report or a KING_D
-  missing from the chain leaves the replay incomplete (re-scanned). After
-  `disguise_retro_max_attempts` (8) incomplete attempts a chain king with no
-  scores at all fails its crown (alert `lane_d_disguise_retro_stuck`). The
-  shadow retro runs once (then every `disguise_retro_shadow_every`
-  settlements when > 0). Every past run record schema is accepted, so a
-  schema bump never re-runs an applied retro.
+- **The retro.** On `disguise_retro_seeds = 3` seeds, each seed = the public
+  copies + that seed's hidden draw; a crown stands only on a majority
+  (`>= 2/3`). After the flip, one seed per settlement.
+  - **Pinned and resumable** (re-audit N3): the retro's copies are pinned to
+    its first boundary (its draws, block hash and 3-seed spec, fresh there;
+    `<state stem>_disguise/retro_pin.json`). Each settlement scores what is
+    missing in chunks of `disguise_retro_chunk_groups` (4) copy groups per
+    eval-host call and at most `disguise_retro_step_seconds` (2400) of
+    eval-host time per step, lock waits included; a call that would overrun
+    the budget is never started. Every reply is cached on the box per
+    (digest, copies key, code version) (`retro_replies/`), so nothing is
+    scored twice. The replay runs once everything is scored, and lane D
+    duels stay deferred while it is pending. If the eval host loses the
+    pinned cut, the retro re-pins on fresh copies (alerted); it never mixes
+    two copy sets.
+  - Judged members are never asked for the retro's seeds: only the chain
+    models and Timestral are.
+  - The private registry is frozen for the retro: its sha256 is pinned in the
+    signed run record with a draw commitment per attempt, and a changed
+    registry is refused.
+  - The surviving king's unscored copies are its loss. A chained live half
+    carries the chain's own sampling variance (each duel's windows clustered
+    by source).
+  - Infrastructure leaves the replay incomplete, is alerted every time
+    (`lane_d_disguise_retro_stuck`) and never fails a crown. That covers an
+    unreadable crown report, crowns without a house genesis, a miner KING_D
+    with no crown chain, KING_D off the chain, a registry change and nothing
+    pinned yet.
+  - A chain king that cannot be scored for a cause of its own adds a try:
+    recorded absent (no armed context), or still missing once everything
+    else is scored. After `disguise_retro_max_attempts` (8) it fails its
+    crown (alerted).
+  - The shadow retro runs once, then every `disguise_retro_shadow_every`
+    settlements when > 0. Every past run record schema is accepted, so a
+    schema bump never re-runs an applied retro.
 - **For auditors.** A slot `uid null` / `burn_reason "deregistered"` after
   the flip is a retro burn (the true reason is in
   `extensions.disguise_retro`); an auditor that passes the metagraph `uid_of`

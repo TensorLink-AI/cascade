@@ -123,6 +123,30 @@ LAUNCH_CANDIDATES = 4
 # a host that passes it also passes the handshake's host_memory check.
 LIUM_POD_RAM_FRACTION = 0.75
 HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (shared)
+# re-audit N6: the lane B reference forecasts go to the lane D eval host in
+# chunks of this many windows, the shared request lock released between them
+REFERENCE_CHUNK = 1000
+
+
+class _Chunks(Sequence):
+    """Per-window arrays over several chunks' (lazy) sequences, in order."""
+
+    def __init__(self, parts) -> None:
+        self._parts = list(parts)
+        self._at = []
+        for k, part in enumerate(self._parts):
+            self._at += [(k, j) for j in range(len(part))]
+
+    def __len__(self) -> int:
+        return len(self._at)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        k, j = self._at[int(i)]
+        return self._parts[k][j]
+
+
 # owner review 2026-12-29: the artifact refusals that mean a past king CANNOT
 # RUN (a retro crash: its crown fails); any other refusal is a rule that may
 # have changed since its crown (retried and alerted, never a failed crown)
@@ -477,6 +501,17 @@ class HostWindows:
 
     def reference(self, windows: Sequence[Mapping], horizon: int | None,
                   reference: str = "timestral-209m"):
+        """:meth:`_reference_chunk` over chunks of :data:`REFERENCE_CHUNK`
+        windows (re-audit N6): each chunk takes and releases the eval host's
+        shared lock, so a lane D step waits at most one chunk (~2 min), never
+        a whole job's copies."""
+        wins = list(windows)
+        parts = [self._reference_chunk(wins[i:i + REFERENCE_CHUNK], horizon, reference)
+                 for i in range(0, len(wins), REFERENCE_CHUNK)]
+        return _Chunks(parts)
+
+    def _reference_chunk(self, windows: Sequence[Mapping], horizon: int | None,
+                         reference: str = "timestral-209m"):
         """Owner 2026-12-29 ~13:00 (the duel rule): the pinned reference's
         forecasts on ``windows`` (the disguised copies), from the lane D eval
         host (:mod:`.host_reference`; histories only go out, one at a time
@@ -1613,10 +1648,26 @@ class Dispatcher:
                                  survivor=str(out["survivor"])[:16],
                                  failed=len(out["failed"]))
                         except ValueError as e:
-                            # owner review 2026-12-29: nothing to restore: retried
-                            log.error("laneb_disguise_retro_undecidable %s", e)
-                            DR.note_try(st, settlement=int(boundary), why=str(e))
+                            # owner review 2026-12-29: nothing to restore: retried;
+                            # re-audit N6: past the cap the slot REOPENS by rule
+                            # (the survivor's crown cannot be restored), alerted
+                            rec_ = DR.run_record(st) or {}
+                            n = int(rec_.get("undecidable_tries") or 0) + 1
+                            rec_["undecidable_tries"] = n
+                            cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
+                            log.error("laneb_disguise_retro_undecidable %s tries=%d cap=%d",
+                                      e, n, cap)
+                            if n >= cap:
+                                DR.decide(st, settlement=int(boundary), outcome=out,
+                                          reopen=True)
+                                log.error("laneb_disguise_retro_stuck cause=cap: the slot "
+                                          "reopens against the reference")
+                            else:
+                                DR.note_try(st, settlement=int(boundary), why=str(e))
                     else:
+                        # re-audit N2: every incomplete retro is alerted
+                        log.error("laneb_disguise_retro_stuck boundary=%s cause=%s", boundary,
+                                  str(out.get("why"))[:200])
                         DR.note_try(st, settlement=int(boundary), why=str(out.get("why")))
                     self.v._persist_lane_b()
         except Exception as e:  # noqa: BLE001 — retried at the next boundary
@@ -1723,6 +1774,9 @@ class Dispatcher:
                 kdir = fetch_entry(self.arch_vault, str(c["hotkey"]), d,
                                    self.cfg.work_dir / "entries" / d)
             except Exception as e:  # noqa: BLE001 — ours (the vault): retried
+                # re-audit N2: infrastructure (never a failed crown), alerted
+                log.error("laneb_disguise_retro_stuck cause=fetch king=%s %s", d[:16],
+                          type(e).__name__)
                 return incomplete(f"fetch {d[:16]}: {type(e).__name__}")
             try:
                 # the caps were checked at its crown: never re-capped here
@@ -1730,11 +1784,17 @@ class Dispatcher:
                                   contexts=tuple(int(x) for x in p.lane_d_cfg.contexts))
             except ArtifactRefused as e:
                 if str(e.code) not in RETRO_CANNOT_RUN:
-                    # owner review 2026-12-29: a refusal under TODAY's rules (config
-                    # change since its crown) never fails a crown: retried, alerted
-                    log.error("laneb_disguise_retro_refusal king=%s code=%s (a rule changed "
-                              "since its crown? not a crown failure)", d[:16], e.code)
-                    return incomplete(f"artifact_refused:{e.code} for {d[:16]} (retry)")
+                    # owner review 2026-12-29: a refusal under TODAY's rules (a rule
+                    # change since its crown) is retried and alerted; re-audit N6:
+                    # past the attempt cap it fails that crown by rule
+                    n = self._retro_king_try(d, f"artifact_refused:{e.code}")
+                    cap = int(getattr(cfg, "disguise_retro_max_attempts", 8))
+                    log.error("laneb_disguise_retro_refusal king=%s code=%s tries=%d cap=%d",
+                              d[:16], e.code, n, cap)
+                    if n < cap:
+                        return incomplete(f"artifact_refused:{e.code} for {d[:16]} (retry)")
+                    log.error("laneb_disguise_retro_stuck cause=cap king=%s fails its crown",
+                              d[:16])
                 crash[d] = {"crash": f"artifact_refused:{e.code}"}
                 continue
             kings.append((f"k{len(kings)}", d, kdir, art))
@@ -1785,11 +1845,10 @@ class Dispatcher:
             checks = DR.run_checks(rep, [(s, d) for s, d, _kd, _a in kings], fc)
             checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
                                "audit_max_rel": None} for d, c in crash.items()})
-            capped = self._retro_capped()
             out = DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
                             forecasts=fc, base_q=base_q, horizon=int(p.lane_d_cfg.horizon),
                             seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns,
-                            ref_q=ref_q, absent_is_crash=capped)
+                            ref_q=ref_q)
             out["run_checks"] = checks
             out["registry_sha256"] = (hidden or {}).get("registry_sha256")
             out["draw_commitment"] = commitment
@@ -1815,21 +1874,30 @@ class Dispatcher:
                     emit("terminate", "fail", key, err=type(e).__name__)
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def _retro_capped(self) -> bool:
-        """Owner review 2026-12-29: the enforce retro's attempt cap
-        (``disguise_retro_max_attempts``): past it a past king with no
-        forecasts at all fails its crown, and every attempt is alerted."""
+    def _retro_king_try(self, digest: str, why: str) -> int:
+        """Re-audit N2/N6: one more attempt a past king could not be judged for
+        a cause of its OWN (``why``); returns its count. Infrastructure never
+        counts. Shadow (no run record) counts beside the state."""
         from . import disguise as DR
 
         with self.access.lock:
             rec = DR.run_record(self.access.state())
-            n = int((rec or {}).get("n_tries") or 0)
-        cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
-        if rec is not None and n >= cap:
-            log.error("laneb_disguise_retro_stuck tries=%d cap=%d (absent kings now fail "
-                      "their crown)", n, cap)
-            return True
-        return False
+            if rec is None:
+                p = Path(self.rt.state_dir) / DR.SIDE_DIR / "retro_tries.json"
+                try:
+                    tries = json.loads(p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    tries = {}
+                tries[str(digest)] = int(tries.get(str(digest), 0)) + 1
+                with contextlib.suppress(OSError):
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(json.dumps(tries, sort_keys=True), encoding="utf-8")
+                return int(tries[str(digest)])
+            t = rec.setdefault("king_tries", {})
+            t[str(digest)] = int(t.get(str(digest), 0)) + 1
+            rec.setdefault("king_why", {})[str(digest)] = str(why)[:120]
+            self.v._persist_lane_b()
+            return int(t[str(digest)])
 
     def _retro_registry(self, sha: str) -> str:
         """Owner review 2026-12-29: the private registry is FROZEN for the

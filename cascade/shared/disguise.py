@@ -102,11 +102,11 @@ LIVE_EXACT, LIVE_CHAINED = "exact", "chained"
 X_CLIP = math.log(2.0)
 RATIO_CAP = 20.0
 # owner review 2026-12-29: the unit is floored, d = max(s_T, REF_FLOOR * the
-# largest compared score), so a copy Timestral nails (s_T ~ 0) cannot turn a
-# hair's difference into a full clip. 0.1 is lane B's base_floor (stats.py
-# base_skill_x: denominator >= 0.1 x the bar's CRPS): the floor binds only when
-# Timestral beats the best compared model by more than 10x on that copy, where
-# a difference then counts at most 10x its relative size.
+# BARS' score) (re-audit N1: the bars only, KING_D and the house; never a
+# challenger or a third entrant), so a copy Timestral nails (s_T ~ 0) cannot
+# turn a hair's difference into a full clip. 0.1 is lane B's base_floor
+# (stats.py base_skill_x: denominator >= 0.1 x the bar's CRPS): the floor binds
+# only when Timestral beats the bar by more than 10x on that copy.
 REF_FLOOR = 0.1
 DISGUISE_MARGIN = 0.03
 # the hidden disguises: per settlement ONE seed of HIDDEN_K private
@@ -161,9 +161,13 @@ def models_scale(scores: Sequence[tuple]) -> np.ndarray:
 
 
 def pair_scale(bar: tuple, mem: tuple) -> np.ndarray:
-    """``max(s_opponent, s_challenger)`` per window (NaN-safe)."""
-    a, b = score_of(*bar), score_of(*mem)
-    return np.fmax(a, b)
+    """The floor's scale of one duel (re-audit N1, 2026-12-29): the BAR's
+    score only (the opponent: KING_D, the house, lane B's bar), so no
+    challenger and no third model can move anyone's unit; a bar that
+    inflates its own score loses those copies at the clip. ``mem`` is
+    accepted for the call shape and never read."""
+    del mem
+    return score_of(*bar)
 
 
 def units(crps, mase, ref_crps, ref_mase, scale=None) -> np.ndarray:
@@ -227,8 +231,10 @@ def encoded_rows_problems(report: Mapping) -> list[str]:
             c = np.asarray([np.nan if v is None else v for v in m["crps"]], dtype=np.float64)
             k = np.asarray([np.nan if v is None else v for v in m["mase"]], dtype=np.float64)
             got[str(dg)] = (c, k)
-        sc = models_scale(list(got.values()))
         blamed = {str(d) for d in real.get("blamed") or ()}
+        bars = [str(d) for d in real.get("bars") or real.get("blamed") or ()]
+        sc = models_scale([got[d] for d in bars if d in got]) if any(
+            d in got for d in bars) else None
         for dg, (c, k) in got.items():
             enc[dg] = encode(c, k, rc, rm, sc, blame=dg in blamed)
     except (KeyError, TypeError, ValueError) as e:
@@ -411,6 +417,20 @@ def chain_paths(crowns: Sequence[Mapping], *, genesis: str,
     return out
 
 
+def cluster_var_of_mean(x, clusters) -> float:
+    """The variance of ``mean(x)`` with windows correlated inside their source
+    cluster (re-audit N7): ``sum_g (sum_{i in g} (x_i - mean))^2 / n^2``."""
+    x = np.asarray(x, dtype=np.float64)
+    n = int(x.size)
+    if n < 2:
+        return 0.0
+    r = x - float(np.mean(x))
+    tot: dict = {}
+    for v, g in zip(r.tolist(), list(clusters), strict=True):
+        tot[g] = tot.get(g, 0.0) + v
+    return float(sum(v * v for v in tot.values()) / (n * n))
+
+
 def shift_var(paths: Mapping[str, frozenset], var_of: Mapping[str, float], a: str,
               b: str) -> float:
     """The variance of ``R(a) - R(b)``: the measurements on one root path and
@@ -493,7 +513,7 @@ __all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DEFAULT_PER_
            "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
            "RETRY", "X_CLIP", "chain_paths", "chained_means", "check_families",
            "check_floor_reference", "check_hidden_k", "check_margin", "check_mode",
-           "check_retro_seeds", "denominator", "encode", "encoded_rows_problems",
-           "equal_family_ids", "group_of", "hidden_label", "hidden_seed", "is_hidden", "majority",
-           "models_scale", "pair_scale", "reference_ok", "score_of", "shift_var", "timestral_x",
-           "units", "walk", "widen_lcb"]
+           "check_retro_seeds", "cluster_var_of_mean", "denominator", "encode",
+           "encoded_rows_problems", "equal_family_ids", "group_of", "hidden_label", "hidden_seed",
+           "is_hidden", "majority", "models_scale", "pair_scale", "reference_ok", "score_of",
+           "shift_var", "timestral_x", "units", "walk", "widen_lcb"]

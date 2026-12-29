@@ -54,12 +54,13 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
         pool = R.disguise_pool(reg, EntryRule.of(cfg))
     except Exception as e:  # noqa: BLE001 — scrubbed: a private error may name a transform
         return None, scrub(e)
-    if not pool:
-        return None, "no eligible hidden transform (admitted and history-only)"
+    if len(pool) < k:
+        # re-audit N5: never a smaller k than configured (fail closed)
+        return None, (f"hidden pool short: {len(pool)} eligible < disguise_hidden_k "
+                      f"(admitted, history-only, leak-tested)")
     draws = R.hidden_draws(salt, tag=f"{HIDDEN_TAG}:{lane}", block_hash=str(block_hash),
                            pool=pool, k=k, seeds=int(seeds))
-    return {"private_dir": d, "registry_sha256": reg.sha256, "k": min(k, len(pool)),
-            "seeds": draws}, ""
+    return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws}, ""
 
 
 class HiddenBuildError(RuntimeError):

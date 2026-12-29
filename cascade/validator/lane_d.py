@@ -2380,7 +2380,8 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2026-12-29 ~13:00: the duel rule (box side)
                                 "disguise_margin", "disguise_hidden_k",
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
-                                "disguise_retro_max_attempts"})
+                                "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
+                                "disguise_retro_step_seconds"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -2640,13 +2641,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        int(cfg.horizon), sorted(forecasts))
     from . import lane_d_disguise as disguise
 
-    if pub is not None and disguise.enforced(cfg):
-        # owner review 2026-12-29: the EFFECTIVE crown bar and clamp must be
-        # the rule's, else a released checker re-derives other clears
-        # (fail closed: infrastructure, retried, nothing written)
-        why = disguise.bar_problem(cfg, int(state.get(KING_TENURE_KEY, 0)))
-        if why:
-            raise LaneDPublicError("public_missing", f"disguise enforce refused: {why}")
+    # re-audit N5 (2026-12-29): the rule cannot be signed (the EFFECTIVE crown
+    # bar / clamp is not the rule's, or the hidden draw is missing): HOLD, i.e.
+    # duel nobody (the retro deferral's path, uncharged) and sign a normal
+    # no-duel report, so KING_D's court keeps being paid; alerted. Never a
+    # refused settlement (an abandoned boundary burns lane D)
+    disguise_hold = disguise.hold_problem(
+        cfg, int(state.get(KING_TENURE_KEY, 0)),
+        public_scores.get("disguise") if isinstance(public_scores, dict) else None) \
+        if pub is not None else None
+    if disguise_hold:
+        disguise.log.error("lane_d_disguise_hold settlement %d: %s (nothing duelled; the "
+                           "court is paid as it stands)", boundary, disguise_hold)
+    if pub is not None and disguise.enforced(cfg) and not disguise_hold:
         # owner 2026-12-28 ~23:40: the public half IS the disguised copies
         # (signed as the public rows; a released checker re-derives the same
         # verdicts). Missing copies: infrastructure, refused before any write.
@@ -2702,7 +2709,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     crown_bar = cfg.crown_bar(tenure)
     # dry run 2026-12-29: the pending disguise retro defers every duel
     # (retro_defers; decided on the prior state, so a recovery re-derives it)
-    retro_defer = retro_defers(state, cfg)
+    retro_defer = retro_defers(state, cfg) or bool(disguise_hold)
     phase = {"cfg": cfg, "boundary": boundary, "boundary_ts": boundary_ts,
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,

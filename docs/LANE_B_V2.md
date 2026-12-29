@@ -666,7 +666,9 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
   under the host's request lock), which forecasts the pinned Timestral-209M;
   the box scores those forecasts with lane B's own scorer, exactly as the
   entry's and the bar's. A failure is ours (`reference_unavailable`,
-  retried, never charged). The floor's `max s` is the pair's.
+  retried, never charged). The calls go in chunks of 1,000 windows, with the
+  host's shared lock released between them, so a lane D step waits at most
+  one chunk. The floor's scale is the job's bar.
 - **Rows.** A disguised verdict passes only at `LCB >= disguise_margin`
   (3%): a row with `1% <= LCB < 3%` is signed `passed = false`, so the
   frozen 890fe6d1 rule `passed => LCB >= gain_margin` holds.
@@ -676,9 +678,13 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
   fresh launch, so no batch or position marks them.
 - **Retro.** Hidden seeds as lane D, the registry pinned in the run record,
   a chained live half's se widened by the chain's own signed se (an unknown
-  king is a retry, never a silent 0), an artifact refusal other than "cannot
-  run" retried and alerted (a rule changed since the crown is never a failed crown), a survivor
-  with no original win to restore never decided. Between `decided` and the
+  king is a retry, never a silent 0).
+  - An artifact refusal other than "cannot run" is retried and alerted. After
+    `disguise_retro_max_attempts` for that king it fails that crown by rule.
+  - A survivor with no original win to restore is never decided. After the
+    cap, the slot reopens against the reference.
+  - Infrastructure (the vault, the pod, the reference, no hidden draw) is
+    alerted and retried, never a failed crown. Between `decided` and the
   next fold the slot still pays the sitting king for that one settlement
   while new jobs already pair against the survivor (`effective_win`).
 

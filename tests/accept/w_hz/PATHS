@@ -72,3 +72,4 @@ tests/unit/test_lane_d_disguise.py
 # the 3-seed majority retro and the review fixes
 cascade/shared/disguise_hidden.py
 tests/unit/test_disguise_duel_rule.py
+tests/unit/test_disguise_reaudit.py

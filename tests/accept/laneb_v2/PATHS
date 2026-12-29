@@ -100,3 +100,4 @@ cascade/laneb_arch/service.py
 cascade/laneb_arch/dispatch.py
 cascade/laneb_arch/aug_adaptive.py
 tests/unit/test_disguise_duel_rule.py
+tests/unit/test_disguise_reaudit.py

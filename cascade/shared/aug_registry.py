@@ -324,27 +324,44 @@ def entry_passes(entry: Mapping | None, rule) -> bool:
     return bool(entry_verdict(test, rule)["pass"])
 
 
-def leaks_target(t: Transform, *, trials: int = 12, length: int = 512, horizon: int = 64,
-                 seed: int = 20261229) -> bool:
+def leaks_target(t: Transform, *, trials: int = 64, seed: int = 20261229) -> bool:
     """The load-time admission test of a transform that declares
-    history-only levels (owner review 2026-12-29): on synthetic series, the
-    SAME draw (same generator state) on the series and on the series with
-    its target replaced must give the SAME history. True = it leaks (or the
-    test could not run it at all)."""
+    history-only levels (owner review 2026-12-29; widened by the re-audit,
+    N7): on synthetic series of varied shape, length, horizon, channel count
+    and missing fraction, the SAME draw (same generator state) on the series
+    and on the series with its target replaced, and (pool transforms) with
+    every partner's target replaced too, must give the SAME history. True =
+    it leaks (or the test could not run it at all)."""
     rng = np.random.default_rng(seed)
     ran = 0
     for k in range(int(trials)):
-        C = max(1, int(t.min_channels)) + (k % 2 if t.min_channels <= 1 else 0)
-        N = max(int(length), int(t.min_length) + int(horizon))
-        L = N - int(horizon)
+        C = max(int(t.min_channels), 1 + int(rng.integers(0, 3)))
+        h = int(rng.integers(1, 97))
+        N = max(int(rng.integers(128, 1025)), int(t.min_length)) + h
+        L = N - h
         tt = np.arange(N, dtype=np.float64)
-        S = (10.0 + 3.0 * np.sin(2 * np.pi * tt / 24.0)[None, :]
+        shape = int(rng.integers(0, 3))
+        base = (np.sin(2 * np.pi * tt / float(rng.integers(5, 60))) if shape == 0 else
+                np.cumsum(rng.normal(0, 1, N)) if shape == 1 else
+                np.exp(np.sin(tt / 17.0)) * (1 + tt / N))
+        S = (float(rng.uniform(-5, 50)) + float(rng.uniform(0.5, 5.0)) * base[None, :]
              * np.arange(1, C + 1)[:, None] + rng.normal(0, 0.5, (C, N)))
+        miss = rng.random((C, L)) < float(rng.uniform(0.0, 0.3))
+        S[:, :L][miss] = np.nan
         S2 = S.copy()
-        S2[:, L:] = S[:, L:][:, ::-1] * 3.0 + 7.0 + rng.normal(0, 2.0, (C, N - L))
-        pool = [10.0 + rng.normal(0, 1.0, (C, N)) for _ in range(3)] if t.needs_pool else ()
+        S2[:, L:] = S[:, L:][:, ::-1] * float(rng.uniform(-3, 3)) + float(rng.uniform(-9, 9)) \
+            + rng.normal(0, 2.0, (C, h))
+        pool = pool2 = ()
+        if t.needs_pool:
+            parts = []
+            for _j in range(3):
+                hp = int(rng.integers(1, 2 * h + 2))
+                y = 10.0 + rng.normal(0, 1.0, (C, L + hp))
+                parts.append({"window_id": f"p{_j}", "history": y[:, :L], "target": y[:, L:]})
+            parts2 = [{**w, "target": np.asarray(w["target"]) * -2.0 + 30.0} for w in parts]
+            pool, pool2 = T.WindowPool(parts), T.WindowPool(parts2)
         X1, _r1 = apply_checked(t, S, np.random.default_rng(1000 + k), pool, L)
-        X2, _r2 = apply_checked(t, S2, np.random.default_rng(1000 + k), pool, L)
+        X2, _r2 = apply_checked(t, S2, np.random.default_rng(1000 + k), pool2, L)
         if X1 is None or X2 is None:
             continue
         ran += 1

@@ -281,6 +281,12 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
             cut_cache.store(key, wins, {"info": [dict(info)]})
         info = {**info, "cached": False}
     t1 = time.monotonic()
+    groups = spec.get("score_groups")
+    if groups is not None:
+        # re-audit N3 (the resumable retro): one call scores only these copy
+        # groups (the copies themselves are built and cached once, ``key``)
+        want = {str(g) for g in groups}
+        wins = [w for w in wins if str(w["aug_family"]) in want]
     by_h: dict[int, list[dict]] = {}
     for w in wins:
         by_h.setdefault(int(np.shape(w["target"])[-1]), []).append(w)

@@ -338,7 +338,12 @@ def test_the_box_plan_fails_closed_and_scrubs_its_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "admitted", lambda reg_, rule: [])
     got, why = HD.plan(cfg, block_hash=HASH, seeds=1, lane="lane_d",
                        env={R.SALT_ENV: "ab" * 32})
-    assert got is None and "no eligible" in why
+    assert got is None and "hidden pool short" in why and "secret" not in why
+    # re-audit N5: fewer eligible transforms than k fails closed (never a smaller k)
+    monkeypatch.setattr(R, "admitted", lambda reg_, rule: ["secretwarp"])
+    got, why = HD.plan(cfg, block_hash=HASH, seeds=1, lane="lane_d",
+                       env={R.SALT_ENV: "ab" * 32})
+    assert got is None and why.startswith("hidden pool short: 1 eligible")
     monkeypatch.setattr(R, "admitted", lambda reg_, rule: sorted(reg_.transforms))
     got, why = HD.plan(cfg, block_hash=HASH, seeds=3, lane="lane_d",
                        env={R.SALT_ENV: "ab" * 32})

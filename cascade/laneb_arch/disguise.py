@@ -676,8 +676,7 @@ def chain_R(state, crowns: Sequence[Mapping], *, genesis: str) -> dict[str, floa
 
 def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
            forecasts: Mapping[str, object], base_q, horizon: int, seed: str,
-           crowns: Sequence[Mapping] | None = None, ref_q=None,
-           absent_is_crash: bool = False) -> dict:
+           crowns: Sequence[Mapping] | None = None, ref_q=None) -> dict:
     """Walk the chain (:func:`cascade.shared.disguise.walk`). ``forecasts``:
     ``{digest: per-window arrays}`` for every scored model (the genesis
     reference under ``genesis``), or ``{"crash": code}`` for a king that
@@ -703,8 +702,6 @@ def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
         if isinstance(cq, Mapping) and cq.get("crash"):
             return {"status": SD.CRASH, "why": f"challenger crash: {cq['crash']}"}
         if cq is None:
-            if absent_is_crash:
-                return {"status": SD.CRASH, "why": "challenger absent (attempt cap)"}
             return {"status": SD.RETRY, "why": f"{c[:16]} not scored"}
         if kq is None or (isinstance(kq, Mapping) and kq.get("crash")):
             return {"status": SD.RETRY, "why": f"king {king[:16]} not scored"}
@@ -779,13 +776,20 @@ def begin(state, *, settlement: int, genesis: str) -> dict:
     return rec
 
 
-def decide(state, *, settlement: int, outcome: Mapping) -> dict:
+def decide(state, *, settlement: int, outcome: Mapping, reopen: bool = False) -> dict:
     """Record a COMPLETE replay (``decided``): the survivor, the kings with no
-    standing crown and every step; the next fold applies it."""
+    standing crown and every step; the next fold applies it. ``reopen``
+    (re-audit N6, the attempt cap): a survivor whose original win cannot be
+    restored fails too and the slot reopens against the reference."""
     rec = run_record(state)
     if rec is None or rec.get("state") != TESTING:
         raise ValueError("no disguise retro run is testing")
     surv = str(outcome["survivor"])
+    if reopen and surv != str(rec["genesis"]) and reinstate_win(state, surv) is None:
+        outcome = {**dict(outcome), "survivor": str(rec["genesis"]),
+                   "failed": list(outcome.get("failed") or []) + [surv],
+                   "passed": [d for d in outcome.get("passed") or [] if d != surv]}
+        surv = str(rec["genesis"])
     if surv != str(rec["genesis"]) and reinstate_win(state, surv) is None:
         # owner review 2026-12-29: a survivor with no original win to restore
         # would vacate the slot and restore nothing under a "reinstated" row
@@ -803,7 +807,6 @@ def note_try(state, *, settlement: int, why: str) -> None:
     if rec is not None and rec.get("state") == TESTING:
         rec["tries"] = (list(rec.get("tries") or []) + [{"settlement": int(settlement),
                                                           "why": str(why)[:300]}])[-32:]
-        rec["n_tries"] = int(rec.get("n_tries") or 0) + 1
 
 
 def pending(state) -> dict | None:

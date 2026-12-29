@@ -49,7 +49,10 @@ def trend(S, rng, pool=(), hist_len=None):
 
 def borrow(S, rng, pool=(), hist_len=None):
     j = int(rng.integers(0, len(pool)))
-    P = np.asarray(pool[j], dtype=np.float64)
+    # history levels: a partner contributes only its history (+ the copy's h)
+    h = None if hist_len is None else S.shape[1] - int(hist_len)
+    P = np.asarray(pool.series(j, h) if h is not None and hasattr(pool, "series")
+                   else pool[j], dtype=np.float64)
     L = min(S.shape[1], P.shape[1])
     out = S.copy()
     w = float(rng.uniform(0.05, 0.2))

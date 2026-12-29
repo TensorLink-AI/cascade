@@ -226,6 +226,12 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                            "rows": rr}
         out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
                            "replies": replies, "errors": {}, "codes": {}}
+        # re-audit N3: the retro's own pinned, fully scored copies (here the
+        # same copy set, as the box's resumable _retro_half hands it over)
+        out["disguise_retro"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
+                                 "replies": replies, "errors": {}, "codes": {},
+                                 "complete": True, "pending": [], "absent": {},
+                                 "pin": {"boundary": 0, "block_hash": block_hash}}
     return {"public_indexes": {src: src for src in PUBLIC_SOURCES}, "public_scores": out}
 
 
@@ -448,8 +454,10 @@ def test_e_a_missing_chain_king_leaves_the_replay_incomplete_and_retried(tmp_pat
     s1, st, e = _run(tmp_path, monkeypatch, drop=("p1",))
     rr = st["disguise_retro"]
     assert rr["state"] == "testing" and rr["outcome"] is None
-    assert rr["attempts"][-1]["state"] == "incomplete" and "no disguised scores" in \
+    # re-audit N2: a king missing once everything else is scored counts a try
+    assert rr["attempts"][-1]["state"] == "incomplete" and "absent" in \
         rr["attempts"][-1]["why"]
+    assert rr["king_tries"] == {e["p1"]["digest"]: 1}
     assert rep_court_paid(s1.report)
     got = _old(tmp_path / "o", s1.report)
     assert got["burn"] is None, got
@@ -692,14 +700,21 @@ def test_n_a_king_that_cannot_score_its_copies_loses_them_and_never_stops_the_la
     assert got["burn"] is None, got
 
 
-def test_o_the_enforce_settle_refuses_a_bar_that_is_not_the_rules(tmp_path, monkeypatch):
-    """Owner review 2026-12-29: the EFFECTIVE crown bar must be
-    disguise_margin at the report's tenure, else a released checker would
-    re-derive other clears: refused before anything is written."""
-    from cascade.validator.lane_d import LaneDPublicError
-
+def test_o_a_bar_that_is_not_the_rules_holds_the_duels_and_keeps_paying(tmp_path,
+                                                                         monkeypatch):
+    """Re-audit N5: the EFFECTIVE crown bar must be disguise_margin at the
+    report's tenure, else a released checker would re-derive other clears.
+    The settlement HOLDS: nobody is duelled (uncharged), a normal no-duel
+    report is signed, the court is paid as it stands; never an abandoned
+    boundary that would burn lane D."""
     lv = {"king": 1.0, "alice": 1.0}
-    _run(tmp_path, monkeypatch, dis_level=lv)
-    with pytest.raises(LaneDPublicError, match="crown bar"):
-        _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
-             write_state=False, dis_level=lv, d_margin=0.01)
+    s0, _st0, e = _run(tmp_path, monkeypatch, dis_level=lv)
+    s1, st, _ = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level=lv, d_margin=0.01)
+    rep = s1.report
+    A = e["alice"]["digest"]
+    assert rep["verdicts"] == [] and rep["crowned"] is None
+    assert {"digest": A, "reason": "pending_floor"} in rep["skipped"]
+    assert st["entries"][A]["status"] == "pending"
+    assert rep["king_after"]["digest"] == s0.report["king_after"]["digest"]
+    assert all(s["uid"] is not None for s in rep["pay"]["court"])

@@ -272,6 +272,11 @@ class LaneDConfig:
     # owner review 2026-12-29: incomplete enforce retro attempts before a chain
     # king with no scores fails its crown (alerted: lane_d_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
+    # re-audit N3: the retro is scored in chunks of copy groups per eval-host
+    # call, at most disguise_retro_step_seconds of eval-host time (lock waits
+    # included) per settlement, resumed from the box's reply cache next step
+    disguise_retro_chunk_groups: int = 4
+    disguise_retro_step_seconds: int = 2400
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -591,7 +596,12 @@ def _disguise(ld: dict) -> dict:
                                                 hi=10_000),
             "disguise_retro_max_attempts": _int(ld.get("disguise_retro_max_attempts", 8),
                                                 "disguise_retro_max_attempts", lo=1,
-                                                hi=1_000)}
+                                                hi=1_000),
+            "disguise_retro_chunk_groups": _int(ld.get("disguise_retro_chunk_groups", 4),
+                                                "disguise_retro_chunk_groups", lo=1, hi=64),
+            "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),
+                                                "disguise_retro_step_seconds", lo=60,
+                                                hi=10_800)}
 
 
 def _honest_panel(raw) -> tuple:

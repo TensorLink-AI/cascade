@@ -112,7 +112,7 @@ REQUEST_SCHEMA = "lane-d-disguise-request/3"
 RECORD_SCHEMA = "lane-d-disguise/2"
 CROWNS_SCHEMA = "lane-d-disguise-crowns/1"
 RETRO_SCHEMA = "lane-d-disguise-retro/1"
-ENCODING = ("crps = mase = exp(min(s / max(s_T, 0.1 * max_models s), 20) - 1), "
+ENCODING = ("crps = mase = exp(min(s / max(s_T, 0.1 * max_bars s), 20) - 1), "
             "s = sqrt(crps * mase)")
 RETRO_KEY = "disguise_retro"          # the state's run record
 FAULTS_KEY = "disguise_bar_faults"    # {digest: enforce settlements with an unscored copy}
@@ -213,6 +213,10 @@ def check_disguise_request(spec) -> dict:
     D.check_families(spec.get("families"))
     if spec.get("hidden") is not None:
         HD.check_spec(spec["hidden"])
+    sg = spec.get("score_groups")
+    if sg is not None and (not isinstance(sg, list) or not sg
+                           or not all(isinstance(g, str) for g in sg)):
+        raise ValueError("disguise spec score_groups must be a non-empty list of groups")
     if not isinstance(spec.get("honest", []), list):
         raise ValueError("disguise spec honest must be a list of pins")
     return spec
@@ -478,10 +482,11 @@ def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
             cs.append(float(r["crps"]) if ok else float("nan"))
             ms.append(float(r["mase"]) if ok else float("nan"))
         real[dg] = {"crps": cs, "mase": ms}
-    # the unit's floor scale: the largest score of every signed model on the
-    # copy (a per-model row can carry nothing pairwise; owner review 12-29)
-    scale = D.models_scale([(np.asarray(v["crps"]), np.asarray(v["mase"]))
-                            for v in real.values()]) if real else None
+    # the unit's floor scale: the BARS' score only (re-audit N1, 2026-12-29:
+    # KING_D and the house; a challenger or a third entrant never moves it)
+    bar_list = [dg for dg in digests if dg in set(bars)]
+    scale = D.models_scale([(np.asarray(real[d]["crps"]), np.asarray(real[d]["mase"]))
+                            for d in bar_list]) if bar_list else None
     blamed: dict[str, int] = {}
     for dg in digests:
         cs, ms = real[dg]["crps"], real[dg]["mase"]
@@ -552,18 +557,19 @@ def extension_record(dpub: Mapping, cfg) -> dict:
             "id_form": "aug|<parent window id>|<family or h<seed>.<j>>",
             "parents_dropped_as": "public_cell_balance (not judged)",
             "rule": {"statistic": "clip(y_o - y_c, +-log 2), y = min(s / d, R) - 1, "
-                                  "d = max(s_T, ref_floor * max_models s)",
+                                  "d = max(s_T, ref_floor * max_bars s)",
                      "reference": ref.get("digest"), "ratio_cap": D.RATIO_CAP,
                      "ref_floor": D.REF_FLOOR,
-                     "clip": D.X_CLIP, "margin": float(cfg.disguise_margin),
-                     "hidden_k": int(cfg.disguise_hidden_k)},
+                     "clip": D.X_CLIP, "margin": float(cfg.disguise_margin)},
             "encoding": ENCODING,
             "real": {"window_ids": [str(w["window_id"]) for w in dpub.get("windows") or []],
                      "reference": {"crps": ref.get("crps"), "mase": ref.get("mase")},
                      "models": {dg: {k: [None if not math.isfinite(float(x)) else float(x)
                                          for x in v[k]] for k in ("crps", "mase")}
                                 for dg, v in (dpub.get("_real") or {}).items()},
-                     # the bars, whose unscored copies are signed as their loss
+                     # the bars: the floor's scale, and whose unscored copies
+                     # are signed as their loss
+                     "bars": sorted(dpub.get("_blamed") or {}),
                      "blamed": sorted(dpub.get("_blamed") or {}),
                      "bar_faults": dict(sorted((dpub.get("_blamed") or {}).items()))}}
 
@@ -919,14 +925,20 @@ def _add_crown(idx: dict, c: dict) -> None:
         idx["genesis"] = c["opponent"]
 
 
-def replay_problem(idx: Mapping, king_d: str | None) -> str | None:
+def replay_problem(idx: Mapping, king_d: str | None, *, king_house: bool = False
+                   ) -> str | None:
     """Why the crown chain cannot be replayed yet (owner review 2026-12-29):
-    an unreadable crown report, or KING_D missing from the chain (its crown
-    would be lost and it would be swapped out as a PAID prior king)."""
+    an unreadable crown report, KING_D missing from the chain (its crown
+    would be lost and it would be swapped out as a PAID prior king), and
+    (re-audit N4) crowns without a house genesis, or a miner KING_D with no
+    crown chain at all (a pruned or rebuilt report store): never a partial
+    chain, never a burned KING_D."""
     if idx.get("unreadable"):
         return f"unreadable crown reports {list(idx['unreadable'])[:4]} (re-scanned)"
+    if idx.get("crowns") and not idx.get("genesis"):
+        return "crowns but no house genesis (pruned reports?)"
     if not idx.get("crowns"):
-        return None
+        return None if king_house else "a miner KING_D but no crown chain"
     if king_d is not None and str(king_d) not in chain_digests(idx):
         return f"KING_D {str(king_d)[:16]} is not in the crown chain"
     return None
@@ -943,7 +955,7 @@ def chain_digests(idx: Mapping) -> list[str]:
 
 
 def replay(idx: Mapping, *, dis_in: Mapping | None, copies: Sequence[Mapping], cfg,
-           boundary: int, absent_is_crash: bool = False) -> dict:
+           boundary: int, absent: set | frozenset = frozenset()) -> dict:
     """The chain walked under the rule on this settlement's copies (module
     docstring); ``walk``'s record plus ``genesis`` and the settings. Owner
     2026-12-29 ~13:00: each step is judged on EVERY seed of ``copies`` (the
@@ -952,8 +964,8 @@ def replay(idx: Mapping, *, dis_in: Mapping | None, copies: Sequence[Mapping], c
     stands on a majority of seeds (``>= 2/3``). Owner review 2026-12-29: the
     surviving king's unscored copies are its loss (blame, never a retry); a
     chained live half carries the chain's own sampling variance
-    (:func:`cascade.shared.disguise.widen_lcb`); ``absent_is_crash`` (the
-    attempt cap reached): a challenger with no scores at all fails its crown
+    (:func:`cascade.shared.disguise.widen_lcb`); ``absent`` (the attempt cap
+    reached): those challengers, with no scores at all, fail their crown
     instead of leaving the replay incomplete."""
     crowns = list(idx.get("crowns") or [])
     genesis = idx.get("genesis")
@@ -967,8 +979,9 @@ def replay(idx: Mapping, *, dis_in: Mapping | None, copies: Sequence[Mapping], c
     R = D.chained_means(crowns, genesis=str(genesis),
                         live_mean=lambda c: float(np.mean(xl[key[id(c)]])))
     paths = D.chain_paths(crowns, genesis=str(genesis))
-    var_of = {str(c["challenger"]): float(np.var(xl[i], ddof=1) / max(1, xl[i].size))
-              if xl[i].size > 1 else 0.0 for i, c in enumerate(crowns)}
+    # re-audit N7: each duel's live mean with its windows clustered by source
+    var_of = {str(c["challenger"]): D.cluster_var_of_mean(xl[i], c["clusters"])
+              for i, c in enumerate(crowns)}
     ref = floor_digest(cfg)
     seeds = list(range(n_seeds(copies)))
     per_seed = {j: seed_copies(copies, j) for j in seeds}
@@ -992,7 +1005,7 @@ def replay(idx: Mapping, *, dis_in: Mapping | None, copies: Sequence[Mapping], c
         for j in seeds:
             a_k, a_c, a_r = arr(king, j), arr(ch, j), arr(str(ref), j)
             if a_c is None:
-                if absent_is_crash:
+                if ch in absent:
                     return {"status": D.CRASH, "reason": "challenger_absent:attempt_cap"}
                 return {"status": D.RETRY, "why": f"no disguised scores for {ch[:16]}"}
             if a_c is False:
@@ -1115,6 +1128,135 @@ def pending(state: Mapping, cfg) -> bool:
     return enforced(cfg) and (rec is None or rec.get("state") == TESTING)
 
 
+# ── the retro's pinned copies and its reply cache (re-audit N3) ─────────────
+
+PIN_SCHEMA = "lane-d-disguise-retro-pin/1"
+_CODE_FILES = ("validator/lane_d_aug.py", "validator/lane_d_disguise.py",
+               "shared/aug_transforms.py", "shared/aug_registry.py",
+               "shared/disguise_hidden.py", "shared/disguise.py", "eval/lane_d_scorer.py")
+_CODE_VERSION: list[str] = []
+
+
+def code_version() -> str:
+    """sha256 of the code that builds and scores the copies (re-audit N7: a
+    cached reply from other code is never reused)."""
+    if not _CODE_VERSION:
+        import hashlib
+
+        root = Path(__file__).resolve().parents[1]
+        h = hashlib.sha256(b"lane-d-disguise-code/1")
+        for rel in _CODE_FILES:
+            with contextlib.suppress(OSError):
+                h.update(rel.encode() + b"\0" + (root / rel).read_bytes())
+        _CODE_VERSION.append(h.hexdigest())
+    return _CODE_VERSION[0]
+
+
+def _pin_path(state_path) -> Path:
+    return record_dir(state_path) / "retro_pin.json"
+
+
+def _retro_cache_dir(state_path) -> Path:
+    return record_dir(state_path) / "retro_replies"
+
+
+def clear_retro_pin(state_path) -> None:
+    """Drop the retro's pin and its cached replies (the retro is over, or its
+    copies are lost)."""
+    import shutil
+
+    if state_path is None:
+        return
+    with contextlib.suppress(OSError):
+        _pin_path(state_path).unlink()
+    shutil.rmtree(_retro_cache_dir(state_path), ignore_errors=True)
+
+
+def retro_pin(state_path, cfg, *, boundary: int, block_hash: str, draws, keep, cap: int,
+              horizon: int, armed) -> dict:
+    """The retro's copies, PINNED to its first boundary (re-audit N3): its
+    public draws, block hash, keep rule and ``disguise_retro_seeds``-seed
+    spec, made once (fresh at that boundary) and reused by every later step
+    until the retro is over. ``{"error"}`` when the hidden draw is missing
+    (no pin is made). The salt is only read here, once."""
+    p = _pin_path(state_path)
+    with contextlib.suppress(OSError, ValueError):
+        got = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(got, dict) and got.get("schema") == PIN_SCHEMA:
+            return got
+    spec = disguise_request(cfg, contexts=armed, block_hash=block_hash,
+                            seeds=int(getattr(cfg, "disguise_retro_seeds", 1) or 1))
+    if spec is None:
+        return {"error": "disguise off"}
+    if int(getattr(cfg, "disguise_hidden_k", 0) or 0) > 0 and spec.get("hidden") is None:
+        return {"error": f"no hidden draw ({spec.get('hidden_why')})"}
+    pin = {"schema": PIN_SCHEMA, "boundary": int(boundary), "block_hash": str(block_hash),
+           "draws": draws, "keep": keep, "cap": int(cap), "horizon": int(horizon),
+           "spec": host_spec(spec)}
+    d = p.parent
+    d.mkdir(parents=True, exist_ok=True)
+    tmp = d / ".retro_pin.tmp"
+    tmp.write_text(json.dumps(pin, sort_keys=True, default=_plain_default), encoding="utf-8")
+    os.replace(tmp, p)
+    log.warning("lane_d_disguise_retro_pinned boundary=%s seeds=%d", boundary,
+                hidden_seeds(pin["spec"]))
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _plain_default(o):
+    if isinstance(o, (np.integer,)):
+        return int(o)
+    if isinstance(o, (np.floating,)):
+        return float(o)
+    if isinstance(o, (set, tuple)):
+        return list(o)
+    raise TypeError(type(o).__name__)
+
+
+def retro_cache_key(pin: Mapping, digest: str, context: int, groups) -> str:
+    import hashlib
+
+    body = {"pin": [pin["boundary"], pin["block_hash"]],
+            "spec": json.dumps(pin["spec"], sort_keys=True), "digest": str(digest),
+            "context": int(context), "groups": [str(g) for g in groups],
+            "code": code_version()}
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
+
+
+def retro_cache_load(state_path, key: str) -> dict | None:
+    with contextlib.suppress(OSError, ValueError):
+        got = json.loads((_retro_cache_dir(state_path) / f"{key}.json").read_text(
+            encoding="utf-8"))
+        if isinstance(got, dict) and got.get("ok"):
+            return got
+    return None
+
+
+def retro_cache_store(state_path, key: str, reply: Mapping) -> None:
+    d = _retro_cache_dir(state_path)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f".{key}.tmp"
+        tmp.write_text(json.dumps(dict(reply), sort_keys=True), encoding="utf-8")
+        os.replace(tmp, d / f"{key}.json")
+    except (OSError, TypeError, ValueError) as e:
+        log.warning("lane_d_disguise_retro_cache_write_failed %s", type(e).__name__)
+
+
+def pseudo_pub(dis_r: Mapping) -> dict:
+    """The pinned boundary's kept parents, as the copies' rows name them (the
+    retro's own half; the settlement's public half is another draw)."""
+    seen: dict[str, dict] = {}
+    for rep in ((dis_r or {}).get("replies") or {}).values():
+        for r in rep.get("rows") or []:
+            par = str(r.get("parent"))
+            if par not in seen:
+                seen[par] = {"window_id": par, "source": str(r.get("source")),
+                             "family": str(r.get("family"))}
+    wins = [seen[k] for k in sorted(seen)]
+    return {"windows": wins, "_pos": {w["window_id"]: i for i, w in enumerate(wins)}}
+
+
 def _shadow_doc(state_path) -> tuple[Path, dict]:
     p = record_dir(state_path) / "retro_shadow.json"
     try:
@@ -1187,6 +1329,21 @@ def bar_problem(cfg, tenure: int) -> str | None:
     if not math.isclose(math.log(1.0 / float(cfg.window_ratio_floor)), D.X_CLIP,
                         rel_tol=0.0, abs_tol=1e-12):
         return f"window_ratio_floor {cfg.window_ratio_floor} != 0.5 (the +-log 2 clip)"
+    return None
+
+
+def hold_problem(cfg, tenure: int, dis_in: Mapping | None) -> str | None:
+    """Why an ENFORCE settlement holds its duels (re-audit N5): the effective
+    crown bar / clamp is not the rule's (:func:`bar_problem`), or the rule's
+    hidden draw is missing. ``None`` off / shadow or when the rule can run."""
+    if not enforced(cfg):
+        return None
+    why = bar_problem(cfg, tenure)
+    if why:
+        return why
+    spec = (dis_in or {}).get("spec") or {}
+    if int(getattr(cfg, "disguise_hidden_k", 0) or 0) > 0 and not hidden_seeds(spec):
+        return f"no hidden draw ({spec.get('hidden_why') or dis_in and dis_in.get('skipped')})"
     return None
 
 
@@ -1310,6 +1467,106 @@ def _plain(o):
 # ── the settlement step (settle_lane_d calls these) ─────────────────────────
 
 
+def _stuck(boundary, cause: str, **kw) -> dict:
+    """An incomplete retro, ALERTED every time (re-audit N2)."""
+    log.error("lane_d_disguise_retro_stuck boundary=%s cause=%s %s", boundary, cause,
+              " ".join(f"{k}={v}" for k, v in kw.items()))
+    return {"state": D.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+            "failed": [], "why": f"retro refused: {cause}", "cause": cause.split(":")[0]}
+
+
+def _king_tries(state: dict | None, state_path, mode: str) -> dict:
+    """``{digest: settlements its replay reached scoring without it}``: in the
+    enforce run record, else (shadow) beside the state."""
+    if mode == "enforce":
+        rec = record(state or {})
+        return rec.setdefault("king_tries", {}) if rec is not None else {}
+    p = record_dir(state_path) / "retro_shadow_tries.json"
+    with contextlib.suppress(OSError, ValueError):
+        got = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(got, dict):
+            return got
+    return {}
+
+
+def _save_shadow_tries(state_path, tries: Mapping) -> None:
+    p = record_dir(state_path) / "retro_shadow_tries.json"
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(dict(tries), sort_keys=True), encoding="utf-8")
+
+
+def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king_d: str,
+              state_path) -> dict:
+    """The retro replay on its PINNED copies (re-audit N2/N3/N4). Infra
+    (nothing pinned yet, scoring in progress, an unreadable crown report, a
+    registry change, no house genesis, KING_D off the chain) is retried and
+    alerted, never a failed crown. A chain king that cannot be scored for a
+    cause of its own (recorded absent, or still missing once everything else
+    is scored) adds a try; past ``disguise_retro_max_attempts`` it is treated
+    as absent and fails its crown (alerted)."""
+    dis_r = (public_scores or {}).get("disguise_retro") if isinstance(public_scores,
+                                                                      Mapping) else None
+    if not isinstance(dis_r, Mapping):
+        return _stuck(boundary, "no retro scores asked")
+    if dis_r.get("error"):
+        return _stuck(boundary, f"pin:{dis_r['error']}")
+    spec = dis_r.get("spec") or {}
+    frozen = freeze_problem(state if mode == "enforce" else None, cfg, spec)
+    if frozen is not None:
+        return _stuck(boundary, f"registry:{frozen}")
+    idx = crown_index(state_path)
+    king_house = bool((state.get("king") or {}).get("house"))
+    why = replay_problem(idx, king_d, king_house=king_house)
+    if why is not None:
+        return _stuck(boundary, f"chain:{why}")
+    if not dis_r.get("complete"):
+        # scoring in progress (time-boxed chunks): not stuck
+        log.warning("lane_d_disguise_retro_progress boundary=%s pending=%s", boundary,
+                    [str(d)[:16] for d in dis_r.get("pending") or []])
+        return {"state": D.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                "failed": [], "why": "retro scoring in progress", "cause": "progress",
+                "pending": list(dis_r.get("pending") or [])}
+    chain = chain_digests(idx)
+    replies = dis_r.get("replies") or {}
+    missing = [d for d in chain if d not in replies]
+    tries = _king_tries(state, state_path, mode)
+    cap = int(getattr(cfg, "disguise_retro_max_attempts", 8))
+    gone = set()
+    for d in missing:
+        tries[d] = int(tries.get(d, 0)) + 1
+        if tries[d] >= cap:
+            gone.add(d)
+    if mode != "enforce":
+        _save_shadow_tries(state_path, tries)
+    genesis = str(idx.get("genesis"))
+    if genesis in missing or str(king_d) in missing and str(king_d) not in gone:
+        return _stuck(boundary, "absent:genesis or KING_D unscored",
+                      tries={d[:16]: tries[d] for d in missing})
+    if set(missing) - gone:
+        return _stuck(boundary, "absent:chain kings unscored",
+                      tries={d[:16]: tries[d] for d in missing}, cap=cap)
+    if gone:
+        log.error("lane_d_disguise_retro_stuck boundary=%s cause=cap: absent kings fail "
+                  "their crown %s", boundary, [d[:16] for d in sorted(gone)])
+    answered = [d for d in chain if d in replies]
+    pin = dis_r.get("pin") or {}
+    ppub = pseudo_pub(dis_r)
+    copies, why = select_copies(dis_r, answered, cfg=cfg,
+                                block_hash=str(pin.get("block_hash")), pub=ppub)
+    if copies is None:
+        return _stuck(boundary, f"copies:{why}")
+    want = int(cfg.disguise_retro_seeds) if int(cfg.disguise_hidden_k) > 0 else 1
+    if n_seeds(copies) < want:
+        return _stuck(boundary, f"copies:{n_seeds(copies)} hidden seed(s) of {want}")
+    out = replay(idx, dis_in=dis_r, copies=copies, cfg=cfg, boundary=int(pin.get(
+        "boundary", boundary)), absent=gone)
+    out["registry_sha256"] = (spec.get("hidden") or {}).get("registry_sha256")
+    out["draw_commitment"] = HD.commitment(spec.get("hidden"))
+    out["pinned_boundary"] = pin.get("boundary")
+    return out
+
+
 def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapping,
                     pub: Mapping | None, public_scores: Mapping | None, crown_bar: float,
                     king_d: str, state_path, persisted: Mapping | None = None) -> dict | None:
@@ -1372,19 +1629,23 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             copies, why = select_copies(dis_in, scored, cfg=cfg, block_hash=str(block_hash),
                                         pub=pub) if scored else (None, "no judged model")
             if copies is None:
-                # no would-be verdicts; the retro and the floor still use the
-                # copies every chain model answered for
+                # no would-be verdicts (nothing judged, e.g. while the retro is
+                # pending): the retro runs on its own pinned copies (run_retro)
                 rec["verdicts_error"] = why
-                chain = chain_digests(crown_index(state_path))
-                copies, why2 = (select_copies(dis_in, chain, cfg=cfg, block_hash=str(block_hash),
-                                              pub=pub) if chain else (None, "no crown chain"))
-                if copies is None:
-                    rec["error"] = f"{why}; retro: {why2}"
+                if retro_runs(state, cfg, state_path=state_path, boundary=boundary):
+                    out = run_retro(cfg=cfg, state=state, mode=mode, boundary=boundary,
+                                    public_scores=public_scores, king_d=king_d,
+                                    state_path=state_path)
+                    rec["retro"] = _plain(out)
+                    if out.get("state") == D.COMPLETE:
+                        rec["retro_would"] = would_court(state, out,
+                                                         int(cfg.reward_prior_kings))
                     if mode == "enforce":
-                        evaluate(state, outcome={"state": D.INCOMPLETE, "why": rec["error"]},
-                                 boundary=boundary)
-                    return _finish(rec, state_path, mode)
-                scored = []
+                        evaluate(state, outcome=out, boundary=boundary)
+                    else:
+                        shadow_retro_mark(state_path, boundary,
+                                          complete=out.get("state") == D.COMPLETE)
+                return _finish(rec, state_path, mode)
             bars = {str(king_d)} | {str(c.get("house_digest")) for c in
                                     judged.get("cohorts") or [] if c.get("house_digest")}
             dpub = _pub_of(pub, dis_in, seed_copies(copies, 0), scored, KEEP_DROP,
@@ -1415,33 +1676,9 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
                                             crown_bar=crown_bar, king_d=king_d,
                                             boundary=boundary))
         if retro_runs(state, cfg, state_path=state_path, boundary=boundary):
-            spec = (dis_in or {}).get("spec") or {}
-            frozen = freeze_problem(state if mode == "enforce" else None, cfg, spec)
-            all_copies = dpub.get("_all_copies") or dpub["_copies"]
-            want = int(cfg.disguise_retro_seeds) if int(cfg.disguise_hidden_k) > 0 else 1
-            if frozen is None and n_seeds(all_copies) < want:
-                frozen = f"{n_seeds(all_copies)} hidden seed(s) of {want}"
-            idx = crown_index(state_path)
-            if frozen is None:
-                frozen = replay_problem(idx, king_d)
-            capped = False
-            if mode == "enforce":
-                tries = int((record(state) or {}).get("tries") or 0)
-                capped = tries >= int(cfg.disguise_retro_max_attempts)
-                if capped:
-                    # owner review 2026-12-29: the attempt cap: a chain king with
-                    # no scores at all now fails its crown; alerted every time
-                    log.error("lane_d_disguise_retro_stuck boundary=%s tries=%d cap=%d "
-                              "(absent challengers now fail their crown)", boundary, tries,
-                              int(cfg.disguise_retro_max_attempts))
-            if frozen is not None:
-                out = {"state": D.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
-                       "failed": [], "why": f"retro refused: {frozen}"}
-            else:
-                out = replay(idx, dis_in=dis_in, copies=all_copies, cfg=cfg,
-                             boundary=boundary, absent_is_crash=capped)
-            out["registry_sha256"] = (spec.get("hidden") or {}).get("registry_sha256")
-            out["draw_commitment"] = HD.commitment(spec.get("hidden"))
+            out = run_retro(cfg=cfg, state=state, mode=mode, boundary=boundary,
+                            public_scores=public_scores, king_d=king_d,
+                            state_path=state_path)
             rec["retro"] = _plain(out)
             if out.get("state") == D.COMPLETE:
                 rec["retro_would"] = would_court(state, out, int(cfg.reward_prior_kings))
@@ -1535,10 +1772,11 @@ __all__ = ["APPLIED", "BURN_LABEL", "COPY_PREFIX", "CROWNS_SCHEMA", "EXTENSION",
            "copy_id", "crown_index", "decode_problems", "disguise_mode", "disguise_on",
            "disguise_request", "disguised_pub", "enforced", "evaluate", "extension",
            "extension_record", "floor_digest", "floor_model", "floor_records", "freeze_problem",
-           "groups_of", "hidden_seeds", "host_spec", "n_seeds", "pending", "record", "replay",
-           "retro_runs", "retro_seeds", "seed_copies", "select_copies", "settlement_step",
-           "shadow_retro_mark", "shadow_retro_wanted", "shadow_verdicts", "spec_panel",
-           "two_part", "would_court"]
+           "groups_of", "hidden_seeds", "hold_problem", "host_spec", "n_seeds", "pending",
+           "pseudo_pub", "record", "replay", "retro_cache_key", "retro_cache_load",
+           "retro_cache_store", "retro_pin", "retro_runs", "retro_seeds", "seed_copies",
+           "select_copies", "settlement_step", "shadow_retro_mark", "shadow_retro_wanted",
+           "shadow_verdicts", "spec_panel", "two_part", "would_court"]
 
 
 def main(argv: list[str] | None = None) -> int:

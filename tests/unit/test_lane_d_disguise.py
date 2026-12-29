@@ -587,10 +587,15 @@ def test_a_recall_at_a_settled_boundary_scores_no_extra_model(monkeypatch):
     state = {"boundary": 100, "house": {"digest": "h" * 64}, "entries": {}}
     house = {"digest": "h" * 64}
     fresh = src._disguise_extra(state, house, [4096], 101)
-    assert LD.floor_digest(src.cfg.lane_d) in fresh and "c" * 64 in fresh
+    assert LD.floor_digest(src.cfg.lane_d) in fresh
     assert src._disguise_extra(state, house, [4096], 100) == {}        # settled
     assert src._disguise_extra(state, house, [4096], 99) == {}
     assert src._floor_need()                                          # asked when fresh only
+    # re-audit N3: the chain kings are the retro's own models (its pinned copies)
+    monkeypatch.setattr(LDm, "retro_runs", lambda *a, **k: True)
+    models, absent = src._retro_models(state, house, [4096], 101)
+    assert "c" * 64 in models and absent == {}
+    assert src._retro_models(state, house, [4096], 100) is None        # settled
 
 
 def test_disguised_pub_keeps_the_drawn_half_when_nobody_is_judged():
