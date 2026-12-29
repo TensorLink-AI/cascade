@@ -34,6 +34,15 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    before the fold, the other two folded stale and had to be re-judged.
    Parallel jobs finish together, so the fold sees every verdict.
 
+Disguise retro (owner 2026-12-28 ~23:40, :meth:`Dispatcher.disguise_retro`,
+:mod:`.disguise`): after a boundary's jobs (or with none), ``enforce`` runs the
+one-time crown-chain replay on ONE judge pod until it is complete and records
+it ``decided`` (the next fold restores the survivor); ``shadow`` runs it at the first
+shadow settlement (then every ``disguise_retro_shadow_every`` when > 0) and
+only writes / logs it. It is
+not a challenger job and is exempt from ``judging_paused``
+(:meth:`Dispatcher.retro_while_paused`).
+
 Verdicts land in the job ledger inside lane B's state file; the validator
 folds them at the next settlement commit (``LaneBMixin._laneb_arch_fold``).
 
@@ -514,6 +523,14 @@ def aug_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     return [join_record(r, arrays) for r in reply.get("aug_public") or []]
 
 
+def dis_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
+    """The disguised copies' parent candidates (owner 2026-12-28 ~23:40);
+    [] from a host without them."""
+    from .host_windows import join_record
+
+    return [join_record(r, arrays) for r in reply.get("dis_public") or []]
+
+
 # ── vault fetches (streamed, re-hashed) ─────────────────────────────────────
 
 
@@ -874,7 +891,7 @@ class Dispatcher:
         mg = chain._metagraph()
         return {str(n.hotkey): int(n.uid) for n in mg.neurons}
 
-    def prepare(self, boundary: int, chain) -> Prepared | None:
+    def prepare(self, boundary: int, chain, *, force: bool = False) -> Prepared | None:
         from .config import consensus_terms, lane_d_param_cap, timing_in_force
         from .crown import sitting_bar
         from .service import Bar
@@ -901,12 +918,16 @@ class Dispatcher:
             if not kd or not khk:
                 raise DispatchError("lane D king unreadable")
         entries = self._arch_entries(chain)
+        from .crown import effective_win
+
         with self.access.lock:
             lb = self.access.state()
             bar_digest, kind = sitting_bar(lb, kd, strikes=self.rt.cfg.bar_fault_strikes,
                                            reference_digest=kd if pinned else "")
-            win = lb.wins.get("arch")
-        if not entries and kind != "arch":
+            # the sitting win, or the survivor a decided disguise retro puts back
+            win = effective_win(lb, strikes=self.rt.cfg.bar_fault_strikes,
+                                reference_digest=kd if pinned else "")
+        if not entries and kind != "arch" and not force:
             return None                       # nothing to judge: no pod, no host call
         if pinned:
             ref = fetch_reference(self.vault, pinned, dest=self.cfg.work_dir / "reference" / kd)
@@ -1379,12 +1400,220 @@ class Dispatcher:
         t.start()
         return t
 
-    def host_request(self, p: Prepared, jobs: Sequence[Mapping]) -> dict:
+    # ── the disguise retro replay (owner 2026-12-28 ~23:40, .disguise) ──
+
+    def _reference_digest(self) -> str:
+        from .config import reference_digest
+
+        pinned = getattr(self.rt.cfg, "reference", None)
+        return reference_digest(pinned) if pinned else ""
+
+    def disguise_retro(self, boundary: int, chain, p: Prepared | None) -> dict | None:
+        """The retro replay at this boundary (:mod:`.disguise`). ``enforce``:
+        the run record is written at the first enforce boundary and, while it
+        is ``testing``, the replay runs (ONE judge pod) until it is complete;
+        the complete outcome is ``decided`` (the next fold applies it).
+        ``shadow``: once (then every ``disguise_retro_shadow_every``), the
+        outcome is only logged and written beside the state. Never raises;
+        returns the record written (None when nothing ran)."""
+        from ..shared import disguise as SD
+        from . import disguise as DR
+
+        cfg = self.rt.cfg
+        m = DR.mode(cfg)
+        if m == "off":
+            return None
+        rec = None
+        try:
+            ref = self._reference_digest()
+            if not ref:
+                log.warning("lane B arch: disguise retro needs a pinned reference (the genesis "
+                            "bar); not run")
+                return None
+            if m == "enforce":
+                with self.access.lock:
+                    st = self.access.state()
+                    run = DR.begin(st, settlement=int(boundary), genesis=ref)
+                    self.v._persist_lane_b()
+                    if run.get("state") != DR.TESTING:
+                        return None
+            elif not DR.shadow_retro_due(self.rt.state_dir, int(boundary),
+                                         int(cfg.disguise_retro_shadow_every)):
+                return None
+            with self.access.lock:
+                snap = copy.deepcopy(self.access.state())
+            crowns = DR.crown_chain(snap, genesis=ref)
+            if not crowns:
+                out = {"state": SD.COMPLETE, "survivor": ref, "steps": [], "passed": [],
+                       "failed": [], "crowns": [], "vacates": [], "genesis": ref}
+            else:
+                if p is None:
+                    p = self.prepare(int(boundary), chain, force=True)
+                out = self._retro_run(p, snap, crowns, ref)
+            rec = {"schema": DR.RETRO_SCHEMA, "mode": m, "boundary": int(boundary), **out}
+            DR.log_retro(int(boundary), m, out)
+            DR.write_retro_record(self.rt.state_dir, int(boundary), rec)
+            if m == "enforce":
+                with self.access.lock:
+                    st = self.access.state()
+                    if out.get("state") == SD.COMPLETE:
+                        DR.decide(st, settlement=int(boundary), outcome=out)
+                        emit("dispatch", "info", DR.RUN_KEY, retro="decided",
+                             survivor=str(out["survivor"])[:16], failed=len(out["failed"]))
+                    else:
+                        DR.note_try(st, settlement=int(boundary), why=str(out.get("why")))
+                    self.v._persist_lane_b()
+        except Exception as e:  # noqa: BLE001 — retried at the next boundary
+            log.error("lane B arch: disguise retro at %d failed (%s: %s); retried", boundary,
+                      type(e).__name__, e)
+            if m == "enforce":
+                with contextlib.suppress(Exception), self.access.lock:
+                    DR.note_try(self.access.state(), settlement=int(boundary),
+                                why=f"{type(e).__name__}: {e}")
+                    self.v._persist_lane_b()
+        return rec
+
+    def retro_while_paused(self, boundary: int) -> dict | None:
+        """The retro replay is EXEMPT from ``[lane_b_arch] judging_paused``
+        (#1154): it is not a challenger job (no entry is judged, nothing is
+        crowned by it; its outcome is applied by the fold, which a pause
+        never blocks for a vacate / restore). The paused boundary calls this
+        after :meth:`pause_boundary`; with the disguise off it reads nothing
+        (a paused boundary still plans, rents and reads nothing)."""
+        from . import disguise as DR
+
+        if DR.mode(self.rt.cfg) == "off":
+            return None
+        return self.disguise_retro(int(boundary), self.chain_factory(), None)
+
+    def _retro_run(self, p: Prepared, snap, crowns: Sequence[Mapping], ref: str) -> dict:
+        """Score every past king and the reference on ONE judge pod on fresh
+        disguised copies and walk the chain (:func:`.disguise.replay`). An
+        infra problem is ``{"state": "incomplete", "why"}``."""
+        import tempfile
+
+        from ..shared import disguise as SD
+        from . import disguise as DR
+        from .artifact import ArtifactRefused, check_entry
+        from .handshake import check_hello
+        from .intake import fetch_entry
+
+        cfg = self.rt.cfg
+
+        def incomplete(why: str) -> dict:
+            return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                    "failed": [], "why": why, "genesis": ref}
+
+        reply, arrays = self.host.windows(self.host_request(p, [], force_public=True))
+        pool = (dis_public_windows(reply, arrays) or aug_public_windows(reply, arrays)
+                or public_windows(reply, arrays))
+        del reply, arrays
+        fams = tuple(cfg.disguise_families)
+        wins = DR.build_windows(pool, taken=set(), seed=DR.seed_of(p.block_hash, p.boundary,
+                                                                    "retro"),
+                                block_hash=p.block_hash, settlement=p.boundary, families=fams,
+                                per_family=int(cfg.disguise_windows_per_family),
+                                horizon=int(p.lane_d_cfg.horizon))
+        del pool
+        short = DR.short_families(wins, fams, int(cfg.disguise_min_per_family))
+        if short:
+            return incomplete(f"disguise_short {DR.family_counts(wins, fams)}")
+        kings, crash = [], {}
+        for c in crowns:
+            d = str(c["challenger"])
+            if any(k[1] == d for k in kings) or d in crash:
+                continue
+            try:
+                kdir = fetch_entry(self.arch_vault, str(c["hotkey"]), d,
+                                   self.cfg.work_dir / "entries" / d)
+            except Exception as e:  # noqa: BLE001 — ours (the vault): retried
+                return incomplete(f"fetch {d[:16]}: {type(e).__name__}")
+            try:
+                # the caps were checked at its crown: never re-capped here
+                art = check_entry(kdir, cfg, param_cap=10 ** 12,
+                                  contexts=tuple(int(x) for x in p.lane_d_cfg.contexts))
+            except ArtifactRefused as e:
+                crash[d] = {"crash": f"artifact_refused:{e.code}"}
+                continue
+            kings.append((f"k{len(kings)}", d, kdir, art))
+        key = f"disguise_retro:{p.boundary}"
+        ctx = self.job_context(p, snap, [], [], None)
+        tmp = Path(tempfile.mkdtemp(prefix="laneb_disguise_retro_", dir=str(self.cfg.work_dir)))
+        pod = None
+        try:
+            got = DR.retro_request(tmp / "req", key=key, windows=wins,
+                                   kings=[(s, kd, a) for s, _d, kd, a in kings], ctx=ctx,
+                                   ref_dir=p.bar.lane_d_dir,
+                                   seed=DR.seed_of(p.block_hash, p.boundary, "retro_order"))
+            ordered = got["order"]
+            del wins
+            label = f"laneb-dretro-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
+            try:
+                pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label)
+            except Exception as e:  # noqa: BLE001 — ours
+                return incomplete(f"rent: {type(e).__name__}")
+            self._retro_pod(pod, alive=True)
+            emit("rent", "ok", key, sku=getattr(pod, "sku", "") or cfg.pod_sku)
+            tr = ctx.transport(pod)
+            bundle, head = ctx.code_bundle()
+            tr.push_code(bundle, head)
+            check_hello(tr.hello(), expected_git_head=ctx.expected_git_head,
+                        expected_package_hash=ctx.expected_package_hash, cfg=cfg,
+                        expected_sku=getattr(pod, "sku", ""))
+            tr.push_dir(tmp / "req", "req")
+            tr.run_job(timeout=cfg.job_timeout_seconds * max(1, len(kings)))
+            tr.pull(tmp / "out")
+            emit("pull", "ok", key)
+            rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
+            if rep.get("job_key") != key:
+                return incomplete("reply key mismatch")
+            if rep.get("infra"):
+                return incomplete(f"pod infra: {str(rep['infra'])[:200]}")
+            fc, base_q = DR.retro_forecasts(tmp / "out", rep, ordered,
+                                            [(s, d) for s, d, _kd, _a in kings],
+                                            horizon=int(p.lane_d_cfg.horizon), genesis=ref)
+            fc.update(crash)
+            checks = DR.run_checks(rep, [(s, d) for s, d, _kd, _a in kings], fc)
+            checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
+                               "audit_max_rel": None} for d, c in crash.items()})
+            out = DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
+                            forecasts=fc, base_q=base_q, horizon=int(p.lane_d_cfg.horizon),
+                            seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns)
+            out["run_checks"] = checks
+            return out
+        except (PodInfraError, ValueError, OSError) as e:
+            return incomplete(f"{type(e).__name__}: {e}"[:300])
+        finally:
+            if pod is not None:
+                try:
+                    self.provider.terminate(pod.pod_id)
+                    self._retro_pod(pod, alive=False)
+                    emit("terminate", "ok", key)
+                except Exception as e:  # noqa: BLE001 — the startup sweep retries it
+                    emit("terminate", "fail", key, err=type(e).__name__)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _retro_pod(self, pod, *, alive: bool) -> None:
+        """Enforce: the retro pod on the run record (the startup sweep
+        terminates a pod a restart left alive). Shadow: nothing in state."""
+        from . import disguise as DR
+
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+            if rec is None:
+                return
+            rec["pod"] = {**pod.record(), "terminated": not alive}
+            self.v._persist_lane_b()
+
+    def host_request(self, p: Prepared, jobs: Sequence[Mapping], *,
+                     force_public: bool = False) -> dict:
         from ..validator.lane_d import lane_d_config_record
+        from .config import disguise_parent_keep
 
         pub = None
         suites = tuple(getattr(self.rt.cfg, "public_suites", ()) or ())
-        want_public = self.rt.cfg.public_windows > 0 and any(not j.get("defence") for j in jobs)
+        want_public = force_public or (self.rt.cfg.public_windows > 0
+                                       and any(not j.get("defence") for j in jobs))
         if suites and want_public:
             # owner 2026-12-23: the benchmark suites (bench_public), drawn by
             # the eval host from its pinned copy at the settlement block hash
@@ -1393,6 +1622,10 @@ class Dispatcher:
             if aug_from_other_suites(self.rt.cfg):
                 # owner 2026-12-27: the aug parents from the suites not drawn
                 pub["aug_n_keep"] = int(self.rt.cfg.aug_windows)
+            if len(set(suites)) >= 2 and disguise_parent_keep(self.rt.cfg) > 0:
+                # owner 2026-12-28 ~23:40: the disguised copies' parents, the
+                # same rule, their own count (the aug parents are unchanged)
+                pub["dis_n_keep"] = int(disguise_parent_keep(self.rt.cfg))
         elif self.cfg.public_indexes and want_public:
             from ..validator.lane_d import public_draws
             from ..validator.lane_d_public import draw_series
@@ -1422,12 +1655,18 @@ class Dispatcher:
         from .service import plan_jobs
 
         if self.paused:
-            return self.pause_boundary(boundary)
+            out = self.pause_boundary(boundary)
+            # owner 2026-12-28 ~23:40 / 2026-12-29 00:20: the disguise retro is
+            # not a challenger job, so the pause does not hold it (the flip is
+            # what restores the surviving king; the queue waits for unpause)
+            self.retro_while_paused(boundary)
+            return out
         self.abandon_stale(boundary)
         chain = self.chain_factory()
         p = self.prepare(boundary, chain)
         if p is None:
             emit("dispatch", "info", "", boundary=boundary, reason="nothing_due")
+            self.disguise_retro(boundary, chain, None)
             return []
         if self.lineage_king(p):
             # the king's vacate is recorded: the bar is now the reference
@@ -1443,6 +1682,7 @@ class Dispatcher:
         jobs = self.candidates(p)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
+            self.disguise_retro(boundary, chain, p)
             return []
         req = self.host_request(p, jobs)
         reply, arrays = self.host.windows(req)
@@ -1466,6 +1706,10 @@ class Dispatcher:
                  windows=len(aug_public))
         if aug_public:
             p = dc_replace(p, extra={**p.extra, "aug_public": aug_public})
+        dis_public = dis_public_windows(reply, arrays)
+        if dis_public:
+            # owner 2026-12-28 ~23:40: the disguised copies' parents
+            p = dc_replace(p, extra={**p.extra, "dis_public": dis_public})
         if reply.get("stubs_only") is not True and any(
                 (j or {}).get("drawn") for j in (reply.get("jobs") or {}).values()):
             # a host one release behind sends every job's drawn windows: they
@@ -1492,8 +1736,12 @@ class Dispatcher:
                 king_hotkey=p.king_hotkey, king_uid=p.king_uid)
             self.v._persist_lane_b()
         entries = {e.entry_digest: e for e in p.entries}
-        return self._run_parallel(p, keys, live, public, entries,
-                                  fetch=lambda key: self.fetch_job_windows(p, req, key))
+        got = self._run_parallel(p, keys, live, public, entries,
+                                 fetch=lambda key: self.fetch_job_windows(p, req, key))
+        # owner 2026-12-28 ~23:40: the disguise retro replay (its own pod),
+        # after the boundary's jobs (one judge pod at a time)
+        self.disguise_retro(boundary, chain, p)
+        return got
 
     def fetch_job_windows(self, p: Prepared, request: Mapping, key: str) -> list[dict]:
         """ONE job's live candidates with its drawn windows in full, from the
@@ -1618,7 +1866,12 @@ class Dispatcher:
                    # owner 2026-12-28: the adaptive guard's pool / records
                    # (shadow, main-only; beside the validator state)
                    **({"aug_state_path": str(Path(self.rt.state_dir) / AUG_STATE_FILE)}
-                      if getattr(self.rt.cfg, "aug_adaptive_mode", "off") != "off" else {})},
+                      if getattr(self.rt.cfg, "aug_adaptive_mode", "off") != "off" else {}),
+                   # owner 2026-12-28 ~23:40: the disguised half's parents and
+                   # records (main-only, beside the validator state)
+                   **({"dis_public": tuple(p.extra.get("dis_public") or ()),
+                       "disguise_dir": str(Path(self.rt.state_dir))}
+                      if getattr(self.rt.cfg, "disguise_mode", "off") != "off" else {})},
             pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
 

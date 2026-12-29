@@ -511,6 +511,108 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   free: testnet first. The intakes refuse unknown `laneb_arch.toml` keys, so
   move them to a release with these knobs before adding the keys.
 
+## Disguised public half and the retro chain replay (owner 2026-12-28 ~23:40)
+
+"We need to get rid of the overfitting kings." Shared rule: `cascade/shared/disguise.py`;
+lane B: `cascade/laneb_arch/disguise.py`. Main-only knobs in `[lane_b_arch]`, never a
+signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
+
+| knob | default | meaning |
+|---|---|---|
+| `disguise_mode` | `"off"` | `off` / `shadow` / `enforce` |
+| `disguise_windows_per_family` | 300 | copies per family per job (and for the retro pod) |
+| `disguise_min_per_family` | 100 | fewer scored copies in a family = `disguise_short` (ours, retried) |
+| `disguise_families` | `["tsmix", "tirex", "mvmix"]` | the owner's 2026-12-26 disguises |
+| `disguise_floor_reference` | `"timestral-209m"` | floor diagnostic (record only; `""` = none) |
+| `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
+
+`enforce` needs two or more `public_suites` and `statistic = "base_skill"`; the retro needs
+the pinned `[lane_b_arch.reference]` (the genesis bar).
+
+**The statistic.** Each challenger job also gets up to `disguise_windows_per_family`
+copies per family of public series WITHHELD from the job (parents from the suites the
+settlement did not draw: the eval host's `dis_public`, request key `dis_n_keep` = 2 parents
+per wanted copy; never a series the job scores, never an aug-guard parent; one family per
+parent, `mvmix` served first since it needs a multivariate parent). Under `enforce` the
+copies are scored windows: appended AFTER the job's shuffled windows, they ride the fresh
+sandbox launch after its own batches with every check (walls, NaN, audits). Under `shadow`
+they never enter the job's request: they travel in `req/shadow_dis/` and the pod runs them
+AFTER the job's whole flow (its reply already written) in SEPARATE launches of the trusted
+reference, the base model, the arch king when one sits and the entry; every fault, timeout or
+skip (past 0.8 x `job_timeout_seconds`) is recorded only (`reply.shadow_dis`, arrays in
+`shadow_dis.npz`), their walls never enter `wall_ratio` / `worst_batch_ratio` / `too_slow`,
+and there is no audit, decoy, export or verifier for them (the box allows the pod 1.5 x the
+job timeout so they can never time the job out). Per copy the verdict's own
+`base_skill` statistic, entry vs bar on the same copy. Disguised point = the AVERAGE over
+families of each family's mean. `target_lcb` = studentised LCB of `(1 - w) live + w
+disguised` (`w = public_weight`) from ONE joint cluster bootstrap (`stats.joint_boot`: the
+live half one draw, every family one joint draw over the parents' shared dataset clusters, so
+a copy is resampled with its parent's cluster). Pass = `target_lcb >= gain_margin`, a
+positive combined point, the disguised half's own LCB `>= -tau_public` and the live guard.
+`enforce` signs it (the row's `target_lcb`, `public_lcbs.public`, `public_gain`,
+`n_public` are the disguised half's; the frozen single-target shape is unchanged, so the
+frozen 890fe6d1 `passed => target_lcb >= gain_margin and public LCB >= -tau` holds).
+`shadow` signs the off row; the rule's verdict goes to
+`<state_dir>/laneb_disguise/<settlement>/<sha256(job key)[:16]>.json` and one
+`laneb_disguise` log line per job (signed vs rule passed / LCB, per-family `[n, mean]`,
+copy counts, `would_change`, and the shadow launches' own records). A shadow job's request,
+batches, audits, walls and signed row are those of the off job (tested with a NaN-on-copies
+and a slow-on-copies entry).
+
+**Floor diagnostic** (record only, never decides): the lane B judge image has no
+Timestral-209M runner, so it is recorded `not computed` with that reason, plus the entry's
+disguised edge over the pinned base model Chronos-3 (`base_q`, already forecast on every job)
+as the proxy.
+
+**The retro chain replay.** The chain = `LaneBState.history`'s arch wins in crown order
+with each crowning job's signed row; genesis = the pinned reference. Vacates for a king's
+OWN cause (could not run, window faults in `bar_fault_strikes` jobs, a lost re-check, the
+lineage rule) are walk events at the settlement of their cause: a vacated survivor hands the
+throne back to the reference. ONE judge pod (`pod_job` request `retro`) scores every past
+king (each in its own sandbox launch) and the reference on fresh disguised copies drawn at
+that settlement (no live, no public window), with the RUN CHECK a sitting king gets: every
+batch, finite well-formed forecasts, and the hidden singleton audit (`retro.audit`,
+`singleton_audit_fraction`; a difference beyond `singleton_tol` is `batch_coupled`). A failed
+run check is a crash: that king's crown fails, so the walk falls back to the previous standing
+king automatically (the per-king result is in the record's `run_checks`). Live half: lane B
+stores no per-window live rows, so each step uses the crown's ORIGINAL signed `live_gain` /
+`live_lcb` as `N(live_gain, se)`, `se = (live_gain - live_lcb) / 1.645`, independent of the
+disguised draw (the 2026-12-28 crown replay's approximation; it reproduced all six signed
+target LCBs within 0.001). A pair that never duelled takes a DIRECT signed job of that pair
+when one exists, else the CHAINED mean (the challenger's live gain + `R(its opponent) -
+R(the surviving king)`, `R` = the signed live means along the actual chain, a direct job
+against the reference preferred); every step records `exact` / `direct` / `chained`. A
+king's own crash fails its crown; anything else (pod, reference, base model, a vault fetch,
+a short family) leaves the replay incomplete and it is retried next settlement.
+
+`enforce` (once): the run record `disguise_retro:run` (lane B state, ledger fields that
+every ledger walk skips) is written at the first enforce boundary; a complete replay is
+`decided` (survivor, failed, passed, steps, vacates, run checks) and the NEXT fold applies it
+first: the sitting king is vacated (`vacated = "disguise_retro_failed"`) unless it is the
+survivor, the survivor is RESTORED from the history with its ORIGINAL crown (`merge_block`),
+so the frozen checker sees a held slot (a `stale` info row carries `disguise_retro` when
+nothing is vacated, e.g. into a vacant slot); no crown survives = the slot reopens against the
+reference. While decided-not-folded, `sitting_bar` already names the survivor, so the queue
+is planned against it. Never again once `applied`. `shadow`: at the first shadow
+settlement (then every `disguise_retro_shadow_every` settlements when that is > 0), the
+outcome is written to
+`<state_dir>/laneb_disguise/retro/<settlement>.json` and logged (`laneb_disguise_retro`:
+each step, the survivor, who would be vacated); nothing in state changes. The retro job is
+not a challenger job and is exempt from `judging_paused` (#1154).
+
+Arming sequence (owner decisions): deploy (box + the eval host's `host_windows`, which now
+answers `dis_n_keep`) -> `disguise_mode = "shadow"`, review the job records and the shadow
+retro (report-only replay 2026-12-28: survivor 1243358e, crowned 9787500) -> the owner sets
+`disguise_mode = "enforce"` and clears `judging_paused` together (no code clears a knob) ->
+the first enforce settlement runs the retro pod, decides, the next fold restores the survivor
+into the (currently vacant) slot, and the queue is planned against it under the disguised
+statistic.
+
+Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
+`test_g2_frozen_passes_the_disguised_verdict_rows`,
+`test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger`,
+`test_g2_frozen_passes_the_disguise_retro_outcomes`.
+
 ## Pinned reference (`[lane_b_arch.reference]`)
 
 **Live since 2026-12-22 08:04 UTC** (owner "push this model live as baseline

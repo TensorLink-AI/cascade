@@ -43,7 +43,12 @@ Request (JSON on stdin)::
      "stubs_only": bool (optional; true = no drawn arrays, see above),
      "public": null | {"draws": [...], "series": {...}, "n_keep": int}
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
-                  "n_keep": int, "aug_n_keep": int (optional)}}
+                  "n_keep": int, "aug_n_keep": int (optional),
+                  "dis_n_keep": int (optional)}}
+
+With ``dis_n_keep`` (the disguised public half on, owner 2026-12-28 ~23:40)
+the reply also carries ``dis_public`` (+ ``dis_revisions``): that many
+candidates by the same rule, the disguised copies' parents.
 
 With ``live_rules`` (owner 2026-12-28, a ``laneb-live-rules/1`` record:
 ``{"schema", "short_horizons": {frequency class: h}, "max_mirror_lag_hours"}``)
@@ -200,6 +205,8 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     revisions = None
     aug_public = None
     aug_revisions = None
+    dis_public = None
+    dis_revisions = None
     pub = req.get("public")
     if pub and pub.get("suites"):
         # owner 2026-12-23: the benchmark suites (bench_public), read from
@@ -222,6 +229,18 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
                 block_hash=str(req["block_hash"]), lane_d_cfg=lane_d_cfg,
                 max_channels=int(req["max_channels"]), n_keep=int(pub["aug_n_keep"]))
             aug_public = [split_record(w, f"a.{i}", arrays) for i, w in enumerate(aws)]
+        if int(pub.get("dis_n_keep") or 0) > 0:
+            # owner 2026-12-28 ~23:40: the disguised public half's parents,
+            # from the same suites the settlement did NOT draw (the same rule
+            # as the aug parents, its own count; the box withholds every
+            # series a job scores elsewhere)
+            from .bench_public import aug_windows_from_suites
+
+            dws, dis_revisions = aug_windows_from_suites(
+                Path(str(pub["root"])), list(pub["suites"]),
+                block_hash=str(req["block_hash"]), lane_d_cfg=lane_d_cfg,
+                max_channels=int(req["max_channels"]), n_keep=int(pub["dis_n_keep"]))
+            dis_public = [split_record(w, f"d.{i}", arrays) for i, w in enumerate(dws)]
     elif pub:
         from ..eval.lane_d_forecasts import _cut_public_windows
 
@@ -249,6 +268,9 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     if aug_public is not None:
         reply["aug_public"] = aug_public
         reply["aug_revisions"] = dict(aug_revisions or {})
+    if dis_public is not None:
+        reply["dis_public"] = dis_public
+        reply["dis_revisions"] = dict(dis_revisions or {})
     return reply
 
 

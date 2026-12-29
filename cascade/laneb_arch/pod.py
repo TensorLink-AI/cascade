@@ -222,16 +222,20 @@ class Transport:
 
     def pull(self, local: Path) -> None:
         r = shlex.quote(f"{self.remote_root}/out")
+        # owner 2026-12-28 ~23:40 (.disguise shadow): the shadow launches'
+        # forecasts travel in their own optional file
         out = self.ssh(f"tar -C {r} -cf - reply.json $(test -f {r}/forecasts.npz && "
-                       "echo forecasts.npz)", timeout=1800)
+                       f"echo forecasts.npz) $(test -f {r}/shadow_dis.npz && "
+                       "echo shadow_dis.npz)", timeout=1800)
         local.mkdir(parents=True, exist_ok=True)
         x = subprocess.run(["tar", "-C", str(local), "-xf", "-", "--no-same-owner",
-                            "--no-same-permissions", "reply.json", "forecasts.npz"],
+                            "--no-same-permissions", "--wildcards", "reply.json",
+                            "*.npz"],
                            input=out.stdout, capture_output=True, check=False)
         if not (local / "reply.json").is_file():
             raise PodInfraError(f"pull: no reply.json (tar rc={x.returncode})")
         names = sorted(p.name for p in local.iterdir())
-        if any(n not in ("reply.json", "forecasts.npz") for n in names):
+        if any(n not in ("reply.json", "forecasts.npz", "shadow_dis.npz") for n in names):
             raise PodInfraError(f"pull: unexpected files {names}")
 
 

@@ -697,8 +697,17 @@ def _check_public(report: dict) -> None:
             raise ReportSchemaError("bad_value", _join(at, "windows"),
                                     "window ids not unique and sorted")
         spans: dict[str, list[tuple[int, int]]] = {}
+        drawn = {w["window_id"]: w for w in s["windows"] if not _is_copy(w["window_id"])}
         for j, w in enumerate(s["windows"]):
             wat = _join(_join(at, "windows"), j)
+            if _is_copy(w["window_id"]):
+                # owner 2026-12-28 ~23:40 (lane_d_disguise, enforce): a disguised
+                # copy "aug|<parent id>|<family>" of a drawn window of this
+                # source, with its parent's draw fields
+                why = _copy_problem(w, drawn)
+                if why:
+                    raise ReportSchemaError("bad_value", _join(wat, "window_id"), why)
+                continue
             k = f"{w['family']}|{w['freq']}"
             count[k] = count.get(k, 0) + 1
             cut = int(w["cut"])
@@ -728,6 +737,27 @@ def _check_public(report: dict) -> None:
         if dropped != sorted(set(dropped)) or not set(dropped) <= set(ids):
             raise ReportSchemaError("bad_value", _join(at, "dropped"),
                                     "dropped windows not unique, sorted and drawn")
+
+
+_COPY_FAMILIES = ("tsmix", "tirex", "mvmix")
+
+
+def _is_copy(window_id: str) -> bool:
+    return str(window_id).startswith("aug|")
+
+
+def _copy_problem(w: dict, drawn: dict) -> str | None:
+    """A disguised copy's public window (owner 2026-12-28 ~23:40): its id
+    names a drawn window of the source and a disguise family, and every
+    other field is its parent's."""
+    parts = str(w["window_id"]).split("|")
+    if len(parts) != 3 or parts[2] not in _COPY_FAMILIES or parts[1] not in drawn:
+        return "a copy must be aug|<drawn window id of this source>|<family>"
+    parent = drawn[parts[1]]
+    if {k: v for k, v in w.items() if k != "window_id"} != \
+            {k: v for k, v in parent.items() if k != "window_id"}:
+        return "a copy's draw fields must be its parent's"
+    return None
 
 
 def _check_host(report: dict) -> None:

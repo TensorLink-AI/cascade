@@ -38,6 +38,18 @@ on plain KOTH. A row judged under another reference (``reference_digest``
 on the row) is folded ``stale``. Without a reference (``reference_digest =
 ""``) every rule above is unchanged.
 
+Disguise retro (owner 2026-12-28 ~23:40, :mod:`.disguise`): once
+``disguise_mode`` is ``enforce`` the dispatcher replays the crown chain once
+under the disguised-public rule and records the outcome (``decided``). The
+next fold applies it FIRST (:func:`.disguise.apply_in_fold`): the sitting
+king is vacated (a ``stale`` row, ``vacated = "disguise_retro_failed"``)
+unless it survived, and the survivor is put back with its ORIGINAL crown
+(``merge_block``), so the frozen checker sees a held slot; no crown
+survives = the slot burns until the next crown. The numbers ride the row's
+``disguise_retro`` field (a ``stale`` info row when nothing is vacated).
+While the outcome is decided but not folded, :func:`sitting_bar` already
+names the survivor (or the reference).
+
 Track kings live ONLY in ``LaneBState.wins`` (a ``DomainWin``, single
 target); the settlement state digest therefore carries the arch king exactly
 as it carries any lane B slot.
@@ -87,6 +99,24 @@ def vacate_reason(state, *, strikes: int, recheck: bool = True) -> str | None:
     return None
 
 
+def effective_win(state, *, strikes: int, reference_digest: str = ""):
+    """The arch king the next jobs are paired against as a ``DomainWin``:
+    the sitting win (None when vacant or a vacate is pending), or, with a
+    decided disguise retro not yet folded (:mod:`.disguise`), the survivor's
+    original win (None = the reference)."""
+    from . import disguise as DR
+
+    decided, win = DR.effective_win(state)
+    if decided:
+        return win
+    w = state.wins.get(SLOT)
+    if w is None or not w.rebased_pointer:
+        return None
+    if vacate_reason(state, strikes=strikes, recheck=not reference_digest) is not None:
+        return None
+    return w
+
+
 VOIDED = "bar_vacated_derived_from_private"
 
 
@@ -119,9 +149,8 @@ def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3,
     pinned reference when ``reference_digest`` is set, else the lane D
     king."""
     ref = str(reference_digest or "")
-    w = state.wins.get(SLOT)
-    if w is not None and w.rebased_pointer and vacate_reason(
-            state, strikes=strikes, recheck=not ref) is None:
+    w = effective_win(state, strikes=strikes, reference_digest=ref)
+    if w is not None:
         return str(w.rebased_pointer), ARCH_KING
     if ref:
         return ref, REFERENCE
@@ -142,10 +171,15 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
     is crowned. A due vacate still lands (a bar that faults never keeps its
     slot) and judged defences are closed, but every judged challenger row
     stays ``judged`` and unfolded (no receipt row, no state change), so it
-    folds normally at the first fold after unpause."""
+    folds normally at the first fold after unpause. A decided disguise retro
+    (owner 2026-12-28 ~23:40, :mod:`.disguise`) is applied even while paused:
+    it is a restore, not a crown."""
+    from . import disguise as DR
+
     ref = str(reference_digest or "")
     led = Ledger(state)
-    rows: list[dict] = []
+    # owner 2026-12-28 ~23:40: a decided disguise retro is applied first
+    rows: list[dict] = DR.apply_in_fold(state, boundary)
     why = vacate_reason(state, strikes=strikes, recheck=not ref)
     if why is not None:
         rec = led.lineage_vacate(str(state.wins[SLOT].rebased_pointer)) \
@@ -198,7 +232,7 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
             target_lcb=float(row["target_lcb"]), rebased_pointer=str(job["entry_digest"]),
             king_pointer=str(job["king_digest"]), targets=(SLOT,)))
         for r in rows:
-            r["crowned"] = r["job_key"] == key
+            r["crowned"] = r.get("job_key") == key      # a vacate / info row has none
     stale = {r["job_key"]: r.get("stale_reason") for r in rows
              if r.get("job_key") and r.get("stage") == "stale"}
     for key, _job in todo:

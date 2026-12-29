@@ -1835,9 +1835,13 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
-        if got["windows"] != s["windows"]:
+        # owner 2026-12-28 ~23:40 (disguise enforce): the disguised copies
+        # "aug|<parent>|<family>" ride the draw's window list; the draw is the
+        # rest (the report validator binds each copy to a drawn parent)
+        drawn = [w for w in s["windows"] if not str(w["window_id"]).startswith("aug|")]
+        if got["windows"] != drawn:
             mine = {w["window_id"] for w in got["windows"]}
-            theirs = {w["window_id"] for w in s["windows"]}
+            theirs = {w["window_id"] for w in drawn}
             diff = sorted(mine ^ theirs)[:3] or ["(same ids, other fields)"]
             out.append(f"public {src}: the drawn windows are not the re-derived draw "
                        f"(first differences {diff})")

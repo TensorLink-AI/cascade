@@ -70,6 +70,11 @@ Owner 2026-12-09 additions:
   their sha256 equals the pin; else ``infra``). Every miner model gets the
   same arrays, only for its declared channels.
 
+Owner 2026-12-28 ~23:40 (:mod:`.disguise`): a ``retro`` request (``kings/<slot>/``,
+``retro.kings``, ``retro.audit``) scores every past arch king, each in its own
+launch with the run check (batches, finite output, the singleton audit), and the
+reference on disguised copies only (:func:`_retro_kings`).
+
 Owner 2026-12-10 (option A): ``request.json`` ``base`` (the
 ``base_model`` pin: repo, files, runtime, params) makes the pod run the
 base model (e.g. Chronos-3, torch >= 2.7) in ITS OWN pinned runtime image
@@ -558,7 +563,11 @@ def _export_smoke(sess, spec: dict, hists, horizons, side_arrays, ent_spec: dict
 
 
 def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
+    import time
+
     from .sandbox import EntryFault, Limits, SandboxInfraError
+
+    t_start = time.monotonic()
 
     spec = json.loads((req / "request.json").read_text(encoding="utf-8"))
     if spec.get("schema") != REQUEST_SCHEMA:
@@ -625,6 +634,12 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
                 for w in kw]
     a_timeout = max(float(spec["min_batch_timeout"]), float(max(timeouts)) if timeouts else 0.0)
     t_main, t_fresh = timeouts[:len(order)], timeouts[len(order):]
+    if spec.get("retro"):
+        # owner 2026-12-28 ~23:40 (.disguise): the retro replay's ONE pod
+        # scores every past arch king on the disguised copies
+        return _retro_kings(work, code_root, req, out, spec, hists, horizons, order, reply,
+                            arrays, rq, common=common, lim=lim, timeouts=t_main,
+                            side_arrays=side_arrays)
     # 1b. the sitting arch king (miner code, its own launch), when there is one
     if spec.get("king"):
         king_spec = {**common, "which": "entry", "context": spec["king"]["context"],
@@ -746,6 +761,166 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
             reply["entry"] = {**reply.get("entry", {}), "ok": False, "code": e.code,
                               "detail": e.detail}
             arrays.pop("entry_q", None)
+    _write(out, reply, arrays)
+    # owner direction 2026-12-29 (.disguise shadow): AFTER the job's whole
+    # flow, its reply already written; nothing below can change it
+    main_s = time.monotonic() - t_start
+    return _shadow_dis(work, code_root, req, out, spec, reply, lim=lim, common=common,
+                       t_start=t_start, main_s=main_s)
+
+
+def _shadow_dis(work: Path, code_root: Path, req: Path, out: Path, spec: dict, reply: dict,
+                *, lim, common: dict, t_start: float, main_s: float = 0.0) -> dict:
+    """The SHADOW disguised copies (``spec["shadow_dis"]``, ``req/shadow_dis/``):
+    run only after a job whose entry ran clean, each model in its OWN new
+    launch (the trusted ref, the base model, the arch king when one sits,
+    the entry), every fault, timeout or skip (past ``deadline_s`` of the job)
+    caught and recorded as ``reply["shadow_dis"][model] = {"ok", "code"}``;
+    the forecasts go to ``shadow_dis.npz``. Their walls are never part of
+    ``wall_ratio`` / ``worst_batch_ratio`` / ``too_slow``, there is no audit,
+    decoy, export or verifier, and the job's own reply fields are left as
+    they were: a shadow launch can never charge an entry or fault a king."""
+    import time
+
+    sd = spec.get("shadow_dis")
+    if not isinstance(sd, dict):
+        return reply
+    # the job's own flow time: the box refuses the job as off would have
+    # (a timeout) when it ran past job_timeout_seconds, whatever the shadow did
+    rec: dict = {"main_elapsed_s": round(float(main_s), 3)}
+    arrays: dict = {}
+    if reply.get("infra") or not (reply.get("entry") or {}).get("ok"):
+        rec["skipped"] = "the job's entry did not run clean"
+        return _finish_shadow(out, reply, rec, arrays)
+
+    def left() -> float:
+        return float(sd.get("deadline_s") or 0.0) - (time.monotonic() - float(t_start))
+
+    def fault(e: Exception) -> dict:
+        return {"ok": False, "code": str(getattr(e, "code", "") or type(e).__name__),
+                "detail": str(getattr(e, "detail", "") or e)[:200]}
+
+    d = req / "shadow_dis"
+    try:
+        with np.load(d / "histories.npz", allow_pickle=False) as z:
+            hists = [np.array(z[f"h{i}"], dtype=np.float64) for i in range(int(sd["n"]))]
+        horizons = [int(h) for h in sd["horizons"]]
+        order = _batches([list(map(int, b)) for b in sd["order"]], len(hists), horizons)
+    except Exception as e:  # noqa: BLE001 — shadow: recorded only
+        rec["request"] = fault(e)
+        return _finish_shadow(out, reply, rec, arrays)
+    side_arrays: dict = {}
+    try:
+        side_arrays = compute_side(work / "shadow_dis", code_root, d, hists, lim)
+    except Exception as e:  # noqa: BLE001
+        rec["side"] = fault(e)
+    kw = [float(w) for w in (reply.get("ref") or {}).get("walls") or [0.0]]
+    batch_t = max(float(spec["min_batch_timeout"]),
+                  float(spec["batch_slack"]) * float(spec["k_arch"]) * max(kw) + 30.0)
+    if spec.get("base"):
+        try:
+            arrays["base_q"] = pack(compute_base(work / "shadow_dis", spec["base"], hists,
+                                                 horizons))
+            rec["base"] = {"ok": True}
+        except Exception as e:  # noqa: BLE001
+            rec["base"] = fault(e)
+
+    def run(name: str, model_dir: Path, mspec: dict, gpu: int) -> None:
+        if left() <= 0.0:
+            rec[name] = {"ok": False, "code": "deadline", "detail": "past deadline_s"}
+            return
+        # every batch bounded so the whole launch fits what is left
+        t = min(batch_t, max(1.0, left() / max(1, len(order))))
+        try:
+            sess, q = _run_model(work / "shadow_dis", code_root, model_dir, mspec, hists, order,
+                                 horizons, limits=lim, gpu_mem_cap_mb=gpu,
+                                 timeouts=[t] * len(order), side_arrays=side_arrays)
+            walls = list(sess.walls)
+            sess.close()
+            arrays[f"{name}_q"] = pack(q)
+            rec[name] = {"ok": True, "walls": walls,
+                         "finite": bool(all(np.isfinite(x).all() for x in q))}
+        except Exception as e:  # noqa: BLE001 — shadow: recorded only
+            rec[name] = fault(e)
+
+    run("ref", req / "ref", {**common, "which": "king", "context": spec["ref"]["context"]}, 0)
+    gpu = int(spec["gpu_mem_cap_mb"])
+    if spec.get("king"):
+        run("king", req / "king", {**common, "which": "entry",
+                                   "context": spec["king"]["context"],
+                                   "side_inputs": list(spec["king"].get("side_inputs") or ())},
+            gpu)
+    run("entry", req / "entry", {**common, "which": "entry",
+                                 "context": spec["entry"]["context"],
+                                 "side_inputs": list(spec["entry"].get("side_inputs") or ())},
+        gpu)
+    return _finish_shadow(out, reply, rec, arrays)
+
+
+def _finish_shadow(out: Path, reply: dict, rec: dict, arrays: dict) -> dict:
+    """The shadow record joins the (already written) reply; its arrays go
+    to their own file. The job's fields are untouched."""
+    if arrays:
+        np.savez(out / "shadow_dis.npz", **arrays)
+    reply = {**reply, "shadow_dis": rec}
+    tmp = out / "reply.json.tmp"
+    tmp.write_text(json.dumps(reply, sort_keys=True, allow_nan=False), encoding="utf-8")
+    tmp.replace(out / "reply.json")
+    return reply
+
+
+def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, hists,
+                 horizons, order, reply: dict, arrays: dict, rq, *, common: dict, lim,
+                 timeouts, side_arrays) -> dict:
+    """The disguise retro request (owner 2026-12-28 ~23:40, :mod:`.disguise`):
+    the reference's forecasts are ``ref_q``; every past arch king in
+    ``kings/<slot>/`` runs in ITS OWN sandbox launch over every window
+    (``<slot>_q``). A king's own fault (``EntryFault``: it cannot build, run
+    or finish, or forecasts non-finite) is ``kings[slot] = {"ok": false,
+    "code"}`` (its crown fails on the box); our sandbox / isolation failure is
+    ``infra`` (the whole job is retried). No wall cap, no export, no verifier:
+    every king passed them when it was crowned; each batch's timeout is twice
+    the main pass's. The RUN CHECK (owner direction 2026-12-29): after its
+    pass every king re-forecasts the box's hidden ``retro.audit`` windows one
+    at a time, the window-independence audit a sitting king gets; a
+    difference beyond ``audit_tol`` is ``batch_coupled`` (its own fault)."""
+    from .sandbox import EntryFault, SandboxInfraError
+
+    arrays["ref_q"] = pack(rq)
+    reply["kings"] = {}
+    audit = [int(i) for i in spec["retro"].get("audit") or ()]
+    if any(not 0 <= i < len(horizons) for i in audit) or len(set(audit)) != len(audit):
+        reply["infra"] = "retro: audit indices out of range or repeated"
+        return _write(out, reply, arrays)
+    tol = float(spec.get("audit_tol") or 0.0)
+    a_to = 2.0 * max([float(t) for t in timeouts] or [float(spec["min_batch_timeout"])])
+    for k in spec["retro"].get("kings") or []:
+        slot = str(k["slot"])
+        if not slot.replace("_", "").isalnum():
+            reply["infra"] = f"retro: bad slot {slot!r}"
+            return _write(out, reply, arrays)
+        kspec = {**common, "which": "entry", "context": int(k["context"]),
+                 "side_inputs": list(k.get("side_inputs") or ())}
+        try:
+            sess, q = _run_model(work, code_root, req / "kings" / slot, kspec, hists, order,
+                                 horizons, limits=lim,
+                                 gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
+                                 timeouts=[2.0 * float(t) for t in timeouts],
+                                 side_arrays=side_arrays, audit=audit, audit_tol=tol,
+                                 audit_timeout=a_to)
+            walls, peak = list(sess.walls), int(sess.peak_mb)
+            amr = getattr(sess, "audit_max_rel", None)
+            sess.close()
+            if not all(np.isfinite(x).all() for x in q):
+                raise EntryFault("forecast_nonfinite", "the king's own forecast")
+            arrays[f"{slot}_q"] = pack(q)
+            reply["kings"][slot] = {"ok": True, "walls": walls, "peak_mb": peak,
+                                    "audit_n": len(audit), "audit_max_rel": amr}
+        except SandboxInfraError as e:
+            reply["infra"] = f"retro {slot}: {e}"
+            return _write(out, reply, arrays)
+        except EntryFault as e:
+            reply["kings"][slot] = {"ok": False, "code": e.code, "detail": e.detail}
     return _write(out, reply, arrays)
 
 

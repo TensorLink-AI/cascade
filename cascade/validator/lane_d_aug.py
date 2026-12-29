@@ -245,9 +245,19 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         wins, info = got[0], {**dict((got[1].get("info") or [{}])[0]), "cached": True}
     else:
         parents = parents_of()
-        wins = build_aug_windows(parents, block_hash=str(block_hash), n=int(spec["windows"]),
-                                 families=list(spec["families"]),
-                                 max_history=int(spec["max_history"]))
+        if spec.get("schema") == "lane-d-disguise-request/1":
+            # owner 2026-12-28 ~23:40: the disguised public half's copies
+            # (cascade/validator/lane_d_disguise.py), per family
+            from .lane_d_disguise import build_disguised_windows
+
+            wins = build_disguised_windows(parents, block_hash=str(block_hash),
+                                           per_family=int(spec["per_family"]),
+                                           families=list(spec["families"]),
+                                           max_history=int(spec["max_history"]))
+        else:
+            wins = build_aug_windows(parents, block_hash=str(block_hash),
+                                     n=int(spec["windows"]), families=list(spec["families"]),
+                                     max_history=int(spec["max_history"]))
         fam: dict[str, int] = {}
         for w in wins:
             fam[w["aug_family"]] = fam.get(w["aug_family"], 0) + 1

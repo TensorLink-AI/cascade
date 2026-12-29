@@ -1,0 +1,405 @@
+"""Lane D disguised public half + the one-time retro chain replay (owner
+2026-12-28 ~23:40 UTC, "we need to get rid of the overfitting kings";
+cascade/validator/lane_d_disguise.py) on band settlements, with the FROZEN
+satellite checker (release 09f19baa) on every report:
+
+* ``enforce``: the verdicts' public half is the equal-count disguised copies,
+  signed as the public rows; the old checker re-derives the same verdicts
+  from them (no burn);
+* the retro replay: KING_D's crown falls under the rule, the king it beat
+  stands, so that king takes the throne back (the swap report: ``ld_crown``
+  on the old checker, that report only), the fallen king's slot burns as
+  ``uid None`` / ``"deregistered"``, and the next report verifies;
+* ``shadow``: the signed report and receipt are byte for byte ``off``'s, the
+  record beside the state holds the would-be verdicts, the floor diagnostic
+  and the retro outcome (who would be king, who would burn);
+* what cannot be computed (a chain king's scores missing) retries.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from tests.accept.w_hz.helpers import (
+    BOUNDARY_1,
+    HASH_A,
+    HASH_B,
+    HOUR,
+    REPO,
+    SETTLEMENT,
+    T0,
+    _quantiles,
+    band_cfg,
+    entry,
+    feeds_for,
+    fixture_key,
+    house,
+    minute_fleet,
+    old_raw,
+    old_tree,
+    run_old_checker,
+    settle,
+    write_band_pool,
+)
+
+DAY = 24 * HOUR
+BOUND = T0 + 7 * HOUR
+B2 = BOUNDARY_1 + SETTLEMENT
+PUB = {"public_weight": 0.5, "window_ratio_floor": 0.5}
+DIS = {"disguise_windows_per_family": 200, "disguise_min_per_family": 5}
+UID = {"alice": 6, "king": 7, "p0": 8, "p1": 9}
+FAMS = ("tsmix", "tirex", "mvmix")
+
+
+def _has(release: str) -> None:
+    import subprocess
+
+    got = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{release}^{{commit}}"],
+                         capture_output=True, text=True)
+    assert got.returncode == 0, f"release {release} is not in this clone"
+
+
+def _ents():
+    e = {"alice": entry("alice")}
+    for i, name in enumerate(("king", "p0", "p1")):
+        e[name] = entry(name, reveal_ts=T0 - (i + 1) * DAY)
+    return e
+
+
+def _floor() -> str:
+    from cascade.validator.lane_d_disguise import floor_digest
+
+    return floor_digest(band_cfg(**PUB, disguise_mode="shadow"))
+
+
+def _prior_state(path: Path, court: list[str]) -> None:
+    """KING_D ``court[0]``, its prior kings the rest (each beat the next)."""
+    from cascade.validator.lane_d_state import STATE_SCHEMA, save_state
+
+    e, h = _ents(), house()
+
+    def rec(x):
+        return {"coldkey_at_ready": x["coldkey_at_ready"], "confirm": None, "context": 4096,
+                "hotkey": x["hotkey"], "ready_block": x["ready_block"], "reason": "crowned",
+                "reveal_block": x["reveal_block"], "reveal_ts": x["reveal_ts"],
+                "status": "crowned", "used_windows": [], "frozen_set": None}
+
+    def king(x):
+        return {"digest": x["digest"], "hotkey": x["hotkey"], "house": False,
+                "reveal_ts": x["reveal_ts"]}
+
+    st = {"schema": STATE_SCHEMA, "boundary": BOUNDARY_1 - SETTLEMENT,
+          "house": {"digest": h["digest"], "reveal_ts": h["reveal_ts"]},
+          "king": {**king(e[court[0]]), "since_boundary": BOUNDARY_1 - 4 * SETTLEMENT},
+          "prior_kings": [king(e[n]) for n in court[1:]],
+          "entries": {e[n]["digest"]: rec(e[n]) for n in court}, "king_tenure": 3}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_state(path, st)
+
+
+def _crowns(state_path: Path) -> None:
+    """The crown chain house -> p1 -> p0 -> king as the crown index caches it
+    (each duel's live rows: the challenger ~10 % better on 300 windows of 20
+    sources, crown bar 0.03)."""
+    from cascade.validator import lane_d_disguise as LD
+
+    e, h = _ents(), house()
+    rng = np.random.default_rng(5)
+
+    def crown(ch, op, block, house_op=False):
+        bar = rng.uniform(1.0, 2.0, 300)
+        chal = bar * rng.uniform(0.86, 0.94, 300)
+        return {"challenger": ch, "opponent": op, "opponent_house": house_op,
+                "hotkey": None, "reveal_ts": None, "block": block, "duel": block,
+                "margin": 0.03, "signed_lcb": 0.05, "w0": 0.5,
+                "window_ids": [f"w{i}" for i in range(300)],
+                "clusters": [f"src{i % 20}" for i in range(300)],
+                "bar": [bar.tolist(), bar.tolist()], "chal": [chal.tolist(), chal.tolist()]}
+
+    idx = {"schema": LD.CROWNS_SCHEMA, "through": BOUNDARY_1 - SETTLEMENT,
+           "genesis": h["digest"], "unreadable": [],
+           "crowns": [crown(e["p1"]["digest"], h["digest"], BOUNDARY_1 - 30 * SETTLEMENT, True),
+                      crown(e["p0"]["digest"], e["p1"]["digest"], BOUNDARY_1 - 20 * SETTLEMENT),
+                      crown(e["king"]["digest"], e["p0"]["digest"],
+                            BOUNDARY_1 - 4 * SETTLEMENT)]}
+    d = LD.record_dir(state_path)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "crowns.json").write_text(json.dumps(idx))
+    # the report directory exists (empty: nothing newer to scan)
+    (state_path.parent / f"{state_path.stem}_reports").mkdir(parents=True, exist_ok=True)
+
+
+def _forecasts(pools, noise: dict, h: str) -> dict:
+    fc = {d: {} for d in [*noise, h]}
+    rng = np.random.default_rng(11)
+    for p in pools:
+        for w in p["windows"]:
+            y = np.asarray(w["target"], dtype=np.float64)
+            sd = float(np.std(y)) or 1.0
+            for d, k in noise.items():
+                fc[d][w["window_id"]] = _quantiles(y + rng.normal(0, k * sd, y.size), 0.3 * sd)
+            fc[h][w["window_id"]] = _quantiles(y + 3.0 * sd, 0.3 * sd)
+    return fc
+
+
+def _base(wid: str) -> float:
+    return 0.5 + (sum(map(ord, wid)) % 97) / 97.0
+
+
+def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg) -> dict:
+    """The public half (two in-memory sources) at ``level[digest]`` x a
+    per-window base and, with ``dis``, every digest's disguised copies (one
+    per parent and family) at ``dis[digest]`` x the parent's base."""
+    import cascade.validator.lane_d_public as lp
+    from cascade.eval.lane_d_public_index import PUBLIC_SOURCES
+    from cascade.validator import lane_d_aug as A
+    from cascade.validator import lane_d_disguise as LD
+
+    rows = {src: [{"ordinal": i, "series_id": f"{src}-s{i}", "dataset": f"ds{i % 3}",
+                   "family": f"fam{i % 3}", "freq": "H", "length": 3000 + 37 * i,
+                   "n_channels": 1} for i in range(40)] for src in PUBLIC_SOURCES}
+    monkeypatch.setattr(lp, "iter_index", lambda d: iter(rows[str(d)]))
+    monkeypatch.setattr(lp, "load_manifest", lambda d: {"source": str(d),
+                                                        "index_sha256": "a" * 64,
+                                                        "files_sha256": "b" * 64})
+    draws = [lp.draw_public(src, source=src, boundary_block_hash=block_hash, horizon=64,
+                            bands=cfg.horizon_bands, max_horizon=cfg.max_horizon)
+             for src in sorted(PUBLIC_SOURCES)]
+    scores = {dg: {d["source"]: [{"window_id": w["window_id"], "family": w["family"],
+                                  "crps": _base(w["window_id"]) * lv,
+                                  "mase": _base(w["window_id"]) * lv}
+                                 for w in d["windows"]] for d in draws}
+              for dg, lv in level.items()}
+    out = {"scores": scores, "dropped": {d["source"]: [] for d in draws}}
+    if dis is not None:
+        replies = {}
+        for dg, f in dis.items():
+            rr = [{"window_id": LD.copy_id(w["window_id"], fam), "parent": w["window_id"],
+                   "source": d["source"], "family": w["family"], "aug_family": fam,
+                   "crps": _base(w["window_id"]) * f, "mase": _base(w["window_id"]) * f}
+                  for d in draws for w in d["windows"] for fam in FAMS]
+            replies[dg] = {"schema": A.AUG_REPLY_SCHEMA, "ok": True, "windows": len(rr),
+                           "rows": rr}
+        out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA}, "replies": replies,
+                           "errors": {}, "codes": {}}
+    return {"public_indexes": {src: src for src in PUBLIC_SOURCES}, "public_scores": out}
+
+
+# the copies' levels (lower = better): the king is a memoriser that keeps no
+# edge over p0 once disguised; everyone beats the house; Timestral sits mid
+DIS_LEVEL = {"house": 2.0, "p1": 1.5, "p0": 1.2, "king": 1.4, "alice": 1.4}
+
+
+def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), boundary=BOUNDARY_1,
+         block_hash=HASH_A, write_state=True, dis_level=None, drop=(), entries=("alice",),
+         **over):
+    from cascade.validator.lane_d import load_pool_for
+
+    cfg = band_cfg(**PUB, **{**DIS, **over}, disguise_mode=mode)
+    state = Path(tmp) / "state.json"
+    if write_state:
+        _prior_state(state, list(court))
+        _crowns(state)
+    e, h = _ents(), house()
+    fleet = minute_fleet(bound=BOUND, sources=4, per_source=6)
+    d = write_band_pool(Path(tmp) / f"pool{boundary}", fleet, feeds=feeds_for(fleet))
+    noise = {e["alice"]["digest"]: 0.05, e[court[0]]["digest"]: 0.05}
+    level = {e["alice"]["digest"]: 1.0, e[court[0]]["digest"]: 1.0, h["digest"]: 2.0}
+    fc = _forecasts([load_pool_for(d, cfg)], noise, h["digest"])
+    lv = {**DIS_LEVEL, **(dis_level or {})}
+    dis = None
+    if mode != "off":
+        dis = {(h["digest"] if n == "house" else e[n]["digest"]): f for n, f in lv.items()
+               if n not in drop}
+        dis[_floor()] = 1.3
+    kw = _public(monkeypatch, block_hash, level, dis, cfg)
+    uid_of = {e[n]["hotkey"]: u for n, u in UID.items()}
+    out = settle(cfg, boundary, d, [e[n] for n in entries], h, fc, uid_of, state, block_hash,
+                 **kw)
+    assert out.report is not None
+    return out, json.loads(state.read_text()), e
+
+
+def _old(tmp, report) -> dict:
+    _has("09f19baa")
+    tmp = Path(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    tree = old_tree(tmp)
+    return run_old_checker(tree, report, old_raw(**PUB), fixture_key("signer").ss58_address,
+                           tmp)
+
+
+def _court(report):
+    return [(s["digest"], s["uid"], s["burn_reason"]) for s in report["pay"]["court"]]
+
+
+def _unsigned(obj):
+    if isinstance(obj, dict):
+        return {k: _unsigned(v) for k, v in obj.items() if k != "signature"}
+    if isinstance(obj, list):
+        return [_unsigned(v) for v in obj]
+    return json.loads(json.dumps(obj, sort_keys=True, default=str))
+
+
+def test_a_enforce_signs_the_copies_as_the_public_rows_and_the_old_checker_rederives_them(
+        tmp_path, monkeypatch):
+    # the king keeps its edge on the copies: its crown stands, no swap
+    s1, st, e = _run(tmp_path, monkeypatch, dis_level={"king": 1.0, "alice": 1.0})
+    rep = s1.report
+    pub = rep["public"]
+    kept = []
+    for s in pub["sources"]:
+        gone = {x["window_id"] for x in s["dropped"]}
+        kept += [w["window_id"] for w in s["windows"] if w["window_id"] not in gone]
+    assert kept and all(k.startswith("aug|") for k in kept)
+    fam_n = {f: sum(1 for k in kept if k.endswith("|" + f)) for f in FAMS}
+    assert len(set(fam_n.values())) == 1                        # equal counts per family
+    assert {r["window_id"] for r in pub["rows"]} == set(kept)
+    ext = rep["extensions"]["disguise"]
+    assert ext["families"] == fam_n and ext["per_family"] == fam_n["tsmix"]
+    v = rep["verdicts"][0]
+    assert v["halves"]["public"]["n"] == len(kept)
+    rr = rep["extensions"]["disguise_retro"]
+    assert rr["state"] == "applied" and rr["swap"] is None and rr["burned"] == {}
+    assert rr["outcome"]["survivor"] == e["king"]["digest"]
+    got = _old(tmp_path / "o", rep)
+    assert got["burn"] is None and got["transient"] == "", got
+    assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
+
+
+def test_b_retro_swap_report_burns_once_on_satellites_and_the_next_verifies(tmp_path,
+                                                                           monkeypatch):
+    s1, st, e = _run(tmp_path, monkeypatch)
+    rep = s1.report
+    K, P0, P1 = e["king"]["digest"], e["p0"]["digest"], e["p1"]["digest"]
+    rr = rep["extensions"]["disguise_retro"]
+    out = rr["outcome"]
+    assert out["state"] == "complete" and out["survivor"] == P0
+    assert out["failed"] == [K] and out["passed"] == [P1, P0]
+    steps = {s["challenger"]: s for s in out["steps"]}
+    assert steps[K]["wins"] is False and steps[K]["live"] == "exact"
+    assert steps[P0]["wins"] is True and steps[P1]["wins"] is True
+    assert rr["swap"] == {"from": K, "to": P0} and rr["burned"] == {K: "disguise_retro_failed"}
+    assert rep["king_before"]["digest"] == K and rep["king_after"]["digest"] == P0
+    assert rep["crowned"] is None
+    assert [p["digest"] for p in rep["prior_kings"]] == [K, P1]
+    assert _court(rep) == [(P0, UID["p0"], None), (K, None, "deregistered"),
+                           (P1, UID["p1"], None)]
+    assert s1.pay["court_uids"] == [UID["p0"], None, UID["p1"]]
+    got = _old(tmp_path / "o1", rep)
+    assert got["burn"] is not None and got["burn"][0] == "ld_crown", got   # this report only
+    # the next settlement continues from the new KING_D and verifies; run once
+    s2, st2, _ = _run(tmp_path, monkeypatch, court=("p0",), boundary=B2, block_hash=HASH_B,
+                      write_state=False, entries=())
+    rep2 = s2.report
+    assert rep2["king_before"]["digest"] == P0 == rep2["king_after"]["digest"]
+    assert _court(rep2) == _court(rep)                  # the slot stays burned, same label
+    assert st2["disguise_retro"]["state"] == "applied"
+    assert st2["disguise_retro"]["applied_at"] == BOUNDARY_1
+    got = _old(tmp_path / "o2", rep2)
+    assert got["burn"] is None and got["transient"] == "", got
+
+
+def test_c_a_failed_prior_king_burns_its_slot_and_the_throne_stays(tmp_path, monkeypatch):
+    # p0 falls (no edge over p1 on the copies); the king, chained over p1, stands
+    s1, _st, e = _run(tmp_path, monkeypatch, dis_level={"p0": 1.6, "king": 1.0, "alice": 1.0})
+    rep = s1.report
+    K, P0, P1 = e["king"]["digest"], e["p0"]["digest"], e["p1"]["digest"]
+    out = rep["extensions"]["disguise_retro"]["outcome"]
+    steps = {s["challenger"]: s for s in out["steps"]}
+    assert steps[P0]["wins"] is False
+    assert steps[K]["vs"] == P1 and steps[K]["live"] == "chained" and steps[K]["wins"] is True
+    assert out["survivor"] == K and out["failed"] == [P0]
+    assert rep["king_after"]["digest"] == K and rep["extensions"]["disguise_retro"]["swap"] \
+        is None
+    assert _court(rep) == [(K, UID["king"], None), (P0, None, "deregistered"),
+                           (P1, UID["p1"], None)]
+    got = _old(tmp_path / "o", rep)
+    assert got["burn"] is None and got["transient"] == "", got
+
+
+def test_d_shadow_signs_what_off_signs_and_records_the_outcome(tmp_path, monkeypatch):
+    from cascade.validator import lane_d_disguise as LD
+
+    off, st_off, _ = _run(tmp_path / "off", monkeypatch, mode="off")
+    sh, st_sh, e = _run(tmp_path / "sh", monkeypatch, mode="shadow")
+    assert _unsigned(off.report) == _unsigned(sh.report)
+    assert _unsigned(off.receipt) == _unsigned(sh.receipt)
+    assert "disguise_retro" not in st_sh and "disguise" not in sh.report["extensions"]
+    assert all(s["uid"] is not None for s in sh.report["pay"]["court"])
+    rec = json.loads((LD.record_dir(tmp_path / "sh" / "state.json")
+                      / f"{sh.report['boundary']}.json").read_text())
+    assert rec["mode"] == "shadow" and rec["copies"]["per_family"] > 0
+    A = e["alice"]["digest"]
+    v = rec["verdicts"][A]
+    assert v["status"] == "judged" and set(v["public_by_family"]) == set(FAMS)
+    assert v["signed_cleared"] == bool(sh.report["verdicts"][0]["cleared"])
+    fl = rec["floor"]
+    assert fl["status"] == "judged" and fl["reference"] == _floor()
+    assert fl["models"][A]["status"] == "judged" and fl["models"][A]["live"] == "not_scored"
+    assert rec["retro"]["survivor"] == e["p0"]["digest"]
+    assert rec["retro_would"]["king"] == e["p0"]["digest"]
+    assert rec["retro_would"]["burned"] == [e["king"]["digest"]]
+    # the old checker passes the shadow report exactly as the off one
+    g_off, g_sh = _old(tmp_path / "o_off", off.report), _old(tmp_path / "o_sh", sh.report)
+    assert g_sh["burn"] is None and g_off == g_sh
+
+
+def test_e_a_missing_chain_king_leaves_the_replay_incomplete_and_retried(tmp_path, monkeypatch):
+    s1, st, e = _run(tmp_path, monkeypatch, drop=("p1",))
+    rr = st["disguise_retro"]
+    assert rr["state"] == "testing" and rr["outcome"] is None
+    assert rr["attempts"][-1]["state"] == "incomplete" and "no disguised scores" in \
+        rr["attempts"][-1]["why"]
+    assert rep_court_paid(s1.report)
+    got = _old(tmp_path / "o", s1.report)
+    assert got["burn"] is None, got
+
+
+def rep_court_paid(report) -> bool:
+    return all(s["uid"] is not None for s in report["pay"]["court"])
+
+
+def test_f_the_main_follows_its_own_swap_report_after_a_restart(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from cascade.audit.lane_d import lane_d_findings
+    from cascade.shared.config.lane_d import parse_lane_d
+    from cascade.validator.lane_d_wiring import _own_retro_swap
+    from tests.accept.w_hz.helpers import BAND_RAW, ERA, LIVE_ONLY
+
+    s1, _st, _e = _run(tmp_path, monkeypatch)
+    rep = s1.report
+    cfg = parse_lane_d({**BAND_RAW, **LIVE_ONLY, **PUB}, era_blocks_at=lambda _b: ERA)
+    f = lane_d_findings(rep, cfg, signer_hotkey=fixture_key("signer").ss58_address)
+    assert f.burn is not None and f.burn[0] == "ld_crown", f.findings
+    pay = SimpleNamespace(court=[1], transient="", code="lane_d_report_unverified",
+                          detail=f"{f.burn[0]}: {f.burn[1]}")
+    assert _own_retro_swap(pay, rep, BOUNDARY_1)
+    assert not _own_retro_swap(pay, rep, B2)
+    other = SimpleNamespace(**{**vars(pay), "detail": "ld_signature: bad"})
+    assert not _own_retro_swap(other, rep, BOUNDARY_1)
+
+
+def test_g_the_judge_record_takes_the_floor_rows_optionally():
+    import cascade.validator.lane_d as L
+
+    base = {"state": {}, "skipped": [], "held": [], "house_held": False, "seed": "s",
+            "rows": [], "windows_out": {}, "cohorts": [], "verdicts": [], "draws": [],
+            "candidates": [], "pub_scored": [], "pool_rec": {}}
+    assert set(base) == set(L.JUDGE_RECORD_KEYS)
+    real = L.judge_request
+    L.judge_request = lambda phase: {}
+    try:
+        assert L.remote_judge(lambda req: dict(base), {}) == base          # an older host
+        assert L.remote_judge(lambda req: {**base, "floor_rows": []}, {})["floor_rows"] == []
+        with pytest.raises(ValueError):
+            L.remote_judge(lambda req: {**base, "floor_rows": {}}, {})
+        with pytest.raises(ValueError):
+            L.remote_judge(lambda req: {**base, "surprise": 1}, {})
+    finally:
+        L.judge_request = real
