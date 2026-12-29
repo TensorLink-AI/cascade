@@ -736,6 +736,17 @@ sit there as a commented block (the template stays unarmed).
    terminated. A job runs on a shadow copy of its ledger record that is
    merged under the lane B state lock, and a merge never overwrites a folded
    job. Verdicts fold at the next settlement commit.
+   **Judging pause** (owner 2026-12-28, `judging_paused = true`, default
+   false; read at startup): no job is planned and no eval-host call or rental
+   is made. Every open job (queued, running or failed) is abandoned as infra
+   (never charged, event `judging_paused_abandoned`), so its entry stays open
+   and keeps its place in the queue, and any pod the ledger still records
+   alive is terminated. The fold crowns nothing: a due vacate still lands and
+   judged defences close, but judged challenger rows stay judged and
+   unfolded (no receipt row) and fold normally at the first fold after
+   unpause. A vacant slot keeps burning and a sitting king keeps its slot.
+   Main-only, no signed field. The intakes refuse unknown keys, so move them
+   to a release that has the knob before adding it.
 3. **Intake.** The private intake runs as its own service,
    `deploy/cascade-laneb-arch-intake.service`
    (`python -P -m cascade.laneb_arch.intake_main`, port 8792, loopback behind

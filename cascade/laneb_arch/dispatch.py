@@ -796,10 +796,47 @@ class Dispatcher:
                 if j["status"] == "running":
                     j["status"] = "failed"        # the run died with the process: infra
                     j["error"] = "internal: validator restarted mid-job"
+            paused = self._pause_abandon(st)
             n = terminate_leftovers(st, self.provider, self.access.v._persist_lane_b)
         if n:
             log.warning("lane B arch: terminated %d leftover judge pod(s) at startup", n)
+        if self.paused:
+            log.warning("lane B arch: judging_paused: no job is planned and nothing is "
+                        "crowned; %d open job(s) abandoned as infra at startup", len(paused))
         return n
+
+    @property
+    def paused(self) -> bool:
+        """``[lane_b_arch] judging_paused`` (owner 2026-12-28)."""
+        return bool(getattr(self.rt.cfg, "judging_paused", False))
+
+    def _pause_abandon(self, st) -> list[str]:
+        """While paused: abandon every open job as infra (caller holds the
+        lock; nothing is in flight). [] when not paused."""
+        from .jobs import Ledger
+
+        if not self.paused:
+            return []
+        out = Ledger(st).pause_abandon()
+        for k in out:
+            emit("dispatch", "info", k, reason="judging_paused_abandoned")
+        return out
+
+    def pause_boundary(self, boundary: int) -> list[str]:
+        """A paused boundary: no plan, no rental, no eval-host call. Any
+        open job is abandoned as infra and any pod still recorded alive is
+        terminated (only the ledger's own pod ids)."""
+        from .service import terminate_leftovers
+
+        with self.access.lock:
+            st = self.access.state()
+            out = self._pause_abandon(st)
+            terminate_leftovers(st, self.provider, self.v._persist_lane_b)
+        emit("dispatch", "info", "", boundary=boundary, reason="judging_paused",
+             abandoned=len(out))
+        log.warning("lane B arch: judging_paused: nothing planned at %d (%d open job(s) "
+                    "abandoned as infra)", boundary, len(out))
+        return []
 
     # ── one boundary ──
 
@@ -1384,6 +1421,8 @@ class Dispatcher:
         """Plan and run this boundary's jobs; returns their final statuses."""
         from .service import plan_jobs
 
+        if self.paused:
+            return self.pause_boundary(boundary)
         self.abandon_stale(boundary)
         chain = self.chain_factory()
         p = self.prepare(boundary, chain)
