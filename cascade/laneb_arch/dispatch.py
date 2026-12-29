@@ -127,10 +127,19 @@ HOST_LOCK_NAME = ".lane_d_eval.lock"   # the lane D eval host's request lock (sh
 # chunks of this many windows, the shared request lock released between them
 REFERENCE_CHUNK = 1000
 REFERENCE_LOCK_POLL_S = 15
-# re-audit 2 (M3): a lane B call may wait out a whole lane D step for the lock
-# (its retro budget, disguise_retro_step_seconds 2400, plus the settlement's
-# own calls); the wait is added to the call's bound
-LANE_D_STEP_WAIT_S = 4800
+# re-audit 2/3 (M3, M-c): a lane B call may wait out a whole lane D step for
+# the lock: lane D's retro step budget (disguise_retro_step_seconds;
+# HostWindows.lane_d_step_s, set from the lane D config every boundary) plus a
+# normal lane D step allowance of the same size, one lane D call's worst case
+# (eval_timeout 3600) and a margin. Lane D yields the lock between its retro
+# chunk calls (lane_d_inputs.RETRO_YIELD_S > the 15 s poll), so lane B gets a
+# chunk in between and usually waits far less
+LANE_D_CALL_MAX_S = 3600
+LANE_D_WAIT_MARGIN_S = 600
+
+
+def lane_d_wait_s(step_s: float) -> float:
+    return 2.0 * float(step_s) + LANE_D_CALL_MAX_S + LANE_D_WAIT_MARGIN_S
 
 
 def _priority_poll(lock: str, argv: Sequence[str]) -> str:
@@ -447,6 +456,30 @@ class LiumJudgeProvider:
 # ── the eval host (windows) ─────────────────────────────────────────────────
 
 
+def _retro_infra(st, boundary, why: str, cfg) -> None:
+    """One infra try of the enforce lane B retro (re-audits 2 and 3): alerted;
+    past ``disguise_retro_max_attempts`` the retro completes with the STATUS
+    QUO (nothing fails, nothing reopens; challengers are no longer held)."""
+    from . import disguise as DR
+
+    rec_ = DR.run_record(st)
+    if rec_ is None or rec_.get("state") != DR.TESTING:
+        return
+    n = int(rec_.get("infra_tries") or 0) + 1
+    rec_["infra_tries"] = n
+    cap = int(getattr(cfg, "disguise_retro_max_attempts", 8))
+    log.error("laneb_disguise_retro_stuck boundary=%s cause=%s tries=%d cap=%d", boundary,
+              str(why)[:200], n, cap)
+    if n >= cap:
+        DR.decide(st, settlement=int(boundary), outcome={
+            "survivor": str(rec_["genesis"]), "failed": [], "passed": [], "steps": []},
+            status_quo=True)
+        log.error("laneb_disguise_retro_stuck cause=cap: the retro completes with the "
+                  "status quo")
+    else:
+        DR.note_try(st, settlement=int(boundary), why=str(why))
+
+
 class HostWindows:
     """Runs :mod:`.host_windows` on the lane D eval host under its request
     lock and timeout, then streams the npz back (``ssh cat``)."""
@@ -454,6 +487,7 @@ class HostWindows:
     def __init__(self, cfg: DispatchConfig, *, run: Callable = subprocess.run) -> None:
         self.cfg = cfg
         self._run = run
+        self.lane_d_step_s = 3600.0          # lane D's disguise_retro_step_seconds
 
     def _host(self):
         from ..trainer.remote import load_hosts
@@ -492,14 +526,14 @@ class HostWindows:
         if self.cfg.eval_public_cache_budget_bytes:
             args += ["--public-cache-budget-bytes", str(self.cfg.eval_public_cache_budget_bytes)]
         # re-audit 2 (M3): lane D's priority on the shared lock here too
-        argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + LANE_D_STEP_WAIT_S),
+        argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + self._wait()),
                 "sh", "-c", _priority_poll(lock, [host.remote_python, "-m",
                                                   "cascade.laneb_arch.host_windows", *args])]
         cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p "
                f"{shlex.quote(self.cfg.eval_cache_dir.rstrip('/') + '/laneb_arch')} && "
                + " ".join(shlex.quote(a) for a in argv))
         proc = self._ssh(host, cmd, payload=json.dumps(request, sort_keys=True).encode(),
-                         timeout=float(self.cfg.host_timeout_s) + LANE_D_STEP_WAIT_S)
+                         timeout=float(self.cfg.host_timeout_s) + self._wait())
         lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
                  if ln.strip()]
         try:
@@ -562,7 +596,7 @@ class HostWindows:
             loop = _priority_poll(lock, [host.remote_python, "-P", "-m",
                                          "cascade.laneb_arch.host_reference", "--in", rin,
                                          "--out", rout])
-            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + LANE_D_STEP_WAIT_S),
+            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + self._wait()),
                     "sh", "-c", loop]
             cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p {shlex.quote(base)} && "
                    f"cat > {shlex.quote(rin)} && "
@@ -572,7 +606,7 @@ class HostWindows:
 
             with open(req, "rb") as fh:
                 proc = self._run(build_ssh_argv(host, cmd), stdin=fh, capture_output=True,
-                                 timeout=float(self.cfg.host_timeout_s) + LANE_D_STEP_WAIT_S,
+                                 timeout=float(self.cfg.host_timeout_s) + self._wait(),
                                  check=False)
         finally:
             with contextlib.suppress(OSError):
@@ -603,6 +637,9 @@ class HostWindows:
         finally:
             with contextlib.suppress(OSError):
                 os.unlink(name)
+
+    def _wait(self) -> int:
+        return int(lane_d_wait_s(getattr(self, "lane_d_step_s", 3600.0)))
 
     def _fetch_npz(self, host, remote: str):
         """The reply's npz streamed into a box file (``ssh cat > file``) and
@@ -1694,29 +1731,17 @@ class Dispatcher:
                     else:
                         # re-audit N2: every incomplete retro is alerted; re-audit 2:
                         # past the cap the retro completes with the STATUS QUO
-                        rec_ = DR.run_record(st) or {}
-                        n = int(rec_.get("infra_tries") or 0) + 1
-                        rec_["infra_tries"] = n
-                        cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
-                        log.error("laneb_disguise_retro_stuck boundary=%s cause=%s tries=%d "
-                                  "cap=%d", boundary, str(out.get("why"))[:200], n, cap)
-                        if n >= cap and DR.run_record(st) is not None:
-                            DR.decide(st, settlement=int(boundary), outcome={
-                                "survivor": ref, "failed": [], "passed": [], "steps": []},
-                                status_quo=True)
-                            log.error("laneb_disguise_retro_stuck cause=cap: the retro "
-                                      "completes with the status quo")
-                        else:
-                            DR.note_try(st, settlement=int(boundary),
-                                        why=str(out.get("why")))
+                        _retro_infra(st, boundary, str(out.get("why")), self.rt.cfg)
                     self.v._persist_lane_b()
         except Exception as e:  # noqa: BLE001 — retried at the next boundary
-            log.error("lane B arch: disguise retro at %d failed (%s: %s); retried", boundary,
-                      type(e).__name__, e)
+            # re-audit 3 (H-C): an exception out of the retro is an infra try too
+            # (the cap, the status quo, the alert), never a silent endless retry
+            log.error("laneb_disguise_retro_stuck boundary=%s cause=exception %s: %s",
+                      boundary, type(e).__name__, str(e)[:200])
             if m == "enforce":
                 with contextlib.suppress(Exception), self.access.lock:
-                    DR.note_try(self.access.state(), settlement=int(boundary),
-                                why=f"{type(e).__name__}: {e}")
+                    _retro_infra(self.access.state(), boundary,
+                                 f"{type(e).__name__}: {e}", self.rt.cfg)
                     self.v._persist_lane_b()
         return rec
 
@@ -1876,7 +1901,8 @@ class Dispatcher:
                         expected_package_hash=ctx.expected_package_hash, cfg=cfg,
                         expected_sku=getattr(pod, "sku", ""))
             tr.push_dir(tmp / "req", "req")
-            tr.run_job(timeout=cfg.job_timeout_seconds * max(1, len(kings)))
+            # re-audit 3 (H-A): above every king's own deadline + the reference
+            tr.run_job(timeout=DR.retro_pod_timeout_s(cfg, len(ordered), len(kings)))
             tr.pull(tmp / "out")
             emit("pull", "ok", key)
             rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
@@ -1984,6 +2010,10 @@ class Dispatcher:
         the disguise on, the disguised copies' parents (:func:`dis_request`)."""
         from ..validator.lane_d import lane_d_config_record
         from .config import lane_d_cut
+
+        with contextlib.suppress(Exception):     # re-audit 3 (M-c): lane D's step cap
+            self.host.lane_d_step_s = float(getattr(
+                p.lane_d_cfg, "disguise_retro_step_seconds", 3600) or 3600)
 
         pub = None
         suites = tuple(getattr(self.rt.cfg, "public_suites", ()) or ())

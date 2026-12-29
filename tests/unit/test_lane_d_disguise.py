@@ -593,7 +593,7 @@ def test_a_recall_at_a_settled_boundary_scores_no_extra_model(monkeypatch):
     assert src._floor_need()                                          # asked when fresh only
     # re-audit N3: the chain kings are the retro's own models (its pinned copies)
     monkeypatch.setattr(LDm, "retro_runs", lambda *a, **k: True)
-    models, absent = src._retro_models(state, house, [4096], 101)
+    models, absent, _tries = src._retro_models(state, house, [4096], 101)
     assert "c" * 64 in models and absent == {}
     assert src._retro_models(state, house, [4096], 100) is None        # settled
 

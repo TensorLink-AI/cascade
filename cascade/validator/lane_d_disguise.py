@@ -1218,6 +1218,25 @@ def _plain_default(o):
     raise TypeError(type(o).__name__)
 
 
+def retro_fails(state_path) -> dict:
+    """``{digest: consecutive steps its eval-host calls failed}`` (re-audit 3,
+    H1-r): the inputs ask those LAST and stop at the cap."""
+    with contextlib.suppress(OSError, ValueError):
+        got = json.loads((_retro_cache_dir(state_path) / "fails.json").read_text(
+            encoding="utf-8"))
+        if isinstance(got, dict):
+            return {str(k): int(v) for k, v in got.items()}
+    return {}
+
+
+def retro_fails_store(state_path, fails: Mapping) -> None:
+    d = _retro_cache_dir(state_path)
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "fails.json").write_text(json.dumps(dict(fails), sort_keys=True),
+                                      encoding="utf-8")
+
+
 def retro_cache_key(pin: Mapping, digest: str, context: int, groups) -> str:
     import hashlib
 
@@ -1293,6 +1312,8 @@ def shadow_retro_mark(state_path, boundary: int, *, complete: bool) -> None:
     p, doc = _shadow_doc(state_path)
     if complete:
         doc = {"ok_boundary": int(boundary), "seen": []}
+        with contextlib.suppress(OSError):         # re-audit 3 (L-a): a fresh run's counters
+            (record_dir(state_path) / "retro_shadow_tries.json").unlink()
     else:
         doc = {**doc, "seen": sorted({*[int(b) for b in doc.get("seen") or []],
                                       int(boundary)})[-10_000:]}
@@ -1495,6 +1516,12 @@ def _counters(state: dict | None, state_path, mode: str) -> dict:
     return {}
 
 
+def retro_tries(state: Mapping, cfg, state_path) -> dict:
+    """``{digest: tries}`` so far (the inputs skip kings kept past the cap)."""
+    mode = "enforce" if enforced(cfg) else "shadow"
+    return dict((_counters(dict(state), state_path, mode).get("king_tries")) or {})
+
+
 def _save_counters(state_path, mode: str, c: Mapping) -> None:
     if mode == "enforce":
         return
@@ -1576,7 +1603,8 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
     # a king (or the reference) the eval host failed to score this step, or
     # recorded absent: one try; past the cap it is unscorable (original verdict)
     for d in sorted({d for d in dis_r.get("pending") or [] if d in errors} | set(absent)):
-        kt[d] = int(kt.get(d, 0)) + 1
+        if int(kt.get(d, 0)) < cap:              # re-audit 3: never past the cap
+            kt[d] = int(kt.get(d, 0)) + 1
     keep = {d for d in chain if d not in replies and int(kt.get(d, 0)) >= cap}
     _save_counters(state_path, mode, cnt)
     if ref not in replies and int(kt.get(ref, 0)) >= cap:
@@ -1596,6 +1624,9 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
                           tries={d[:16]: kt.get(d, 0) for d in failing}, cap=cap)
         log.warning("lane_d_disguise_retro_progress boundary=%s pending=%s", boundary,
                     [str(d)[:16] for d in waiting])
+        # re-audit 3 (L-a): scoring makes progress: the infra run starts over
+        cnt["infra_streak"] = cnt["infra_total"] = 0
+        _save_counters(state_path, mode, cnt)
         return {"state": D.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
                 "failed": [], "why": "retro scoring in progress", "cause": "progress",
                 "pending": waiting}
@@ -1616,7 +1647,7 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
         "boundary", boundary)), keep=keep)
     if out.get("state") != D.COMPLETE:
         return infra(f"replay:{out.get('why')}")
-    cnt["infra_streak"] = 0
+    cnt["infra_streak"] = cnt["infra_total"] = 0
     _save_counters(state_path, mode, cnt)
     out["registry_sha256"] = (spec.get("hidden") or {}).get("registry_sha256")
     out["draw_commitment"] = HD.commitment(spec.get("hidden"))

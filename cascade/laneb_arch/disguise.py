@@ -884,6 +884,27 @@ def apply_in_fold(state, boundary: int) -> list[dict]:
 # ── the retro job's pod request ─────────────────────────────────────────────
 
 
+# the windows one normal lane B job forecasts within job_timeout_seconds: its
+# live draw plus the lane D public cut (PUBLIC_KEEP_TOTAL)
+JOB_PUBLIC_WINDOWS = 5000
+
+
+def king_deadline_s(cfg, n_windows: int) -> float:
+    """Re-audit 3 (H-A): one past king's TOTAL wall on the retro pod, from
+    the job's own wall cap for its window count: ``job_timeout_seconds`` per
+    normal job's worth of windows (its live draw + the public cut), at least
+    one job's. Overrunning it is the king's own fault (``retro_deadline``)."""
+    per_job = max(1, int(getattr(cfg, "live_windows", 2000)) + JOB_PUBLIC_WINDOWS)
+    return float(cfg.job_timeout_seconds) * max(1.0, float(n_windows) / per_job)
+
+
+def retro_pod_timeout_s(cfg, n_windows: int, n_kings: int) -> float:
+    """The box-side bound of the retro pod: the reference pass plus every
+    king's deadline plus a margin, so only a genuinely dead pod is infra."""
+    return (float(cfg.job_timeout_seconds) + n_kings * king_deadline_s(cfg, n_windows) * 1.25
+            + 1800.0)
+
+
 def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
                   ctx, ref_dir: Path, seed: int) -> dict:
     """Write the retro job's pod request under ``req`` (histories only,
@@ -921,7 +942,9 @@ def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Seq
             "retro": {"kings": [{"slot": s, "context": int(a.context),
                                  "side_inputs": list(a.side_inputs)} for s, _d, a in kings],
                       "audit": audit_indices(len(ordered), seed=int(seed) ^ 0x5A5A,
-                                             fraction=float(ctx.cfg.singleton_audit_fraction))},
+                                             fraction=float(ctx.cfg.singleton_audit_fraction)),
+                      # re-audit 3 (H-A): each king's own total wall
+                      "king_deadline_s": king_deadline_s(ctx.cfg, len(ordered))},
             "base_moe": ctx.base_moe, "param_cap": int(ctx.param_cap),
             "pyramid_sha256": ctx.pyramid_sha256, "k_arch": ctx.cfg.k_arch,
             "batch_slack": ctx.cfg.batch_slack, "min_batch_timeout": ctx.cfg.min_batch_timeout,

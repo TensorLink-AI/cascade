@@ -465,6 +465,14 @@ class HostJudge:
         return judged
 
 
+# re-audit 3 (M-b): in the retro only a past king's non-finite / malformed
+# output on the copies is its OWN fault; an ingest refusal under today's
+# contract is retried (kept past the cap), never a failed crown
+RETRO_OWN_FAULT_CODES = ("forecast_malformed",)
+# > lane B's lock poll (laneb_arch.dispatch.REFERENCE_LOCK_POLL_S = 15)
+RETRO_YIELD_S = 20.0
+
+
 class LaneDInputsSource:
     """``source(boundary) -> LaneDInputs`` (W8b's ``inputs``) and
     ``source.bench(boundary)`` (W8b's ``bench``); see the module docstring."""
@@ -481,6 +489,10 @@ class LaneDInputsSource:
                  box_pool_budget_bytes: int = BOX_POOL_BUDGET_BYTES,
                  guard_vm=None):
         self.cfg = cfg
+        # dry run 2026-12-29: between the retro's chunk CALLS lane D lets go of
+        # the shared eval-host lock long enough for lane B's non-blocking poll
+        # (15 s) to get one chunk in; lane D keeps priority while a call waits
+        self._retro_yield_s = RETRO_YIELD_S
         # owner 2026-12-08: the archive host (builder VM) the guard draws on
         self._guard_vm = guard_vm
         # W-OFFBOX: the pools, windows, forecasts and scores on the eval host
@@ -1313,7 +1325,14 @@ class LaneDInputsSource:
         from . import lane_d_disguise as LDD
 
         ld = self.cfg.lane_d
-        models, absent = retro
+        models, absent = retro[0], retro[1]
+        # re-audit 3 (H1-r): the kings already KEPT past the cap are never asked
+        # again; previous failures are asked LAST (never starve the others)
+        tries = dict(retro[2]) if len(retro) > 2 else {}
+        cap = int(getattr(ld, "disguise_retro_max_attempts", 8))
+        fails = LDD.retro_fails(self.state_path)       # consecutive failed steps, ours
+        for d, n in fails.items():
+            tries[d] = max(int(tries.get(d, 0)), int(n))
         ref = LDD.floor_digest(ld)
         rec: dict = {"replies": {}, "errors": {}, "codes": {}, "absent": dict(absent),
                      "complete": False, "pending": []}
@@ -1336,19 +1355,23 @@ class LaneDInputsSource:
         groups = list(LDD.groups_of(ld, spec))
         size = max(1, int(getattr(ld, "disguise_retro_chunk_groups", 4)))
         chunks = [groups[i:i + size] for i in range(0, len(groups), size)]
-        todo = {**{str(d): int(c) for d, c in models.items()}}
+        todo = {str(d): int(c) for d, c in models.items()
+                if int(tries.get(str(d), 0)) < cap}
         if ref is not None:
             todo[str(ref)] = int(LDD.floor_model(ld).context)
+        rec["kept"] = sorted(str(d) for d in models if str(d) not in todo)
         ask = getattr(self._eval_host, "aug_scores", None)
         budget = float(getattr(ld, "disguise_retro_step_seconds", 2400))
         spent = last = 0.0
-        for dg in sorted(todo):
+        order = sorted(todo, key=lambda d: (d != str(ref), int(tries.get(d, 0)) > 0, d))
+        for dg in order:
             got_rows: list = []
             done = True
+            failed = False
             for ch in chunks:
                 key = LDD.retro_cache_key(pin, dg, todo[dg], ch)
                 hit = LDD.retro_cache_load(self.state_path, key)
-                if hit is None and callable(ask) and spent + last <= budget:
+                if hit is None and not failed and callable(ask) and spent + last <= budget:
                     t0 = time.monotonic()
                     try:
                         got = ask(dg, context=int(todo[dg]), horizon=int(pin["horizon"]),
@@ -1358,6 +1381,10 @@ class LaneDInputsSource:
                     except Exception as e:  # noqa: BLE001 — retried next step
                         got = {"ok": False, "code": "transport", "detail": type(e).__name__}
                     took = time.monotonic() - t0
+                    y = float(getattr(self, "_retro_yield_s", 0.0) or 0.0)
+                    if y > 0.0:
+                        time.sleep(y)               # lane B's turn between chunks
+                        took += y
                     spent += took
                     last = max(last, took)
                     if isinstance(got, dict) and got.get("ok") \
@@ -1371,25 +1398,36 @@ class LaneDInputsSource:
                             (got or {}).get("detail") or "")[:200]
                         if code == "aug_failed" and "aug_no_cut" in rec["errors"][dg]:
                             # the eval host lost the pinned cut: the retro starts
-                            # over on fresh copies (never mixes two copy sets)
+                            # over on fresh copies (never mixes two copy sets);
+                            # re-audit 3 (M-a): an infra try (run_retro counts it)
                             log.error("lane_d_disguise_retro_stuck boundary=%s cause=cut_lost "
                                       "(re-pinned next step)", boundary)
                             LDD.clear_retro_pin(self.state_path)
+                            rec["error"] = "cut lost (re-pinned)"
                             return rec
-                        if code in MINER_FAULT_CODES and dg != ref:
-                            # the king's own fault: its copies are non-finite
+                        if code in RETRO_OWN_FAULT_CODES and dg != ref:
+                            # the king's own fault: its copies are non-finite.
+                            # re-audit 3 (M-b): an ingest refusal under TODAY's
+                            # contract is not (its crown was under its own rules):
+                            # retried, kept past the cap
                             hit = {"ok": True, "rows": [], "fault": code}
+                        else:
+                            failed = True       # this digest waits for the next step
                 if hit is None:
                     done = False
                     continue
                 got_rows += list(hit.get("rows") or [])
                 if hit.get("fault"):
                     rec["codes"][dg] = str(hit["fault"])
+            if failed:
+                fails[dg] = int(fails.get(dg, 0)) + 1
+            elif done:
+                fails.pop(dg, None)
             if done:
                 rec["replies"][dg] = {"ok": True, "rows": got_rows}
             else:
                 rec["pending"].append(dg)
-        faults = [d for d, c in rec["codes"].items() if c in MINER_FAULT_CODES
+        faults = [d for d, c in rec["codes"].items() if c in RETRO_OWN_FAULT_CODES
                   and d in rec["replies"]]
         if faults:
             tmpl = next((rec["replies"][d] for d in sorted(rec["replies"]) if d not in faults),
@@ -1397,6 +1435,7 @@ class LaneDInputsSource:
             for d in faults:
                 rec["replies"][d] = {"ok": True, "rows": [
                     {**r, "crps": None, "mase": None} for r in (tmpl or {}).get("rows") or []]}
+        LDD.retro_fails_store(self.state_path, fails)
         rec["complete"] = not rec["pending"]
         rec["seconds"] = round(spent, 1)
         log.warning("lane_d_disguise_retro_progress boundary=%s pinned=%s complete=%s "
@@ -1479,7 +1518,9 @@ class LaneDInputsSource:
                     absent[dg] = f"no armed context <= its {int(rec['context'])}"
                     log.error("lane_d_disguise_retro_absent digest=%s %s", dg[:16],
                               absent[dg])
-            return models, absent
+            from .lane_d_disguise import retro_tries
+
+            return models, absent, retro_tries(state, ld, self.state_path)
         except Exception as e:  # noqa: BLE001 — the retro is retried, never a refusal
             log.error("lane_d_disguise_retro_stuck models failed %s: %s", type(e).__name__, e)
             return {}, {"*": f"{type(e).__name__}"}

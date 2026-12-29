@@ -928,8 +928,17 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     replay goes on. Infrastructure re-pins fresh copies after 2 failures in a
     row and, past the cap, completes the retro with every original verdict.
     A house KING_D with no crown chain completes at once (nothing to
-    replay). Only a king's own fault (a typed miner fault, non-finite copies)
-    fails its crown.
+    replay). Only a king's own fault (malformed / non-finite output on the
+    copies) fails its crown; an ingest refusal under TODAY's contract is not
+    (its crown was under its own rules): retried, kept past the cap.
+  - Each step asks the reference first and the kings that failed before
+    last, stops a king at its first failure, and never asks a kept king
+    again, so one failing or slow king (a transport timeout counts a try)
+    cannot starve the others. A lost cut (`aug_no_cut`) is an infra try and
+    re-pins. Scoring progress resets the infra count.
+  - A step whose challenger or king is unscorable keeps its original verdict.
+    So a crown judged against a kept king also stands unscored: the status
+    quo, by policy.
   - The shadow retro runs once, then every `disguise_retro_shadow_every`
     settlements when > 0. Every past run record schema is accepted, so a
     schema bump never re-runs an applied retro.

@@ -99,6 +99,7 @@ import math
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -640,10 +641,23 @@ def split_batch(out: np.ndarray, hists, h: int) -> list[np.ndarray] | None:
     return res
 
 
+def _left(deadline_at: float | None, t):
+    """The call's timeout under a total deadline (re-audit 3, H-A): past the
+    deadline the KING's own ``retro_deadline`` fault."""
+    if deadline_at is None:
+        return t
+    from .sandbox import EntryFault
+
+    rem = float(deadline_at) - time.monotonic()
+    if rem <= 0.0:
+        raise EntryFault("retro_deadline", "past its retro deadline (its own wall)")
+    return rem if t is None else min(float(t), rem)
+
+
 def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, order,
                horizons: list[int], *, limits, gpu_mem_cap_mb: int, timeouts=None,
                side_arrays: dict | None = None, audit=(), audit_tol: float = 0.0,
-               audit_timeout: float | None = None, q0=None):
+               audit_timeout: float | None = None, q0=None, deadline_at: float | None = None):
     from .sandbox import EntryFault, launch
     from .stats import window_shapes
 
@@ -657,7 +671,7 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
         q = ([np.array(x, dtype=np.float64) for x in q0] if q0 is not None
              else [np.full(s, np.nan) for s in shapes])
         for j, b in enumerate(order):
-            t = None if timeouts is None else timeouts[j]
+            t = _left(deadline_at, None if timeouts is None else timeouts[j])
             h = horizons[b[0]]
             out = sess.forecast([hists[i] for i in b], h, timeout=t,
                                 side=model_side(side_arrays or {}, side_inputs, b))
@@ -669,8 +683,8 @@ def _run_model(work: Path, code_root: Path, model_dir: Path, spec: dict, hists, 
         worst = 0.0
         flags, singles = [], {}
         for i in audit:                     # hidden singleton re-runs (window independence)
-            one = sess.forecast([hists[i]], horizons[i], timeout=audit_timeout,
-                                record_wall=False,
+            one = sess.forecast([hists[i]], horizons[i],
+                                timeout=_left(deadline_at, audit_timeout), record_wall=False,
                                 side=model_side(side_arrays or {}, side_inputs, [i]))
             one = one.reshape(q[i].shape) if one.size == q[i].size else one
             d = audit_problem(q[i], one, audit_tol)
@@ -1067,13 +1081,18 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
             return _write(out, reply, arrays)
         kspec = {**common, "which": "entry", "context": int(k["context"]),
                  "side_inputs": list(k.get("side_inputs") or ())}
+        # re-audit 3 (H-A): each king has its OWN total deadline (the box's,
+        # from the job's wall cap for this many windows); overrunning it is the
+        # king's own fault, never the pod's
+        kd = float(spec["retro"].get("king_deadline_s") or 0.0)
+        dl = time.monotonic() + kd if kd > 0.0 else None
         try:
             sess, q = _run_model(work, code_root, req / "kings" / slot, kspec, hists, order,
                                  horizons, limits=lim,
                                  gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
                                  timeouts=[2.0 * float(t) for t in timeouts],
                                  side_arrays=side_arrays, audit=audit, audit_tol=tol,
-                                 audit_timeout=a_to)
+                                 audit_timeout=a_to, deadline_at=dl)
             walls, peak = list(sess.walls), int(sess.peak_mb)
             amr = getattr(sess, "audit_max_rel", None)
             flags, singles = _flags_of(sess, "retro")
@@ -1084,8 +1103,8 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
             coup = _confirm(work, code_root, req / "kings" / slot, kspec, hists, horizons, flags,
                             order, q, singles, limits=lim,
                             gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
-                            side_arrays=side_arrays, timeout=a_to, audit_n=len(audit),
-                            **coupling_terms(spec))
+                            side_arrays=side_arrays, timeout=_left(dl, a_to),
+                            audit_n=len(audit), **coupling_terms(spec))
             arrays[f"{slot}_q"] = pack(q)
             reply["kings"][slot] = {"ok": True, "walls": walls, "peak_mb": peak,
                                     "audit_n": len(audit), "audit_max_rel": amr,

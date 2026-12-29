@@ -213,7 +213,7 @@ def test_a_chain_king_with_no_armed_context_is_recorded_absent(tmp_path, monkeyp
     src.state_path = str(tmp_path / "lane_d_state.json")
     state = {"boundary": 100, "house": {"digest": H},
              "entries": {A: {"context": 2048}}}
-    models, absent = src._retro_models(state, {"digest": H}, [4096], 101)
+    models, absent, _tries = src._retro_models(state, {"digest": H}, [4096], 101)
     assert H in models and A not in models and "no armed context" in absent[A]
 
 
@@ -409,3 +409,117 @@ def test_lane_b_counts_a_kings_own_retro_failures_per_king(tmp_path):
     assert rec["king_tries"] == {A_: 3, B_: 1} and "static_guard" in rec["king_why"][A_]
     _v, ds, (A2, _b, _c) = _disp(tmp_path / "s", "shadow")
     assert ds._retro_king_try(A2, "x") == 1 and ds._retro_king_try(A2, "x") == 2
+
+
+# ── re-audit 3 ──────────────────────────────────────────────────────────────
+
+
+def test_a_slow_failing_king_never_starves_the_others_and_the_retro_completes(
+        tmp_path, monkeypatch):
+    """H1-r: the reference first, a failing king LAST and at most to the cap;
+    a transport timeout (one call ~ the whole step budget) counts a try; the
+    retro completes with that king's original verdict."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from cascade.validator.lane_d_inputs import LaneDInputsSource
+
+    clock = [0.0]
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+
+    class Host:
+        def __init__(self):
+            self.asked = []
+
+        def aug_scores(self, dg, **kw):
+            self.asked.append(dg)
+            if dg == A:
+                clock[0] += 3570
+                return {"ok": False, "code": "transport", "detail": "timeout"}
+            clock[0] += 30
+            rows = [{"window_id": LD.copy_id(p, g), "parent": p, "source": "rmisc",
+                     "family": "f", "aug_family": g, "crps": 1.0, "mase": 1.0}
+                    for p in [f"p{i}" for i in range(8)] for g in kw["aug"]["score_groups"]]
+            return {"ok": True, "rows": rows, "windows": len(rows)}
+
+    sp = _write_chain(tmp_path, [_crown(A, H, 1), _crown(B, A, 2)], H)
+    cfg = _cfg(disguise_hidden_k=0, disguise_retro_max_attempts=3,
+               disguise_retro_step_seconds=3600, bootstrap_B=200)
+    src = LaneDInputsSource.__new__(LaneDInputsSource)
+    src.cfg = SimpleNamespace(lane_d=cfg)
+    src.state_path = str(sp)
+    src._eval_host = Host()
+    st = _state()
+    LD.begin(st, cfg, 9)
+    for step in range(6):
+        tries = LD.retro_tries(st, cfg, sp)
+        rec = src._retro_half(({H: 4096, A: 4096, B: 4096}, {}, tries), boundary=100 + step,
+                              block_hash="0x" + f"{step:02x}" * 32, draws=[{"source": "rmisc"}],
+                              keep=None, cap=4, horizon=64, armed=[4096])
+        out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=100 + step,
+                           public_scores={"disguise_retro": rec}, king_d=B, state_path=sp)
+        assert max((LD.record(st).get("counters") or {}).get("king_tries", {0: 0}).values()) <= 3
+        if out["state"] == D.COMPLETE:
+            break
+    assert out["state"] == D.COMPLETE and out["kept_unscorable"] == [A]
+    assert src._eval_host.asked.count(A) == 3                  # never asked past the cap
+    assert src._eval_host.asked[0] == LD.floor_digest(cfg)     # the reference first
+
+
+def test_an_ingest_refusal_under_todays_contract_is_not_a_kings_own_fault():
+    from cascade.validator.lane_d_inputs import RETRO_OWN_FAULT_CODES
+
+    assert "checkpoint_refused" not in RETRO_OWN_FAULT_CODES
+    assert "forecast_malformed" in RETRO_OWN_FAULT_CODES
+
+
+def test_lane_b_retro_kings_get_their_own_deadline_inside_the_pods_bound():
+    """H-A: a king's total wall is its own (retro_deadline, its fault); the box
+    bound is above every king's deadline plus the reference, so a box-side
+    timeout can only be a dead pod."""
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch import pod_job as PJ
+    from cascade.laneb_arch.sandbox import EntryFault
+
+    cfg = SimpleNamespace(job_timeout_seconds=5400, live_windows=2000)
+    assert DR.king_deadline_s(cfg, 3000) == 5400.0
+    assert DR.king_deadline_s(cfg, 14000) == pytest.approx(5400 * 2.0)
+    assert DR.retro_pod_timeout_s(cfg, 14000, 5) > 5 * DR.king_deadline_s(cfg, 14000) + 5400
+    import time as _time
+
+    with pytest.raises(EntryFault) as e:
+        PJ._left(_time.monotonic() - 1.0, 100.0)
+    assert e.value.code == "retro_deadline"
+    assert PJ._left(None, 7.0) == 7.0
+    assert PJ._left(_time.monotonic() + 3.0, 100.0) <= 3.0
+
+
+def test_lane_b_retro_exceptions_count_infra_tries_and_end_in_the_status_quo():
+    """H-C: an exception out of the lane B retro is an infra try; past the
+    cap the retro completes with the status quo (challengers un-held)."""
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.dispatch import _retro_infra
+    from cascade.shared.lane_b import LaneBState
+
+    st = LaneBState()
+    DR.begin(st, settlement=900, genesis="r" * 64)
+    cfg = SimpleNamespace(disguise_retro_max_attempts=3)
+    for _ in range(2):
+        _retro_infra(st, 900, "DispatchError: eval host windows: rc=124", cfg)
+        assert DR.run_record(st)["state"] == DR.TESTING
+    _retro_infra(st, 900, "DispatchError: eval host windows: rc=124", cfg)
+    rec = DR.run_record(st)
+    assert rec["state"] == DR.DECIDED and rec["failed"] == [] and rec["infra_tries"] == 3
+
+
+def test_lane_b_waits_out_a_whole_lane_d_step_from_its_config():
+    from cascade.laneb_arch import dispatch as Dp
+
+    assert Dp.lane_d_wait_s(3600) == 2 * 3600 + 3600 + 600
+    hw = Dp.HostWindows.__new__(Dp.HostWindows)
+    hw.lane_d_step_s = 3600.0
+    assert hw._wait() == 11400

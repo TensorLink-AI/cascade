@@ -671,7 +671,7 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
   lock: lane B polls it non-blocking every 15 s (`flock -n`, the windows
   request too), so a waiting lane D call always goes first and waits at most
   one chunk (~2 min). A lane B call may wait out a whole lane D step (its
-  bound gains 4,800 s). A job's reference is fetched before its pod is
+  bound gains 2 x `disguise_retro_step_seconds` + 3,600 + 600 s). A job's reference is fetched before its pod is
   rented and outside the box lock, so no paid pod idles on it. This
   holds with lanes B and D flipped at the same boundary and several lane B
   pods. The floor's scale is the job's bar.
@@ -697,7 +697,17 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
     completes with the status quo. The reference is fetched before any pod
     is rented, so a reference failure never re-rents a pod.
   - A retro never stalls forever and never fails a crown for a cause that is
-    not the king's own (coordinator policy 2026-12-29). Between `decided` and the
+    not the king's own (coordinator policy 2026-12-29). An exception out of
+    the retro (the windows build, a timeout, a state read) is an infra try.
+  - Each king on the retro pod has its OWN total deadline, from the job's
+    wall cap for its window count (`job_timeout_seconds` per job's worth of
+    windows: its live draw + the 5,000-window public cut). Overrunning it is
+    the king's own fault (`retro_deadline`: its crown fails, as a too-slow
+    challenger loses). The box bound is above the reference plus every
+    king's deadline, so a box timeout is only a dead pod.
+  - A lane B call's lock wait is derived from lane D's
+    `disguise_retro_step_seconds`: twice the step, plus one lane D call, plus
+    a margin. Between `decided` and the
   next fold the slot still pays the sitting king for that one settlement
   while new jobs already pair against the survivor (`effective_win`).
 
