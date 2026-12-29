@@ -218,7 +218,9 @@ def build_adaptive_windows(parents: Sequence[Mapping], spec: Mapping) -> list[di
                           horizon_of=lambda p: int(np.shape(p["target"])[-1]),
                           max_history=int(spec["max_history"]),
                           min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
-                          dataset_key=dataset_key, series_id=_series_id, label="augx")
+                          dataset_key=dataset_key, series_id=_series_id, label="augx",
+                          # owner 2026-12-29: levels from the history (aug_transforms)
+                          levels="history")
 
 
 def adaptive_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: str,

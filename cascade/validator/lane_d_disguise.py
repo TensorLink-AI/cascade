@@ -3,16 +3,20 @@ one-time retro chain replay (owner 2026-12-28 ~23:40 UTC: "we need to get rid
 of the overfitting kings"; the shared rule is :mod:`cascade.shared.disguise`).
 Box side numpy, plus the eval host's copy builder.
 
-THE COPIES. Per family of ``[lane_d] disguise_families`` (``tsmix``,
-``tirex``, ``mvmix``: the owner's 2026-12-26 transforms,
-:mod:`cascade.shared.aug_transforms`) the eval host builds up to
-``disguise_windows_per_family`` copies of the settlement's kept public
-windows (:func:`build_disguised_windows`): the parents in
-:func:`~.lane_d_aug.parent_rank` order, every parent the family applies to,
-each copy drawn from ``sha256("lane-d-aug/2:<block hash>:<parent>:<family>")``
-(the very copy the 12-26 aug guard would draw for that parent and family).
-The copies are built once per settlement and reused by every model
-(``lane-d-disguise-request/1``, the eval host's ``aug`` command).
+THE COPIES. Per family of ``[lane_d] disguise_families`` (default ``tsmix``,
+``tirex``: the owner's 2026-12-26 transforms,
+:mod:`cascade.shared.aug_transforms`; ``mvmix`` dropped by the owner
+2026-12-29) the eval host builds a copy of EVERY kept public window the family
+applies to (owner 2026-12-29 "all scored public windows";
+``disguise_windows_per_family`` > 0 caps it, 0 = all) with
+:func:`build_disguised_windows`: the parents in
+:func:`~.lane_d_aug.parent_rank` order, each copy drawn from
+``sha256("lane-d-aug/2:<block hash>:<parent>:<family>")``, every level of the
+transform computed from the window's HISTORY only (``levels="history"``,
+owner 2026-12-29: a whole-window level would let the disguised history carry
+the target). The copies are built once per settlement and reused by every
+model (``lane-d-disguise-request/2``, the eval host's ``aug`` command; a
+pre-/2 host refuses the spec, so it never builds whole-window copies).
 
 THE PUBLIC HALF (:func:`disguised_pub`). The box keeps, per family, the
 first ``n`` copies in parent-rank order, ``n`` = the smallest family's count
@@ -93,7 +97,7 @@ from .lane_d_aug import (
 
 log = logging.getLogger("cascade.validator.lane_d_disguise")
 
-REQUEST_SCHEMA = "lane-d-disguise-request/1"
+REQUEST_SCHEMA = "lane-d-disguise-request/2"
 RECORD_SCHEMA = "lane-d-disguise/1"
 CROWNS_SCHEMA = "lane-d-disguise-crowns/1"
 RETRO_SCHEMA = "lane-d-disguise-retro/1"
@@ -150,9 +154,9 @@ def disguise_request(cfg, *, contexts: Sequence[int]) -> dict | None:
     ctx = max([int(c) for c in contexts] or [4096])
     m = floor_model(cfg)
     return {"schema": REQUEST_SCHEMA, "tag": AUG_TAG,
-            "per_family": int(cfg.disguise_windows_per_family),
+            "per_family": int(cfg.disguise_windows_per_family),     # 0 = all
             "families": [str(f) for f in cfg.disguise_families],
-            "max_history": int(min(ctx, AUG_MAX_HISTORY)),
+            "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history",
             "honest": [m.pin()] if m is not None else []}
 
 
@@ -161,10 +165,12 @@ def check_disguise_request(spec) -> dict:
     if not isinstance(spec, dict) or spec.get("schema") != REQUEST_SCHEMA \
             or spec.get("tag") != AUG_TAG:
         raise ValueError(f"not a {REQUEST_SCHEMA} ({AUG_TAG}) spec")
-    for k in ("per_family", "max_history"):
+    for k, lo in (("per_family", 0), ("max_history", 1)):
         v = spec.get(k)
-        if type(v) is not int or v < 1:
-            raise ValueError(f"disguise spec {k} must be a positive int")
+        if type(v) is not int or v < lo:
+            raise ValueError(f"disguise spec {k} must be an int >= {lo}")
+    if spec.get("levels") not in T.LEVELS:
+        raise ValueError(f"disguise spec levels must be one of {list(T.LEVELS)}")
     D.check_families(spec.get("families"))
     if not isinstance(spec.get("honest", []), list):
         raise ValueError("disguise spec honest must be a list of pins")
@@ -183,14 +189,16 @@ def copy_id(parent_id: str, family: str) -> str:
 
 
 def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_family: int,
-                            families: Sequence[str], max_history: int) -> list[dict]:
-    """Up to ``per_family`` copies per family (``window_id`` order), at most
-    one per (parent, family): the parents (the kept public windows) in
-    :func:`~.lane_d_aug.parent_rank` order, a parent the family cannot copy
-    skipped. ``tsmix`` partners are the other parents of the same dataset
-    and channel count. Deterministic in (parents, block hash, per_family,
-    families, max_history); a (parent, family) copy is the 12-26 aug guard's
-    copy of that parent under that family."""
+                            families: Sequence[str], max_history: int,
+                            levels: str = "history") -> list[dict]:
+    """Up to ``per_family`` copies per family (0: every parent; ``window_id``
+    order), at most one per (parent, family): the parents (the kept public
+    windows) in :func:`~.lane_d_aug.parent_rank` order, a parent the family
+    cannot copy skipped. ``tsmix`` partners are the other parents of the
+    same dataset and channel count. Deterministic in (parents, block hash,
+    per_family, families, max_history, levels); a (parent, family) copy is
+    the aug guard's copy of that parent under that family (same seed, same
+    ``levels``)."""
     fams = D.check_families(families)
     groups: dict[tuple, list[Mapping]] = {}
     for w in sorted(parents, key=lambda w: str(w["window_id"])):
@@ -202,7 +210,7 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
     for fam in fams:
         got = 0
         for p in ranked:
-            if got >= int(per_family):
+            if int(per_family) > 0 and got >= int(per_family):
                 break
             pid = str(p["window_id"])
             h = int(np.shape(p["target"])[-1])
@@ -217,7 +225,8 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
             if not T.applies(fam, S, len(pool)):
                 continue
             made = T.make_copy(fam, S, L, np.random.default_rng(_seed(block_hash, pid, fam)),
-                               pool, min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS)
+                               pool, min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
+                               levels=levels)
             if made is None:
                 continue
             hist, tgt, _rec = made
@@ -318,10 +327,18 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
     :func:`~.lane_d._public_half`'s, so the judge, the report and a released
     checker read it unchanged. Raises
     :class:`~.lane_d.LaneDPublicError` (infrastructure: the settlement is
-    retried) when the copies cannot be built for every digest."""
+    retried) when the copies cannot be built for every digest.
+
+    No digest (dry run 2026-12-29: a settlement that duels nobody, e.g. the
+    flip, or every settlement deferred while the retro is pending): no
+    verdict uses a public half, so the drawn half is returned AS IS (what
+    ``off`` signs); the retro and the floor take their own copies in
+    :func:`settlement_step`."""
     from .lane_d import LaneDPublicError
     from .lane_d_public import KEEP_DROP, public_record
 
+    if not list(digests):
+        return pub
     copies, why = select_copies(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub)
     if copies is None:
         raise LaneDPublicError("public_missing", f"disguised public half: {why}")
@@ -958,6 +975,11 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             from .lane_d_public import KEEP_DROP, public_record
 
             scored = sorted(set(judged.get("pub_scored") or ()))
+            if not scored and mode == "enforce" and not pending(state, cfg):
+                # nothing judged and the retro already applied: nothing to do
+                # (dry run 2026-12-29: no "no judged model; retro" warning)
+                rec["note"] = "no judged model; retro applied"
+                return _finish(rec, state_path, mode)
             copies, why = select_copies(dis_in, scored, cfg=cfg, block_hash=str(block_hash),
                                         pub=pub) if scored else (None, "no judged model")
             if copies is None:

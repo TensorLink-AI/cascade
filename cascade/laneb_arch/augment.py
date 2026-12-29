@@ -37,7 +37,9 @@ A copy is REDRAWN (the stream continues, up to :data:`MAX_DRAWS`) when it
 is unchanged (``tsmix`` ``k = 1``, a ``tirex`` draw with no op) or fails
 lane D's scorability (:func:`aug_transforms.aug_problem`, with
 :data:`MIN_FINITE_HISTORY`). Leading all-NaN history columns are trimmed as
-``lane_d_public.build_window`` trims them.
+``lane_d_public.build_window`` trims them. Every data-dependent level (the
+``tsmix`` rescale, the censor quantile, the spike std) is taken from the
+window's HISTORY only (:data:`LEVELS`, owner 2026-12-29: no target leakage).
 
 Window id ``aug|<parent window id>|<family>``; the pod sees only per-job
 opaque ids. The verdict row's ``aug_guard.by_family`` / ``by_transform`` are
@@ -59,6 +61,11 @@ FAMILIES = T.FAMILIES                           # tsmix, tirex, mvmix (one per c
 HALF = "aug"                                    # the request's half label of an aug window
 MAX_DRAWS = 16                                  # redraws per (parent, family)
 MIN_FINITE_HISTORY = 128                        # lane D's PUBLIC_MIN_HISTORY
+# owner 2026-12-29 (target leakage): every data-dependent level of a copy (the
+# tsmix rescale, the tirex censor quantile, the spike std) comes from the
+# window's HISTORY only, so the disguised history carries nothing of the target
+# (aug_transforms "THE LEVELS"; the 12-26 bit-exact replay keeps "whole")
+LEVELS = "history"
 # the request's fresh-launch decoys: plain windows forecast again next to the
 # aug windows (a share of the aug count), so a launch cannot tell them apart
 DECOY_FRACTION = 0.5
@@ -123,7 +130,7 @@ def augment_windows(parents: Sequence[Mapping], partners: Sequence[Mapping], *,
         for fam in order:
             rng = np.random.default_rng(aug_seed(block_hash, settlement, pid, fam))
             made = T.make_copy(fam, S, L, rng, pool, min_finite_history=MIN_FINITE_HISTORY,
-                               max_draws=MAX_DRAWS)
+                               max_draws=MAX_DRAWS, levels=LEVELS)
             if made is None:
                 continue
             hist, tgt, _rec = made

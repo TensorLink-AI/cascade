@@ -87,15 +87,18 @@ def test_the_aug_keys_stay_out_of_the_judge_request():
 
 def test_the_aug_spec_needs_no_pool_and_no_clock():
     """Owner 2026-12-28: no live partners, so the spec carries no pool pin
-    and no freshness bound; the eval host refuses an old (/1) spec."""
+    and no freshness bound; the eval host refuses an old (/1, /2) spec. /3
+    (owner 2026-12-29) names the copies' levels: "history"."""
     from cascade.shared.config.lane_d import parse_lane_d
 
     cfg = parse_lane_d({"public_weight": 0.8, "aug_guard_mode": "shadow"})
     spec = A.aug_request(cfg, contexts=[4096, 65536])
-    assert spec == {"schema": "lane-d-aug-request/2", "tag": "lane-d-aug/2", "windows": 1000,
-                    "families": ["tsmix", "tirex", "mvmix"], "max_history": A.AUG_MAX_HISTORY}
+    assert spec == {"schema": "lane-d-aug-request/3", "tag": "lane-d-aug/2", "windows": 1000,
+                    "families": ["tsmix", "tirex", "mvmix"], "max_history": A.AUG_MAX_HISTORY,
+                    "levels": "history"}
     assert A.check_aug_request(spec) is spec
-    for bad in ({"schema": "lane-d-aug-request/1"}, {"tag": "lane-d-aug/1"},
+    for bad in ({"schema": "lane-d-aug-request/1"}, {"schema": "lane-d-aug-request/2"},
+                {"levels": None}, {"levels": "target"}, {"tag": "lane-d-aug/1"},
                 {"families": ["mix_live"]}, {"families": ["tirex", "tirex"]},
                 {"windows": 0}, {"max_history": "4096"}):
         with pytest.raises(ValueError):
@@ -129,7 +132,8 @@ def _build(block_hash: str, parents=None, n: int = 30, **kw) -> list[dict]:
     return A.build_aug_windows(_parents() if parents is None else parents,
                                block_hash=block_hash, n=n,
                                families=list(kw.get("families", A.FAMILIES)),
-                               max_history=kw.get("max_history", 4096))
+                               max_history=kw.get("max_history", 4096),
+                               levels=kw.get("levels", "history"))
 
 
 def _same(a: list[dict], b: list[dict]) -> bool:
@@ -172,14 +176,18 @@ def test_every_copy_is_one_family_changed_and_scorable():
 
 
 @pytest.mark.parametrize("fam", ["tsmix", "tirex", "mvmix"])
-def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam):
+@pytest.mark.parametrize("levels", ["whole", "history"])
+def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam, levels):
     """Parameter- and bit-identical: a copy is the shared 12-26 function on
     concat(history[-max_history:], target) with the copy's own seeded
-    stream, the partners the other parents of its dataset."""
+    stream, the partners the other parents of its dataset; under the
+    scorers' levels="history" (owner 2026-12-29) every level is taken from
+    the history (``hist_len = L``) and a draw is redrawn on its history."""
     from cascade.shared import aug_transforms as T
 
     parents = _parents(16, C=3 if fam == "mvmix" else 1)
-    wins = _build(HASH_1, parents=parents, n=16, families=[fam], max_history=500)
+    wins = _build(HASH_1, parents=parents, n=16, families=[fam], max_history=500,
+                  levels=levels)
     assert wins
     by = {p["window_id"]: p for p in parents}
     for w in wins:
@@ -190,8 +198,8 @@ def test_each_copy_is_the_1226_transform_of_history_and_target_together(fam):
                 if A.dataset_key(q) == A.dataset_key(p) and q["series_id"] != p["series_id"]]
         rng = np.random.default_rng(A._seed(HASH_1, p["window_id"], fam))
         for _ in range(A.MAX_DRAWS):
-            X, _r = T.apply(fam, S, rng, pool)
-            if T.aug_problem(X, S, L, A.MIN_FINITE_HISTORY) is None:
+            X, _r = T.apply(fam, S, rng, pool, T.level_len(levels, L))
+            if T.copy_problem(X, S, L, A.MIN_FINITE_HISTORY, levels) is None:
                 break
         hist, tgt = np.atleast_2d(w["history"]), np.atleast_2d(w["target"])
         assert np.array_equal(tgt, X[:, L:], equal_nan=True)
@@ -225,7 +233,8 @@ def test_the_eval_host_builds_once_and_scores_each_digest(tmp_path):
     from cascade.eval.lane_d_public_cut import CutCache
 
     cache = CutCache(tmp_path / "cut", budget_bytes=2**30, min_free_bytes=0)
-    spec = {"windows": 12, "families": list(A.FAMILIES), "max_history": 512}
+    spec = {"windows": 12, "families": list(A.FAMILIES), "max_history": 512,
+            "levels": "history"}
     calls = []
 
     def parents():
@@ -417,7 +426,7 @@ def test_the_aug_command_refuses_without_the_public_cut_and_never_recuts(tmp_pat
     from cascade.eval.lane_d_public_cut import CutCache
 
     spec = {"schema": A.AUG_REQUEST_SCHEMA, "tag": A.AUG_TAG, "windows": 5,
-            "families": ["tirex"], "max_history": 512}
+            "families": ["tirex"], "max_history": 512, "levels": "history"}
     meta = {"schema": A.AUG_COMMAND_SCHEMA, "digest": "d" * 64, "context": 4096,
             "horizon": 64, "contexts": [4096], "max_channels": 4, "block_hash": HASH_1,
             "draws": [{"source": "rmisc", "windows": []}], "pinned": {}, "grant": None,

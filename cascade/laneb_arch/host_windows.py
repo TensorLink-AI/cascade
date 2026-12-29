@@ -43,12 +43,22 @@ Request (JSON on stdin)::
      "stubs_only": bool (optional; true = no drawn arrays, see above),
      "public": null | {"draws": [...], "series": {...}, "n_keep": int}
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
-                  "n_keep": int, "aug_n_keep": int (optional),
-                  "dis_n_keep": int (optional)}}
+                  "n_keep": int, "aug_n_keep": int (optional)},
+     "dis_public": {...} (optional; below)}
 
-With ``dis_n_keep`` (the disguised public half on, owner 2026-12-28 ~23:40)
-the reply also carries ``dis_public`` (+ ``dis_revisions``): that many
-candidates by the same rule, the disguised copies' parents.
+With ``dis_public`` (the disguised public half on; owner 2026-12-29: the
+parents come ONLY from lane D's public eval, GIFT-Eval pretrain + rmisc)::
+
+    "dis_public": {"draws": [...], "series": {...}, "n_keep": int,
+                   "max_history": int}
+
+the box sends lane D's own public draw at the boundary block hash (built
+from its lane D public indexes, as lane D's ``public`` request is) and this
+host cuts it from its mirror to lane D's kept set (lane D's keep rule,
+:func:`cascade.eval.lane_d_forecasts._cut_public_windows`), each history cut
+to its newest ``max_history`` points (box memory); the reply carries them as
+``dis_public``. A host without this code ignores the key; the box then has
+no disguised parents (enforce: ``disguise_short``, ours).
 
 With ``live_rules`` (owner 2026-12-28, a ``laneb-live-rules/1`` record:
 ``{"schema", "short_horizons": {frequency class: h}, "max_mirror_lag_hours"}``)
@@ -171,6 +181,30 @@ def annotate_public(windows: Sequence[Mapping], draws: Sequence[Mapping]) -> lis
     return out
 
 
+def cut_history(w: Mapping, n: int) -> dict:
+    """``w`` with its history cut to the newest ``n`` points (every channel)."""
+    hist = np.asarray(w["history"])
+    return {**w, "history": hist[..., -int(n):] if hist.shape[-1] > int(n) else hist}
+
+
+def dis_parents(dis: Mapping, *, public_root, mirror, block_hash: str,
+                max_channels: int) -> list[dict]:
+    """The disguised copies' parents (owner 2026-12-29): lane D's kept public
+    windows of ``dis["draws"]`` (lane D's public eval: GIFT-Eval pretrain +
+    rmisc), read from this host's mirror and cut to lane D's kept set, each
+    annotated as lane B's public windows are and its history cut to
+    ``dis["max_history"]`` points."""
+    from ..eval.lane_d_forecasts import _cut_public_windows
+
+    draws = list(dis["draws"])
+    ws, _drops = _cut_public_windows(
+        draws, public_root=public_root, block_hash=str(block_hash),
+        max_channels=int(max_channels), mirror=mirror,
+        keep={"series": dis["series"], "total": int(dis["n_keep"])})
+    n = int(dis["max_history"])
+    return [cut_history(w, n) for w in annotate_public(ws, draws)]
+
+
 def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=None) -> dict:
     from ..validator.lane_d import lane_d_config_from_record
     from .windows import load_live_pool, parse_live_rules, series_meta
@@ -206,7 +240,13 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     aug_public = None
     aug_revisions = None
     dis_public = None
-    dis_revisions = None
+    dis = req.get("dis_public")
+    if dis:
+        dis_public = [split_record(w, f"d.{i}", arrays)
+                      for i, w in enumerate(dis_parents(dis, public_root=public_root,
+                                                        mirror=mirror,
+                                                        block_hash=str(req["block_hash"]),
+                                                        max_channels=int(req["max_channels"])))]
     pub = req.get("public")
     if pub and pub.get("suites"):
         # owner 2026-12-23: the benchmark suites (bench_public), read from
@@ -229,18 +269,6 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
                 block_hash=str(req["block_hash"]), lane_d_cfg=lane_d_cfg,
                 max_channels=int(req["max_channels"]), n_keep=int(pub["aug_n_keep"]))
             aug_public = [split_record(w, f"a.{i}", arrays) for i, w in enumerate(aws)]
-        if int(pub.get("dis_n_keep") or 0) > 0:
-            # owner 2026-12-28 ~23:40: the disguised public half's parents,
-            # from the same suites the settlement did NOT draw (the same rule
-            # as the aug parents, its own count; the box withholds every
-            # series a job scores elsewhere)
-            from .bench_public import aug_windows_from_suites
-
-            dws, dis_revisions = aug_windows_from_suites(
-                Path(str(pub["root"])), list(pub["suites"]),
-                block_hash=str(req["block_hash"]), lane_d_cfg=lane_d_cfg,
-                max_channels=int(req["max_channels"]), n_keep=int(pub["dis_n_keep"]))
-            dis_public = [split_record(w, f"d.{i}", arrays) for i, w in enumerate(dws)]
     elif pub:
         from ..eval.lane_d_forecasts import _cut_public_windows
 
@@ -270,7 +298,6 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
         reply["aug_revisions"] = dict(aug_revisions or {})
     if dis_public is not None:
         reply["dis_public"] = dis_public
-        reply["dis_revisions"] = dict(dis_revisions or {})
     return reply
 
 
@@ -285,8 +312,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     raw = sys.stdin.buffer.read()
     try:
-        pub = (json.loads(raw.decode("utf-8")) or {}).get("public")
-        need_mirror = bool(pub) and not (isinstance(pub, dict) and pub.get("suites"))
+        doc = json.loads(raw.decode("utf-8")) or {}
+        pub = doc.get("public")
+        need_mirror = (bool(pub) and not (isinstance(pub, dict) and pub.get("suites"))) \
+            or bool(doc.get("dis_public"))
         mirror = None
         if need_mirror and args.public_root is None:
             from ..eval.lane_d_forecasts import public_mirror
@@ -308,5 +337,5 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "STUB_KEYS", "annotate_public", "cut_jobs",
-           "join_record", "main", "serve", "split_record", "stub"]
+__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "STUB_KEYS", "annotate_public", "cut_history",
+           "cut_jobs", "dis_parents", "join_record", "main", "serve", "split_record", "stub"]

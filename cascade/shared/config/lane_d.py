@@ -230,9 +230,11 @@ class LaneDConfig:
     # Owner 2026-12-28 ~23:40 ("we need to get rid of the overfitting kings";
     # cascade/validator/lane_d_disguise.py, cascade/shared/disguise.py): the
     # DISGUISED public half. "off" (default) changes nothing; "shadow" scores
-    # every judged model and every past king of the crown chain on
-    # disguise_windows_per_family seeded copies per family (disguise_families)
-    # of the kept public windows, logs and writes the would-be verdicts, the
+    # every judged model and every past king of the crown chain on seeded
+    # copies of EVERY kept public window, one per family (disguise_families;
+    # owner 2026-12-29: tsmix + tirex, mvmix dropped; "all scored public
+    # windows": disguise_windows_per_family = 0, a cap when > 0; every level
+    # of a copy from its history only), logs and writes the would-be verdicts, the
     # Timestral floor diagnostic (disguise_floor_reference, record only) and
     # the retro chain replay beside the state, nothing signed or paid moves;
     # "enforce" makes the verdicts' public half the equal-count disguised
@@ -244,9 +246,9 @@ class LaneDConfig:
     # forecast on the cohorts' live windows (eval host). Main validator only,
     # never signed.
     disguise_mode: str = "off"
-    disguise_windows_per_family: int = 300
+    disguise_windows_per_family: int = 0           # 0 = every kept public window
     disguise_min_per_family: int = 100
-    disguise_families: tuple[str, ...] = ("tsmix", "tirex", "mvmix")
+    disguise_families: tuple[str, ...] = ("tsmix", "tirex")
     disguise_floor_reference: str = "timestral-209m"
     disguise_floor_live: bool = True
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
@@ -513,18 +515,26 @@ def _aug_adaptive(ld: dict) -> dict:
 def _disguise(ld: dict) -> dict:
     """The disguised public half's keys (owner 2026-12-28 ~23:40), parsed
     and guarded (:mod:`cascade.shared.disguise`)."""
-    from ..disguise import check_families, check_floor_reference, check_mode
+    from ..disguise import (
+        ALL_WINDOWS,
+        DEFAULT_FAMILIES,
+        MAX_WINDOWS_PER_FAMILY,
+        check_families,
+        check_floor_reference,
+        check_mode,
+    )
 
     try:
         mode = check_mode(ld.get("disguise_mode", "off"))
-        fams = check_families(ld.get("disguise_families", ["tsmix", "tirex", "mvmix"]))
+        fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)))
         ref = check_floor_reference(ld.get("disguise_floor_reference", "timestral-209m"))
     except ValueError as e:
         raise ValueError(f"[lane_d] {e}") from e
-    n = _int(ld.get("disguise_windows_per_family", 300), "disguise_windows_per_family",
-             lo=1, hi=5000)
+    # owner 2026-12-29: 0 = every kept public window (the default), > 0 a cap
+    n = _int(ld.get("disguise_windows_per_family", ALL_WINDOWS), "disguise_windows_per_family",
+             lo=0, hi=MAX_WINDOWS_PER_FAMILY)
     lo = _int(ld.get("disguise_min_per_family", 100), "disguise_min_per_family", lo=1)
-    if lo > n:
+    if n != ALL_WINDOWS and lo > n:
         raise ValueError(f"[lane_d] disguise_min_per_family={lo} must be <= "
                          f"disguise_windows_per_family={n}")
     live = ld.get("disguise_floor_live", True)

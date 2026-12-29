@@ -130,7 +130,9 @@ def build_windows(cfg, plan: Mapping, candidates: Sequence[Mapping], *, horizon:
                          registry_of=R.registry(cfg.aug_private_dir), seed=plan["seed"],
                          n_per=n, horizon_of=lambda p: window_h(p, horizon), max_history=None,
                          min_finite_history=int(min_finite_history), max_draws=MAX_DRAWS,
-                         dataset_key=dataset_key, series_id=series_key, label=AUGX)
+                         dataset_key=dataset_key, series_id=series_key, label=AUGX,
+                         # owner 2026-12-29 (target leakage): every level from the history
+                         levels="history")
     for w in out:
         w["h"] = int(np.shape(w["target"])[-1])
     return out

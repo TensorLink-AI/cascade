@@ -530,10 +530,12 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
 def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: list,
                  defence: bool) -> list[dict]:
     """The disguised public half's copies (owner 2026-12-28 ~23:40,
-    :mod:`.disguise`; none when off or for a defence job): parents from the
-    host's ``dis_public`` (the suites the settlement did not draw), else the
-    aug parents' pool; never a series the job scores or an aug parent.
-    Under ``enforce`` a family short of ``disguise_min_per_family`` is
+    :mod:`.disguise`; none when off or for a defence job): parents ONLY from
+    the host's ``dis_public``, lane D's public eval cut (owner 2026-12-29:
+    GIFT-Eval pretrain + rmisc, never BOOM / TIME, so no fallback to the aug
+    parents or the public candidates); never a series the job scores or an
+    aug parent. Under ``enforce`` a family short of
+    ``disguise_min_per_family`` (no parents at all included) is
     ``disguise_short`` before any rental (ours: retried, never charged);
     ``shadow`` never fails the job here."""
     from . import disguise as DR
@@ -544,8 +546,7 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
         return []
     fams = tuple(cfg.disguise_families)
     try:
-        pool = (list((ctx.extra or {}).get("dis_public") or ())
-                or list(getattr(ctx, "aug_public", ()) or ()) or list(ctx.public))
+        pool = list((ctx.extra or {}).get("dis_public") or ())
         taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
         taken |= {f"w:{w['parent']}" for w in aug_ws}
         out = DR.build_windows(

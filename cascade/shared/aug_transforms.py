@@ -46,12 +46,20 @@ have neither. Each family's parameters and its citation are in
     variate's mean / std. A point is NaN where that variate was NaN.
     Univariate series are left as they are.
 
-Every data-dependent level (the mean scale, the censor quantile, the spike
-std, the z-score) is computed over the whole series, as on 12-26. In the
-guard the "series" is one window, its history and target concatenated, so a
-level can depend on the target. These levels are global, and only the
-transformed series is ever scored, so a level reveals at most a scalar about
-the target.
+THE LEVELS (owner 2026-12-29, the target-leakage fix). Every data-dependent
+level (the tsmix mean scales, the tirex censor quantile, the spike std, the
+mvmix z-score and re-standardisation) was computed over the whole series on
+12-26. In a scored copy the "series" is one window, its history and target
+concatenated, so a level computed over the whole window lets the disguised
+HISTORY carry information about the TARGET. Every scorer of copies
+(:func:`make_copy` with ``levels="history"``, the default: the aug guard, the
+adaptive guard's public transforms and the disguised public half of both
+lanes) therefore computes every level from the HISTORY only (the first
+``hist_len`` points; a ``tsmix`` partner's from its points that land in the
+history, end-aligned). The transformed history is then a function of the
+history alone (and the draws), whatever the target is. ``levels="whole"``
+(``hist_len=None`` on the per-series functions) is the 12-26 build exactly,
+kept for the offline manifest replay.
 
 :func:`tsmix`, :func:`tirex` and :func:`mvmix` are disguise2.py's per-series
 loop bodies, unchanged. They make the same draws from the same generator
@@ -66,7 +74,8 @@ places only:
 * a copy that comes out unchanged (``tsmix`` ``k = 1``, or a ``tirex`` draw
   with no op) is REDRAWN from the same stream, because a copy equal to its
   parent is not a disguise;
-* a window that is not scorable is redrawn (:func:`aug_problem`).
+* a window that is not scorable is redrawn (:func:`aug_problem`);
+* the levels come from the history only (``levels="history"``, above).
 """
 
 from __future__ import annotations
@@ -76,6 +85,7 @@ from collections.abc import Mapping, Sequence
 import numpy as np
 
 FAMILIES = ("tsmix", "tirex", "mvmix")
+LEVELS = ("history", "whole")
 K_MAX, ALPHA = 3, 1.5
 TIREX_P_AMP, TIREX_P_CENSOR, TIREX_P_SPIKE = 0.5, 0.5, 0.05
 MVMIX_P_NONLIN = 0.5
@@ -127,13 +137,21 @@ def mean_abs(a: np.ndarray) -> np.ndarray:
     return out
 
 
-def tsmix(a: np.ndarray, pool: Sequence[np.ndarray], rng: np.random.Generator
-          ) -> tuple[np.ndarray, dict]:
+def _head(x: np.ndarray, n: int | None) -> np.ndarray:
+    """The level-defining part of ``x`` (last axis): all of it when ``n`` is
+    None (12-26), else its first ``max(n, 0)`` points."""
+    return x if n is None else x[..., :max(int(n), 0)]
+
+
+def tsmix(a: np.ndarray, pool: Sequence[np.ndarray], rng: np.random.Generator,
+          hist_len: int | None = None) -> tuple[np.ndarray, dict]:
     """One series ``a`` ``(V, T)`` under TSMixup with partners drawn from
     ``pool`` (the OTHER series of its dataset with the same ``V``, in a fixed
     order). Returns ``(y, rec)``, where ``rec`` is ``{"k", "partners" (pool
     indices), "weights" (self first)}`` and ``"no_partner"`` is set when the
-    pool is empty. ``k = 1`` returns ``a`` itself."""
+    pool is empty. ``k = 1`` returns ``a`` itself. ``hist_len`` (the module
+    docstring): every mean scale from the points that land in the first
+    ``hist_len`` columns (a partner end-aligned); None = the whole series."""
     k = int(rng.integers(1, K_MAX + 1))
     if not len(pool) or k == 1:
         rec = {"k": k, "partners": [], "weights": [1.0]} if len(pool) else \
@@ -144,13 +162,15 @@ def tsmix(a: np.ndarray, pool: Sequence[np.ndarray], rng: np.random.Generator
     lam = rng.dirichlet([ALPHA] * k_eff)
     comps = [a] + [np.asarray(pool[j], dtype=np.float64) for j in partners]
     T = a.shape[1]
+    h = None if hist_len is None else T - int(hist_len)
     y = np.zeros(a.shape)
     for c, w in zip(comps, lam, strict=True):
         L = min(T, c.shape[1])
         seg = np.full(a.shape, np.nan)
-        seg[:, T - L:] = c[:, c.shape[1] - L:] / mean_abs(c)[:, None]
+        seg[:, T - L:] = c[:, c.shape[1] - L:] / mean_abs(
+            _head(c, None if h is None else c.shape[1] - h))[:, None]
         y = y + w * seg
-    y = y * mean_abs(a)[:, None]
+    y = y * mean_abs(_head(a, hist_len))[:, None]
     return y, {"k": k_eff, "partners": partners, "weights": [float(x) for x in lam]}
 
 
@@ -166,8 +186,10 @@ def amplitude_mod(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, 
     return x * trend, {"knots": [int(k) for k in knots], "amps": [float(a) for a in amps]}
 
 
-def censor(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
-    f = x[np.isfinite(x)]
+def censor(x: np.ndarray, rng: np.random.Generator, hist_len: int | None = None
+           ) -> tuple[np.ndarray, dict]:
+    hx = _head(x, hist_len)
+    f = hx[np.isfinite(hx)]
     q = float(rng.uniform(0.0, 1.0))
     up = bool(rng.random() < 0.5)
     if f.size == 0:
@@ -177,14 +199,16 @@ def censor(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
     return y, {"q": q, "upper": up, "thr": thr}
 
 
-def spikes(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
+def spikes(x: np.ndarray, rng: np.random.Generator, hist_len: int | None = None
+           ) -> tuple[np.ndarray, dict]:
     T = x.size
     hi = max(10, min(512, T))
     P = int(rng.integers(10, hi + 1))
     off = int(rng.integers(0, P))
     kern = str(rng.choice(["tophat", "rbf", "linear"]))
     width = float(rng.uniform(0.05 * np.pi, 0.2 * np.pi))
-    f = x[np.isfinite(x)]
+    hx = _head(x, hist_len)
+    f = hx[np.isfinite(hx)]
     sd = float(f.std()) if f.size >= 2 else 1.0
     height = float(rng.uniform(0.5, 3.0)) * (sd if sd > 0 else 1.0)
     phase = 2 * np.pi * (((np.arange(T) - off) % P) / P)
@@ -200,10 +224,12 @@ def spikes(x: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
                             "height": height}
 
 
-def tirex(a: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, list[dict]]:
+def tirex(a: np.ndarray, rng: np.random.Generator, hist_len: int | None = None
+          ) -> tuple[np.ndarray, list[dict]]:
     """One series ``a`` ``(V, T)`` under the TiRex augmentations, drawn per
     variate. Returns ``(y, [ops of variate v])``, where an empty dict means
-    no op on that variate."""
+    no op on that variate. ``hist_len``: the censor quantile and the spike
+    std from the first ``hist_len`` points (None = the whole series)."""
     y = a.copy()
     rv = []
     for v in range(a.shape[0]):
@@ -211,23 +237,27 @@ def tirex(a: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, list[dic
         if rng.random() < TIREX_P_AMP:
             y[v], ops["amp"] = amplitude_mod(y[v], rng)
         if rng.random() < TIREX_P_CENSOR:
-            y[v], ops["censor"] = censor(y[v], rng)
+            y[v], ops["censor"] = censor(y[v], rng, hist_len)
         if rng.random() < TIREX_P_SPIKE:
-            y[v], ops["spike"] = spikes(y[v], rng)
+            y[v], ops["spike"] = spikes(y[v], rng, hist_len)
         rv.append(ops)
     return y, rv
 
 
-def mvmix(a: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict | str]:
+def mvmix(a: np.ndarray, rng: np.random.Generator, hist_len: int | None = None
+          ) -> tuple[np.ndarray, dict | str]:
     """One series ``a`` ``(V, T)`` under the multivariatizer. Returns
     ``(y, {"A", "nonlin"})``. A univariate series comes back unchanged with
-    the record ``"univariate: unchanged"``, and no draw is made."""
+    the record ``"univariate: unchanged"``, and no draw is made.
+    ``hist_len``: the z-score and the re-standardisation from the first
+    ``hist_len`` points (None = the whole series)."""
     V = a.shape[0]
     if V < 2:
         return a, "univariate: unchanged"
     fin = np.isfinite(a)
-    mu = np.array([a[v][fin[v]].mean() if fin[v].any() else 0.0 for v in range(V)])
-    sd = obs_std(a)
+    ha, hf = _head(a, hist_len), _head(fin, hist_len)
+    mu = np.array([ha[v][hf[v]].mean() if hf[v].any() else 0.0 for v in range(V)])
+    sd = obs_std(ha)
     sd1 = np.where(sd > 0, sd, 1.0)
     z = np.where(fin, (a - mu[:, None]) / sd1[:, None], 0.0)
     A = rng.normal(0.0, 1.0, size=(V, V))
@@ -236,8 +266,9 @@ def mvmix(a: np.ndarray, rng: np.random.Generator) -> tuple[np.ndarray, dict | s
     nonlin = bool(rng.random() < MVMIX_P_NONLIN)
     if nonlin:
         y = y + 0.1 * (y ** 2 - 1.0)
-    ym = y.mean(axis=1, keepdims=True)
-    ys = y.std(axis=1, keepdims=True)
+    hy = _head(y, hist_len)
+    ym = hy.mean(axis=1, keepdims=True) if hy.shape[1] else np.zeros((V, 1))
+    ys = hy.std(axis=1, keepdims=True) if hy.shape[1] else np.ones((V, 1))
     y = (y - ym) / np.where(ys > 0, ys, 1.0)
     y = y * sd1[:, None] + mu[:, None]
     y = np.where(fin, y, np.nan)
@@ -324,6 +355,55 @@ def aug_problem(out: np.ndarray, S: np.ndarray, L: int, min_finite_history: int)
     return None
 
 
+def history_problem(out: np.ndarray, S: np.ndarray, L: int, min_finite_history: int
+                    ) -> str | None:
+    """``levels="history"``: why a draw is REDRAWN, from the history alone
+    (so the draw a copy keeps never depends on the target): its history
+    equals the parent's (the model would see the parent's input) or its
+    finite history suffix is shorter than ``min_finite_history``."""
+    hist = out[:, :L]
+    if hist.shape == S[:, :L].shape and np.allclose(hist, S[:, :L], rtol=1e-9, atol=0.0,
+                                                     equal_nan=True):
+        return "unchanged"
+    if _finite_suffix_len(hist) < int(min_finite_history):
+        return "history_short"
+    return None
+
+
+def target_problem(out: np.ndarray, L: int) -> str | None:
+    """``levels="history"``: why a kept draw gives NO copy (never redrawn:
+    a redraw on the target would make the kept history depend on it): the
+    public half's own target rules (a finite point and scale, no dead
+    channel). A CONSTANT target is kept here (the 12-26 guard redrew it): a
+    flat truth is a legitimate TiRex censor outcome, and keying the copy on
+    it would key the copy on the target (synthetic trending windows lost
+    10-28 % of their tirex copies to that rule)."""
+    tgt = out[:, L:]
+    seen = np.isfinite(tgt)
+    if not seen.any() or not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
+        return "target_unscorable"
+    if tgt.shape[0] >= 2 and not seen.any(axis=1).all():
+        return "target_unscorable"
+    return None
+
+
+def copy_problem(X: np.ndarray, S: np.ndarray, L: int, min_finite_history: int,
+                 levels: str) -> tuple[str, str] | None:
+    """``(action, why)`` for one draw ``X`` of a copy, else None (keep it).
+    ``action`` is ``"redraw"`` or ``"drop"`` (no copy of this parent).
+    ``levels="whole"``: :func:`aug_problem`, always a redraw (12-26).
+    ``levels="history"``: :func:`history_problem` redraws,
+    :func:`target_problem` drops."""
+    if levels == "whole":
+        why = aug_problem(X, S, L, min_finite_history)
+        return None if why is None else ("redraw", why)
+    why = history_problem(X, S, L, min_finite_history)
+    if why is not None:
+        return "redraw", why
+    why = target_problem(X, L)
+    return None if why is None else ("drop", why)
+
+
 def applies(family: str, S: np.ndarray, n_pool: int) -> bool:
     """Whether ``family`` can disguise a ``(C, N)`` series: ``tsmix`` needs
     a partner, ``mvmix`` needs ``C >= 2``, and ``tirex`` always applies."""
@@ -346,36 +426,56 @@ def family_order(families: Sequence[str], rng: np.random.Generator) -> list[str]
 
 
 def apply(family: str, S: np.ndarray, rng: np.random.Generator,
-          pool: Sequence[np.ndarray] = ()) -> tuple[np.ndarray, object]:
-    """One draw of ``family`` on the whole series ``S``: ``(X, rec)``."""
+          pool: Sequence[np.ndarray] = (), hist_len: int | None = None
+          ) -> tuple[np.ndarray, object]:
+    """One draw of ``family`` on the whole series ``S``: ``(X, rec)``, every
+    level from the first ``hist_len`` points (None: the whole series)."""
     if family == "tsmix":
-        return tsmix(S, pool, rng)
+        return tsmix(S, pool, rng, hist_len)
     if family == "tirex":
-        return tirex(S, rng)
+        return tirex(S, rng, hist_len)
     if family == "mvmix":
-        return mvmix(S, rng)
+        return mvmix(S, rng, hist_len)
     raise ValueError(f"unknown augmentation family {family!r}")
 
 
+def level_len(levels: str, L: int) -> int | None:
+    """The ``hist_len`` of ``levels`` for a cut at ``L`` (``ValueError`` on
+    anything but :data:`LEVELS`)."""
+    if levels not in LEVELS:
+        raise ValueError(f"levels must be one of {list(LEVELS)}; got {levels!r}")
+    return int(L) if levels == "history" else None
+
+
 def make_copy(family: str, S: np.ndarray, L: int, rng: np.random.Generator,
-              pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int
-              ) -> tuple[np.ndarray, np.ndarray, object] | None:
+              pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int,
+              levels: str = "history") -> tuple[np.ndarray, np.ndarray, object] | None:
     """One ``family`` copy of the ``(C, L + h)`` series ``S``. Returns
     ``(history, target, rec)``, with leading all-NaN history columns trimmed
     as ``lane_d_public.build_window`` trims them, or None when ``max_draws``
     draws from ``rng`` all fail :func:`aug_problem`. ``pool`` holds the
-    ``tsmix`` partners (whole ``(C, *)`` series)."""
+    ``tsmix`` partners (whole ``(C, *)`` series). ``levels`` (the module
+    docstring): ``"history"`` (every scorer: the levels come from the
+    history and a draw is redrawn on the history only, so a kept copy's
+    history does not depend on the target; :func:`copy_problem`) or
+    ``"whole"`` (the 12-26 build)."""
+    hl = level_len(levels, L)
     if not applies(family, S, len(pool)):
         return None
     for _ in range(int(max_draws)):
-        X, rec = apply(family, S, rng, pool)
-        if aug_problem(X, S, L, min_finite_history) is not None:
+        X, rec = apply(family, S, rng, pool, hl)
+        bad = copy_problem(X, S, L, min_finite_history, levels)
+        if bad is not None:
+            if bad[0] == "drop":
+                return None
             continue
         hist = X[:, :L]
         return hist[:, _first_observed(hist):].copy(), X[:, L:].copy(), rec
     return None
 
 
-__all__ = ["ALPHA", "FAMILIES", "K_MAX", "PARAMS", "SOURCE_SCRIPT_SHA256", "WindowPool",
-           "amplitude_mod", "applies", "apply", "aug_problem", "censor", "channels", "family_order", "make_copy", "mean_abs",
-           "mvmix", "obs_std", "spikes", "tirex", "tsmix", "window_series"]
+__all__ = ["ALPHA", "FAMILIES", "K_MAX", "LEVELS", "PARAMS", "SOURCE_SCRIPT_SHA256", "WindowPool",
+           "amplitude_mod", "applies", "apply", "aug_problem", "censor", "channels",
+           "copy_problem", "family_order", "history_problem", "level_len", "make_copy",
+           "mean_abs", "mvmix", "obs_std", "spikes", "target_problem", "tirex", "tsmix",
+           "window_series"]

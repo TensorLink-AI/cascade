@@ -731,6 +731,51 @@ def _keeps_hold(rec: dict, state: dict) -> bool:
     return True
 
 
+# Dry run 2026-12-29 (#1155 pre-enforce): while the disguise retro replay is
+# pending (lane_d_disguise.pending: ``enforce`` and the retro not yet applied)
+# KING_D may still be swapped for the replay's survivor, so a settlement duels
+# NOBODY against the king it may depose and crowns nothing:
+#
+# * a held clear (``gate_hold``, judged under the OLD rule against the old
+#   king) is dropped back to the queue, unjudged and uncharged (``pending`` /
+#   ``pending_floor``), and judged afresh under the disguise rule against the
+#   survivor at the next settlement (the safer of the two options: it never
+#   crowns on an old-rule clear, it never re-gates without a disguised duel);
+# * the queue's selection and the house challenger wait ``pending_floor``
+#   (the held-defer path of owner 2026-12-01), never charged a loss against a
+#   deposed king.
+#
+# The retro then applies (lane_d_disguise.apply) with no crown in the way.
+RETRO_DEFER_KEY = "retro_defer"         # the judge request / phase flag
+RETRO_DEFERRED_KEY = "retro_deferred"   # the judged record's acknowledgement
+
+
+def retro_defers(state: dict, cfg) -> bool:
+    """Does a settlement from ``state`` defer every duel for the pending
+    disguise retro (the comment above)? Box side only: the eval host gets the
+    flag in the judge request (the disguise knobs are main-only)."""
+    from .lane_d_disguise import pending
+
+    return bool(pending(state, cfg))
+
+
+def _drop_holds(state: dict, house_rec: dict | None) -> list[str]:
+    """Drop every held clear back to the queue, unjudged and uncharged (the
+    retro deferral above); returns the dropped digests (the house as its
+    digest)."""
+    out = []
+    recs = [(dg, rec) for dg, rec in sorted(state["entries"].items())]
+    if house_rec is not None:
+        recs.append((str(state["house"]["digest"]), house_rec))
+    for dg, rec in recs:
+        if rec["status"] in OPEN_STATUSES and rec.get("gate_hold"):
+            rec.pop("gate_hold")
+            rec.update(status="pending", reason=HELD_DEFER_REASON, confirm=None,
+                       frozen_set=None)
+            out.append(dg)
+    return out
+
+
 def held_gate_digests(state: dict, cfg, boundary: int) -> list[str]:
     """Owner 2026-12-01 (timing only): the digests a settlement at
     ``boundary`` would re-gate as held (:func:`_held_candidates` and the held
@@ -738,8 +783,9 @@ def held_gate_digests(state: dict, cfg, boundary: int) -> list[str]:
     to start their bench sweep ahead of the scoring phase
     (:meth:`~cascade.validator.lane_d_bench.SweepSession.prefetch`); the
     settlement still decides its candidates itself, so a digest named here
-    and not gated costs a sweep, never a different record."""
-    if _closing(cfg, boundary):
+    and not gated costs a sweep, never a different record. Nothing while the
+    disguise retro is pending (:func:`retro_defers`: the holds are dropped)."""
+    if _closing(cfg, boundary) or retro_defers(state, cfg):
         return []
     king = state["king"]["digest"]
 
@@ -785,7 +831,8 @@ def judged_digests(*, cfg, boundary: int, boundary_ts, state: dict, house: dict,
     refresh_house(st, check_house(dict(house)))
     armed_fields = None if armed is None else check_armed(armed, cfg)
     sel = _choose(st, cfg, int(boundary), boundary_ts, copy.deepcopy(list(entries)),
-                  dict(uid_of), armed_fields, lambda _dg: False)
+                  dict(uid_of), armed_fields, lambda _dg: False,
+                  retro_defer=retro_defers(st, cfg))
     duel = list(sel["chosen"])
     # the house challenger's cohort runs under exactly _judge_pools' condition
     if sel["house_open"] and not sel["house_held"] and not st["king"].get("house"):
@@ -1899,7 +1946,7 @@ def check_armed(armed, cfg) -> dict:
 
 
 def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], uid_of: dict,
-            armed_fields, faulty) -> dict:
+            armed_fields, faulty, retro_defer: bool = False) -> dict:
     """The selection step of :func:`_judge_pools`: registration, the held gate
     candidates, the queue, the forecast checks (``faulty(digest)``: the
     member's forecasts are malformed on a pool window or its public half is
@@ -1911,7 +1958,9 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
     defers duels, owner 2026-12-01).
     :func:`judged_digests` runs it on a copy of the state, before any
     forecast exists, to know which digests the settlement duels (owner
-    2026-12-01)."""
+    2026-12-01). ``retro_defer`` (:func:`retro_defers`, dry run 2026-12-29):
+    every held clear is dropped back to the queue and nothing is duelled
+    (every selected member and the house challenger wait ``pending_floor``)."""
     # Every entry considered and not judged is a typed skip, including the
     # entries voided this settlement (invariant 11).
     skipped = _register(state, entries, cfg, uid_of)
@@ -1949,6 +1998,11 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
         chosen = []
         house_open = False
     else:
+        if retro_defer:
+            # the pending disguise retro (retro_defers): the held old-rule
+            # clears go back to the queue, uncharged (the queue's selection
+            # below then defers them with everyone else)
+            _drop_holds(state, house_rec)
         # A held gate candidate is re-gated, never re-duelled (W5e).
         held = _held_candidates(state)
         # W5h (lane_d_queue): the reveal-delay close, the coldkey re-check
@@ -1961,7 +2015,7 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
     # queue's selection is deferred, unjudged and uncharged, to the next
     # settlement (``pending`` / ``pending_floor``, a reason the released
     # checkers accept): no forecast check, no frozen set, no cohort.
-    defer = bool(held) or house_held
+    defer = bool(held) or house_held or bool(retro_defer)
 
     # A member whose forecasts are malformed on any pool window is the miner's fault
     # (the house's own: its entry closes, fail closed).
@@ -2008,13 +2062,14 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
         skip(hd, "checkpoint_fault", house_rec)
         house_open = False
     return {"skipped": skipped, "held": held, "house_held": house_held, "chosen": chosen,
-            "house_open": house_open, "house_rec": house_rec, "hd": hd}
+            "house_open": house_open, "house_rec": house_rec, "hd": hd,
+            "retro_defer": bool(retro_defer)}
 
 
 def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
                  armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
                  pools: list[dict], pub, crown_bar: float,
-                 floor_forecasts: dict | None = None) -> dict:
+                 floor_forecasts: dict | None = None, retro_defer: bool = False) -> dict:
     """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
     step that reads a ``pool_d`` window (the channel pick, the forecast
     checks, the frozen sets, the cohort draws, the per-window scores), from
@@ -2056,7 +2111,8 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                                             for wid in sorted(pool_ids)))
                     or pub_of(dg) is False)
 
-    sel = _choose(state, cfg, boundary, boundary_ts, entries, uid_of, armed_fields, faulty)
+    sel = _choose(state, cfg, boundary, boundary_ts, entries, uid_of, armed_fields, faulty,
+                  retro_defer=retro_defer)
     skipped, held, house_held = sel["skipped"], sel["held"], sel["house_held"]
     chosen, house_open, house_rec, hd = (sel["chosen"], sel["house_open"], sel["house_rec"],
                                          sel["hd"])
@@ -2243,7 +2299,10 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             "windows_out": windows_out, "cohorts": cohorts, "verdicts": verdicts,
             "draws": draws, "candidates": candidates, "pub_scored": sorted(pub_scored),
             "pool_rec": _pool_record(pools, windows_out),
-            **({"floor_rows": floor_rows} if floor_forecasts is not None else {})}
+            **({"floor_rows": floor_rows} if floor_forecasts is not None else {}),
+            # dry run 2026-12-29: the retro deferral, acknowledged (the box
+            # refuses a reply without it, e.g. from a pre-fix eval host)
+            **({RETRO_DEFERRED_KEY: True} if retro_defer else {})}
 
 
 # ── W-OFFBOX (2026-11-28): the pool phase as a JSON request / record ────────
@@ -2258,7 +2317,7 @@ JUDGE_RECORD_KEYS = ("state", "skipped", "held", "house_held", "seed", "rows", "
                      "cohorts", "verdicts", "draws", "candidates", "pub_scored", "pool_rec")
 # owner 2026-12-28 ~23:40: the floor reference's live rows (lane_d_disguise);
 # optional, present only when the request asked for them
-JUDGE_RECORD_OPTIONAL = ("floor_rows",)
+JUDGE_RECORD_OPTIONAL = ("floor_rows", RETRO_DEFERRED_KEY)
 
 
 def plain_json(obj, where: str = "$"):
@@ -2374,7 +2433,10 @@ def judge_request(phase: dict) -> dict:
             "entries": plain_json(phase["entries"], "entries"),
             "uid_of": plain_json(phase["uid_of"], "uid_of"),
             "pub": _pub_record(phase["pub"]),
-            "crown_bar": float(phase["crown_bar"])}
+            "crown_bar": float(phase["crown_bar"]),
+            # dry run 2026-12-29 (retro_defers): only when set, so every other
+            # request is byte for byte the pre-fix one
+            **({RETRO_DEFER_KEY: True} if phase.get(RETRO_DEFER_KEY) else {})}
 
 
 def judge_phase_of(request: dict) -> dict:
@@ -2388,7 +2450,8 @@ def judge_phase_of(request: dict) -> dict:
             "max_channels": request["max_channels"], "armed_fields": request["armed_fields"],
             "state": request["state"], "entries": request["entries"],
             "uid_of": request["uid_of"], "pub": _pub_from_record(request["pub"]),
-            "crown_bar": float(request["crown_bar"])}
+            "crown_bar": float(request["crown_bar"]),
+            **({RETRO_DEFER_KEY: True} if request.get(RETRO_DEFER_KEY) is True else {})}
 
 
 def judged_record(judged: dict) -> dict:
@@ -2425,6 +2488,8 @@ def remote_judge(pool_phase, phase: dict) -> dict:
             "draws": list, "candidates": list, "pub_scored": list, "pool_rec": dict}
     if "floor_rows" in got:
         want["floor_rows"] = list
+    if RETRO_DEFERRED_KEY in got:
+        want[RETRO_DEFERRED_KEY] = bool
     bad = sorted(k for k, t in want.items() if not isinstance(got[k], t))
     if bad:
         raise ValueError(f"lane D judged record: malformed {bad}")
@@ -2597,10 +2662,14 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # a state written before rev6.23: 0.
     tenure = int(state.get(KING_TENURE_KEY, 0))
     crown_bar = cfg.crown_bar(tenure)
+    # dry run 2026-12-29: the pending disguise retro defers every duel
+    # (retro_defers; decided on the prior state, so a recovery re-derives it)
+    retro_defer = retro_defers(state, cfg)
     phase = {"cfg": cfg, "boundary": boundary, "boundary_ts": boundary_ts,
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,
-             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar}
+             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar,
+             **({RETRO_DEFER_KEY: True} if retro_defer else {})}
     guard = None
     if pool_phase is None:
         # The in-process reference path (tests, tools): the pools load here.
@@ -2623,6 +2692,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         guard = getattr(pool_phase, "guard", None)
         if guard is None and guard_on(cfg):
             guard = {"windows": 0, "feeds": 0, "results": {}, "error": "no guard in the reply"}
+    if retro_defer and judged.get(RETRO_DEFERRED_KEY) is not True:
+        # a pre-fix eval host ignored the deferral: it may have duelled the
+        # king the retro deposes (infrastructure: refused before any write)
+        raise LaneDPublicError("public_missing", "the eval host did not defer the duels of "
+                                                 "a settlement with the disguise retro pending")
+    if retro_defer:
+        disguise.log.warning("lane_d_retro_defer settlement %d: disguise retro pending, "
+                             "nothing duelled or crowned (%d typed skip(s))", boundary,
+                             len(judged["skipped"]))
     skipped = judged["skipped"]
     held, house_held = judged["held"], judged["house_held"]
     seed, rows, windows_out = judged["seed"], judged["rows"], judged["windows_out"]

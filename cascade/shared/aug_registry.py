@@ -23,7 +23,8 @@ Each module defines ``TRANSFORMS``, a list of dicts::
     {"name": "jitter",                      # [a-z][a-z0-9_]*, not a public name
      "fn": fn,                              # fn(S, rng, pool) -> (X, rec)
      "needs_pool": False,                   # True: needs same-dataset partners
-     "min_channels": 1, "min_length": 0}
+     "min_channels": 1, "min_length": 0,
+     "history_levels": False}               # True: fn(S, rng, pool, hist_len=L)
 
 ``fn`` receives the WHOLE window as one ``(C, N)`` float64 series (history
 and target concatenated) and never the cut point, so every transform is one
@@ -35,7 +36,17 @@ is deterministic in its seed. ``pool`` holds the same-dataset partner series
 (``needs_pool`` transforms only). The framework then enforces the NaN rule of
 :mod:`.aug_transforms`: a point missing in the input stays missing (a
 transform never invents a value the data does not have), a non-finite output
-is a failed draw, and the copy must pass :func:`.aug_transforms.aug_problem`.
+is a failed draw, and the copy must pass :func:`.aug_transforms.copy_problem`.
+
+THE LEVELS (owner 2026-12-29, the target-leakage fix of
+:mod:`.aug_transforms`). The scorers build copies with ``levels="history"``:
+a draw is redrawn on its history only and dropped on its target. The PUBLIC
+transforms then compute every level from the history (``hist_len``). A
+private transform computes its levels itself: one that declares
+``"history_levels": True`` is called ``fn(S, rng, pool, hist_len=L)`` and
+must take every data-dependent level from ``S[:, :L]``; one that does not is
+called as before and its copies' history may still depend on the target
+(:attr:`Transform.history_levels` False, recorded by the callers).
 
 ``manifest.json`` (schema :data:`MANIFEST_SCHEMA`) records, per transform,
 its citation, its parameter ranges and its entry test: the OUTSIDE honest
@@ -90,6 +101,9 @@ class Transform:
     needs_pool: bool = False
     min_channels: int = 1
     min_length: int = 0
+    # owner 2026-12-29: fn takes ``hist_len=`` and computes every level from
+    # the history (the public transforms do; a private one declares it)
+    history_levels: bool = False
 
     def applies(self, S: np.ndarray, n_pool: int) -> bool:
         """Whether this transform can disguise the ``(C, N)`` series ``S``."""
@@ -100,11 +114,11 @@ class Transform:
 
 
 def _public(name: str) -> Transform:
-    def fn(S, rng, pool=(), _n=name):
-        return T.apply(_n, S, rng, pool)
+    def fn(S, rng, pool=(), _n=name, hist_len=None):
+        return T.apply(_n, S, rng, pool, hist_len)
 
     return Transform(name=name, origin="public", fn=fn, needs_pool=(name == "tsmix"),
-                     min_channels=2 if name == "mvmix" else 1)
+                     min_channels=2 if name == "mvmix" else 1, history_levels=True)
 
 
 PUBLIC: dict[str, Transform] = {n: _public(n) for n in T.FAMILIES}
@@ -186,8 +200,11 @@ def _transform_of(d, src: str) -> Transform:
     mc, ml = d.get("min_channels", 1), d.get("min_length", 0)
     if type(mc) is not int or type(ml) is not int or mc < 1 or ml < 0:
         raise PrivateDirError(f"{src}: {name}: min_channels / min_length must be ints")
+    hl = d.get("history_levels", False)
+    if type(hl) is not bool:
+        raise PrivateDirError(f"{src}: {name}: history_levels must be a bool")
     return Transform(name=name, origin="private", fn=fn, needs_pool=bool(d.get("needs_pool")),
-                     min_channels=mc, min_length=ml)
+                     min_channels=mc, min_length=ml, history_levels=hl)
 
 
 def load_private(root: str | Path) -> PrivateRegistry:
@@ -335,11 +352,14 @@ def copy_rng(seed_hex: str, parent_id: str, name: str) -> np.random.Generator:
 
 
 def apply_checked(t: Transform, S: np.ndarray, rng: np.random.Generator,
-                  pool: Sequence[np.ndarray] = ()) -> tuple[np.ndarray | None, object]:
+                  pool: Sequence[np.ndarray] = (), hist_len: int | None = None
+                  ) -> tuple[np.ndarray | None, object]:
     """One draw of ``t`` on the whole series ``S``, with the framework's NaN
-    rule (module docstring). ``(None, why)`` when the draw is unusable."""
+    rule (module docstring). ``(None, why)`` when the draw is unusable.
+    ``hist_len`` reaches ``t.fn`` only when ``t.history_levels``."""
+    kw = {"hist_len": int(hist_len)} if hist_len is not None and t.history_levels else {}
     try:
-        X, rec = t.fn(np.array(S, dtype=np.float64, copy=True), rng, pool)
+        X, rec = t.fn(np.array(S, dtype=np.float64, copy=True), rng, pool, **kw)
     except Exception as e:  # noqa: BLE001 — a plugin fault is a failed draw
         return None, f"raised {type(e).__name__}"
     X = np.asarray(X, dtype=np.float64)
@@ -353,15 +373,22 @@ def apply_checked(t: Transform, S: np.ndarray, rng: np.random.Generator,
 
 
 def make_copy(t: Transform, S: np.ndarray, L: int, rng: np.random.Generator,
-              pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int
-              ) -> tuple[np.ndarray, np.ndarray, object] | None:
+              pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int,
+              levels: str = "history") -> tuple[np.ndarray, np.ndarray, object] | None:
     """:func:`.aug_transforms.make_copy` for any registered transform:
-    ``(history, target, rec)`` or None after ``max_draws`` failed draws."""
+    ``(history, target, rec)`` or None after ``max_draws`` failed draws (or
+    a ``levels="history"`` draw dropped on its target)."""
+    hl = T.level_len(levels, L)
     if not t.applies(S, len(pool)):
         return None
     for _ in range(int(max_draws)):
-        X, rec = apply_checked(t, S, rng, pool)
-        if X is None or T.aug_problem(X, S, L, min_finite_history) is not None:
+        X, rec = apply_checked(t, S, rng, pool, hl)
+        if X is None:
+            continue
+        bad = T.copy_problem(X, S, L, min_finite_history, levels)
+        if bad is not None:
+            if bad[0] == "drop":
+                return None
             continue
         hist = X[:, :L]
         return hist[:, T._first_observed(hist):].copy(), X[:, L:].copy(), rec
@@ -377,7 +404,7 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
                  horizon_of: Callable[[Mapping], int | None], max_history: int | None,
                  min_finite_history: int, max_draws: int, dataset_key: Callable,
                  series_id: Callable, partners: Sequence[Mapping] | None = None,
-                 label: str = "augx") -> list[dict]:
+                 label: str = "augx", levels: str = "history") -> list[dict]:
     """A settlement's adaptive copies. ``transforms``: ``[{"name", "seed",
     "set"}]`` (the salted draw, :func:`draw_transforms` /
     :func:`transform_seed`). Every parent gives at most ONE copy (no parent
@@ -388,7 +415,7 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     transforms take their partners from ``partners`` (default the parents):
     other series of the same dataset and channel count, never the parent's
     own series. Deterministic in its inputs. Window id
-    ``<label>|<parent id>|<name>``."""
+    ``<label>|<parent id>|<name>``. ``levels``: :func:`make_copy`'s."""
     ts = [(str(d["name"]), str(d["seed"]), str(d.get("set") or "main")) for d in transforms]
     for n, _s, _set in ts:
         if n not in registry_of:
@@ -420,7 +447,8 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
             t = registry_of[name]
             made = make_copy(t, S, L, copy_rng(tseed, pid, name),
                              pool if t.needs_pool else (),
-                             min_finite_history=min_finite_history, max_draws=max_draws)
+                             min_finite_history=min_finite_history, max_draws=max_draws,
+                             levels=levels)
             if made is None:
                 continue
             hist, tgt, _rec = made
