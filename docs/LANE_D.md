@@ -947,7 +947,10 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     settlements of its first. At the wall every undecided crown keeps its
     original verdict, nothing burns, the lane un-holds, and a CRIT
     `lane_d_disguise_retro_stuck cause=wall` is logged. A step whose scoring
-    completed on the wall settlement is replayed, not discarded. The wall is the
+    completed on the wall settlement is replayed, not discarded.
+  - The eval host serves the pinned public cut to a retro king at any armed
+    context. The cut windows do not depend on the context, so a past king
+    at a context nothing judged at the pin boundary is still scored. The wall is the
     run's own list of settlements, kept apart from every counter, so no
     counter reset or re-pin extends it.
   - A step whose challenger or king is unscorable keeps its original verdict.

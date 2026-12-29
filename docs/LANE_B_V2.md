@@ -720,7 +720,9 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
     `disguise_retro_max_attempts` + 1 boundaries): whatever the counters
     say, the retro is decided within that many boundaries of its first.
     - A finished result is always read first, so a king's own fault in it
-      fails its crown.
+      fails its crown. That includes a result that finishes while the wall
+      stops the thread. A finished result is written to the run record, so
+      it survives a restart.
     - The wall never fires while the retro pod is inside its own bound.
     - At the wall the retro is cancelled and its pod terminated, then it is
       decided with the status quo (the sitting king keeps the slot, nothing

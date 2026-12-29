@@ -102,3 +102,4 @@ cascade/laneb_arch/aug_adaptive.py
 tests/unit/test_disguise_duel_rule.py
 tests/unit/test_disguise_reaudit.py
 tests/unit/test_disguise_wall.py
+tests/unit/test_retro_followups.py
