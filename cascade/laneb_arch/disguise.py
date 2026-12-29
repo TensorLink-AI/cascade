@@ -807,6 +807,45 @@ def decide(state, *, settlement: int, outcome: Mapping, status_quo: bool = False
     return rec
 
 
+def wall_steps(rec: dict, boundary: int) -> int:
+    """Re-audit 4 (the global backstop): how many boundaries after its FIRST
+    one this run has reached, ``boundary`` included. An append-only list in
+    the run record (``wall``), apart from every try counter, so no counter
+    reset can move it."""
+    b = int(boundary)
+    seen = sorted({*[int(x) for x in rec.get("wall") or []], int(rec.get("started_at") or b),
+                   b})
+    rec["wall"] = seen[-10_000:]
+    return sum(1 for x in seen if seen[0] < x <= b)
+
+
+def wall_decide(state, *, settlement: int, why: str) -> dict:
+    """The STATUS QUO at the wall (re-audit 4): decided with the sitting king
+    (or the vacant slot) as the survivor, nothing failed, nothing to
+    restore, so the fold changes nothing and the slot un-holds. Never needs
+    an original win (unlike :func:`decide`)."""
+    rec = run_record(state)
+    if rec is None or rec.get("state") != TESTING:
+        raise ValueError("no disguise retro run is testing")
+    sit = (getattr(state, "wins", None) or {}).get(SLOT)
+    cur = str(getattr(sit, "rebased_pointer", "") or "")
+    surv = cur or str(rec["genesis"])
+    rec.update(state=DECIDED, decided_at=int(settlement), survivor=surv,
+               reinstate="" if surv == rec["genesis"] else surv, failed=[], passed=[],
+               steps=[], vacates=[], status_quo=str(why)[:200])
+    return rec
+
+
+def shadow_wall_steps(state_dir, boundary: int) -> int:
+    """:func:`wall_steps` for a shadow run (beside the state; dropped by
+    :func:`shadow_retro_done`)."""
+    p, doc = _shadow_doc(state_dir)
+    b = int(boundary)
+    seen = sorted({*[int(x) for x in doc.get("run_seen") or []], b})
+    _atomic(p, {**doc, "run_seen": seen[-10_000:]})
+    return sum(1 for x in seen if seen[0] < x <= b)
+
+
 def note_try(state, *, settlement: int, why: str) -> None:
     rec = run_record(state)
     if rec is not None and rec.get("state") == TESTING:
@@ -889,13 +928,18 @@ def apply_in_fold(state, boundary: int) -> list[dict]:
 JOB_PUBLIC_WINDOWS = 5000
 
 
+KING_DEADLINE_FACTOR = 1.5
+
+
 def king_deadline_s(cfg, n_windows: int) -> float:
     """Re-audit 3 (H-A): one past king's TOTAL wall on the retro pod, from
     the job's own wall cap for its window count: ``job_timeout_seconds`` per
     normal job's worth of windows (its live draw + the public cut), at least
     one job's. Overrunning it is the king's own fault (``retro_deadline``)."""
     per_job = max(1, int(getattr(cfg, "live_windows", 2000)) + JOB_PUBLIC_WINDOWS)
-    return float(cfg.job_timeout_seconds) * max(1.0, float(n_windows) / per_job)
+    # re-audit 4 (L-1): 1.5x the crown job's allowance (SKU / noise margin)
+    return KING_DEADLINE_FACTOR * float(cfg.job_timeout_seconds) * max(
+        1.0, float(n_windows) / per_job)
 
 
 def retro_pod_timeout_s(cfg, n_windows: int, n_kings: int) -> float:
@@ -1066,6 +1110,7 @@ def shadow_retro_done(state_dir, boundary: int) -> None:
     """Record a COMPLETE shadow retro at ``boundary`` (the interval counts
     from here)."""
     p, doc = _shadow_doc(state_dir)
+    doc = {k: v for k, v in doc.items() if k != "run_seen"}    # re-audit 4: the next run's wall
     _atomic(p, {**doc, "ok_seen": int(doc.get("seen") or 0), "ok_boundary": int(boundary)})
 
 
@@ -1076,5 +1121,5 @@ __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RU
            "job_record", "judge_disguised", "live_for", "log_job_record", "log_retro", "mode",
            "note_try", "on", "pending", "reinstate_win", "replay", "retro_forecasts",
            "retro_request", "row_record", "run_checks", "run_record", "shadow_retro_done",
-           "shadow_retro_due", "short_families", "vacate_events", "write_job_record",
-           "write_retro_record"]
+           "shadow_retro_due", "short_families", "shadow_wall_steps", "vacate_events",
+           "wall_decide", "wall_steps", "write_job_record", "write_retro_record"]

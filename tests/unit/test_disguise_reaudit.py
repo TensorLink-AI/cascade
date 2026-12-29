@@ -484,8 +484,9 @@ def test_lane_b_retro_kings_get_their_own_deadline_inside_the_pods_bound():
     from cascade.laneb_arch.sandbox import EntryFault
 
     cfg = SimpleNamespace(job_timeout_seconds=5400, live_windows=2000)
-    assert DR.king_deadline_s(cfg, 3000) == 5400.0
-    assert DR.king_deadline_s(cfg, 14000) == pytest.approx(5400 * 2.0)
+    # re-audit 4 (L-1): 1.5x the crown job's allowance
+    assert DR.king_deadline_s(cfg, 3000) == 1.5 * 5400.0
+    assert DR.king_deadline_s(cfg, 14000) == pytest.approx(1.5 * 5400 * 2.0)
     assert DR.retro_pod_timeout_s(cfg, 14000, 5) > 5 * DR.king_deadline_s(cfg, 14000) + 5400
     import time as _time
 

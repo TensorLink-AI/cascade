@@ -93,6 +93,7 @@ torch 2.4.1 environment.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
@@ -375,7 +376,8 @@ def other_batch(i: int, batches, horizons: list[int]) -> list[int]:
 def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, horizons,
              flags: list, batches, q, singles: dict, *, limits, gpu_mem_cap_mb: int,
              side_arrays, timeout, audit_n: int, tol: float, gross_tol: float,
-             max_fraction: float, min_windows: int) -> dict:
+             max_fraction: float, min_windows: int,
+             deadline_at: float | None = None) -> dict:
     """Owner 2026-12-29 (:mod:`.coupling`): every flagged window (up to
     ``CONFIRM_MAX``, largest first) is re-run after the model's other
     launches are closed (the GPU to itself; no wall recorded) in TWO new
@@ -386,9 +388,21 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
     by input hash inside a launch cannot answer its own re-run. Returns the
     coupling record when the flags are noise (``clean`` / ``flip``); raises
     ``batch_coupled`` (``e.coupling`` = the record) when they are
-    ``systematic`` or ``gross``. No flag = no launch."""
+    ``systematic`` or ``gross``. No flag = no launch. ``deadline_at``
+    (re-audit 4, N2: a retro king's total deadline): every confirm call's
+    timeout and both launches' boots are bounded by the time left;
+    overrunning it is the king's own ``retro_deadline``."""
     from .coupling import CONFIRM_MAX, classify, coupled, detail
-    from .sandbox import EntryFault, launch
+    from .sandbox import EntryFault
+    from .sandbox import launch as _launch
+
+    def launch(work, **kw):
+        if deadline_at is not None:
+            lim = kw.get("limits")
+            boot = _left(deadline_at, float(getattr(lim, "boot_seconds", 600.0)))
+            if lim is not None and boot < float(lim.boot_seconds):
+                kw["limits"] = dataclasses.replace(lim, boot_seconds=float(boot))
+        return _launch(work, **kw)
 
     flags = [dict(f) for f in flags]
     if flags:
@@ -401,7 +415,8 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
         try:                                  # the second singleton launch
             for k in pick:
                 i = int(flags[k]["i"])
-                one = sess.forecast([hists[i]], horizons[i], timeout=timeout,
+                one = sess.forecast([hists[i]], horizons[i],
+                                    timeout=_left(deadline_at, timeout),
                                     record_wall=False,
                                     side=model_side(side_arrays or {}, side_inputs, [i]))
                 ref = np.asarray(q[i])
@@ -416,7 +431,8 @@ def _confirm(work: Path, code_root: Path, model_dir: Path, mspec: dict, hists, h
                 i = int(f["i"])
                 h = horizons[i]
                 b2 = other_batch(i, batches, horizons)
-                out = sess.forecast([hists[j] for j in b2], h, timeout=timeout,
+                out = sess.forecast([hists[j] for j in b2], h,
+                                    timeout=_left(deadline_at, timeout),
                                     record_wall=False,
                                     side=model_side(side_arrays or {}, side_inputs, b2))
                 got = split_batch(out, [hists[j] for j in b2], h)
@@ -1103,7 +1119,7 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
             coup = _confirm(work, code_root, req / "kings" / slot, kspec, hists, horizons, flags,
                             order, q, singles, limits=lim,
                             gpu_mem_cap_mb=int(spec["gpu_mem_cap_mb"]),
-                            side_arrays=side_arrays, timeout=_left(dl, a_to),
+                            side_arrays=side_arrays, timeout=a_to, deadline_at=dl,
                             audit_n=len(audit), **coupling_terms(spec))
             arrays[f"{slot}_q"] = pack(q)
             reply["kings"][slot] = {"ok": True, "walls": walls, "peak_mb": peak,

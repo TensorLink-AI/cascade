@@ -1328,14 +1328,14 @@ class LaneDInputsSource:
         models, absent = retro[0], retro[1]
         # re-audit 3 (H1-r): the kings already KEPT past the cap are never asked
         # again; previous failures are asked LAST (never starve the others)
+        # re-audit 4 (N1): a king is skipped on its king_tries ONLY (run_retro's
+        # keep set); fails.json only orders the asks
         tries = dict(retro[2]) if len(retro) > 2 else {}
         cap = int(getattr(ld, "disguise_retro_max_attempts", 8))
         fails = LDD.retro_fails(self.state_path)       # consecutive failed steps, ours
-        for d, n in fails.items():
-            tries[d] = max(int(tries.get(d, 0)), int(n))
         ref = LDD.floor_digest(ld)
         rec: dict = {"replies": {}, "errors": {}, "codes": {}, "absent": dict(absent),
-                     "complete": False, "pending": []}
+                     "complete": False, "pending": [], "fresh": 0}
         try:
             pin = LDD.retro_pin(self.state_path, ld, boundary=boundary, block_hash=block_hash,
                                 draws=draws, keep=keep, cap=cap, horizon=horizon, armed=armed)
@@ -1363,7 +1363,8 @@ class LaneDInputsSource:
         ask = getattr(self._eval_host, "aug_scores", None)
         budget = float(getattr(ld, "disguise_retro_step_seconds", 2400))
         spent = last = 0.0
-        order = sorted(todo, key=lambda d: (d != str(ref), int(tries.get(d, 0)) > 0, d))
+        order = sorted(todo, key=lambda d: (d != str(ref), int(fails.get(d, 0)) > 0
+                                            or int(tries.get(d, 0)) > 0, d))
         for dg in order:
             got_rows: list = []
             done = True
@@ -1391,6 +1392,7 @@ class LaneDInputsSource:
                             and isinstance(got.get("rows"), list):
                         LDD.retro_cache_store(self.state_path, key, got)
                         hit = got
+                        rec["fresh"] += 1           # re-audit 4: scored this step
                     else:
                         code = str((got or {}).get("code") or "malformed")
                         rec["codes"][dg] = code
@@ -1411,6 +1413,7 @@ class LaneDInputsSource:
                             # contract is not (its crown was under its own rules):
                             # retried, kept past the cap
                             hit = {"ok": True, "rows": [], "fault": code}
+                            rec["fresh"] += 1
                         else:
                             failed = True       # this digest waits for the next step
                 if hit is None:

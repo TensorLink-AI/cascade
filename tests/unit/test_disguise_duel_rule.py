@@ -98,7 +98,7 @@ def test_the_chained_live_variance_sums_the_chain_and_widens_the_lcb():
 
 RULE = {"disguise_margin": 0.03, "disguise_hidden_k": 3, "disguise_retro_seeds": 5,
         "disguise_retro_shadow_every": 4, "disguise_retro_max_attempts": 6,
-        "disguise_windows_per_family": 700}
+        "disguise_windows_per_family": 700, "disguise_retro_max_boundaries": 6}
 
 
 def test_lane_d_knobs_parse_through_the_chain_loader_and_round_trip():
@@ -125,6 +125,7 @@ def test_lane_d_knobs_parse_through_the_chain_loader_and_round_trip():
 @pytest.mark.parametrize("bad", [{"disguise_margin": 1.0}, {"disguise_hidden_k": 99},
                                  {"disguise_retro_seeds": 0},
                                  {"disguise_retro_max_attempts": 0},
+                                 {"disguise_retro_max_boundaries": 0},
                                  {"disguise_retro_shadow_every": -1},
                                  {"disguise_mode": "shadow", "disguise_floor_reference": ""}])
 def test_lane_d_bad_rule_knobs_are_refused(bad):
@@ -149,7 +150,7 @@ def test_lane_b_knobs_parse_from_the_file_and_round_trip(tmp_path):
                                              for k in raw))
     assert load_arch_config(p) == got
     for bad in ({"disguise_margin": -0.1}, {"disguise_hidden_k": -1},
-                {"disguise_retro_seeds": 10},
+                {"disguise_retro_seeds": 10}, {"disguise_retro_max_boundaries": 0},
                 {"disguise_mode": "shadow", "disguise_floor_reference": ""}):
         p.write_text("[lane_b_arch]\n" + "".join(f"{k} = {json.dumps(v)}\n"
                                                  for k, v in bad.items()))

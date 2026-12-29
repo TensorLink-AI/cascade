@@ -1185,17 +1185,25 @@ def retro_pin(state_path, cfg, *, boundary: int, block_hash: str, draws, keep, c
     until the retro is over. ``{"error"}`` when the hidden draw is missing
     (no pin is made). The salt is only read here, once."""
     p = _pin_path(state_path)
+    mode = disguise_mode(cfg)
     with contextlib.suppress(OSError, ValueError):
         got = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(got, dict) and got.get("schema") == PIN_SCHEMA:
-            return got
+            if got.get("mode") == mode:
+                return got
+            # re-audit 4 (L-4/N1): a mode change starts a fresh run (enforce
+            # never inherits shadow's pin, replies or fails.json)
+            log.warning("lane_d_disguise_retro_repin boundary=%s cause=mode %s->%s",
+                        boundary, got.get("mode"), mode)
+            clear_retro_pin(state_path)
     spec = disguise_request(cfg, contexts=armed, block_hash=block_hash,
                             seeds=int(getattr(cfg, "disguise_retro_seeds", 1) or 1))
     if spec is None:
         return {"error": "disguise off"}
     if int(getattr(cfg, "disguise_hidden_k", 0) or 0) > 0 and spec.get("hidden") is None:
         return {"error": f"no hidden draw ({spec.get('hidden_why')})"}
-    pin = {"schema": PIN_SCHEMA, "boundary": int(boundary), "block_hash": str(block_hash),
+    pin = {"schema": PIN_SCHEMA, "mode": mode, "boundary": int(boundary),
+           "block_hash": str(block_hash),
            "draws": draws, "keep": keep, "cap": int(cap), "horizon": int(horizon),
            "spec": host_spec(spec)}
     d = p.parent
@@ -1312,8 +1320,10 @@ def shadow_retro_mark(state_path, boundary: int, *, complete: bool) -> None:
     p, doc = _shadow_doc(state_path)
     if complete:
         doc = {"ok_boundary": int(boundary), "seen": []}
-        with contextlib.suppress(OSError):         # re-audit 3 (L-a): a fresh run's counters
-            (record_dir(state_path) / "retro_shadow_tries.json").unlink()
+        for f in ("retro_shadow_tries.json", "retro_shadow_wall.json"):
+            with contextlib.suppress(OSError):     # re-audit 3 (L-a): a fresh run's counters
+                (record_dir(state_path) / f).unlink()
+        clear_retro_pin(state_path)                # re-audit 4 (N1): and fresh copies
     else:
         doc = {**doc, "seen": sorted({*[int(b) for b in doc.get("seen") or []],
                                       int(boundary)})[-10_000:]}
@@ -1531,6 +1541,59 @@ def _save_counters(state_path, mode: str, c: Mapping) -> None:
         p.write_text(json.dumps(dict(c), sort_keys=True), encoding="utf-8")
 
 
+MAX_REPINS = 2                     # re-audit 4 (N3): fresh copies at most twice per run
+
+
+def wall_steps(state: dict | None, state_path, mode: str, boundary: int) -> int:
+    """Re-audit 4 (the global backstop): how many settlements after its FIRST
+    one this retro run has reached, ``boundary`` included. An append-only
+    list of the run's boundaries (enforce: the run record's ``wall``, never
+    in ``counters``; shadow: ``retro_shadow_wall.json``, dropped when the run
+    completes), so no counter reset and no re-pin can move it."""
+    b = int(boundary)
+    if mode == "enforce":
+        rec = record(state or {})
+        if rec is None:
+            return 0
+        seen = sorted({*[int(x) for x in rec.get("wall") or []], b})
+        rec["wall"] = seen
+    else:
+        p = record_dir(state_path) / "retro_shadow_wall.json"
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        seen = sorted({*[int(x) for x in (doc or {}).get("seen") or []], b})
+        with contextlib.suppress(OSError, TypeError, ValueError):
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps({"seen": seen}), encoding="utf-8")
+    return sum(1 for x in seen if x > seen[0] and x <= b)
+
+
+def wall_outcome(*, cfg, state: dict | None, state_path, mode: str, boundary: int,
+                 king_d: str) -> dict | None:
+    """The status quo once the retro reaches ``disguise_retro_max_boundaries``
+    settlements after its first (CRIT ``lane_d_disguise_retro_stuck
+    cause=wall``), else None. Never raises: an unreadable chain still keeps
+    every original verdict."""
+    wall = int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4)
+    try:
+        n = wall_steps(state, state_path, mode, boundary)
+    except Exception as e:  # noqa: BLE001 — the wall itself never stalls
+        log.error("lane_d_disguise_retro_wall_failed %s", type(e).__name__)
+        return None
+    if n < wall:
+        return None
+    try:
+        idx = crown_index(state_path)
+    except Exception:  # noqa: BLE001
+        idx = {}
+    log.error("lane_d_disguise_retro_stuck boundary=%s cause=wall: %d settlement(s) since the "
+              "run began (wall %d); every undecided crown keeps its original verdict",
+              boundary, n, wall)
+    return status_quo(idx, king_d, f"wall: {n} settlements (max {wall})")
+
+
 def status_quo(idx: Mapping, king_d: str, why: str) -> dict:
     """A COMPLETE retro that changes nothing (coordinator policy 2026-12-29,
     "never stall, never burn for a cause that is not the king's"): every
@@ -1558,6 +1621,10 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
       replay goes on without it;
     * only the king's OWN faults (a typed miner fault, non-finite copies)
       fail its crown."""
+    wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
+                        boundary=boundary, king_d=king_d)
+    if wall is not None:
+        return wall
     cap = int(getattr(cfg, "disguise_retro_max_attempts", 8))
     cnt = _counters(state, state_path, mode)
     idx = crown_index(state_path)
@@ -1566,6 +1633,24 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
         return {"state": D.COMPLETE, "survivor": idx.get("genesis") or str(king_d),
                 "steps": [], "passed": [], "failed": [], "genesis": idx.get("genesis"),
                 "note": "no crown chain (a house KING_D): nothing to replay"}
+
+    dis_r = (public_scores or {}).get("disguise_retro") if isinstance(public_scores,
+                                                                      Mapping) else None
+    # re-audit 4 (N3): every pin this run used, never reset; past 2 re-pins
+    # the run completes with the status quo
+    pin0 = (dis_r or {}).get("pin") if isinstance(dis_r, Mapping) else None
+    if isinstance(pin0, Mapping):
+        key = f"{pin0.get('boundary')}:{pin0.get('block_hash')}"
+        pins = list(cnt.get("pins") or [])
+        if key not in pins:
+            cnt["pins"] = (pins + [key])[-64:]
+    repins = max(0, len(cnt.get("pins") or []) - 1)
+    if repins > MAX_REPINS:
+        _save_counters(state_path, mode, cnt)
+        log.error("lane_d_disguise_retro_stuck boundary=%s cause=repins: %d re-pins (max %d); "
+                  "the retro completes with every original verdict", boundary, repins,
+                  MAX_REPINS)
+        return status_quo(idx, king_d, f"re-pinned {repins} times")
 
     def infra(cause: str, **kw) -> dict:
         cnt["infra_streak"] = int(cnt.get("infra_streak", 0)) + 1
@@ -1579,8 +1664,6 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
             return status_quo(idx, king_d, f"infra past the cap: {cause}")
         return _stuck(boundary, cause, infra=f"{cnt['infra_total']}/{cap}", **kw)
 
-    dis_r = (public_scores or {}).get("disguise_retro") if isinstance(public_scores,
-                                                                      Mapping) else None
     if not isinstance(dis_r, Mapping):
         return infra("no retro scores asked")
     if dis_r.get("error"):
@@ -1622,10 +1705,18 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
         if failing:
             return _stuck(boundary, "unscored:eval host failures or absent kings",
                           tries={d[:16]: kt.get(d, 0) for d in failing}, cap=cap)
+        if "fresh" in dis_r and not int(dis_r.get("fresh") or 0):
+            # re-audit 4 (N1): nothing newly scored this step (a model never
+            # asked) is infrastructure, never "progress"
+            return infra("unasked:nothing scored this step",
+                         pending=[str(d)[:16] for d in waiting])
         log.warning("lane_d_disguise_retro_progress boundary=%s pending=%s", boundary,
                     [str(d)[:16] for d in waiting])
-        # re-audit 3 (L-a): scoring makes progress: the infra run starts over
-        cnt["infra_streak"] = cnt["infra_total"] = 0
+        # re-audit 3 (L-a): scoring makes progress: the infra streak starts
+        # over; re-audit 4 (N3): the total only while the run never re-pinned
+        cnt["infra_streak"] = 0
+        if repins == 0:
+            cnt["infra_total"] = 0
         _save_counters(state_path, mode, cnt)
         return {"state": D.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
                 "failed": [], "why": "retro scoring in progress", "cause": "progress",
@@ -1692,6 +1783,13 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             return rec
         if mode == "enforce":
             begin(state, cfg, boundary)
+        if retro_runs(state, cfg, state_path=state_path, boundary=boundary):
+            # re-audit 4: the global backstop, before anything that can fail
+            wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
+                                boundary=boundary, king_d=king_d)
+            if wall is not None:
+                return _retro_done(rec, wall, state=state, cfg=cfg, mode=mode,
+                                   boundary=boundary, state_path=state_path)
         if pub is None:
             rec["error"] = "no public half"
             return _finish(rec, state_path, mode)
@@ -1782,10 +1880,30 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
     except Exception as e:  # noqa: BLE001 — never fails a settlement (enforce: retried)
         log.warning("lane_d_disguise_failed boundary=%s %s: %s", boundary, type(e).__name__, e)
         rec["error"] = f"{type(e).__name__}: {e}"[:300]
+        wall = None
+        if retro_runs(state, cfg, state_path=state_path, boundary=boundary):
+            wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
+                                boundary=boundary, king_d=king_d)
+        if wall is not None:
+            return _retro_done(rec, wall, state=state, cfg=cfg, mode=mode,
+                               boundary=boundary, state_path=state_path)
         if mode == "enforce":
             evaluate(state, outcome={"state": D.INCOMPLETE, "why": rec["error"]},
                      boundary=boundary)
         return _finish(rec, state_path, mode)
+
+
+def _retro_done(rec: dict, out: Mapping, *, state: dict, cfg, mode: str, boundary: int,
+                state_path) -> dict:
+    """A complete retro outcome reached outside :func:`run_retro` (the wall)."""
+    rec["retro"] = _plain(dict(out))
+    with contextlib.suppress(Exception):
+        rec["retro_would"] = would_court(state, out, int(cfg.reward_prior_kings))
+    if mode == "enforce":
+        evaluate(state, outcome=out, boundary=boundary)
+    else:
+        shadow_retro_mark(state_path, boundary, complete=True)
+    return _finish(rec, state_path, mode)
 
 
 def _finish(rec: dict, state_path, mode: str) -> dict:

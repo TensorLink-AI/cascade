@@ -272,6 +272,11 @@ class LaneDConfig:
     # owner review 2026-12-29: incomplete enforce retro attempts before a chain
     # king with no scores fails its crown (alerted: lane_d_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
+    # re-audit 4 (2026-12-29, the global backstop): a retro is decided within
+    # this many settlements of its first one; at the wall whatever is
+    # undecided keeps its original verdict (lane_d_disguise_retro_stuck
+    # cause=wall) and the lane un-holds
+    disguise_retro_max_boundaries: int = 4
     # re-audit N3: the retro is scored in chunks of copy groups per eval-host
     # call, at most disguise_retro_step_seconds of eval-host time (lock waits
     # included) per settlement, resumed from the box's reply cache next step
@@ -597,6 +602,9 @@ def _disguise(ld: dict) -> dict:
             "disguise_retro_max_attempts": _int(ld.get("disguise_retro_max_attempts", 8),
                                                 "disguise_retro_max_attempts", lo=1,
                                                 hi=1_000),
+            "disguise_retro_max_boundaries": _int(ld.get("disguise_retro_max_boundaries", 4),
+                                                  "disguise_retro_max_boundaries", lo=1,
+                                                  hi=1_000),
             "disguise_retro_chunk_groups": _int(ld.get("disguise_retro_chunk_groups", 4),
                                                 "disguise_retro_chunk_groups", lo=1, hi=64),
             "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),

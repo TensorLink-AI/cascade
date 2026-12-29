@@ -532,6 +532,7 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | `disguise_hidden_k` | (config) | how many private transforms one job's salted seed draws (several; 0 = public families only) |
 | `disguise_retro_seeds` | 3 | retro seeds; a crown stands on >= 2/3 |
 | `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
+| `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first (undecided past kings keep their original verdict) |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
 
 `shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
@@ -701,10 +702,20 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
     the retro (the windows build, a timeout, a state read) is an infra try.
   - Each king on the retro pod has its OWN total deadline, from the job's
     wall cap for its window count (`job_timeout_seconds` per job's worth of
-    windows: its live draw + the 5,000-window public cut). Overrunning it is
-    the king's own fault (`retro_deadline`: its crown fails, as a too-slow
-    challenger loses). The box bound is above the reference plus every
-    king's deadline, so a box timeout is only a dead pod.
+    windows: its live draw + the 5,000-window public cut), times 1.5 for
+    SKU and noise margin. Overrunning it is the king's own fault
+    (`retro_deadline`: its crown fails, as a too-slow challenger loses).
+    Every coupling-confirm call and both confirm launches' boots are bounded
+    by the time the king has left. The box bound is above the reference
+    plus every king's deadline, so a box timeout is only a dead pod.
+  - Under enforce the retro pod runs off the dispatcher thread, so a slow
+    or dead pod never blocks lane B boundaries; the boundaries while it
+    runs are not tries.
+  - **The wall** (`disguise_retro_max_boundaries`, 4 boundaries): whatever
+    the counters say, the retro is decided within 4 boundaries of its
+    first. At the wall it is decided with the status quo (the sitting king
+    keeps the slot, nothing fails, nothing reopens), the slot un-holds, and
+    a CRIT `laneb_disguise_retro_stuck cause=wall` is logged.
   - A lane B call's lock wait is derived from lane D's
     `disguise_retro_step_seconds`: twice the step, plus one lane D call, plus
     a margin. Between `decided` and the

@@ -355,6 +355,11 @@ class ArchConfig:
     # owner review 2026-12-29: incomplete enforce retro attempts before a past
     # king with no forecasts fails its crown (alerted: laneb_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
+    # re-audit 4 (2026-12-29, the global backstop): a retro is decided within
+    # this many boundaries of its first one; at the wall the past kings not
+    # yet decided keep their original verdict (laneb_disguise_retro_stuck
+    # cause=wall) and the slot un-holds
+    disguise_retro_max_boundaries: int = 4
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -651,7 +656,8 @@ def disguise_problems(c: ArchConfig) -> list[str]:
     for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_min_per_family", 1, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_retro_shadow_every", 0, 10_000),
-                      ("disguise_retro_max_attempts", 1, 1_000)):
+                      ("disguise_retro_max_attempts", 1, 1_000),
+                      ("disguise_retro_max_boundaries", 1, 1_000)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
             out.append(f"{k} must be an integer in [{lo}, {hi}]")

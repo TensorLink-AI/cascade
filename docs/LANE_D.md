@@ -935,7 +935,20 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     last, stops a king at its first failure, and never asks a kept king
     again, so one failing or slow king (a transport timeout counts a try)
     cannot starve the others. A lost cut (`aug_no_cut`) is an infra try and
-    re-pins. Scoring progress resets the infra count.
+    re-pins. Scoring progress resets the infra streak, and the infra total
+    only while the run has never re-pinned. A step that scored nothing new
+    is infra, never progress. A king is skipped only on its run's own tries;
+    the box's failure file only orders the asks.
+  - Re-pins are capped at 2 per run; past that the retro completes with
+    every original verdict. A mode change (shadow to enforce) starts a fresh
+    run: new copies, no carried replies or failure file.
+  - **The wall** (`disguise_retro_max_boundaries`, 4 settlements, about
+    12 h): whatever the counters say, a retro is decided within 4
+    settlements of its first. At the wall every undecided crown keeps its
+    original verdict, nothing burns, the lane un-holds, and a CRIT
+    `lane_d_disguise_retro_stuck cause=wall` is logged. The wall is the
+    run's own list of settlements, kept apart from every counter, so no
+    counter reset or re-pin extends it.
   - A step whose challenger or king is unscorable keeps its original verdict.
     So a crown judged against a kept king also stands unscored: the status
     quo, by policy.

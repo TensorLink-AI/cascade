@@ -1672,15 +1672,34 @@ class Dispatcher:
                 log.warning("lane B arch: disguise retro needs a pinned reference (the genesis "
                             "bar); not run")
                 return None
+            wall = int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4)
             if m == "enforce":
                 with self.access.lock:
                     st = self.access.state()
                     run = DR.begin(st, settlement=int(boundary), genesis=ref)
-                    self.v._persist_lane_b()
                     if run.get("state") != DR.TESTING:
+                        self.v._persist_lane_b()
                         return None
+                    # re-audit 4: the global backstop, apart from every counter
+                    n = DR.wall_steps(run, int(boundary))
+                    if n >= wall:
+                        DR.wall_decide(st, settlement=int(boundary),
+                                       why=f"wall: {n} boundaries (max {wall})")
+                        self.v._persist_lane_b()
+                        self._retro_bg = None             # a pod still running is dropped
+                        log.error("laneb_disguise_retro_stuck boundary=%s cause=wall: %d "
+                                  "boundaries since the run began (wall %d); every past "
+                                  "king keeps its original verdict", boundary, n, wall)
+                        emit("dispatch", "info", DR.RUN_KEY, retro="decided", wall=n)
+                        return dict(run)
+                    self.v._persist_lane_b()
             elif not DR.shadow_retro_due(self.rt.state_dir, int(boundary),
                                          int(cfg.disguise_retro_shadow_every)):
+                return None
+            elif DR.shadow_wall_steps(self.rt.state_dir, int(boundary)) >= wall:
+                log.error("laneb_disguise_retro_stuck boundary=%s cause=wall (shadow): the "
+                          "shadow run ends with every original verdict", boundary)
+                DR.shadow_retro_done(self.rt.state_dir, int(boundary))
                 return None
             with self.access.lock:
                 snap = copy.deepcopy(self.access.state())
@@ -1689,9 +1708,9 @@ class Dispatcher:
                 out = {"state": SD.COMPLETE, "survivor": ref, "steps": [], "passed": [],
                        "failed": [], "crowns": [], "vacates": [], "genesis": ref}
             else:
-                if p is None:
+                if p is None and not self._retro_bg_alive():
                     p = self.prepare(int(boundary), chain, force=True)
-                out = self._retro_run(p, snap, crowns, ref)
+                out = self._retro_call(p, snap, crowns, ref, m)
             rec = {"schema": DR.RETRO_SCHEMA, "mode": m, "boundary": int(boundary), **out}
             DR.log_retro(int(boundary), m, out)
             DR.write_retro_record(self.rt.state_dir, int(boundary), rec)
@@ -1728,6 +1747,11 @@ class Dispatcher:
                                           "not restorable; the status quo stands")
                             else:
                                 DR.note_try(st, settlement=int(boundary), why=str(e))
+                    elif out.get("cause") == "running":
+                        # re-audit 4 (L-2): the retro pod runs off the dispatcher
+                        # thread; not a try (the wall bounds it)
+                        log.warning("lane B arch: disguise retro pod still running at %s",
+                                    boundary)
                     else:
                         # re-audit N2: every incomplete retro is alerted; re-audit 2:
                         # past the cap the retro completes with the STATUS QUO
@@ -1945,6 +1969,50 @@ class Dispatcher:
                 except Exception as e:  # noqa: BLE001 — the startup sweep retries it
                     emit("terminate", "fail", key, err=type(e).__name__)
             shutil.rmtree(tmp, ignore_errors=True)
+
+    _retro_async = False      # re-audit 4 (L-2): the production dispatcher sets True
+    _retro_bg: dict | None = None
+
+    def _retro_bg_alive(self) -> bool:
+        bg = self._retro_bg
+        return bg is not None and bg["thread"].is_alive()
+
+    def _retro_call(self, p, snap, crowns, ref: str, m: str) -> dict:
+        """Re-audit 4 (L-2): under enforce the retro pod runs OFF the
+        dispatcher thread (a dead or slow pod never blocks lane B
+        boundaries): the first call starts it and returns ``running``; a
+        later call returns ``running`` while it is alive, then its outcome
+        once. The wall (:func:`.disguise.wall_steps`) bounds the run."""
+        import threading
+
+        from ..shared import disguise as SD
+
+        if m != "enforce" or not self._retro_async:
+            return self._retro_run(p, snap, crowns, ref)
+        running = {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                   "failed": [], "why": "retro pod running", "cause": "running",
+                   "genesis": ref}
+        bg = self._retro_bg
+        if bg is not None:
+            if bg["thread"].is_alive():
+                return running
+            self._retro_bg = None
+            return bg.get("out") or {**running, "cause": "exception",
+                                     "why": "the retro thread returned nothing"}
+        holder: dict = {"out": None}
+
+        def work() -> None:
+            try:
+                holder["out"] = self._retro_run(p, snap, crowns, ref)
+            except Exception as e:  # noqa: BLE001 — an infra try at the next call
+                holder["out"] = {**running, "cause": "exception",
+                                 "why": f"{type(e).__name__}: {e}"[:300]}
+
+        holder["thread"] = threading.Thread(target=work, name="laneb-disguise-retro",
+                                            daemon=True)
+        self._retro_bg = holder
+        holder["thread"].start()
+        return running
 
     def _retro_king_try(self, digest: str, why: str) -> int:
         """Re-audit N2/N6: one more attempt a past king could not be judged for
@@ -2437,6 +2505,7 @@ def build_dispatcher(validator, *, lane_d_inputs: str | Path | None, chain_facto
             validator.cfg.storage, bucket=ops.vault_bucket)))
         d = Dispatcher(validator, rt, cfg, chain_factory=chain_factory, vault=vault,
                        lane_d_vault_prefix=ops.vault_prefix)
+        d._retro_async = True          # re-audit 4 (L-2): the retro pod off-thread
         d.reconcile()
     except Exception as e:  # noqa: BLE001
         log.error("lane B arch: dispatcher not built (%s: %s); no judge dispatch",
