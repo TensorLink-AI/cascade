@@ -468,6 +468,7 @@ class LiumJudgeProvider:
 RETRO_HOST_BOUND_S = 6 * 3600.0
 RETRO_BOUND_MARGIN_S = 1800.0
 RETRO_STOP_JOIN_S = 120
+RETRO_OUT_KEY = "finished_out"     # re-audit 6 (M-B3): a finished result, persisted
 
 
 def _retro_infra(st, boundary, why: str, cfg) -> None:
@@ -1683,6 +1684,7 @@ class Dispatcher:
             return None
         rec = None
         at_wall, n, wall = False, 0, 0
+        saved = pre_out = None
         try:
             ref = self._reference_digest()
             if not ref:
@@ -1705,14 +1707,25 @@ class Dispatcher:
                     # re-audit 5 (M2): a paused boundary never moves it
                     n = DR.wall_steps(run, int(boundary), record=not paused)
                     self.v._persist_lane_b()
+                    # re-audit 6 (M-B3): a finished result persisted by its
+                    # thread survives a restart
+                    saved = run.get(RETRO_OUT_KEY) if self._retro_bg is None else None
                 at_wall = n >= wall
                 bg = self._retro_bg
-                finished = bg is not None and not bg["thread"].is_alive()
+                # re-audit 6 (M-B1): ONE liveness read (a thread ending between
+                # two reads never sends a finished result to the wall)
+                alive = bg is not None and bg["thread"].is_alive()
+                finished = (bg is not None and not alive) or isinstance(saved, Mapping)
                 # re-audit 5 (H1): a finished result is always read first (a
                 # king's own fault in it is applied)
-                live = bg is not None and bg["thread"].is_alive() and not self._retro_overdue(bg)
+                live = alive and not self._retro_overdue(bg)
                 if at_wall and not finished and not live:
-                    return self._retro_wall(int(boundary), n, wall)
+                    # re-audit 6 (M-B1): a result the stopped thread finished
+                    # inside the join is read, never discarded
+                    late = self._retro_stop()
+                    if not (isinstance(late, Mapping) and late.get("state") == SD.COMPLETE):
+                        return self._retro_wall(int(boundary), n, wall)
+                    pre_out = dict(late)
             elif not DR.shadow_retro_due(self.rt.state_dir, int(boundary),
                                          int(cfg.disguise_retro_shadow_every)):
                 return None
@@ -1727,6 +1740,10 @@ class Dispatcher:
             if not crowns:
                 out = {"state": SD.COMPLETE, "survivor": ref, "steps": [], "passed": [],
                        "failed": [], "crowns": [], "vacates": [], "genesis": ref}
+            elif pre_out is not None:
+                out = pre_out
+            elif isinstance(saved, Mapping):
+                out = dict(saved)               # re-audit 6 (M-B3): after a restart
             else:
                 if p is None and not self._retro_bg_alive():
                     p = self.prepare(int(boundary), chain, force=True)
@@ -1744,6 +1761,8 @@ class Dispatcher:
             if m == "enforce":
                 with self.access.lock:
                     st = self.access.state()
+                    if out.get("cause") != "running":
+                        (DR.run_record(st) or {}).pop(RETRO_OUT_KEY, None)   # read once
                     if out.get("state") == SD.COMPLETE:
                         try:
                             DR.decide(st, settlement=int(boundary), outcome=out)
@@ -1755,12 +1774,12 @@ class Dispatcher:
                             # re-audit N6: past the cap the slot REOPENS by rule
                             # (the survivor's crown cannot be restored), alerted
                             rec_ = DR.run_record(st) or {}
-                            n = int(rec_.get("undecidable_tries") or 0) + 1
-                            rec_["undecidable_tries"] = n
+                            nu = int(rec_.get("undecidable_tries") or 0) + 1
+                            rec_["undecidable_tries"] = nu
                             cap = int(getattr(self.rt.cfg, "disguise_retro_max_attempts", 8))
                             log.error("laneb_disguise_retro_undecidable %s tries=%d cap=%d",
-                                      e, n, cap)
-                            if n >= cap:
+                                      e, nu, cap)
+                            if nu >= cap:
                                 # re-audit 2 (M4): the record gap is ours: past the
                                 # cap the STATUS QUO stands (the sitting king keeps
                                 # the slot; nothing fails, nothing reopens)
@@ -2062,10 +2081,11 @@ class Dispatcher:
     def _retro_overdue(bg: Mapping) -> bool:
         return time.monotonic() > float(bg.get("bound_at") or 0.0)
 
-    def _retro_stop(self) -> None:
+    def _retro_stop(self) -> dict | None:
         """Re-audit 5 (M3): at the wall the running retro is cancelled, the
         recorded retro pod terminated and the thread joined, so no retro pod
-        outlives the slot's un-hold."""
+        outlives the slot's un-hold. Returns the thread's result when it
+        finished inside the join (re-audit 6, M-B1: the caller reads it)."""
         from . import disguise as DR
 
         bg, self._retro_bg = self._retro_bg, None
@@ -2082,11 +2102,14 @@ class Dispatcher:
                 except Exception as e:  # noqa: BLE001 — the startup sweep retries it
                     emit("terminate", "fail", DR.RUN_KEY, err=type(e).__name__)
                 self.v._persist_lane_b()
-        if bg is not None:
-            bg["thread"].join(RETRO_STOP_JOIN_S)
-            if bg["thread"].is_alive():
-                log.error("laneb_disguise_retro_stuck cause=wall: the retro thread did not "
-                          "stop within %d s (its pod is terminated)", RETRO_STOP_JOIN_S)
+        if bg is None:
+            return None
+        bg["thread"].join(RETRO_STOP_JOIN_S)
+        if bg["thread"].is_alive():
+            log.error("laneb_disguise_retro_stuck cause=wall: the retro thread did not "
+                      "stop within %d s (its pod is terminated)", RETRO_STOP_JOIN_S)
+            return None
+        return bg.get("out")
 
     def _retro_wall(self, boundary: int, n: int, wall: int) -> dict | None:
         """The wall (re-audit 4): stop the retro and terminate its pod
@@ -2107,6 +2130,33 @@ class Dispatcher:
                   boundary, n, wall)
         emit("dispatch", "info", DR.RUN_KEY, retro="decided", wall=n)
         return dict(run)
+
+    def _retro_save(self, holder: Mapping) -> None:
+        """Re-audit 6 (M-B3): a finished COMPLETE result is written to the
+        run record (persisted) by its thread, so a restart before the next
+        boundary reads it never loses it. Only the current, uncancelled
+        thread of a testing run writes."""
+        from ..shared import disguise as SD
+        from . import disguise as DR
+
+        out = holder.get("out")
+        if not isinstance(out, Mapping) or out.get("state") != SD.COMPLETE \
+                or holder["cancel"].is_set():
+            return
+        try:
+            plain = json.loads(json.dumps(dict(out), default=DR._plain, allow_nan=False))
+        except (TypeError, ValueError) as e:
+            log.warning("lane B arch: disguise retro result not persisted (%s)",
+                        type(e).__name__)
+            return
+        with self.access.lock:
+            if self._retro_bg is not holder:
+                return
+            rec = DR.run_record(self.access.state())
+            if rec is None or rec.get("state") != DR.TESTING:
+                return
+            rec[RETRO_OUT_KEY] = plain
+            self.v._persist_lane_b()
 
     def _retro_bg_alive(self) -> bool:
         bg = self._retro_bg
@@ -2143,6 +2193,11 @@ class Dispatcher:
             except Exception as e:  # noqa: BLE001 — an infra try at the next call
                 holder["out"] = {**running, "cause": "exception",
                                  "why": f"{type(e).__name__}: {e}"[:300]}
+            try:
+                self._retro_save(holder)
+            except Exception as e:  # noqa: BLE001 — the in-memory result still stands
+                log.warning("lane B arch: disguise retro result not persisted (%s)",
+                            type(e).__name__)
 
         holder["thread"] = threading.Thread(target=work, name="laneb-disguise-retro",
                                             daemon=True)

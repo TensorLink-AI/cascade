@@ -725,13 +725,20 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
             # Only the public half's own cut (bounded time): re-cutting the
             # draws here would add ~12 min of CPU to a settlement for a
             # shadow check, so a missing cut is this digest's refusal.
+            # Re-audit 6 (H-D1): the cut windows do not depend on the context
+            # (only its key does), so a cut the public half made at ANY of
+            # the armed contexts serves this digest (a retro king at a
+            # context nothing judged at the pin boundary)
             got = None
             if cut_cache is not None:
                 from .lane_d_public_cut import cut_key
 
-                ck = cut_key(draws, block_hash=block_hash, max_channels=max_channels,
-                             context=context, horizon=horizon, contexts=contexts, keep=keep)
-                got = cut_cache.load(ck)
+                for c in dict.fromkeys([int(context), *[int(x) for x in contexts]]):
+                    ck = cut_key(draws, block_hash=block_hash, max_channels=max_channels,
+                                 context=c, horizon=horizon, contexts=contexts, keep=keep)
+                    got = cut_cache.load(ck)
+                    if got is not None:
+                        break
             if got is None:
                 raise RuntimeError("aug_no_cut: the public half's cut windows are not in the "
                                    "cut cache (no aug copies without them)")
