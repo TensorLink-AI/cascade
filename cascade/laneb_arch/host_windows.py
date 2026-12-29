@@ -31,7 +31,13 @@ mirror for lane D's public half, so the dispatcher
   D's public draw (the box sends ``public_draws`` built from its own indexes
   and the boundary block hash, as lane D's ``public`` request does) read
   from this host's mirror, cut to lane B's ``public_windows`` by lane D's
-  keep rank (:func:`.windows.public_candidates`'s rule).
+  keep rank (:func:`.windows.public_candidates`'s rule). With ``[lane_b_arch]
+  public_source = "lane_d_cut"`` (owner 2026-12-29 ~07:45) the box sends the
+  same lane D draw with ``n_keep`` = lane D's own keep total
+  (:data:`~cascade.validator.lane_d_public.PUBLIC_KEEP_TOTAL`), so this branch
+  serves EXACTLY the windows lane D keeps and scores at that block hash, with
+  their whole histories (no new request key: a host one release behind
+  answers it the same). The box reads them lazily (:class:`LazyRecord`).
 
 Request (JSON on stdin)::
 
@@ -129,6 +135,85 @@ def join_record(rec: Mapping, arrays: Mapping) -> dict:
     for k, name in (rec.get("_arrays") or {}).items():
         out[k] = np.asarray(arrays[name])
     return out
+
+
+class NpzStore:
+    """A reply npz opened lazily (:meth:`.dispatch.HostWindows._fetch_npz`),
+    shared by the windows of one boundary: every read is a fresh array from
+    the file, under a lock (a boundary's parallel jobs read it together)."""
+
+    def __init__(self, arrays) -> None:
+        import threading
+
+        self._z = arrays
+        self._lock = threading.Lock()
+
+    def read(self, name: str) -> np.ndarray:
+        with self._lock:
+            return np.asarray(self._z[name])
+
+
+class LazyRecord(Mapping):
+    """One reply window whose arrays stay in the reply's npz until a field is
+    read (owner 2026-12-29, ``public_source = "lane_d_cut"``: ~5,000 lane D
+    public windows with whole histories, up to 131,072 points, never all in
+    box memory at once). Reading ``history`` / ``target`` returns a fresh
+    array each time (nothing is cached on the record); iterating the keys or
+    reading a scalar field touches no array. ``{**rec}`` / ``dict(rec)``
+    materialise ONE window, as :func:`join_record` would."""
+
+    __slots__ = ("_meta", "_names", "_store")
+
+    def __init__(self, rec: Mapping, store: NpzStore) -> None:
+        self._meta = {k: v for k, v in rec.items() if k != "_arrays"}
+        self._names = dict(rec.get("_arrays") or {})
+        self._store = store
+
+    def __getitem__(self, k):
+        if k in self._names:
+            return self._store.read(self._names[k])
+        return self._meta[k]
+
+    def __iter__(self):
+        yield from self._meta
+        yield from (k for k in self._names if k not in self._meta)
+
+    def __len__(self) -> int:
+        return len(set(self._meta) | set(self._names))
+
+    def __repr__(self) -> str:
+        return f"LazyRecord({self._meta.get('window_id')!r}, arrays={sorted(self._names)})"
+
+
+class HistoryCut(Mapping):
+    """``w`` with its history cut to the newest ``n`` points, read only when
+    the history is (a copy of the cut, so the whole history is freed at
+    once): :func:`cut_history` without reading ``w`` up front, the same cut
+    the eval host makes for ``dis_public`` (:func:`dis_parents`)."""
+
+    __slots__ = ("_w", "_n")
+
+    def __init__(self, w: Mapping, n: int) -> None:
+        self._w, self._n = w, int(n)
+
+    def __getitem__(self, k):
+        if k == "history":
+            hist = np.asarray(self._w["history"])
+            return np.array(hist[..., -self._n:]) if hist.shape[-1] > self._n else hist
+        return self._w[k]
+
+    def __iter__(self):
+        return iter(self._w)
+
+    def __len__(self) -> int:
+        return len(self._w)
+
+
+def lazy_records(recs: Sequence[Mapping], arrays) -> list[LazyRecord]:
+    """:func:`join_record` of every record, its arrays left in ``arrays``
+    (one shared :class:`NpzStore`) until read."""
+    store = NpzStore(arrays)
+    return [LazyRecord(r, store) for r in recs]
 
 
 def stub(rec: Mapping) -> dict:
@@ -337,5 +422,6 @@ if __name__ == "__main__":
     sys.exit(main())
 
 
-__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "STUB_KEYS", "annotate_public", "cut_history",
-           "cut_jobs", "dis_parents", "join_record", "main", "serve", "split_record", "stub"]
+__all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "STUB_KEYS", "HistoryCut", "LazyRecord",
+           "NpzStore", "annotate_public", "cut_history", "cut_jobs", "dis_parents",
+           "join_record", "lazy_records", "main", "serve", "split_record", "stub"]

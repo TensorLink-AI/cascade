@@ -12,6 +12,12 @@ public_weight = 0.8   # live since 2026-12-22 08:18 UTC (was 0.75)
 # them out). Absent = lane D's public draw (GiftEvalPretrain + RMISC).
 # public_suites = ["gift", "boom", "time", "fev"]
 # public_bench_root = "/data/bench"
+# owner 2026-12-29 ~07:45 ("move lane B's whole public scoring to GIFT/rmisc"): the public
+# half = EVERY window lane D keeps and scores at the boundary block hash (its draw, its keep
+# total, whole histories, read lazily on the box), and the aug guard / disguise parents are
+# those same windows by lane D's rules (docs/LANE_B_V2.md "Public source"). "bench"
+# (default) = the two rules above. "lane_d_cut" needs public_suites = [].
+# public_source = "bench"                # bench | lane_d_cut
 # Owner 2026-12-26: the augmentation guard ("edge retention"; docs/LANE_B_V2.md
 # "Augmentation guard", hardened by the red team). aug_windows copies of public series
 # WITHHELD from the public half, each under ONE seeded transform family of the owner's

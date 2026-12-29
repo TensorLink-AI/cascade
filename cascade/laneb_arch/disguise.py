@@ -197,7 +197,7 @@ def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent
     """``{family: HalfScores}`` of the entry over the bar on the copies at
     positions ``idx`` of the forecasts (``windows[i]`` is position
     ``idx[i]``), the verdict's own statistic."""
-    from .stats import score_half
+    from .stats import score_half, take
 
     out = {}
     for f in families:
@@ -207,10 +207,10 @@ def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent
         pos = [idx[j] for j in ix]
         kw = {}
         if cfg.statistic == "base_skill":
-            kw = {"statistic": "base_skill", "fc_base": [fc_base[i] for i in pos],
+            kw = {"statistic": "base_skill", "fc_base": take(fc_base, pos),
                   "base_floor": cfg.base_floor, "base_clip": cfg.base_clip}
-        out[f] = score_half([windows[j] for j in ix], [fc_bar[i] for i in pos],
-                            [fc_ent[i] for i in pos], horizon=horizon, public=True,
+        out[f] = score_half([windows[j] for j in ix], take(fc_bar, pos),
+                            take(fc_ent, pos), horizon=horizon, public=True,
                             floor=cfg.window_ratio_floor, **kw)
     return out
 

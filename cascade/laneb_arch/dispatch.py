@@ -18,8 +18,10 @@ poll / weight thread), :meth:`Dispatcher.run_boundary`:
    draw keys, no histories or targets) from the latest pinned ``pool_d``
    snapshot, and the public half: with ``[lane_b_arch] public_suites`` the
    benchmark suites' rotating draw (:mod:`.bench_public`, owner 2026-12-23),
-   else lane D's public draw read from the host's mirror. The box never
-   loads a snapshot (W-OFFBOX);
+   else lane D's public draw read from the host's mirror; with ``public_source
+   = "lane_d_cut"`` (owner 2026-12-29 ~07:45) every window lane D keeps and
+   scores at the boundary block hash, read LAZILY from the reply's npz
+   (:func:`lazy_public_windows`). The box never loads a snapshot (W-OFFBOX);
 4. plans the jobs (:func:`.service.plan_jobs`: eval delay, one open job per
    hotkey / coldkey, floors, the arch king's defence) from the stubs and runs
    them IN PARALLEL (``max_parallel_pods`` at once), each on its OWN
@@ -540,6 +542,17 @@ def public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     from .host_windows import join_record
 
     return [join_record(r, arrays) for r in reply.get("public") or []]
+
+
+def lazy_public_windows(reply: Mapping, arrays) -> list:
+    """The public half read LAZILY (owner 2026-12-29, ``public_source =
+    "lane_d_cut"``): one :class:`~.host_windows.LazyRecord` per window, its
+    history and target left in the reply's npz until a job reads them (the
+    lane D cut is ~5,000 windows with whole histories; the box never holds
+    them all at once). The records keep the npz open until they are dropped."""
+    from .host_windows import lazy_records
+
+    return lazy_records(list(reply.get("public") or []), arrays)
 
 
 def aug_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
@@ -1703,12 +1716,27 @@ class Dispatcher:
         half (``public`` False: none, the disguise retro's request) and, with
         the disguise on, the disguised copies' parents (:func:`dis_request`)."""
         from ..validator.lane_d import lane_d_config_record
+        from .config import lane_d_cut
 
         pub = None
         suites = tuple(getattr(self.rt.cfg, "public_suites", ()) or ())
-        want_public = public and (force_public or (self.rt.cfg.public_windows > 0
+        cut = lane_d_cut(self.rt.cfg)
+        want_public = public and (force_public or ((cut or self.rt.cfg.public_windows > 0)
                                                    and any(not j.get("defence") for j in jobs)))
-        if suites and want_public:
+        if cut and want_public:
+            # owner 2026-12-29 ~07:45: lane D's public eval itself, EVERY window
+            # lane D keeps at this block hash (its draw, its keep total), read
+            # by the eval host's existing lane D branch with whole histories
+            if not self.cfg.public_indexes:
+                raise DispatchError("public_source = \"lane_d_cut\" needs the lane D public "
+                                    "indexes in the lane D inputs file")
+            from ..validator.lane_d import public_draws
+            from ..validator.lane_d_public import draw_series
+
+            draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
+            pub = {"draws": draws, "series": draw_series(draws),
+                   "n_keep": public_keep(self.rt.cfg)}
+        elif suites and want_public:
             # owner 2026-12-23: the benchmark suites (bench_public), drawn by
             # the eval host from its pinned copy at the settlement block hash
             pub = {"suites": sorted(suites), "root": str(self.rt.cfg.public_bench_root),
@@ -1733,7 +1761,9 @@ class Dispatcher:
                # 2026-12-28 (box memory): stubs only; each job fetches its
                # own drawn windows right before it runs (fetch_job_windows)
                "stubs_only": True}
-        if any(not j.get("defence") for j in jobs) or not jobs:
+        if (any(not j.get("defence") for j in jobs) or not jobs) and not (cut and pub):
+            # with the lane D cut as the public half its own windows are the
+            # disguise parents (service._dis_windows): never fetched twice
             dis = dis_request(self.rt.cfg, self.cfg, p)
             if dis is not None:
                 req["dis_public"] = dis
@@ -1801,7 +1831,15 @@ class Dispatcher:
         rec = {**live_rules_record(self.rt.cfg, p.lane_d_cfg),
                "pool": "lane_b" if getattr(self.rt.cfg, "live_pool_pins", "") else "lane_d"}
         p = dc_replace(p, extra={**p.extra, "live_rules": rec})
-        public = public_windows(reply, arrays)
+        from .config import lane_d_cut
+
+        if lane_d_cut(self.rt.cfg):
+            # owner 2026-12-29: lane D's kept cut, read lazily (box memory)
+            public = lazy_public_windows(reply, arrays)
+            emit("dispatch", "info", "", boundary=boundary, public="lane_d_cut",
+                 windows=len(public))
+        else:
+            public = public_windows(reply, arrays)
         if reply.get("public_revisions"):
             emit("dispatch", "info", "", boundary=boundary, public="bench",
                  revisions="+".join(f"{k}:{str(v)[:8]}" for k, v in
@@ -2107,4 +2145,5 @@ __all__ = ["DispatchConfig", "DispatchError", "Dispatcher", "HostWindows",
            "LaneBStateAccess", "LiumJudgeProvider", "SKU_LADDER", "aug_public_windows",
            "build_dispatcher", "check_live_rules_echo", "fetch_lane_d_checkpoint", "fetch_reference",
            "job_fetch_request", "job_stubs", "job_windows",
-           "latest_pin", "load_dispatch_config", "public_windows", "reference_context"]
+           "latest_pin", "lazy_public_windows", "load_dispatch_config", "public_windows",
+           "reference_context"]

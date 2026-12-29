@@ -53,6 +53,7 @@ from .config import (
     ConsensusTerms,
     Timing,
     effective_pins,
+    lane_d_cut,
     reference_files,
     timing_in_force,
 )
@@ -66,6 +67,7 @@ from .pod_job import REPLY_SCHEMA, REQUEST_SCHEMA
 from .side import SIDE_SCHEMA, SideLeak, side_request
 from .stats import (
     JobFailed,
+    LazyRows,
     apply_aug_guard,
     aug_guard,
     defence_verdict,
@@ -74,6 +76,7 @@ from .stats import (
     judge,
     judge_both,
     score_half,
+    take,
     unpack,
     verdict_row,
     window_h,
@@ -313,10 +316,17 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     windows = [("live", w) for w in live] + [("public", w) for w in public]
     aug_ws = _aug_windows(ctx, job, live, public, defence)
     windows += [(AUG, w) for w in aug_ws]
+    augx_ws: list = []
     if aug_ws:
         # owner 2026-12-28: the adaptive guard's copies ride the aug windows'
         # fresh launch (shadow; none unless [lane_b_arch] aug_adaptive_mode)
-        windows += [(AUGX, w) for w in _augx_windows(ctx, job, live, public, aug_ws)]
+        augx_ws = _augx_windows(ctx, job, live, public, aug_ws)
+        windows += [(AUGX, w) for w in augx_ws]
+    # owner 2026-12-29, the lane D cut: the disguised copies (.disguise) are
+    # built before the fresh launch's decoys and audits are picked, so their
+    # parents are known ("bench": built below, where they always were)
+    dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence) if lane_d_cut(ctx.cfg) \
+        else None
     seed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                      entry_digest=job["entry_digest"], king_digest=job["king_digest"],
                      half="order")
@@ -335,10 +345,17 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     if len(smoke) < ctx.cfg.smoke_windows and not defence:
         raise JobFailed("smoke_short", f"{len(smoke)} univariate public windows at one h reach "
                                        f"context {art.context}")
+    # the plain windows the fresh launch may re-run (decoys, audits): with
+    # the lane D cut (owner 2026-12-29) the copies' parents are scored public
+    # windows (lane D's rule, twins not withheld), so a parent is never re-run
+    # in the launch that forecasts its copies. "bench": every parent is
+    # withheld, so this is every plain window (the unchanged draws)
+    in_fresh = (dis_ws or []) if getattr(ctx.cfg, "disguise_mode", "off") == "enforce" else []
+    rerun = _rerun_pool(ctx, ordered, plain, list(aug_ws) + list(augx_ws) + list(in_fresh))
     # aug windows (owner 2026-12-26) are audited apart, at aug_audit_fraction;
     # without them this is the unchanged draw over every window
-    audit = [plain[j] for j in audit_indices(
-        len(plain), seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
+    audit = [rerun[j] for j in audit_indices(
+        len(rerun), seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                                    entry_digest=job["entry_digest"],
                                    king_digest=job["king_digest"], half="audit"),
         fraction=ctx.cfg.singleton_audit_fraction)]
@@ -353,12 +370,12 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
         # red team 2026-12-26: the aug windows, mixed with decoys (plain windows
         # forecast again), and EVERY singleton audit run in a FRESH sandbox
         # launch of each miner model (no state shared with the main pass)
-        k = min(len(plain), int(math.ceil(DECOY_FRACTION * len(augs))))
+        k = min(len(rerun), int(math.ceil(DECOY_FRACTION * len(augs))))
         dseed = draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                           entry_digest=job["entry_digest"], king_digest=job["king_digest"],
                           half="aug_decoys")
-        decoys = sorted(plain[int(j)] for j in
-                        np.random.default_rng(dseed).choice(len(plain), size=k, replace=False))
+        decoys = sorted(rerun[int(j)] for j in
+                        np.random.default_rng(dseed).choice(len(rerun), size=k, replace=False))
         fresh = {"order": _sub_batches(sorted(augs + augx + decoys), horizons,
                                        int(ctx.cfg.batch_windows)),
                  "decoys": decoys, "audit": audit}
@@ -370,7 +387,8 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     # in SEPARATE launches after the job's whole flow (faults recorded only,
     # walls never counted), so the request, batches, audits, decoys, walls
     # and verdict are the off ones
-    dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence)
+    if dis_ws is None:
+        dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence)
     shadow_ws: list = []
     if dis_ws and getattr(ctx.cfg, "disguise_mode", "off") == "shadow":
         shadow_ws, dis_ws = dis_ws, []
@@ -387,9 +405,11 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             audit = []
         n = len(ordered)
     req.mkdir(parents=True, exist_ok=True)
-    np.savez(req / "histories.npz",
-             **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
-                for i, (_h, w) in enumerate(ordered)})
+    # one window's history in memory at a time (owner 2026-12-29: the lane D
+    # cut's whole histories are read lazily, never all at once)
+    savez_streamed(req / "histories.npz",
+                   ((f"h{i}", np.asarray(w["history"], dtype=np.float64))
+                    for i, (_h, w) in enumerate(ordered)))
     king_side = tuple(king_art.side_inputs) if king_art is not None else ()
     channels = sorted(set(art.side_inputs) | set(king_side))
     facts: dict = {"audit_n": len(fresh["audit"] if fresh else audit)}
@@ -457,6 +477,53 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
 SHADOW_FACT = "_shadow_dis_windows"
 
 
+def savez_streamed(path: Path, items) -> None:
+    """``np.savez(path, **dict(items))`` writing one array at a time (the
+    same npz: one stored ``<name>.npy`` member per array, in order), so only
+    the array being written is in memory."""
+    import zipfile
+
+    from numpy.lib import format as npf
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+        for name, arr in items:
+            with zf.open(f"{name}.npy", "w", force_zip64=True) as fh:
+                npf.write_array(fh, np.asanyarray(arr), allow_pickle=False)
+
+
+def _rerun_pool(ctx, ordered, plain: list, copies: Sequence[Mapping]) -> list:
+    """The plain positions the fresh launch may re-run as decoys / audits.
+    ``public_source = "lane_d_cut"`` (owner 2026-12-29): every plain window
+    except a parent of one of ``copies`` (the launch's copies), so no launch
+    ever sees an original next to its copy. Otherwise ``plain`` itself."""
+    if not lane_d_cut(ctx.cfg) or not copies:
+        return plain
+    parents = {str(w.get("parent")) for w in copies if w.get("parent") is not None}
+    return [i for i in plain if str(ordered[i][1]["window_id"]) not in parents]
+
+
+def aug_max_history(contexts: Sequence[int]) -> int:
+    """Lane D's aug guard history cut (:func:`cascade.validator.lane_d_aug.
+    aug_request`): the longest context, at most ``AUG_MAX_HISTORY``."""
+    from ..validator.lane_d_aug import AUG_MAX_HISTORY
+
+    return int(min(max([int(c) for c in contexts] or [4096]), AUG_MAX_HISTORY))
+
+
+def _with_parent_fields(copies: Sequence[dict], parents: Sequence[Mapping]) -> list[dict]:
+    """Lane D's aug copies (:func:`cascade.validator.lane_d_aug.build_aug_windows`)
+    with their parent's lane B fields (``h``, ``band``, the series ids, the
+    channel record), as :func:`.augment.augment_windows` keeps them; no
+    array of the parent is read."""
+    by = {str(p["window_id"]): p for p in parents}
+    out = []
+    for w in copies:
+        p = by[str(w["parent"])]
+        keep = {k: p[k] for k in p if k not in ("window_id", "history", "target")}
+        out.append({**keep, **w, "h": int(np.shape(w["target"])[-1])})
+    return out
+
+
 def _shadow_dis_spec(ctx: JobContext, req: Path, wins: list, channels: Sequence[str],
                      seed: int) -> dict:
     """The shadow disguised copies' pod request (owner direction 2026-12-29):
@@ -465,8 +532,8 @@ def _shadow_dis_spec(ctx: JobContext, req: Path, wins: list, channels: Sequence[
     pod-side ``deadline_s`` after which it is skipped). Never a target."""
     d = req / "shadow_dis"
     d.mkdir(parents=True, exist_ok=True)
-    np.savez(d / "histories.npz", **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
-                                     for i, w in enumerate(wins)})
+    savez_streamed(d / "histories.npz", ((f"h{i}", np.asarray(w["history"], dtype=np.float64))
+                                         for i, w in enumerate(wins)))
     hz = [window_h(w, ctx.horizon) for w in wins]
     if channels:
         try:
@@ -502,6 +569,8 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
     mode = getattr(cfg, "aug_guard_mode", "off")
     if mode == "off" or defence:
         return []
+    if lane_d_cut(cfg):
+        return _aug_windows_lane_d(ctx, job, live, mode)
     try:
         outside = list(getattr(ctx, "aug_public", ()) or ())
         taken = {series_key(w) for w in list(live) + list(public)}
@@ -520,6 +589,38 @@ def _aug_windows(ctx: JobContext, job: dict, live: list, public: list,
         if mode == "enforce":
             raise
         _log.warning("lane B arch: aug window draw failed in shadow (%s: %s)",
+                     type(e).__name__, e)
+        return []
+    if mode == "enforce" and len(out) < int(cfg.aug_min_windows):
+        raise JobFailed("aug_short", f"{len(out)} aug windows < {cfg.aug_min_windows}")
+    return out
+
+
+def _aug_windows_lane_d(ctx: JobContext, job: dict, live: list, mode: str) -> list[dict]:
+    """``public_source = "lane_d_cut"`` (owner 2026-12-29 ~07:45: "lane B and
+    lane D should be the same for augmentations"): the aug windows lane D's
+    guard builds (:func:`cascade.validator.lane_d_aug.build_aug_windows`, the
+    same function, families ``aug_families``, levels from the history): the
+    parents are the kept lane D public windows the job scores (twins NOT
+    withheld, lane D's rule), in lane D's parent order, each history cut to
+    lane D's ``max_history`` (:func:`aug_max_history`); the ``tsmix`` partners
+    are the other kept windows of the same dataset and channel count. Never
+    a live series. They still ride the fresh launch, where no parent is
+    re-run (:func:`_rerun_pool`). Same size and failure rules as below."""
+    from ..validator.lane_d_aug import build_aug_windows
+
+    cfg = ctx.cfg
+    try:
+        taken = {series_key(w) for w in live}
+        pool = [w for w in ctx.public if series_key(w) not in taken]
+        made = build_aug_windows(pool, block_hash=ctx.block_hash, n=int(cfg.aug_windows),
+                                 families=tuple(cfg.aug_families),
+                                 max_history=aug_max_history(ctx.contexts), levels="history")
+        out = _with_parent_fields(made, pool)
+    except Exception as e:  # noqa: BLE001 — shadow is log-only (owner 2026-12-27)
+        if mode == "enforce":
+            raise
+        _log.warning("lane B arch: lane D aug window draw failed in shadow (%s: %s)",
                      type(e).__name__, e)
         return []
     if mode == "enforce" and len(out) < int(cfg.aug_min_windows):
@@ -546,8 +647,21 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
         return []
     fams = tuple(cfg.disguise_families)
     try:
-        pool = list((ctx.extra or {}).get("dis_public") or ())
-        taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
+        if lane_d_cut(cfg):
+            # owner 2026-12-29 ~07:45: the public half IS lane D's cut, so its
+            # own windows are the parents (lane D's rule, every scored window,
+            # twins not withheld), each history cut as the eval host cuts
+            # dis_public (PARENT_MAX_HISTORY; read lazily); never a live
+            # series or an aug parent (one disguise set per launch)
+            from .host_windows import HistoryCut
+
+            par = {str(w["parent"]) for w in aug_ws}
+            pool = [HistoryCut(w, DR.PARENT_MAX_HISTORY) for w in public
+                    if str(w["window_id"]) not in par]
+            taken = {series_key(w) for w in live}
+        else:
+            pool = list((ctx.extra or {}).get("dis_public") or ())
+            taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
         taken |= {f"w:{w['parent']}" for w in aug_ws}
         out = DR.build_windows(
             pool, taken=taken, block_hash=ctx.block_hash, settlement=int(job["settlement"]),
@@ -585,8 +699,17 @@ def _augx_windows(ctx: JobContext, job: dict, live: list, public: list,
                                settlement=int(job["settlement"]))
         if plan is None:
             return []
-        pool = list(getattr(ctx, "aug_public", ()) or ()) or list(ctx.public)
-        taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
+        if lane_d_cut(ctx.cfg):
+            # owner 2026-12-29: parents from the lane D cut too (the scored
+            # public windows, histories cut as lane D's aug guard cuts them)
+            from .host_windows import HistoryCut
+
+            mh = aug_max_history(ctx.contexts)
+            pool = [HistoryCut(w, mh) for w in ctx.public]
+            taken = {series_key(w) for w in live}
+        else:
+            pool = list(getattr(ctx, "aug_public", ()) or ()) or list(ctx.public)
+            taken = {series_key(w) for w in list(live) + list(public) + list(aug_ws)}
         taken |= {f"w:{w['parent']}" for w in aug_ws}
         cands = [w for w in pool if series_key(w) not in taken
                  and str(w["window_id"]) not in {str(a["parent"]) for a in aug_ws}]
@@ -906,8 +1029,10 @@ def run_job(ctx: JobContext, key: str) -> str:
         if getattr(ctx, "fetch_live", None) is not None:
             _check_full(live)
         del cands                                   # the drawn ones live on in ``live``
+        # owner 2026-12-29: with the lane D cut the half is EVERY kept window
+        n_pub = len(ctx.public) if lane_d_cut(ctx.cfg) else ctx.cfg.public_windows
         public = [] if defence else draw(
-            list(ctx.public), ctx.cfg.public_windows,
+            list(ctx.public), n_pub,
             seed=draw_seed(settlement=job["settlement"], block_hash=ctx.block_hash,
                            entry_digest=job["entry_digest"],
                            king_digest=job["king_digest"], half="public"),
@@ -1017,13 +1142,30 @@ def _base_kw(ctx, base_q, idx) -> dict:
             "base_floor": cfg.base_floor, "base_clip": cfg.base_clip}
 
 
-def _forecasts(out: Path, shapes, *keys) -> list:
+def _forecasts(out: Path, shapes, *keys, lazy: bool = False, name: str = "forecasts.npz"
+               ) -> list:
     """The pod's ``forecasts.npz`` arrays (``laneb-arch-reply/2``: each one
     flat ``(sum C_i * h_i, 9)``, :func:`.stats.pack`) as per-window arrays
     of ``shapes``; ``None`` for an absent key, ``False`` for one that does
-    not hold exactly those windows."""
+    not hold exactly those windows. ``lazy`` (owner 2026-12-29, the lane D
+    cut): each key a :class:`.stats.LazyRows` (every window read from the
+    file when used, the same float64 values), else read whole as before."""
+    if lazy:
+        got = []
+        with np.load(out / name, allow_pickle=False) as z:
+            files = set(z.files)
+        for k in keys:
+            if k not in files:
+                got.append(None)
+                continue
+            q = LazyRows.open(out / name, k, shapes)
+            if q is None:
+                with np.load(out / name, allow_pickle=False) as z:
+                    q = unpack(np.array(z[k]), shapes)
+            got.append(False if q is None else q)
+        return got
     got = []
-    with np.load(out / "forecasts.npz", allow_pickle=False) as z:
+    with np.load(out / name, allow_pickle=False) as z:
         for k in keys:
             if k not in z.files:
                 got.append(None)
@@ -1033,8 +1175,8 @@ def _forecasts(out: Path, shapes, *keys) -> list:
     return got
 
 
-def _at(q: list, idx) -> list:
-    return [q[i] for i in idx]
+def _at(q, idx):
+    return take(q, idx)
 
 
 def _coupling(ctx, key, job, reply, ordered, ident, *slots) -> dict | None:
@@ -1143,7 +1285,8 @@ def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx, ident=None
         return _bar_fault(ctx, led, key, job, ent, ordered=ordered, ident=ident,
                           outcome="defence_bar_fault", reply=reply, slot="entry")
     shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
-    ref_q, king_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "base_q")
+    ref_q, king_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "base_q",
+                                       lazy=lane_d_cut(ctx.cfg))
     if ref_q is None or entry_forecast_problem(ref_q, shapes) is not None:
         raise PodInfraError("lane D king forecast unusable in a defence")
     if not king_q or base_q is False:
@@ -1192,7 +1335,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         emit("verdict", "ok", key, outcome="charged_loss", code=code)
         return "judged"
     shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
-    bar_q, ent_q, ref_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "ref_q", "base_q")
+    bar_q, ent_q, ref_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "ref_q", "base_q",
+                                             lazy=lane_d_cut(ctx.cfg))
     if base_q is False:
         raise PodInfraError("base model forecast shape")
     if ent_q is None:
@@ -1316,7 +1460,15 @@ class _Disguise:
         shapes = window_shapes(self.wins, self.ctx.horizon)
         f = Path(out) / "shadow_dis.npz" if out is not None else None
         got: dict = {}
-        if f is not None and f.is_file():
+        if f is not None and f.is_file() and lane_d_cut(self.ctx.cfg):
+            # owner 2026-12-29 (the lane D cut, box memory): read per copy
+            with np.load(f, allow_pickle=False) as z:
+                names = list(z.files)
+            for k, u in zip(names, _forecasts(f.parent, shapes, *names, lazy=True,
+                                              name=f.name), strict=True):
+                if u:
+                    got[k] = u
+        elif f is not None and f.is_file():
             with np.load(f, allow_pickle=False) as z:
                 for k in z.files:
                     u = unpack(np.array(z[k]), shapes)

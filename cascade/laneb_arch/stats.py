@@ -59,7 +59,9 @@ re-runs that rule locally before a row is ever emitted.
 
 from __future__ import annotations
 
+import contextlib
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
@@ -150,10 +152,100 @@ def unpack(flat, shapes: Sequence[tuple[int, ...]]) -> list[np.ndarray] | None:
     return out
 
 
+class LazyRows(Sequence):
+    """One model's flat :func:`pack` forecasts in a STORED npz member, read
+    per window from the file (``os.pread``) instead of all at once (owner
+    2026-12-29, ``public_source = "lane_d_cut"``: ~5,000 public windows plus
+    their aug / disguised copies, several models; box memory). ``q[i]`` is
+    a fresh ``shapes[i]`` float64 array each time, the bytes :func:`unpack`
+    would view. :meth:`open` returns None when the member is not a stored
+    C-order ``(sum C_i * h_i, 9)`` float64 array (the caller then reads it
+    whole, as before)."""
+
+    def __init__(self, fd, offset: int, shapes, spans) -> None:
+        self._fd, self._off = fd, int(offset)
+        self._shapes = [tuple(int(x) for x in sh) for sh in shapes]
+        self._spans = list(spans)
+
+    @classmethod
+    def open(cls, path, member: str, shapes) -> LazyRows | None:
+        import struct
+        import zipfile
+
+        from numpy.lib import format as npf
+
+        shapes = [tuple(int(x) for x in sh) for sh in shapes]
+        with zipfile.ZipFile(path) as zf:
+            try:
+                zi = zf.getinfo(f"{member}.npy")
+            except KeyError:
+                return None
+            if zi.compress_type != zipfile.ZIP_STORED:
+                return None
+            with zf.open(zi) as fh:
+                ver = npf.read_magic(fh)
+                read = npf.read_array_header_1_0 if ver == (1, 0) else npf.read_array_header_2_0
+                shape, fortran, dtype = read(fh)
+                head = fh.tell()
+        sizes = [int(np.prod(sh[:-1])) for sh in shapes]
+        if fortran or np.dtype(dtype) != np.dtype("<f8") or len(shape) != 2 \
+                or shape[1] != N_LEVELS or shape[0] != sum(sizes):
+            return None
+        fd = _Fd(os.open(str(path), os.O_RDONLY))
+        n_name, n_extra = struct.unpack("<HH", os.pread(fd.fd, 30, zi.header_offset)[26:30])
+        ends = np.cumsum(sizes).tolist()
+        spans = list(zip([0, *ends[:-1]], ends, strict=True))
+        return cls(fd, zi.header_offset + 30 + n_name + n_extra + head, shapes, spans)
+
+    def __len__(self) -> int:
+        return len(self._shapes)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        a, b = self._spans[i]
+        width = N_LEVELS * 8
+        raw = os.pread(self._fd.fd, (b - a) * width, self._off + a * width)
+        if len(raw) != (b - a) * width:
+            raise OSError("forecasts.npz: short read")
+        return np.frombuffer(raw, dtype="<f8").reshape(self._shapes[i]).copy()
+
+    def shapes(self) -> list[tuple[int, ...]]:
+        return list(self._shapes)
+
+    def take(self, idx) -> LazyRows:
+        """The windows at ``idx``, still lazy (nothing is read)."""
+        idx = [int(i) for i in idx]
+        return LazyRows(self._fd, self._off, [self._shapes[i] for i in idx],
+                        [self._spans[i] for i in idx])
+
+
+class _Fd:
+    """The forecast file, closed once every view of it is gone."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+
+    def __del__(self):
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
+
+
+def take(q, idx):
+    """``[q[i] for i in idx]``; a lazy ``q`` stays lazy (nothing is read)."""
+    if isinstance(q, LazyRows):
+        return q.take(idx)
+    return [q[i] for i in idx]
+
+
 def _windowed(fc, shapes) -> list[np.ndarray] | None:
     """``fc`` as per-window arrays of ``shapes``: a sequence of per-window
     arrays (a stacked ``(n, h, 9)`` array is one), or the flat
-    :func:`pack` layout. ``None`` when it does not fit."""
+    :func:`pack` layout. ``None`` when it does not fit. A lazy ``fc``
+    (:class:`LazyRows`) is returned as is when its shapes are ``shapes``
+    (each window is read when used)."""
+    if isinstance(fc, LazyRows):
+        return fc if fc.shapes() == [tuple(int(x) for x in s) for s in shapes] else None
     if isinstance(fc, np.ndarray) and fc.ndim == 2:
         return unpack(fc, shapes)
     try:

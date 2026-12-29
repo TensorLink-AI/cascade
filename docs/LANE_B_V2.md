@@ -99,6 +99,10 @@ seccomp, cgroup caps).
   missing, incomplete or not at a pinned revision makes the host request fail
   as infra (retried, never charged). Without `public_suites`, the public half
   is lane D's public draw, as before.
+- **Public half from lane D's public eval (owner 2026-12-29 ~07:45, "move lane
+  B's whole public scoring to GIFT/rmisc").** `public_source = "lane_d_cut"`
+  (with `public_suites = []`; default `"bench"` = the two rules above). See
+  [Public source: the lane D cut](#public-source-the-lane-d-cut-owner-2026-12-29).
 - **Base-model score.** The per-window gain is the CRPS gain in units of a
   pinned base model's CRPS (`statistic = "base_skill"`). The base model
   (Chronos-3 large) runs in its own pinned runtime image, never in the judge
@@ -647,6 +651,50 @@ Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
 `test_g2_frozen_passes_the_disguised_verdict_rows`,
 `test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger`,
 `test_g2_frozen_passes_the_disguise_retro_outcomes`.
+
+## Public source: the lane D cut (owner 2026-12-29)
+
+Owner 2026-12-29 ~07:45: "move lane B's whole public scoring to GIFT/rmisc" and "lane B and
+lane D should be the same for augmentations". `[lane_b_arch] public_source = "lane_d_cut"`
+(default `"bench"`: nothing changes until the deployed file sets it; it needs
+`public_suites = []`, one source of the public half). Main-only; the signed row keeps its
+frozen shape (no new field).
+
+- **The public half** is lane D's public eval itself: the box sends lane D's own settlement
+  draw at the boundary block hash (`lane_d.public_draws` from its lane D public indexes) with
+  `n_keep` = lane D's keep total (`PUBLIC_KEEP_TOTAL`, 5000), and the eval host's existing
+  lane D branch (`host_windows.serve`, `_cut_public_windows` with lane D's keep rule) serves
+  EXACTLY the windows lane D keeps and scores at that block hash (GIFT-Eval pretrain + rmisc,
+  ~5,000), with their WHOLE histories (up to 131,072 points: the models read their own
+  context, MASE scales on the whole finite history as in lane D). No new request key, so an
+  eval host one release behind answers it the same. Every kept window is scored
+  (`public_windows` is not used), one window per series, never a live series (the live
+  half's `series_key`s are taken first), for the challenger and for its bar with the
+  verdict's statistic (`base_skill` against the pinned base model), clustered
+  `<source>|<dataset>` as lane D clusters its public half. The public guard
+  (`public LCB >= -tau_public`) and the combined statistic are unchanged.
+- **Augmentation: lane D's rules.** The aug guard's copies are built by lane D's own guard
+  function (`lane_d_aug.build_aug_windows`: lane D's parent order, families from
+  `aug_families`, every level from the history, each history cut to lane D's
+  `max_history` = min(longest context, 32,768)); the parents are the kept windows the job
+  scores and the `tsmix` partners are the other kept windows of the same dataset and channel
+  count (the BOOM / TIME "suite not drawn" and "twins withheld" rules do not apply). The
+  disguised half's parents are the same scored windows, minus the aug parents, histories cut
+  to 4096 as the eval host cuts `dis_public` (which is then not asked: the retro still asks
+  it, the same cut). The adaptive guard's parents come from the same cut.
+- **No launch sees an original next to its copy.** Twins are not withheld, so the fresh
+  launch (aug, adaptive and enforce-disguised copies) never re-runs a parent of its copies:
+  its decoys and singleton audits are drawn from the plain windows that are not parents
+  (`service._rerun_pool`; with no copies it is every plain window, as before). The main
+  pass sees the originals; the copies run in their own sandbox launch.
+- **Box memory.** The public half is read LAZILY: each window is a `host_windows.LazyRecord`
+  over the reply's npz (streamed to a box file, #1157); a field is read from the file only
+  when used and never cached. The pod request's `histories.npz` is written one window at a
+  time (`service.savez_streamed`), and the pod's forecasts are read per window from the
+  stored npz member (`stats.LazyRows`, `os.pread`, the same float64 values `unpack` views).
+  Measured with `scripts/laneb_public_cut_memory.py` (the real host request / reply / npz
+  path against the real `host_windows.serve` in a separate process, then the real `run_job`
+  with a pod in a separate process; see the PR for the numbers).
 
 ## Window independence: flips vs coupling (owner 2026-12-29)
 
