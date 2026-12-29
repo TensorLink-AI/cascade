@@ -532,7 +532,7 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | `disguise_hidden_k` | (config) | how many private transforms one job's salted seed draws (several; 0 = public families only) |
 | `disguise_retro_seeds` | 3 | retro seeds; a crown stands on >= 2/3 |
 | `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
-| `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first (undecided past kings keep their original verdict) |
+| `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first, at least `disguise_retro_max_attempts` + 1 and never while its pod is inside its own bound (undecided past kings keep their original verdict) |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
 
 `shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
@@ -709,13 +709,23 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
     by the time the king has left. The box bound is above the reference
     plus every king's deadline, so a box timeout is only a dead pod.
   - Under enforce the retro pod runs off the dispatcher thread, so a slow
-    or dead pod never blocks lane B boundaries; the boundaries while it
-    runs are not tries.
-  - **The wall** (`disguise_retro_max_boundaries`, 4 boundaries): whatever
-    the counters say, the retro is decided within 4 boundaries of its
-    first. At the wall it is decided with the status quo (the sitting king
-    keeps the slot, nothing fails, nothing reopens), the slot un-holds, and
-    a CRIT `laneb_disguise_retro_stuck cause=wall` is logged.
+    or dead pod never blocks lane B boundaries. The boundaries while it
+    runs are not tries. A finished infra attempt is counted and the next
+    one starts at the same boundary (one try per boundary).
+  - The retro rental's TTL covers the pod's own bound (the job pods keep
+    `ttl_hours`). The retro fetches kings into its own directory, never a
+    judge job's. A pause never terminates the live retro pod and never
+    moves the wall; only the startup sweep terminates a recorded retro pod.
+  - **The wall** (`disguise_retro_max_boundaries`, at least
+    `disguise_retro_max_attempts` + 1 boundaries): whatever the counters
+    say, the retro is decided within that many boundaries of its first.
+    - A finished result is always read first, so a king's own fault in it
+      fails its crown.
+    - The wall never fires while the retro pod is inside its own bound.
+    - At the wall the retro is cancelled and its pod terminated, then it is
+      decided with the status quo (the sitting king keeps the slot, nothing
+      fails, nothing reopens). The slot un-holds, and a CRIT
+      `laneb_disguise_retro_stuck cause=wall` is logged.
   - A lane B call's lock wait is derived from lane D's
     `disguise_retro_step_seconds`: twice the step, plus one lane D call, plus
     a margin. Between `decided` and the

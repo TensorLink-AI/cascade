@@ -946,7 +946,8 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     12 h): whatever the counters say, a retro is decided within 4
     settlements of its first. At the wall every undecided crown keeps its
     original verdict, nothing burns, the lane un-holds, and a CRIT
-    `lane_d_disguise_retro_stuck cause=wall` is logged. The wall is the
+    `lane_d_disguise_retro_stuck cause=wall` is logged. A step whose scoring
+    completed on the wall settlement is replayed, not discarded. The wall is the
     run's own list of settlements, kept apart from every counter, so no
     counter reset or re-pin extends it.
   - A step whose challenger or king is unscorable keeps its original verdict.

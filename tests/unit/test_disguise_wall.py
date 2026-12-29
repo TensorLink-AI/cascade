@@ -327,3 +327,153 @@ def test_lane_b_king_deadline_is_one_and_a_half_crown_allowances():
 
     cfg = SimpleNamespace(job_timeout_seconds=5400, live_windows=2000)
     assert DR.king_deadline_s(cfg, 7000) == pytest.approx(1.5 * 5400)
+
+
+# ── re-audit 5 ──────────────────────────────────────────────────────────────
+
+
+def test_a_complete_step_at_the_wall_is_replayed_not_discarded(tmp_path):
+    """M1 (lane D): the wall's status quo replaces only an INCOMPLETE step."""
+    from .test_disguise_duel_rule import _pub
+    from .test_disguise_reaudit import _retro_in
+
+    sp = _write_chain(tmp_path, [_crown(A, H, 1), _crown(B, A, 2)], H)
+    cfg, ps = _retro_in(_pub(30), {H: 1.0, A: 0.9, B: 0.8})
+    cfg = _cfg(disguise_hidden_k=0, disguise_retro_max_boundaries=2, bootstrap_B=200)
+    st = _state()
+    LD.begin(st, cfg, 9)
+    LD.record(st)["wall"] = [1, 2]
+    out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=3, public_scores=ps,
+                       king_d=B, state_path=sp)
+    assert out["state"] == D.COMPLETE and not str(out.get("status_quo") or "").startswith("wall")
+    inc = {"disguise_retro": {**ps["disguise_retro"], "complete": False, "replies": {}}}
+    out = LD.run_retro(cfg=cfg, state=st, mode="enforce", boundary=4, public_scores=inc,
+                       king_d=B, state_path=sp)
+    assert str(out.get("status_quo")).startswith("wall")
+
+
+def _lane_b_dispatcher(tmp_path, st, monkeypatch, *, cap=3, wall=4, run=None):
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.dispatch import Dispatcher
+
+    d = Dispatcher.__new__(Dispatcher)
+    d.rt = SimpleNamespace(cfg=SimpleNamespace(
+        disguise_mode="enforce", disguise_retro_max_boundaries=wall,
+        disguise_retro_max_attempts=cap, disguise_retro_shadow_every=0), state_dir=tmp_path)
+    d.access = SimpleNamespace(lock=threading.RLock(), state=lambda: st)
+    d.v = SimpleNamespace(_persist_lane_b=lambda: None)
+    d._reference_digest = lambda: "r" * 64
+    d.prepare = lambda b, chain, force=False: SimpleNamespace(boundary=b)
+    d.terminated = []
+    d.provider = SimpleNamespace(terminate=lambda pid: d.terminated.append(pid))
+    monkeypatch.setattr(DR, "crown_chain", lambda snap, genesis: [{"challenger": A,
+                                                                   "hotkey": "x"}])
+    d._retro_async, d._retro_bg = True, None
+    d._retro_run = run
+    return d
+
+
+def test_lane_b_reads_a_finished_retro_before_the_wall(tmp_path, monkeypatch):
+    """H1: a thread finishing COMPLETE with failed=[A] just before the wall
+    boundary decides failed=[A] (a king's own fault is never discarded)."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.shared.lane_b import LaneBState
+
+    st = LaneBState()
+    go = threading.Event()
+
+    def run(p, snap, crowns, ref):
+        go.wait(10)
+        return {"state": D.COMPLETE, "survivor": ref, "steps": [], "passed": [],
+                "failed": [A], "crowns": [A], "vacates": [], "genesis": ref}
+
+    d = _lane_b_dispatcher(tmp_path, st, monkeypatch, run=run)
+    for b in (900, 1800, 2700, 3600):
+        assert d.disguise_retro(b, None, None)["cause"] == "running"
+    go.set()
+    d._retro_bg["thread"].join(5)
+    d.disguise_retro(4500, None, None)
+    rec = DR.run_record(st)
+    assert rec["state"] == DR.DECIDED and rec["failed"] == [A]
+
+
+def test_lane_b_wall_waits_for_a_live_pod_then_stops_it(tmp_path, monkeypatch):
+    """H1/M3: the wall never fires while the retro pod is inside its own
+    bound; past it the pod is terminated and the thread cancelled and
+    joined, then the status quo. The wall is sized so the attempt cap is
+    reachable (max(wall, cap + 1))."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.shared.lane_b import LaneBState
+
+    st = LaneBState()
+    box: dict = {}
+
+    def run(p, snap, crowns, ref):
+        box["bg"] = d._my_bg()
+        box["bg"]["cancel"].wait(10)                      # the pod job, until cancelled
+        return {"state": D.INCOMPLETE, "why": "cancelled", "survivor": None, "steps": [],
+                "passed": [], "failed": [], "genesis": ref}
+
+    d = _lane_b_dispatcher(tmp_path, st, monkeypatch, cap=5, wall=2, run=run)
+    for b in range(1, 8):                                # wall = max(2, 5 + 1) = 6
+        assert d.disguise_retro(b, None, None)["cause"] == "running"
+    assert DR.run_record(st)["state"] == DR.TESTING     # live inside its bound: waits
+    DR.run_record(st)["pod"] = {"pod_id": "pod-r", "terminated": False}
+    d._retro_bg["bound_at"] = _time.monotonic() - 1.0    # past its own bound
+    thread = d._retro_bg["thread"]
+    d.disguise_retro(8, None, None)
+    rec = DR.run_record(st)
+    assert rec["state"] == DR.DECIDED and rec["failed"] == [] and rec["status_quo"]
+    assert d.terminated == ["pod-r"] and d._retro_bg is None and not thread.is_alive()
+    assert box["bg"]["cancel"].is_set()
+
+
+def test_the_pause_sweep_spares_the_retro_pod_and_freezes_the_wall():
+    """M2: only the startup sweep terminates a recorded retro pod; a paused
+    boundary reads the wall without moving it."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.service import terminate_leftovers
+    from cascade.shared.lane_b import LaneBState
+
+    st = LaneBState()
+    run = DR.begin(st, settlement=900, genesis="r" * 64)
+    run["pod"] = {"pod_id": "pod-r", "terminated": False}
+    killed: list[str] = []
+    prov = SimpleNamespace(terminate=killed.append)
+    assert terminate_leftovers(st, prov, lambda: None) == 0 and killed == []
+    assert terminate_leftovers(st, prov, lambda: None, spare_retro=False) == 1
+    assert killed == ["pod-r"]
+    assert DR.wall_steps(run, 1800, record=False) == 0 and DR.wall_steps(run, 1800) == 1
+
+
+def test_the_retro_rental_carries_its_own_ttl():
+    import inspect
+
+    from cascade.laneb_arch.dispatch import LiumJudgeProvider
+
+    assert "ttl_s" in inspect.signature(LiumJudgeProvider.rent).parameters
+    assert "ttl_s" in inspect.signature(LiumJudgeProvider._launch_first).parameters
+
+
+def test_lane_b_off_thread_tries_one_per_boundary(tmp_path, monkeypatch):
+    """A finished infra attempt is counted and the next attempt starts at the
+    same boundary, so the attempt cap fits inside the wall."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.shared.lane_b import LaneBState
+
+    st = LaneBState()
+
+    def run(p, snap, crowns, ref):
+        return {"state": D.INCOMPLETE, "why": "rent: PodInfraError", "survivor": None,
+                "steps": [], "passed": [], "failed": [], "genesis": ref}
+
+    d = _lane_b_dispatcher(tmp_path, st, monkeypatch, cap=3, wall=2, run=run)
+    d.disguise_retro(1, None, None)
+    for b in (2, 3):
+        d._retro_bg["thread"].join(5)
+        d.disguise_retro(b, None, None)
+        assert d._retro_bg is not None                   # the next try is already running
+    d._retro_bg["thread"].join(5)
+    d.disguise_retro(4, None, None)
+    rec = DR.run_record(st)
+    assert rec["infra_tries"] == 3 and rec["state"] == DR.DECIDED and rec["failed"] == []

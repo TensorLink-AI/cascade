@@ -807,15 +807,16 @@ def decide(state, *, settlement: int, outcome: Mapping, status_quo: bool = False
     return rec
 
 
-def wall_steps(rec: dict, boundary: int) -> int:
+def wall_steps(rec: dict, boundary: int, *, record: bool = True) -> int:
     """Re-audit 4 (the global backstop): how many boundaries after its FIRST
     one this run has reached, ``boundary`` included. An append-only list in
     the run record (``wall``), apart from every try counter, so no counter
     reset can move it."""
     b = int(boundary)
     seen = sorted({*[int(x) for x in rec.get("wall") or []], int(rec.get("started_at") or b),
-                   b})
-    rec["wall"] = seen[-10_000:]
+                   *([b] if record else [])})
+    if record:                      # re-audit 5 (M2): a paused boundary only reads it
+        rec["wall"] = seen[-10_000:]
     return sum(1 for x in seen if seen[0] < x <= b)
 
 
@@ -1058,8 +1059,10 @@ def write_retro_record(state_dir, settlement: int, rec: Mapping) -> Path | None:
 
 def log_retro(boundary: int, mode_: str, out: Mapping) -> None:
     if out.get("state") != SD.COMPLETE:
-        log.warning("laneb_disguise_retro mode=%s boundary=%s state=%s why=%s", mode_, boundary,
-                    out.get("state"), out.get("why"))
+        # re-audit 5 (L): "retro pod running" is info (never paged)
+        lvl = logging.INFO if out.get("cause") == "running" else logging.WARNING
+        log.log(lvl, "laneb_disguise_retro mode=%s boundary=%s state=%s why=%s", mode_,
+                boundary, out.get("state"), out.get("why"))
         return
     for s in out.get("steps") or []:
         if s.get("event"):

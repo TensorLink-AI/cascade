@@ -1606,6 +1606,27 @@ def status_quo(idx: Mapping, king_d: str, why: str) -> dict:
 
 def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king_d: str,
               state_path) -> dict:
+    """:func:`_run_retro` under the wall (re-audit 4). Re-audit 5 (M1): a
+    step whose scoring is COMPLETE is replayed even at the wall; the wall's
+    status quo replaces only an outcome that is not complete."""
+    wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
+                        boundary=boundary, king_d=king_d)
+    dis_r = (public_scores or {}).get("disguise_retro") if isinstance(public_scores,
+                                                                      Mapping) else None
+    if wall is not None and not (isinstance(dis_r, Mapping) and dis_r.get("complete")):
+        return wall
+    try:
+        out = _run_retro(cfg=cfg, state=state, mode=mode, boundary=boundary,
+                         public_scores=public_scores, king_d=king_d, state_path=state_path)
+    except Exception:
+        if wall is not None:
+            return wall
+        raise
+    return wall if wall is not None and out.get("state") != D.COMPLETE else out
+
+
+def _run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king_d: str,
+               state_path) -> dict:
     """The retro replay on its PINNED copies (re-audits N2/N3/N4 and 2).
     A retro never stalls forever and never fails a crown for a cause that is
     not the king's own (coordinator policy 2026-12-29):
@@ -1621,10 +1642,6 @@ def run_retro(*, cfg, state: dict, mode: str, boundary: int, public_scores, king
       replay goes on without it;
     * only the king's OWN faults (a typed miner fault, non-finite copies)
       fail its crown."""
-    wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
-                        boundary=boundary, king_d=king_d)
-    if wall is not None:
-        return wall
     cap = int(getattr(cfg, "disguise_retro_max_attempts", 8))
     cnt = _counters(state, state_path, mode)
     idx = crown_index(state_path)
@@ -1788,6 +1805,13 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             wall = wall_outcome(cfg=cfg, state=state, state_path=state_path, mode=mode,
                                 boundary=boundary, king_d=king_d)
             if wall is not None:
+                dr = (public_scores or {}).get("disguise_retro") \
+                    if isinstance(public_scores, Mapping) else None
+                if isinstance(dr, Mapping) and dr.get("complete"):
+                    # re-audit 5 (M1): this step's complete scores are used
+                    wall = run_retro(cfg=cfg, state=state, mode=mode, boundary=boundary,
+                                     public_scores=public_scores, king_d=king_d,
+                                     state_path=state_path)
                 return _retro_done(rec, wall, state=state, cfg=cfg, mode=mode,
                                    boundary=boundary, state_path=state_path)
         if pub is None:

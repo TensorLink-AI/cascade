@@ -73,6 +73,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -347,7 +348,8 @@ class LiumJudgeProvider:
         fit.sort(key=lambda se: (executor_price_per_hour(se[1]) or 0.0, rank.get(se[0], 99)))
         return offers, fit
 
-    def _launch_first(self, fit, offers, *, image: str, label: str, pubkey: str):
+    def _launch_first(self, fit, offers, *, image: str, label: str, pubkey: str,
+                      ttl_s: float | None = None):
         """Claim + launch the first fitting offer no sibling job holds, up to
         :data:`LAUNCH_CANDIDATES` launches. ``(names, sku, lost, tried)``;
         ``names`` empty when nothing launched (``tried`` 0 = every offer was
@@ -367,7 +369,7 @@ class LiumJudgeProvider:
                            if s == pick and str(e.get("id")) != want)
             spec = LaunchSpec(sku=pick, count=1, image=image, ssh_pubkey=pubkey,
                               name_prefix=label, gpus_per_pod=1, exclude_ids=others,
-                              ttl_seconds=self.cfg.ttl_hours * 3600.0)
+                              ttl_seconds=float(ttl_s) if ttl_s else self.cfg.ttl_hours * 3600.0)
             # the claim and the launch are one step under the lock: a sibling
             # rent never launches the same executor
             with self._lock:
@@ -396,7 +398,10 @@ class LiumJudgeProvider:
                 return names, pick, lost, tried
         return [], "", lost, tried
 
-    def rent(self, *, sku: str, image: str, label: str) -> PodHandle:
+    def rent(self, *, sku: str, image: str, label: str,
+             ttl_s: float | None = None) -> PodHandle:
+        """``ttl_s`` (re-audit 5): the disguise retro's own TTL (its pod's
+        bound); every judge job keeps ``ttl_hours``."""
         try:
             bal = self._balance()
         except Exception:  # noqa: BLE001 — unknown is not zero; Lium refuses itself
@@ -411,7 +416,8 @@ class LiumJudgeProvider:
             offers, fit = self._fitting(ladder)
             if fit:
                 names, pick, lost, tried = self._launch_first(fit, offers, image=image,
-                                                              label=label, pubkey=pubkey)
+                                                              label=label, pubkey=pubkey,
+                                                              ttl_s=ttl_s)
                 if names:
                     break
                 if tried:
@@ -454,6 +460,14 @@ class LiumJudgeProvider:
 
 
 # ── the eval host (windows) ─────────────────────────────────────────────────
+
+
+# re-audit 5 (H1/M3): a live retro thread's bound before its pod job starts
+# (the windows build, the reference, the rental), the margin over the box
+# bound once it runs, and how long the wall waits for a cancelled thread
+RETRO_HOST_BOUND_S = 6 * 3600.0
+RETRO_BOUND_MARGIN_S = 1800.0
+RETRO_STOP_JOIN_S = 120
 
 
 def _retro_infra(st, boundary, why: str, cfg) -> None:
@@ -1056,7 +1070,8 @@ class Dispatcher:
                     j["status"] = "failed"        # the run died with the process: infra
                     j["error"] = "internal: validator restarted mid-job"
             paused = self._pause_abandon(st)
-            n = terminate_leftovers(st, self.provider, self.access.v._persist_lane_b)
+            n = terminate_leftovers(st, self.provider, self.access.v._persist_lane_b,
+                                    spare_retro=False)
         if n:
             log.warning("lane B arch: terminated %d leftover judge pod(s) at startup", n)
         if self.paused:
@@ -1650,7 +1665,8 @@ class Dispatcher:
         pinned = getattr(self.rt.cfg, "reference", None)
         return reference_digest(pinned) if pinned else ""
 
-    def disguise_retro(self, boundary: int, chain, p: Prepared | None) -> dict | None:
+    def disguise_retro(self, boundary: int, chain, p: Prepared | None, *,
+                       paused: bool = False) -> dict | None:
         """The retro replay at this boundary (:mod:`.disguise`). ``enforce``:
         the run record is written at the first enforce boundary and, while it
         is ``testing``, the replay runs (ONE judge pod) until it is complete;
@@ -1666,13 +1682,18 @@ class Dispatcher:
         if m == "off":
             return None
         rec = None
+        at_wall, n, wall = False, 0, 0
         try:
             ref = self._reference_digest()
             if not ref:
                 log.warning("lane B arch: disguise retro needs a pinned reference (the genesis "
                             "bar); not run")
                 return None
-            wall = int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4)
+            # re-audit 5: the wall is sized so the attempt cap is reachable
+            # (one try per boundary), and never fires while a live retro pod
+            # is inside its own bound (H1)
+            wall = max(int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4),
+                       int(getattr(cfg, "disguise_retro_max_attempts", 8) or 8) + 1)
             if m == "enforce":
                 with self.access.lock:
                     st = self.access.state()
@@ -1680,19 +1701,18 @@ class Dispatcher:
                     if run.get("state") != DR.TESTING:
                         self.v._persist_lane_b()
                         return None
-                    # re-audit 4: the global backstop, apart from every counter
-                    n = DR.wall_steps(run, int(boundary))
-                    if n >= wall:
-                        DR.wall_decide(st, settlement=int(boundary),
-                                       why=f"wall: {n} boundaries (max {wall})")
-                        self.v._persist_lane_b()
-                        self._retro_bg = None             # a pod still running is dropped
-                        log.error("laneb_disguise_retro_stuck boundary=%s cause=wall: %d "
-                                  "boundaries since the run began (wall %d); every past "
-                                  "king keeps its original verdict", boundary, n, wall)
-                        emit("dispatch", "info", DR.RUN_KEY, retro="decided", wall=n)
-                        return dict(run)
+                    # re-audit 4: the global backstop, apart from every counter;
+                    # re-audit 5 (M2): a paused boundary never moves it
+                    n = DR.wall_steps(run, int(boundary), record=not paused)
                     self.v._persist_lane_b()
+                at_wall = n >= wall
+                bg = self._retro_bg
+                finished = bg is not None and not bg["thread"].is_alive()
+                # re-audit 5 (H1): a finished result is always read first (a
+                # king's own fault in it is applied)
+                live = bg is not None and bg["thread"].is_alive() and not self._retro_overdue(bg)
+                if at_wall and not finished and not live:
+                    return self._retro_wall(int(boundary), n, wall)
             elif not DR.shadow_retro_due(self.rt.state_dir, int(boundary),
                                          int(cfg.disguise_retro_shadow_every)):
                 return None
@@ -1712,7 +1732,10 @@ class Dispatcher:
                     p = self.prepare(int(boundary), chain, force=True)
                 out = self._retro_call(p, snap, crowns, ref, m)
             rec = {"schema": DR.RETRO_SCHEMA, "mode": m, "boundary": int(boundary), **out}
-            DR.log_retro(int(boundary), m, out)
+            try:
+                DR.log_retro(int(boundary), m, out)
+            except Exception as e:  # noqa: BLE001 — re-audit 5: a log never drops a result
+                log.warning("lane B arch: disguise retro log failed: %s", type(e).__name__)
             DR.write_retro_record(self.rt.state_dir, int(boundary), rec)
             if m == "shadow" and out.get("state") == SD.COMPLETE:
                 # 2026-12-29 dry run: only a complete run counts (a failed first
@@ -1749,14 +1772,23 @@ class Dispatcher:
                                 DR.note_try(st, settlement=int(boundary), why=str(e))
                     elif out.get("cause") == "running":
                         # re-audit 4 (L-2): the retro pod runs off the dispatcher
-                        # thread; not a try (the wall bounds it)
-                        log.warning("lane B arch: disguise retro pod still running at %s",
-                                    boundary)
+                        # thread; not a try (the wall bounds it; info, never a page)
+                        log.info("lane B arch: disguise retro pod still running at %s",
+                                 boundary)
                     else:
                         # re-audit N2: every incomplete retro is alerted; re-audit 2:
                         # past the cap the retro completes with the STATUS QUO
                         _retro_infra(st, boundary, str(out.get("why")), self.rt.cfg)
                     self.v._persist_lane_b()
+                    still = (DR.run_record(st) or {}).get("state") == DR.TESTING
+                if still and out.get("cause") != "running":
+                    if at_wall:
+                        # re-audit 5 (H1): the finished result was read and did
+                        # not decide: the wall decides (no new run past it)
+                        return self._retro_wall(int(boundary), n, wall)
+                    if self._retro_async and crowns and p is not None:
+                        # one try per boundary: the next attempt starts now
+                        self._retro_call(p, snap, crowns, ref, m)
         except Exception as e:  # noqa: BLE001 — retried at the next boundary
             # re-audit 3 (H-C): an exception out of the retro is an infra try too
             # (the cap, the status quo, the alert), never a silent endless retry
@@ -1767,6 +1799,9 @@ class Dispatcher:
                     _retro_infra(self.access.state(), boundary,
                                  f"{type(e).__name__}: {e}", self.rt.cfg)
                     self.v._persist_lane_b()
+                if at_wall:
+                    with contextlib.suppress(Exception):
+                        return self._retro_wall(int(boundary), n, wall)
         return rec
 
     def retro_hold(self) -> str | None:
@@ -1795,7 +1830,7 @@ class Dispatcher:
 
         if DR.mode(self.rt.cfg) == "off":
             return None
-        return self.disguise_retro(int(boundary), self.chain_factory(), None)
+        return self.disguise_retro(int(boundary), self.chain_factory(), None, paused=True)
 
     def _retro_run(self, p: Prepared, snap, crowns: Sequence[Mapping], ref: str) -> dict:
         """Score every past king and the reference on ONE judge pod on fresh
@@ -1860,8 +1895,10 @@ class Dispatcher:
             if any(k[1] == d for k in kings) or d in crash or d in keep:
                 continue
             try:
+                # re-audit 5 (M3): its own dir, never a judge job's (the
+                # sitting king is also every job's bar)
                 kdir = fetch_entry(self.arch_vault, str(c["hotkey"]), d,
-                                   self.cfg.work_dir / "entries" / d)
+                                   self.cfg.work_dir / "retro_entries" / d)
             except Exception as e:  # noqa: BLE001 — ours (the vault): retried
                 # re-audit N2: infrastructure (never a failed crown), alerted
                 log.error("laneb_disguise_retro_stuck cause=fetch king=%s %s", d[:16],
@@ -1912,8 +1949,18 @@ class Dispatcher:
             except Exception as e:  # noqa: BLE001 — ours: retried
                 return incomplete(f"reference: {type(e).__name__}: {e}"[:300])
             label = f"laneb-dretro-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
+            box_s = DR.retro_pod_timeout_s(cfg, len(ordered), len(kings))
+            if self._retro_cancelled() or not self._retro_testing():
+                # re-audit 5 (M3): never rent after the wall decided
+                return incomplete("cancelled: the retro is no longer testing")
             try:
-                pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label)
+                # re-audit 5: the rental's TTL covers the pod's own bound (the
+                # job pods' ttl_hours would kill a long retro silently)
+                kw = {}
+                if "ttl_s" in inspect.signature(self.provider.rent).parameters:
+                    kw["ttl_s"] = box_s + RETRO_BOUND_MARGIN_S + 3600.0
+                pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label,
+                                         **kw)
             except Exception as e:  # noqa: BLE001 — ours
                 return incomplete(f"rent: {type(e).__name__}")
             self._retro_pod(pod, alive=True)
@@ -1926,7 +1973,10 @@ class Dispatcher:
                         expected_sku=getattr(pod, "sku", ""))
             tr.push_dir(tmp / "req", "req")
             # re-audit 3 (H-A): above every king's own deadline + the reference
-            tr.run_job(timeout=DR.retro_pod_timeout_s(cfg, len(ordered), len(kings)))
+            if self._retro_cancelled():
+                return incomplete("cancelled at the wall")
+            self._retro_bound(box_s + RETRO_BOUND_MARGIN_S)     # re-audit 5 (H1)
+            tr.run_job(timeout=box_s)
             tr.pull(tmp / "out")
             emit("pull", "ok", key)
             rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
@@ -1969,9 +2019,94 @@ class Dispatcher:
                 except Exception as e:  # noqa: BLE001 — the startup sweep retries it
                     emit("terminate", "fail", key, err=type(e).__name__)
             shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(self.cfg.work_dir / "retro_entries", ignore_errors=True)
 
     _retro_async = False      # re-audit 4 (L-2): the production dispatcher sets True
     _retro_bg: dict | None = None
+
+    def _my_bg(self) -> dict | None:
+        """The calling retro thread's holder (None on the dispatcher thread)."""
+        import threading
+
+        bg = self._retro_bg
+        return bg if bg is not None and bg.get("thread") is threading.current_thread() else None
+
+    def _retro_cancelled(self) -> bool:
+        import threading
+
+        bg = self._my_bg()
+        if bg is not None:
+            return bg["cancel"].is_set()
+        # a thread the wall dropped is cancelled too
+        return self._retro_async and threading.current_thread() is not threading.main_thread() \
+            and getattr(threading.current_thread(), "name", "") == "laneb-disguise-retro"
+
+    def _retro_testing(self) -> bool:
+        """Enforce: the run record is still testing (shadow: always True)."""
+        from . import disguise as DR
+
+        if DR.mode(self.rt.cfg) != "enforce":
+            return True
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+        return rec is not None and rec.get("state") == DR.TESTING
+
+    def _retro_bound(self, seconds: float) -> None:
+        """Re-audit 5 (H1): the retro pod's own bound from now (the wall
+        waits for a live pod inside it)."""
+        bg = self._my_bg()
+        if bg is not None:
+            bg["bound_at"] = time.monotonic() + float(seconds)
+
+    @staticmethod
+    def _retro_overdue(bg: Mapping) -> bool:
+        return time.monotonic() > float(bg.get("bound_at") or 0.0)
+
+    def _retro_stop(self) -> None:
+        """Re-audit 5 (M3): at the wall the running retro is cancelled, the
+        recorded retro pod terminated and the thread joined, so no retro pod
+        outlives the slot's un-hold."""
+        from . import disguise as DR
+
+        bg, self._retro_bg = self._retro_bg, None
+        if bg is not None:
+            bg["cancel"].set()
+        with self.access.lock:
+            rec = DR.run_record(self.access.state()) or {}
+            pod = rec.get("pod") or {}
+            if pod.get("pod_id") and not pod.get("terminated"):
+                try:
+                    self.provider.terminate(pod["pod_id"])
+                    pod["terminated"] = True
+                    emit("terminate", "ok", DR.RUN_KEY, reason="retro_wall")
+                except Exception as e:  # noqa: BLE001 — the startup sweep retries it
+                    emit("terminate", "fail", DR.RUN_KEY, err=type(e).__name__)
+                self.v._persist_lane_b()
+        if bg is not None:
+            bg["thread"].join(RETRO_STOP_JOIN_S)
+            if bg["thread"].is_alive():
+                log.error("laneb_disguise_retro_stuck cause=wall: the retro thread did not "
+                          "stop within %d s (its pod is terminated)", RETRO_STOP_JOIN_S)
+
+    def _retro_wall(self, boundary: int, n: int, wall: int) -> dict | None:
+        """The wall (re-audit 4): stop the retro and terminate its pod
+        (re-audit 5, M3), then decide the status quo."""
+        from . import disguise as DR
+
+        self._retro_stop()
+        with self.access.lock:
+            st = self.access.state()
+            run = DR.run_record(st)
+            if run is None or run.get("state") != DR.TESTING:
+                return None
+            DR.wall_decide(st, settlement=int(boundary),
+                           why=f"wall: {n} boundaries (max {wall})")
+            self.v._persist_lane_b()
+        log.error("laneb_disguise_retro_stuck boundary=%s cause=wall: %d boundaries since the "
+                  "run began (wall %d); every past king keeps its original verdict",
+                  boundary, n, wall)
+        emit("dispatch", "info", DR.RUN_KEY, retro="decided", wall=n)
+        return dict(run)
 
     def _retro_bg_alive(self) -> bool:
         bg = self._retro_bg
@@ -1999,7 +2134,8 @@ class Dispatcher:
             self._retro_bg = None
             return bg.get("out") or {**running, "cause": "exception",
                                      "why": "the retro thread returned nothing"}
-        holder: dict = {"out": None}
+        holder: dict = {"out": None, "cancel": threading.Event(),
+                        "bound_at": time.monotonic() + RETRO_HOST_BOUND_S}
 
         def work() -> None:
             try:

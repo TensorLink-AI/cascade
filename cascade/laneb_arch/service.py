@@ -1743,13 +1743,21 @@ def combined_lcb(guards) -> float | None:
     return float(min(float(v) for v in vals))
 
 
-def terminate_leftovers(state, provider: PodProvider, persist: Callable[[], None]) -> int:
+def terminate_leftovers(state, provider: PodProvider, persist: Callable[[], None], *,
+                        spare_retro: bool = True) -> int:
     """Restart path: terminate every pod the ledger records as alive whose
-    job is no longer running (single-use pods are never reused)."""
+    job is no longer running (single-use pods are never reused).
+    ``spare_retro`` (re-audit 5, M2; every caller but the startup sweep):
+    the disguise retro's pod runs off the dispatcher thread and is never a
+    leftover while the process lives."""
+    from .disguise import RUN_ROLE
+
     led = Ledger(state)
     n = 0
     for key, job in led.open_pods():
         if job["status"] == "running":
+            continue
+        if spare_retro and job.get("role") == RUN_ROLE:
             continue
         try:
             provider.terminate(job["pod"]["pod_id"])
