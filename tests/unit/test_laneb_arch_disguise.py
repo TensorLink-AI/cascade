@@ -823,3 +823,20 @@ def test_the_shadow_retro_runs_once_by_default_then_every_n(tmp_path):
     assert shadow_retro_due(tmp_path / "a", 5, 0) is False          # the same boundary again
     every3 = [shadow_retro_due(tmp_path / "b", b, 3) for b in range(1, 8)]
     assert every3 == [True, False, False, True, False, False, True]
+
+
+def test_a_paused_boundary_still_runs_the_retro(tmp_path):
+    """#1154's judging_paused holds every challenger job, never the disguise
+    retro (it restores a king; it judges and crowns nothing)."""
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch.dispatch import Dispatcher
+
+    calls = []
+    d = Dispatcher.__new__(Dispatcher)
+    d.rt = SimpleNamespace(cfg=SimpleNamespace(judging_paused=True))
+    d.pause_boundary = lambda b: calls.append(("pause", b)) or []
+    d.retro_while_paused = lambda b: calls.append(("retro", b))
+    d.abandon_stale = lambda b: calls.append(("plan", b))
+    assert d.run_boundary(9_900_000) == []
+    assert calls == [("pause", 9_900_000), ("retro", 9_900_000)]

@@ -158,13 +158,22 @@ def sitting_bar(state, lane_d_king_digest: str, *, strikes: int = 3,
 
 
 def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
-         terms: ConsensusTerms, strikes: int = 3, reference_digest: str = "") -> list[dict]:
+         terms: ConsensusTerms, strikes: int = 3, reference_digest: str = "",
+         paused: bool = False) -> list[dict]:
     """Fold every judged job into ``state`` at ``boundary``; returns the rows
     for this settlement's receipt (``[]`` when nothing was judged). The
     caller persists ``state`` atomically right after (crash between fold and
     persist = the fold is redone from the same ledger: identical result).
     ``reference_digest`` (the pinned reference, owner 2026-12-21) replaces
-    the lane D king: ``lane_d_king_digest`` is then not read."""
+    the lane D king: ``lane_d_king_digest`` is then not read.
+
+    ``paused`` (``[lane_b_arch] judging_paused``, owner 2026-12-28): nothing
+    is crowned. A due vacate still lands (a bar that faults never keeps its
+    slot) and judged defences are closed, but every judged challenger row
+    stays ``judged`` and unfolded (no receipt row, no state change), so it
+    folds normally at the first fold after unpause. A decided disguise retro
+    (owner 2026-12-28 ~23:40, :mod:`.disguise`) is applied even while paused:
+    it is a restore, not a crown."""
     from . import disguise as DR
 
     ref = str(reference_digest or "")
@@ -183,6 +192,8 @@ def fold(state, *, boundary: int, round_id: str, lane_d_king_digest: str,
                         parent=str(rec.get("parent") or ""), boundary=boundary)
     for key in led.defences_to_close(boundary):       # read by vacate_reason above
         led.folded(key, boundary)
+    if paused:
+        return rows
     todo = led.to_fold(boundary)
     if not todo:
         return rows

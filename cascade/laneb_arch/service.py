@@ -236,7 +236,10 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
     by this call). ``timing`` / ``param_cap`` / ``lane_d_params`` are the
     values re-read at THIS settlement (``lane_d_params``: the base
     checkpoint's element count, the pinned reference's when one is set;
-    then no defence is planned, whatever ``defence_live`` holds)."""
+    then no defence is planned, whatever ``defence_live`` holds).
+    ``cfg.judging_paused`` (owner 2026-12-28): nothing is planned."""
+    if getattr(cfg, "judging_paused", False):
+        return []
     led = Ledger(state)
     tm = _timing(cfg, timing)
     king, kind = sitting_bar(state, bar.lane_d_digest, strikes=cfg.bar_fault_strikes,

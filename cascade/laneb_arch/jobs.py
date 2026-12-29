@@ -159,6 +159,23 @@ class Ledger:
         job["status"] = "abandoned" if int(job["attempts"]) >= int(max_attempts) else "failed"
         return job["status"]
 
+    def pause_abandon(self) -> list[str]:
+        """Owner 2026-12-28 (``judging_paused``): every open job (queued,
+        running or failed; challenger or defence) is abandoned as infra,
+        never charged; judged / terminal jobs and lineage records are left
+        as they are. An abandoned job leaves its entry open (:meth:`entry_done`,
+        intake ``sync_from_ledger``), so it keeps its place in the queue.
+        Called only when no run is in flight (startup reconcile, or the
+        dispatcher thread itself before it plans). Returns the keys."""
+        out = []
+        for k, j in sorted(self.jobs.items()):
+            if j.get("role") == LINEAGE or j["status"] not in ("queued", "running", "failed"):
+                continue
+            j.update(status="abandoned", stage="",
+                     error=((j.get("error") or "") + " | infra: judging_paused").lstrip(" |"))
+            out.append(k)
+        return out
+
     def refuse(self, key: str, code: str) -> None:
         job = self._job(key)
         if job["status"] in TERMINAL or job["status"] == "judged":
