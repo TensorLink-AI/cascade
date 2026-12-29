@@ -159,9 +159,45 @@ def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
     ns = req["score_ns"] if score_cache is not None else None
     forecasts = forecast_windows(forecaster, dict(req["need"]), frozenset(req["bars"]),
                                  windows, int(cfg.horizon), ns, score_cache)
-    judged = _judge_pools(forecasts=forecasts, pools=judge_pools, **phase)
+    floor = _floor_forecasts(req.get("floor_need"), windows, horizon=int(cfg.horizon),
+                             device=getattr(forecaster, "device", "cuda"))
+    judged = _judge_pools(forecasts=forecasts, pools=judge_pools, floor_forecasts=floor,
+                          **phase)
     guard = _guard(forecaster, judged, phase, req)
     return judged_record(judged), chb, [p["sha256"] for p in seq], len(windows), guard
+
+
+def _floor_forecasts(floor_need, windows, *, horizon: int, device: str, forecast=None
+                     ) -> dict | None:
+    """Owner 2026-12-28 ~23:40 (:mod:`cascade.validator.lane_d_disguise`): the
+    floor reference (an OUTSIDE honest panel model, ``honest:<name>@<rev12>``)
+    forecast on the settlement's live windows, ``{digest: {window_id: q}}``
+    (``None`` when not asked). A record-only diagnostic: any failure leaves
+    that model out (logged), never refuses the settlement."""
+    if not isinstance(floor_need, dict) or not floor_need:
+        return None
+    from ..shared.aug_panel import BUILTIN, panel_of_id
+    from ..validator.lane_d_aug_adaptive import honest_forecaster
+    from .lane_d_forecasts import _split_rows
+
+    out: dict[str, dict] = {}
+    for dg in sorted(floor_need):
+        try:
+            m = panel_of_id(dg, tuple(BUILTIN.values()))
+            if m is None:
+                raise RuntimeError(f"{dg} is not a built-in honest pin")
+            fc = honest_forecaster(m, device=device, forecast=forecast)
+            groups: dict[int, list] = {}
+            for w in windows:
+                groups.setdefault(int(w.get("h") or horizon), []).append(w)
+            got: dict = {}
+            for hz, ws in sorted(groups.items()):
+                cut = [{"window_id": w["window_id"], "history": w["history"]} for w in ws]
+                got.update(_split_rows(fc(cut, hz), cut))
+            out[dg] = got
+        except Exception as e:  # noqa: BLE001 — a diagnostic never refuses
+            log.warning("lane_d_floor_unavailable digest=%s %s: %s", dg, type(e).__name__, e)
+    return out
 
 
 def _guard(forecaster, judged: dict, phase: dict, req: Mapping) -> dict | None:

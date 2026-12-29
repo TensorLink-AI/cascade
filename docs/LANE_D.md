@@ -736,6 +736,60 @@ re-derive the verdicts and weights from it. Crowned kings are listed in the
 signed `champions/lane_d/index.json` with their context, digest, crown block,
 LCB, gate and sentinel numbers and licence.
 
+## The disguised public half and the retro chain replay (owner 2026-12-28)
+
+Owner 2026-12-28 ~23:40 UTC: "we need to get rid of the overfitting kings".
+`[lane_d] disguise_mode` (`off` by default, main validator only, never
+signed; code `cascade/validator/lane_d_disguise.py`, shared rule
+`cascade/shared/disguise.py`):
+
+- **The rule.** The public half of a verdict is scored ONLY on disguised
+  copies of the kept public windows: the 2026-12-26 families `tsmix`,
+  `tirex` and `mvmix` (`disguise_families`), averaged per family, the
+  challenger and its bar paired on the same copy. The live half is
+  unchanged. Up to `disguise_windows_per_family` copies per family are built
+  on the eval host (parents in the block-hash rank, each copy seeded by the
+  block hash, the parent and the family); the box keeps the same number per
+  family (the smallest family's count, at least `disguise_min_per_family`),
+  so the mean over the copies is exactly the per-family average. The LCB is
+  the verdict's own two-part cluster bootstrap with every copy in its
+  parent's `<source>|<family>` cluster, at `public_weight`. A crown needs
+  `LCB >= crown bar` and positive live and public gains, as before.
+- **What satellites see (enforce).** The copies are the signed public half:
+  in `public.sources[].windows` each copy is `aug|<parent id>|<family>` with
+  its parent's draw fields, every parent is dropped as `public_cell_balance`
+  (not judged), and `public.rows` are the copies' rows. Released checkers
+  (09f19baa) re-derive every verdict from those rows unchanged (no new
+  params, the same seed and live rows; without an auditor's public index
+  they never re-draw the window list). `extensions.disguise` records the
+  counts.
+- **Floor diagnostic (record only).** Every judged model and KING_D against
+  mistralai/Timestral-209M (`disguise_floor_reference`): on the same copies,
+  and with `disguise_floor_live` on the cohorts' live windows (the eval host
+  forecasts the pinned Timestral there, `floor_rows`). It never decides a
+  crown: the owner's floor waits for live data.
+- **Retro chain replay.** At the FIRST `enforce` settlement, once: the crown
+  chain is read from the signed reports (the cache
+  `<state stem>_disguise/crowns.json`), every chain model is scored on that
+  settlement's fresh copies, and the chain is walked from the house: a
+  challenger dethrones only if it beats the then-surviving king under the
+  rule, with its duel's ORIGINAL signed live rows (a pair that never duelled
+  live gets the chained live mean along the actual chain; each step records
+  `exact` or `chained`) and its duel's signed crown bar. The surviving king
+  becomes KING_D (that swap report fails a released checker's crown rule
+  once, `ld_crown`; the next report verifies). Every crowned king with no
+  standing crown is burned in the court: slot `uid null`, `burn_reason
+  "deregistered"`, the true reason in `extensions.disguise_retro`. The house
+  never retakes: no standing crown leaves KING_D in place with its slot
+  burned. A king's own non-finite scores fail its crown; a missing reply
+  leaves the replay incomplete and it is retried at the next settlement
+  (`state.disguise_retro.attempts`).
+- **Shadow.** Every settlement: the would-be verdicts beside the signed
+  ones, the floor diagnostic and the full retro outcome (who would be king,
+  who would burn) are logged (`lane_d_disguise*` lines) and written to
+  `<state stem>_disguise/<boundary>.json`. Nothing signed, ordered,
+  persisted in state or paid changes.
+
 ## Lane D FAQ
 
 **How many entries can one coldkey have?** Lane D has its own caps (shipped

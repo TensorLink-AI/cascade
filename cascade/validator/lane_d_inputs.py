@@ -397,7 +397,8 @@ class HostJudge:
     def __init__(self, eval_host: Any, *, boundary: int, pins: list[dict], need: dict,
                  bars: frozenset, cap: int, bound_lo, block_hash: str, pinned: dict,
                  armed: list[int], score_ns, guard: dict | None = None,
-                 guard_need: Mapping[str, int] | None = None):
+                 guard_need: Mapping[str, int] | None = None,
+                 floor_need: Mapping[str, int] | None = None):
         self._eval_host = eval_host
         self.boundary = int(boundary)
         self.request = {"schema": SETTLE_REQUEST_SCHEMA, "pins": list(pins),
@@ -414,6 +415,11 @@ class HostJudge:
                 # held candidates: guard-scored only, never live-forecast
                 self.request["guard_need"] = {str(k): int(v)
                                               for k, v in sorted(guard_need.items())}
+        if floor_need:
+            # owner 2026-12-28 ~23:40 (lane_d_disguise): the floor reference
+            # (an OUTSIDE honest panel model) forecast on the live windows,
+            # its rows a record-only diagnostic (``floor_rows``)
+            self.request["floor_need"] = {str(k): int(v) for k, v in sorted(floor_need.items())}
         # the guard record the last settle reply carried; None until one does
         self.guard: dict | None = None
 
@@ -992,7 +998,8 @@ class LaneDInputsSource:
 
     def _public(self, reader: Any, boundary: int, need: dict[str, int],
                 bars: frozenset[str], armed: Sequence[int], aug: dict | None = None,
-                king: str | None = None) -> tuple[dict | None, dict | None]:
+                king: str | None = None, disguise_extra: Mapping[str, int] | None = None
+                ) -> tuple[dict | None, dict | None]:
         """rev6.18 A3 (F4): ``(public_indexes, public_scores)`` (module
         docstring, item 7); ``(None, None)`` at ``public_weight = 0``.
 
@@ -1006,7 +1013,15 @@ class LaneDInputsSource:
         when ``[lane_d] aug_adaptive_mode`` is on): KING_D's digest, for the
         surprise check. With the adaptive guard on, every digest is also asked
         for its scores on the adaptive copies (:func:`~.lane_d_aug_adaptive.
-        adaptive_request`) after the aug half, under ``"aug_adaptive"``."""
+        adaptive_request`) after the aug half, under ``"aug_adaptive"``.
+
+        ``disguise_extra`` (owner 2026-12-28 ~23:40, :mod:`.lane_d_disguise`;
+        read only when ``[lane_d] disguise_mode`` is on): ``{digest: context}``
+        of the models scored on the disguised copies besides the judged ones
+        (every past king of the crown chain for the retro replay, the floor
+        reference). With the disguise on, every scored digest is asked for its
+        scores on the settlement's disguised copies under ``"disguise"``
+        (:meth:`_disguise_half`)."""
         if float(getattr(self.cfg.lane_d, "public_weight", 0.0) or 0.0) <= 0.0:
             return None, None
         if not self._public_indexes:
@@ -1097,9 +1112,11 @@ class LaneDInputsSource:
                 if w["window_id"] not in {x["window_id"] for x in dropped.get(d["source"], [])}]
                 for d in draws}
         from .lane_d_aug_adaptive import adaptive_mode
+        from .lane_d_disguise import disguise_request
 
         augx = adaptive_mode(self.cfg.lane_d) != "off"
-        if aug is None and not augx:
+        dspec = disguise_request(self.cfg.lane_d, contexts=armed)
+        if aug is None and not augx and dspec is None:
             return idx, {"scores": scores, "dropped": dropped}
         out = {"scores": scores, "dropped": dropped}
         scored = [dg for dg in sorted(need) if dg not in faulted]
@@ -1123,7 +1140,126 @@ class LaneDInputsSource:
                 rec = self._aug_half(spec, scored + hon, {**need, **hneed}, horizon=horizon,
                                      draws=draws, block_hash=block_hash, cap=cap, keep=keep)
                 out["aug_adaptive"] = {**rec, "info": info}
+        if dspec is not None:
+            # owner 2026-12-28 ~23:40: the disguised public half (shadow: never
+            # raises; enforce: a judged model's infrastructure failure refuses)
+            out["disguise"] = self._disguise_half(
+                dspec, scored, faulted, need, dict(disguise_extra or {}), bars=bars,
+                horizon=horizon, draws=draws, block_hash=block_hash, cap=cap, keep=keep)
         return idx, out
+
+    def _disguise_half(self, spec: dict, scored: Sequence[str], faulted: Sequence[str],
+                       need: Mapping[str, int], extra: Mapping[str, int], *, bars,
+                       horizon: int, draws, block_hash: str, cap: int, keep: dict) -> dict:
+        """Owner 2026-12-28 ~23:40 (:mod:`.lane_d_disguise`): every judged
+        digest's scores on the settlement's disguised copies, then the extra
+        models' (``{"spec", "replies", "errors", "codes"}``). A judged entry's
+        own fault (a typed miner-fault code, or its public half faulted) is a
+        reply with no finite score (the settlement closes it). Under
+        ``enforce`` any other failure of a JUDGED digest refuses the inputs
+        (``public_unavailable``, retried); extra models and shadow only
+        record it."""
+        from .lane_d_disguise import enforced
+
+        enforce = enforced(self.cfg.lane_d)
+        ask = getattr(self._eval_host, "aug_scores", None)
+        replies: dict[str, dict] = {}
+        errors: dict[str, str] = {}
+        codes: dict[str, str] = {}
+        order = list(scored) + [dg for dg in sorted(extra) if dg not in scored
+                                and dg not in faulted]
+        ctx = {**{str(k): int(v) for k, v in extra.items()},
+               **{str(k): int(v) for k, v in need.items()}}
+        for dg in order:
+            if not callable(ask):
+                errors[dg], codes[dg] = "the eval host cannot score aug windows", "unsupported"
+                continue
+            try:
+                got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
+                          block_hash=block_hash, max_channels=cap, keep=keep, aug=spec)
+            except Exception as e:  # noqa: BLE001 — recorded (enforce: refused below)
+                errors[dg], codes[dg] = f"{type(e).__name__}: {e}"[:300], "transport"
+                continue
+            if not isinstance(got, dict) or not got.get("ok") \
+                    or not isinstance(got.get("rows"), list):
+                codes[dg] = str((got or {}).get("code") or "malformed")
+                errors[dg] = codes[dg] + ": " + str((got or {}).get("detail") or "")[:240]
+                continue
+            replies[dg] = got
+            log.info("lane_d_disguise_scored digest=%s windows=%s families=%s", dg[:16],
+                     got.get("windows"), (got.get("info") or {}).get("families"))
+        template = next((replies[d] for d in scored if d in replies), None) \
+            or next(iter(replies.values()), None)
+        for dg in [*faulted, *[d for d in scored if d not in replies
+                                and codes.get(d) in MINER_FAULT_CODES and d not in bars]]:
+            # the entry's own fault: no finite score (closed checkpoint_fault)
+            if template is not None:
+                replies[dg] = {**template, "rows": [{**r, "crps": None, "mase": None}
+                                                    for r in template["rows"]]}
+                errors.pop(dg, None)
+        for dg, why in sorted(errors.items()):
+            log.warning("lane_d_disguise_unscored digest=%s %s", dg[:16], why)
+        if enforce:
+            lost = [d for d in scored if d not in replies]
+            if lost:
+                raise LaneDInputsError("public_unavailable",
+                                       f"disguised public half: no scores for "
+                                       f"{[d[:16] for d in lost]} ({errors.get(lost[0])})")
+        return {"spec": dict(spec), "replies": replies, "errors": errors, "codes": codes}
+
+    def _floor_need(self) -> dict[str, int]:
+        """The floor reference on the live windows (``disguise_floor_live``)."""
+        from .lane_d_disguise import disguise_on, floor_model
+
+        ld = self.cfg.lane_d
+        m = floor_model(ld) if disguise_on(ld) and getattr(ld, "disguise_floor_live",
+                                                           False) else None
+        if m is None:
+            return {}
+        from ..shared.aug_panel import panel_id
+
+        return {panel_id(m): int(m.context)}
+
+    def _disguise_extra(self, state: Mapping, house: Mapping, armed: Sequence[int]
+                        ) -> dict[str, int]:
+        """``{digest: context}`` of the models the disguised copies are scored
+        for besides the judged ones (:meth:`_public`): the floor reference and,
+        while the retro replay runs (shadow: always; enforce: until applied),
+        every model of the crown chain at its effective context. Never raises."""
+        from .lane_d_disguise import (
+            chain_digests,
+            crown_index,
+            disguise_on,
+            floor_model,
+            pending,
+        )
+
+        ld = self.cfg.lane_d
+        if not disguise_on(ld):
+            return {}
+        out: dict[str, int] = {}
+        try:
+            from ..eval.lane_d_scorer import effective_context
+            from ..shared.aug_panel import panel_id
+
+            m = floor_model(ld)
+            if m is not None:
+                out[panel_id(m)] = int(m.context)
+            if getattr(ld, "disguise_mode", "off") == "shadow" or pending(state, ld):
+                arm = [int(c) for c in armed]
+                houses = {str(state["house"]["digest"]), str(house["digest"])}
+                hctx = (effective_context(HOUSE_TRAINED_CONTEXT, arm)
+                        if any(c <= HOUSE_TRAINED_CONTEXT for c in arm) else min(arm))
+                records = state.get("entries") or {}
+                for dg in chain_digests(crown_index(self.state_path)):
+                    rec = records.get(dg)
+                    if dg in houses or rec is None:
+                        out[dg] = int(hctx)
+                    elif any(c <= int(rec["context"]) for c in arm):
+                        out[dg] = int(effective_context(int(rec["context"]), arm))
+        except Exception as e:  # noqa: BLE001 — the extras are never a refusal
+            log.warning("lane_d_disguise_extra_failed %s: %s", type(e).__name__, e)
+        return out
 
     def _aug_half(self, spec: dict, digests: Sequence[str], need: Mapping[str, int], *,
                   horizon: int, draws, block_hash: str, cap: int, keep: dict) -> dict:
@@ -1191,7 +1327,8 @@ class LaneDInputsSource:
         kd = str(state["king"]["digest"])
         public_indexes, public_scores = self._public(
             reader, b, pub_need, bars, ctxs, aug=aug,
-            king=None if kd == str(house.get("digest")) else kd)
+            king=None if kd == str(house.get("digest")) else kd,
+            disguise_extra=self._disguise_extra(state, house, ctxs))
         # the bench host sweeps at every needed context (the gate's held
         # candidates are not forecast, but they are swept)
         set_contexts = getattr(self._bench_host, "set_contexts", None)
@@ -1228,7 +1365,7 @@ class LaneDInputsSource:
             # a re-call at a settled boundary judges nothing: no guard bundle
             guard=(None if already_settled(state, b)
                    else self._guard_request(b, block_hash, ctxs)),
-            guard_need=guard_need)
+            guard_need=guard_need, floor_need=self._floor_need())
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),
@@ -1302,7 +1439,9 @@ class LaneDInputsSource:
         live, pub_need = self._judged(b, need, entries, state, house, boundary_ts, uid_of,
                                       armed)
         forecasts, host = self._forecasts(live, bars, windows, state, house, ctxs, b)
-        public_indexes, public_scores = self._public(reader, b, pub_need, bars, ctxs)
+        public_indexes, public_scores = self._public(
+            reader, b, pub_need, bars, ctxs,
+            disguise_extra=self._disguise_extra(state, house, ctxs))
         # W3b6a: the bench host sweeps each digest at the context it is
         # forecast at (the same map, once per settlement).
         set_contexts = getattr(self._bench_host, "set_contexts", None)

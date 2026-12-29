@@ -237,6 +237,27 @@ def _court_uids(report: Mapping) -> list[int | None]:
     return [s["uid"] for s in report["pay"]["court"]]
 
 
+def _own_retro_swap(pay, report: Mapping, b: int) -> bool:
+    """Owner 2026-12-28 ~23:40 (:mod:`.lane_d_disguise`): the main validator's
+    OWN swap report (the retro chain replay put the surviving king on the
+    throne) fails a released checker's crown rule (``ld_crown``) by design.
+    Its signature and every check before the crown rule passed (the checks
+    stop at the first burn), and the signed ``extensions["disguise_retro"]``
+    records the swap at exactly this boundary: follow it, so a restart at
+    that boundary does not burn lane D on the main too."""
+    from .lane_d_disguise import RETRO_EXTENSION, RETRO_SCHEMA
+
+    if pay.court is None or pay.transient or pay.code != "lane_d_report_unverified" \
+            or not str(pay.detail).startswith("ld_crown"):
+        return False
+    ext = (report.get("extensions") or {}).get(RETRO_EXTENSION)
+    swap = ext.get("swap") if isinstance(ext, Mapping) and ext.get("schema") == RETRO_SCHEMA \
+        else None
+    return (isinstance(swap, Mapping) and ext.get("applied_at") == int(b)
+            and (report.get("king_after") or {}).get("digest") == swap.get("to")
+            and (report.get("king_before") or {}).get("digest") == swap.get("from"))
+
+
 class LaneDStep:
     """The production lane D step (see the module docstring). ``step(boundary)``
     runs one settlement tick; :meth:`court_for` is the weight fold's only
@@ -840,10 +861,14 @@ class LaneDStep:
         except Exception as e:  # noqa: BLE001 — following never raises
             log.warning("lane D settlement %d: published settlement unreadable (%s)", b, e)
             return False
-        if not pay.paid:
+        if not pay.paid and not _own_retro_swap(pay, report, b):
             log.warning("lane D settlement %d: the published settlement does not verify "
                         "(%s); not followed", b, pay.why or pay.transient)
             return False
+        if not pay.paid:
+            log.warning("lane D settlement %d: followed our own retro chain swap report (%s: "
+                        "released satellites burn lane D for this settlement only)", b,
+                        pay.why)
         self._set_court(b, report)
         log.warning("lane D settlement %d: court taken from the signed published settlement "
                     "(not settled by this node)", b)

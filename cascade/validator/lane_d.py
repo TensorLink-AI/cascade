@@ -1560,19 +1560,28 @@ def _meets_floors(ws: list[dict], cfg) -> bool:
 
 
 def _court(state: dict, cfg, uid_of: dict) -> list[dict]:
+    from .lane_d_disguise import BURN_LABEL, burned
+
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): a king whose crown fell in the
+    # retro replay burns its slot while it sits in the court, labelled as the
+    # released court derivation labels a uid-less miner slot (the true reason
+    # is extensions["disguise_retro"])
+    gone = burned(state)
     k = state["king"]
     slots = [{"digest": k["digest"], "hotkey": None if k.get("house") else k["hotkey"]}]
     slots += [{"digest": p["digest"], "hotkey": p["hotkey"]}
               for p in state["prior_kings"][:int(cfg.reward_prior_kings)]]
     for s in slots:
         uid = uid_of.get(s["hotkey"]) if s["hotkey"] is not None else None
+        if s["hotkey"] is not None and s["digest"] in gone:
+            uid = None                                  # -> "deregistered" (BURN_LABEL)
         s["uid"] = None if uid is None else int(uid)
         # Invariant 11: a burning slot names why. The house holding KING_D
         # burns (D21); a court member without a UID burns (B8).
         if s["uid"] is not None:
             s["burn_reason"] = None
         else:
-            s["burn_reason"] = "house_king" if s["hotkey"] is None else "deregistered"
+            s["burn_reason"] = "house_king" if s["hotkey"] is None else BURN_LABEL
     return slots
 
 
@@ -2004,7 +2013,8 @@ def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], u
 
 def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
                  armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
-                 pools: list[dict], pub, crown_bar: float) -> dict:
+                 pools: list[dict], pub, crown_bar: float,
+                 floor_forecasts: dict | None = None) -> dict:
     """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
     step that reads a ``pool_d`` window (the channel pick, the forecast
     checks, the frozen sets, the cohort draws, the per-window scores), from
@@ -2090,6 +2100,9 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
     candidates: list[dict] = []
     # rev6.18 A3 (F4): every digest scored on the public half (report rows).
     pub_scored: set[str] = set()
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): the floor reference's rows on
+    # every cohort's windows (record only; never a report row)
+    floor_rows: list[dict] = []
     for step in _cohort_plan(jobs, king_ts_of=lambda kd: _king_reveal_ts(state, kd),
                              pools=pools, forecasts=forecasts, cfg=cfg, picks=picks,
                              block_hash=boundary_block_hash, cap_seed=cap_seed,
@@ -2113,6 +2126,18 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             for dg in scored:
                 rows.append({"window_id": w["window_id"], "digest": dg, "cohort": len(cohorts),
                              "crps": float(scores[dg][0][i]), "mase": float(scores[dg][1][i])})
+        for fdg, ffc in sorted((floor_forecasts or {}).items()):
+            for w in ws:
+                try:
+                    c_, m_ = score_window(ffc[w["window_id"]], w["target"], w["history"],
+                                          w["seasonal_period"])
+                    c_, m_ = float(c_), float(m_)
+                except Exception:  # noqa: BLE001 — a diagnostic: recorded non-finite
+                    c_ = m_ = float("nan")
+                floor_rows.append({"window_id": w["window_id"], "digest": fdg,
+                                   "cohort": len(cohorts),
+                                   "crps": c_ if math.isfinite(c_) else None,
+                                   "mase": m_ if math.isfinite(m_) else None})
         clusters = [w["source"] for w in ws]
         pub_m = None if pub is None else [pub_of(m) for m in members]
         # owner 2026-11-27: the (frequency class, band) cell of each window
@@ -2217,7 +2242,8 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             "house_held": bool(house_held), "seed": seed, "rows": rows,
             "windows_out": windows_out, "cohorts": cohorts, "verdicts": verdicts,
             "draws": draws, "candidates": candidates, "pub_scored": sorted(pub_scored),
-            "pool_rec": _pool_record(pools, windows_out)}
+            "pool_rec": _pool_record(pools, windows_out),
+            **({"floor_rows": floor_rows} if floor_forecasts is not None else {})}
 
 
 # ── W-OFFBOX (2026-11-28): the pool phase as a JSON request / record ────────
@@ -2230,6 +2256,9 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
 JUDGE_REQUEST_SCHEMA = "lane-d-judge-request/1"
 JUDGE_RECORD_KEYS = ("state", "skipped", "held", "house_held", "seed", "rows", "windows_out",
                      "cohorts", "verdicts", "draws", "candidates", "pub_scored", "pool_rec")
+# owner 2026-12-28 ~23:40: the floor reference's live rows (lane_d_disguise);
+# optional, present only when the request asked for them
+JUDGE_RECORD_OPTIONAL = ("floor_rows",)
 
 
 def plain_json(obj, where: str = "$"):
@@ -2269,7 +2298,13 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "aug_entry_min_cuts", "aug_entry_min_full_cuts",
                                 "aug_learned_rise", "aug_broken_retention",
                                 "aug_broken_settlements", "aug_gaming_alert",
-                                "aug_honest_panel"})
+                                "aug_honest_panel",
+                                # owner 2026-12-28 ~23:40: the disguised public half
+                                # (lane_d_disguise; the box hands the judge a ready
+                                # public half, so the judge never reads them)
+                                "disguise_mode", "disguise_windows_per_family",
+                                "disguise_min_per_family", "disguise_families",
+                                "disguise_floor_reference", "disguise_floor_live"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -2359,7 +2394,8 @@ def judge_phase_of(request: dict) -> dict:
 def judged_record(judged: dict) -> dict:
     """:func:`_judge_pools`'s return value as plain JSON (what the eval host
     sends back)."""
-    return plain_json({k: judged[k] for k in JUDGE_RECORD_KEYS}, "judged")
+    keys = [*JUDGE_RECORD_KEYS, *(k for k in JUDGE_RECORD_OPTIONAL if k in judged)]
+    return plain_json({k: judged[k] for k in keys}, "judged")
 
 
 def remote_judge(pool_phase, phase: dict) -> dict:
@@ -2380,12 +2416,15 @@ def remote_judge(pool_phase, phase: dict) -> dict:
     phase.pop("state", None)
     got = pool_phase(request)
     del request
-    if not isinstance(got, dict) or set(got) != set(JUDGE_RECORD_KEYS):
+    if not isinstance(got, dict) or not (set(JUDGE_RECORD_KEYS) <= set(got)
+                                         <= set(JUDGE_RECORD_KEYS) | set(JUDGE_RECORD_OPTIONAL)):
         raise ValueError("lane D judged record: not the judge keys "
                          f"({sorted(got) if isinstance(got, dict) else type(got).__name__})")
     want = {"state": dict, "skipped": list, "held": list, "house_held": bool, "seed": str,
             "rows": list, "windows_out": dict, "cohorts": list, "verdicts": list,
             "draws": list, "candidates": list, "pub_scored": list, "pool_rec": dict}
+    if "floor_rows" in got:
+        want["floor_rows"] = list
     bad = sorted(k for k, t in want.items() if not isinstance(got[k], t))
     if bad:
         raise ValueError(f"lane D judged record: malformed {bad}")
@@ -2517,6 +2556,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # scores before anything else is read or written (fail closed).
     pub = _public_half(cfg, public_indexes, public_scores, boundary_block_hash,
                        int(cfg.horizon), sorted(forecasts))
+    from . import lane_d_disguise as disguise
+
+    if pub is not None and disguise.enforced(cfg):
+        # owner 2026-12-28 ~23:40: the public half IS the disguised copies
+        # (signed as the public rows; a released checker re-derives the same
+        # verdicts). Missing copies: infrastructure, refused before any write.
+        pub = disguise.disguised_pub(
+            pub, public_scores.get("disguise") if isinstance(public_scores, dict) else None,
+            cfg=cfg, block_hash=str(boundary_block_hash), digests=sorted(forecasts))
     pub_arr: dict[str, object] = {}
 
     def pub_of(dg: str):
@@ -2632,6 +2680,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         settlement_adaptive(cfg=cfg, boundary=boundary, block_hash=boundary_block_hash,
                             judged=judged, pub=pub, pub_of=pub_of, public_scores=public_scores,
                             king_d=str(king_before["digest"]), house=hd, state_path=state_path)
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): shadow: the would-be verdicts,
+    # the Timestral floor diagnostic and the retro chain replay are logged and
+    # written beside the state, nothing else; enforce: the retro run record
+    # is begun / evaluated here and applied before the court is built.
+    disguise.settlement_step(cfg=cfg, state=state, boundary=boundary,
+                             block_hash=boundary_block_hash, judged=judged, pub=pub,
+                             public_scores=public_scores, crown_bar=crown_bar,
+                             king_d=str(king_before["digest"]), state_path=state_path,
+                             persisted=persisted)
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
                                         sentinel, bench, bench_texts, guard=guard,
@@ -2718,6 +2775,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # rev6.23: a crown (a miner, or the house retaking) restarts the tenure;
     # the next settlement is the new KING_D's first after its crowning.
     state[KING_TENURE_KEY] = 1 if passing else tenure + 1
+    # owner 2026-12-28 ~23:40: the retro replay's outcome, applied once
+    # (lane_d_disguise.apply: the surviving king, the burned court slots)
+    disguise.apply(state, boundary=boundary, crowned=bool(passing),
+                   reward_prior_kings=int(cfg.reward_prior_kings))
     court = _court(state, cfg, uid_of)
     pay = {"share": float(cfg.share), "court_uids": [s["uid"] for s in court]}
     pool_rec = judged["pool_rec"]
@@ -2769,7 +2830,14 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        # applied (logged; the judged set is the signed
                        # drawn-minus-dropped window list)
                        **({PUBLIC_KEEP_EXTENSION: dict(pub["keep"])}
-                          if pub is not None and pub.get("keep") else {})},
+                          if pub is not None and pub.get("keep") else {}),
+                       # owner 2026-12-28 ~23:40 (enforce only): the disguised
+                       # public half as applied, and the retro run record (the
+                       # true reason of a burned slot); never consensus
+                       **({disguise.EXTENSION: disguise.extension_record(pub, cfg)}
+                          if pub is not None and pub.get("_copies") is not None else {}),
+                       **({disguise.RETRO_EXTENSION: disguise.extension(state)}
+                          if disguise.record(state) is not None else {})},
     }
     if bands_on(cfg):
         # owner 2026-11-27: the per-window horizon rule, signed (an optional

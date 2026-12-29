@@ -698,7 +698,14 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     # (lane_d_aug_adaptive; its copies come from the host's private dir)
     raw_spec = meta.get("aug")
     adaptive = isinstance(raw_spec, dict) and raw_spec.get("schema") == AUGX_REQUEST_SCHEMA
-    spec = check_adaptive_request(raw_spec) if adaptive else check_aug_request(raw_spec)
+    # owner 2026-12-28 ~23:40: the disguised public half's per-family copies
+    # (cascade/validator/lane_d_disguise.py) ride the same command
+    from ..validator.lane_d_disguise import REQUEST_SCHEMA as DISGUISE_REQUEST_SCHEMA
+    from ..validator.lane_d_disguise import check_disguise_request
+
+    disguise = isinstance(raw_spec, dict) and raw_spec.get("schema") == DISGUISE_REQUEST_SCHEMA
+    spec = (check_adaptive_request(raw_spec) if adaptive
+            else check_disguise_request(raw_spec) if disguise else check_aug_request(raw_spec))
     cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
                           king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
     key = aug_key(draws=draws, block_hash=block_hash, max_channels=max_channels,
@@ -735,13 +742,14 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
 
         honest = None
         if str(digest).startswith("honest:"):
-            if not adaptive:
+            if not adaptive and not disguise:
                 raise LaneDForecastError("forecast_failed",
                                          "honest_unavailable: an honest panel model is scored "
-                                         "on the adaptive copies only")
+                                         "on the adaptive or disguised copies only")
             from ..validator.lane_d_aug_adaptive import honest_forecaster, spec_panel
+            from ..validator.lane_d_disguise import spec_panel as disguise_panel
 
-            honest = panel_of_id(digest, spec_panel(spec))
+            honest = panel_of_id(digest, spec_panel(spec) if adaptive else disguise_panel(spec))
             if honest is None:
                 raise LaneDForecastError("forecast_failed",
                                          f"honest_unavailable: {digest} is not in the spec's "
@@ -753,9 +761,14 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                 raise LaneDForecastError("forecast_failed",
                                          f"honest_unavailable: {honest.name}: "
                                          f"{type(e).__name__}: {e}"[:300]) from e
-            body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
-                                         block_hash=block_hash, key=key, context=context,
-                                         cut_cache=cut_cache, score_parents=True)
+            if adaptive:
+                body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                             block_hash=block_hash, key=key, context=context,
+                                             cut_cache=cut_cache, score_parents=True)
+            else:
+                body = aug_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                        block_hash=block_hash, key=key, context=context,
+                                        cut_cache=cut_cache)
         else:
             entry = adaptive_scores_entry if adaptive else aug_scores_entry
             body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,

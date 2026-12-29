@@ -57,3 +57,14 @@ cascade/shared/aug_panel.py
 cascade/shared/retest_reference.py
 cascade/validator/lane_d_aug_adaptive.py
 tests/unit/aug_private_fixture.py
+# Owner 2026-12-28 ~23:40 ("we need to get rid of the overfitting kings"): the
+# disguised public half (shadow / enforce), its floor diagnostic and the one-time
+# retro chain replay; under enforce the copies are signed as the public rows the
+# old checker re-derives, and the swap report burns once on old checkers.
+cascade/shared/disguise.py
+cascade/validator/lane_d_disguise.py
+cascade/validator/lane_d_wiring.py
+cascade/eval/lane_d_settle.py
+cascade/audit/lane_d.py
+tests/accept/w_hz/test_lane_d_disguise.py
+tests/unit/test_lane_d_disguise.py
