@@ -44,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from . import SLOT
+from . import pod_scores as PS
 from .artifact import ArtifactRefused, check_entry
 from .aug_adaptive import AUGX
 from .augment import DECOY_FRACTION, augment_windows
@@ -390,6 +391,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     if dis_ws is None:
         dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence)
     shadow_ws: list = []
+    tim = None
     if dis_ws and getattr(ctx.cfg, "disguise_mode", "off") == "shadow":
         shadow_ws, dis_ws = dis_ws, []
     n_aug_decoys = len(fresh["decoys"]) if fresh else 0
@@ -422,6 +424,10 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             fresh = {"order": order_f, "decoys": dis_decoys, "audit": audit}
             audit = []
         n = len(ordered)
+        # owner 2026-12-30: the duel rule's Timestral reference on the copies is
+        # forecast by the judge pod itself (never the shared eval host lock)
+        tim = {**timestral_spec(ctx.cfg), "idx": dis_idx,
+               "timeout_s": timestral_allowance_s(len(dis_idx)) - TIMESTRAL_POD_MARGIN_S}
     req.mkdir(parents=True, exist_ok=True)
     # one window's history in memory at a time (owner 2026-12-29: the lane D
     # cut's whole histories are read lazily, never all at once)
@@ -465,6 +471,7 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
                        "ablate_seed": int(seed % (2 ** 31))},
             "ids": opaque_ids([w for _h, w in ordered], seed),
             **({"fresh": fresh} if fresh else {}),
+            **({"timestral": tim} if tim and not job.get("role") else {}),
             **({"shadow_dis": _shadow_dis_spec(ctx, req, shadow_ws, channels, seed)}
                if shadow_ws else {}),
             # owner 2026-12-10 (option A): the pinned base model, run by the
@@ -509,32 +516,29 @@ def savez_streamed(path: Path, items) -> None:
                 npf.write_array(fh, np.asanyarray(arr), allow_pickle=False)
 
 
-def _prefetch_reference(ctx, key: str, job: Mapping, ordered, shadow_ws, defence: bool
-                        ) -> None:
-    """The disguised copies' reference forecasts, before the rental (re-audit
-    2, M3); kept in ``ctx.extra["dis_ref_q"][key]`` for :class:`_Disguise`.
-    Enforce: a failure is ``reference_unavailable`` (ours, retried before
-    any pod); shadow: recorded by the rule (no copies scored)."""
-    from . import disguise as DR
+def timestral_spec(cfg) -> dict:
+    """The duel rule's reference pin as the pod fetches and checks it
+    (owner 2026-12-30; :data:`cascade.shared.retest_reference.REFERENCES`):
+    ``name``, ``repo``, ``revision`` and every file's sha256."""
+    from ..shared.retest_reference import REFERENCES
 
-    mode = DR.mode(ctx.cfg)
-    if mode == "off" or defence or job.get("role"):
-        return
-    wins = list(shadow_ws) if mode == "shadow" else [w for h, w in ordered if h == DIS]
-    fetch = (ctx.extra or {}).get("dis_reference")
-    if not wins or not callable(fetch):
-        return
-    try:
-        got = fetch(wins)
-    except Exception as e:  # noqa: BLE001 — infrastructure, never the entry's
-        if mode == "enforce":
-            raise JobFailed("reference_unavailable", f"{type(e).__name__}: {e}"[:200]) \
-                from None
-        _log.warning("lane B arch: %s reference prefetch failed in shadow (%s)", key,
-                     type(e).__name__)
-        ctx.extra.setdefault("dis_ref_q", {})[key] = False      # never refetched late
-        return
-    ctx.extra.setdefault("dis_ref_q", {})[key] = got
+    name = str(getattr(cfg, "disguise_floor_reference", "") or "timestral-209m")
+    pin = REFERENCES[name]
+    return {"name": name, "repo": pin["repo"], "revision": pin["revision"],
+            "files": {f: v["sha256"] for f, v in sorted(pin["files"].items())}}
+
+
+# owner 2026-12-30: the pod's Timestral run on top of the job's own flow (the
+# weights fetch + ~0.03 s a copy on the eval host's 4090 on 2026-12-29, 4x that
+# for a slower SKU and multichannel copies); the box's ssh bound grows by this
+# and the pod stops its Timestral run TIMESTRAL_POD_MARGIN_S earlier
+TIMESTRAL_BASE_S = 900.0
+TIMESTRAL_PER_WINDOW_S = 0.12
+TIMESTRAL_POD_MARGIN_S = 300.0
+
+
+def timestral_allowance_s(n_windows: int) -> float:
+    return TIMESTRAL_BASE_S + TIMESTRAL_PER_WINDOW_S * max(0, int(n_windows))
 
 
 def _rerun_pool(ctx, ordered, plain: list, copies: Sequence[Mapping]) -> list:
@@ -591,6 +595,10 @@ def _shadow_dis_spec(ctx: JobContext, req: Path, wins: list, channels: Sequence[
     return {"n": len(wins), "horizons": hz,
             "order": _sub_batches(list(range(len(wins))), hz, int(ctx.cfg.batch_windows)),
             "ids": opaque_ids(wins, int(seed) ^ 0x2C2C),
+            # owner 2026-12-30: the Timestral reference, forecast on the pod
+            "timestral": {**timestral_spec(ctx.cfg),
+                          "timeout_s": timestral_allowance_s(len(wins))
+                          - TIMESTRAL_POD_MARGIN_S},
             # the pod skips the shadow launches past this point of the job (its
             # whole flow inside job_timeout_seconds is never put at risk)
             "deadline_s": 0.8 * float(ctx.cfg.job_timeout_seconds)}
@@ -1043,6 +1051,121 @@ def _scrub(ctx: JobContext, pod: PodHandle, key: str) -> None:
         emit("scrub", "fail", key, err=type(e).__name__)
 
 
+def _spill(tmp: Path, ordered, shadow_ws):
+    """``ordered`` / ``shadow_ws`` with every window spilled to the box disk
+    (:func:`.pod_scores.spill`: the request's ``histories.npz``, targets in
+    ``tmp/score/``), positions ``("main", i)`` / ``("shadow", i)``."""
+    sd = tmp / "score"
+    sd.mkdir(parents=True, exist_ok=True)
+    recs = PS.spill([w for _h, w in ordered], hist_npz=tmp / "req" / "histories.npz",
+                    tgt_npz=sd / "targets.npz", set_name="main")
+    out = [(h, r) for (h, _w), r in zip(ordered, recs, strict=True)]
+    sh = list(shadow_ws or ())
+    if sh:
+        sh = PS.spill(sh, hist_npz=tmp / "req" / "shadow_dis" / "histories.npz",
+                      tgt_npz=sd / "shadow_targets.npz", set_name="shadow")
+    return out, sh
+
+
+def _timestral_bound(req: Path) -> float:
+    """The extra ssh bound of a request that asks the pod for Timestral."""
+    try:
+        spec = json.loads((Path(req) / "request.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+    t = spec.get("timestral") or (spec.get("shadow_dis") or {}).get("timestral")
+    return float(t["timeout_s"]) + TIMESTRAL_POD_MARGIN_S if t else 0.0
+
+
+SCORE_LIVE_HALF = "live"       # the one half scored on the raw history (public=False)
+
+
+def _score_sets(ctx, tmp: Path, ordered, shadow_ws) -> tuple[list, dict, dict]:
+    """The score request's sets for a pulled job, the box's own forecasts by
+    ``(set, model)`` (lazy) and its windows by set."""
+    out = tmp / "out"
+    sets, fcs, wins = [], {}, {}
+    spec = json.loads((tmp / "req" / "request.json").read_text(encoding="utf-8"))
+    main = [w for _h, w in ordered]
+    shapes = window_shapes(main, ctx.horizon)
+    if [int(x[-2]) for x in shapes] != [int(h) for h in spec["horizons"]]:
+        raise ValueError("the windows' horizons are not the request's")
+    with np.load(out / "forecasts.npz", allow_pickle=False) as z:
+        keys = sorted(k for k in z.files if k.endswith("_q"))
+    models = []
+    for k in keys:
+        idx = (spec.get("timestral") or {}).get("idx") if k == "tim_q" else None
+        sh = shapes if idx is None else [shapes[int(i)] for i in idx]
+        q = LazyRows.open(out / "forecasts.npz", k, sh)
+        if q is None:
+            continue
+        fcs[("main", k)] = q
+        models.append({"key": k, **({"idx": idx} if idx is not None else {})})
+    sets.append(PS.score_set("main", hist="histories.npz", targets="targets.npz",
+                             forecasts="forecasts.npz", windows=main,
+                             horizons=spec["horizons"], models=models,
+                             scaled=[h != SCORE_LIVE_HALF for h, _w in ordered]))
+    wins["main"] = main
+    sf = out / "shadow_dis.npz"
+    if shadow_ws and sf.is_file():
+        shs = window_shapes(list(shadow_ws), ctx.horizon)
+        with np.load(sf, allow_pickle=False) as z:
+            skeys = sorted(k for k in z.files if k.endswith("_q"))
+        smodels = []
+        for k in skeys:
+            q = LazyRows.open(sf, k, shs)
+            if q is not None:
+                fcs[("shadow", k)] = q
+                smodels.append({"key": k})
+        if smodels:
+            sets.append(PS.score_set("shadow", hist="shadow_dis/histories.npz",
+                                     targets="shadow_targets.npz", forecasts="shadow_dis.npz",
+                                     windows=list(shadow_ws),
+                                     horizons=spec["shadow_dis"]["horizons"],
+                                     models=smodels,
+                                     scaled=[True] * len(shadow_ws)))
+            wins["shadow"] = list(shadow_ws)
+    return sets, fcs, wins
+
+
+def pod_score_phase(tr, key: str, tmp: Path, sets: Sequence[Mapping], fcs: Mapping,
+                    wins: Mapping) -> PS.PodScores:
+    """Push the targets, run the pod's ``score`` step, fetch and VERIFY its
+    table (:mod:`.pod_scores`); raises on any failure (the caller scores on
+    the box instead)."""
+    sd = tmp / "score"
+    PS.write_request(sd, key=key, sets=sets)
+    tr.push_score(sd)
+    tr.run_score(timeout=PS.SCORE_TIMEOUT_S)
+    tr.fetch_file("score_out/scores.npz", tmp / "scores.npz")
+    req = json.loads((sd / "request.json").read_text(encoding="utf-8"))
+    table = PS.load(tmp / "scores.npz", req)
+    why = PS.verify(table, windows=wins, forecasts=fcs)
+    if why:
+        raise ValueError(f"verification: {why}")
+    return table
+
+
+def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws) -> PS.PodScores | None:
+    """The verified pod score table of a pulled job, or None (the box scores
+    it itself, exactly as before; logged)."""
+    try:
+        rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
+        if rep.get("infra") or not (tmp / "out" / "forecasts.npz").is_file() \
+                or not (rep.get("entry") or {}).get("ok") \
+                or not (rep.get("king") or {"ok": True}).get("ok"):
+            return None                       # nothing the verdict scores
+        sets, fcs, wins = _score_sets(ctx, tmp, ordered, shadow_ws)
+        table = pod_score_phase(tr, key, tmp, sets, fcs, wins)
+    except Exception as e:  # noqa: BLE001 — never a verdict change: the box scores
+        _log.warning("laneb_pod_scores_rejected %s (%s: %s): the box scores the job", key,
+                     type(e).__name__, str(e)[:200])
+        emit("score", "fail", key, vs="pod", err=type(e).__name__)
+        return None
+    emit("score", "ok", key, vs="pod", entries=len(table))
+    return table
+
+
 def run_job(ctx: JobContext, key: str) -> str:
     """Drive ``key`` to a ledger outcome; returns the job's final status.
     Never raises for a job-level fault; the pod is always terminated."""
@@ -1108,11 +1231,11 @@ def run_job(ctx: JobContext, key: str) -> str:
             ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
                                                          tmp / "req", king_art=king_art)
             shadow_ws = facts.pop(SHADOW_FACT, [])
-        # re-audit 2 (M3): the reference (Timestral) forecasts on the copies are
-        # fetched HERE, before any pod is rented and outside the box lock, so a
-        # lane D step holding the eval host never keeps a paid pod idle; a
-        # failure is ours (reference_unavailable: retried, never charged)
-        _prefetch_reference(ctx, key, job, ordered, shadow_ws, defence)
+            # owner 2026-12-30 (box memory, .pod_scores): every window now lives
+            # on the box disk (the request's histories + its targets beside it)
+            # until the verdict reads it; a job in flight holds kilobytes
+            ordered, shadow_ws = _spill(tmp, ordered, shadow_ws)
+        del live, public
         if pod is None:
             try:
                 pod = ctx.provider.rent(sku=ctx.cfg.pod_sku, image=ctx.cfg.pod_image,
@@ -1145,13 +1268,18 @@ def run_job(ctx: JobContext, key: str) -> str:
         # shadow disguised copies (owner direction 2026-12-29): the pod skips
         # them past 0.8 x the job timeout; the extra half lets them finish, so
         # a job that completes in off can never time out because of them
-        tr.run_job(timeout=ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0))
+        tr.run_job(timeout=ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0)
+                   + _timestral_bound(tmp / "req"))
         emit("run", "ok", key)
-        # the pull holds the tar in memory and the scoring loads every
-        # forecast array: one parallel job at a time on the box
-        with _box(ctx):
-            tr.pull(tmp / "out")
-            emit("pull", "ok", key)
+        # the pull is streamed to disk (2026-12-29) and every reply is read per
+        # window (2026-12-30): no box memory, so it no longer waits on the box lock
+        tr.pull(tmp / "out")
+        emit("pull", "ok", key)
+        # owner 2026-12-30 (.pod_scores): the pod scores every window AFTER this
+        # pull; the box verifies a secret sample and only aggregates. Any
+        # failure: the box scores the job itself, as before
+        table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws)
+        with _box(ctx), PS.active(table):
             _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
                 _shadow_off_timeout(tmp / "out", float(ctx.cfg.job_timeout_seconds))
@@ -1513,6 +1641,7 @@ class _Disguise:
         self.error = ""
         self.pod: dict | None = None
         self.bars: dict = {}
+        self._shadow_tim = None
         if self.mode == "shadow":
             self.wins = list(shadow_ws or ())
             self.idx = list(range(len(self.wins)))
@@ -1524,32 +1653,33 @@ class _Disguise:
             self.wins = [ordered[i][1] for i in self.idx]
             self.ent_q, self.base_q = ent_q, base_q
         # owner 2026-12-29 ~13:00 (the duel rule): the reference's forecasts on
-        # the copies (``self.wins`` order), from the lane D eval host
+        # the copies (``self.wins`` order); owner 2026-12-30: forecast by the
+        # judge pod itself (``tim_q``), never the lane D eval host
         self.ref_q = None
         if self.mode != "off" and self.wins and not job.get("role"):
-            self._load_reference()
+            self._load_reference(out)
 
-    def _load_reference(self) -> None:
-        """The reference (Timestral) forecasts on the copies. Infrastructure
-        only: enforce raises :class:`JobFailed` ``reference_unavailable``
-        (ours: retried, never charged); shadow records it."""
-        pre = ((self.ctx.extra or {}).get("dis_ref_q") or {}).pop(self.key, None)
-        if pre is False:
-            self.error = self.error or "reference: the prefetch failed"
+    def _load_reference(self, out) -> None:
+        """The reference (Timestral) forecasts on the copies: the pod's
+        ``tim_q`` (enforce: ``forecasts.npz`` over the copies' positions;
+        shadow: ``shadow_dis.npz``), read per window. Infrastructure only:
+        enforce raises :class:`JobFailed` ``reference_unavailable`` (ours:
+        retried, never charged); shadow records it."""
+        if self.mode == "shadow":
+            q = self._shadow_tim
+            why = ((self.pod or {}).get("timestral") or {}).get("detail") \
+                or "no Timestral forecasts in shadow_dis.npz"
+        else:
+            q, why = None, "no Timestral forecasts (tim_q) in the pod reply"
+            if out is not None and (Path(out) / "forecasts.npz").is_file():
+                (q,) = _forecasts(Path(out), window_shapes(self.wins, self.ctx.horizon),
+                                  "tim_q", lazy=True)
+        if q:
+            self.ref_q = q
             return
-        if pre is not None and len(pre) == len(self.wins):
-            self.ref_q = pre                     # fetched before the rental (M3)
-            return
-        fetch = (self.ctx.extra or {}).get("dis_reference")
-        try:
-            if not callable(fetch):
-                raise RuntimeError("no reference forecaster on this box")
-            self.ref_q = fetch(self.wins)
-        except Exception as e:  # noqa: BLE001 — infrastructure, never the entry's
-            why = f"{type(e).__name__}: {e}"[:200]
-            if self.mode == "enforce":
-                raise JobFailed("reference_unavailable", why) from None
-            self.error = self.error or f"reference: {why}"
+        if self.mode == "enforce":
+            raise JobFailed("reference_unavailable", str(why)[:200])
+        self.error = self.error or f"reference: {why}"[:300]
 
     def _load_shadow(self, out, reply) -> None:
         """The shadow launches' forecasts (each ``None`` when its launch
@@ -1570,6 +1700,7 @@ class _Disguise:
                                               name=f.name), strict=True):
                 if u:
                     got[k] = u
+        self._shadow_tim = got.get("tim_q")
         ent = got.get("entry_q")
         if ent is not None and entry_forecast_problem(ent, shapes) is not None:
             self.pod["entry_check"] = entry_forecast_problem(ent, shapes)
@@ -1750,11 +1881,24 @@ def terminate_leftovers(state, provider: PodProvider, persist: Callable[[], None
     ``spare_retro`` (re-audit 5, M2; every caller but the startup sweep):
     the disguise retro's pod runs off the dispatcher thread and is never a
     leftover while the process lives."""
-    from .disguise import RUN_ROLE
+    from .disguise import RUN_KEY, RUN_ROLE, mark_retro_pod, retro_pods
 
     led = Ledger(state)
     n = 0
+    run = (getattr(state, "arch_jobs", None) or {}).get(RUN_KEY)
+    if not spare_retro and isinstance(run, dict) and run.get("role") == RUN_ROLE:
+        # owner 2026-12-30 (the fan-out): every retro pod the record holds
+        for pod in retro_pods(run):
+            try:
+                provider.terminate(pod["pod_id"])
+                mark_retro_pod(run, pod["pod_id"])
+                emit("terminate", "ok", RUN_KEY, reason="leftover")
+                n += 1
+            except Exception as e:  # noqa: BLE001
+                emit("terminate", "fail", RUN_KEY, err=type(e).__name__)
     for key, job in led.open_pods():
+        if key == RUN_KEY and not spare_retro:
+            continue                                  # swept above (every pod)
         if job["status"] == "running":
             continue
         if spare_retro and job.get("role") == RUN_ROLE:

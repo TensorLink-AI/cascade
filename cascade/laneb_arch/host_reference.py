@@ -3,7 +3,9 @@
 Timestral units, :func:`cascade.shared.disguise.timestral_x`). Runs on the
 lane D eval host, which holds the pinned mistralai/Timestral-209M snapshot
 (:mod:`cascade.shared.retest_reference`, the honest panel runner of #1153);
-lane B's judge image has no Timestral runner.
+lane B's judge image had no Timestral runner. Owner 2026-12-30: the judge
+pod runs this module itself (``--snapshot``, :func:`.pod_job.compute_timestral`),
+so lane B judging no longer queues on the eval host's shared lock.
 
 The box streams the copies' HISTORIES only (never a target, never a
 transform name: hidden copies are opaque arrays) as an npz (``h<i>`` per
@@ -43,10 +45,15 @@ def request_items(windows: Sequence[Mapping], horizons: Sequence[int], reference
 
 
 def forecast_file(inp: Path, out: Path, *, device: str,
-                  forecast: Callable | None = None) -> dict:
+                  forecast: Callable | None = None, snapshot: str | None = None) -> dict:
     """Forecast every window of the request ``inp`` with the pinned reference
     and write ``out`` (module docstring). ``forecast`` (tests):
-    ``forecast(rows, horizon) -> (rows, horizon, 9)``."""
+    ``forecast(rows, horizon) -> (rows, horizon, 9)``. ``snapshot`` (owner
+    2026-12-30, the judge pod): a local directory holding the pin's
+    ``config.json`` + ``model.safetensors`` (its weights' sha256 is still
+    checked before load) instead of the Hub cache."""
+    import dataclasses
+
     from ..shared.aug_panel import BUILTIN
     from ..validator.lane_d_aug_adaptive import honest_forecaster
     from .service import savez_streamed
@@ -59,7 +66,10 @@ def forecast_file(inp: Path, out: Path, *, device: str,
         ref = str(meta["reference"])
         if ref not in BUILTIN:
             raise ValueError(f"unknown reference {ref!r}")
-        fc = honest_forecaster(BUILTIN[ref], device=device, forecast=forecast)
+        model = BUILTIN[ref]
+        if snapshot:
+            model = dataclasses.replace(model, repo=str(snapshot))
+        fc = honest_forecaster(model, device=device, forecast=forecast)
         horizons = [int(h) for h in meta["horizons"]]
         blocks: list[np.ndarray | None] = [None] * len(horizons)
         by_h: dict[int, list[int]] = {}
@@ -85,9 +95,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--in", dest="inp", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--snapshot", default=None)
     a = p.parse_args(argv)
     try:
-        rep = forecast_file(a.inp, a.out, device=a.device)
+        rep = forecast_file(a.inp, a.out, device=a.device, snapshot=a.snapshot)
     except Exception as e:  # noqa: BLE001 — one JSON line, the box retries
         rep = {"ok": False, "error": f"{type(e).__name__}: {e}"[:300]}
     print(json.dumps(rep, sort_keys=True))

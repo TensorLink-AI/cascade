@@ -117,7 +117,7 @@ Z95 = 1.6448536269514722
 # at context 4096; a copy is scored paired, the entry and its bar on the same
 # cut). 5,000 lane D public parents then hold <= ~170 MB float64 on the box.
 PARENT_MAX_HISTORY = 4096
-FLOOR_REASON = ("no Timestral-209M runner on the lane B judge image; the entry's "
+FLOOR_REASON = ("the Timestral-209M floor is not computed (record only); the entry's "
                 "disguised edge over the pinned base model (Chronos-3) is the recorded proxy")
 
 
@@ -758,6 +758,22 @@ def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
 # ── the run record (enforce) ────────────────────────────────────────────────
 
 
+def retro_pods(rec: Mapping | None) -> list[dict]:
+    """Every retro pod the run record holds as not terminated (the one-pod
+    ``pod`` field and the fan-out's ``pods``, owner 2026-12-30), once each."""
+    seen: dict[str, dict] = {}
+    for r in [(rec or {}).get("pod") or {}, *((rec or {}).get("pods") or {}).values()]:
+        if isinstance(r, Mapping) and r.get("pod_id") and not r.get("terminated"):
+            seen.setdefault(str(r["pod_id"]), dict(r))
+    return list(seen.values())
+
+
+def mark_retro_pod(rec: dict, pod_id: str) -> None:
+    for r in [rec.get("pod") or {}, *(rec.get("pods") or {}).values()]:
+        if isinstance(r, dict) and str(r.get("pod_id")) == str(pod_id):
+            r["terminated"] = True
+
+
 def run_record(state) -> dict | None:
     rec = (getattr(state, "arch_jobs", None) or {}).get(RUN_KEY)
     return rec if isinstance(rec, dict) and rec.get("role") == RUN_ROLE else None
@@ -950,54 +966,71 @@ def retro_pod_timeout_s(cfg, n_windows: int, n_kings: int) -> float:
             + 1800.0)
 
 
-def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
-                  ctx, ref_dir: Path, seed: int) -> dict:
-    """Write the retro job's pod request under ``req`` (histories only,
-    never a target): every window in one shuffled order, batched by
-    horizon, the reference in ``ref/``, each king in ``kings/<slot>/``
-    (``kings``: ``[(slot, entry dir, artifact)]``). Returns ``{"order":
-    windows in the shuffled order}``."""
-    from .pod_job import REQUEST_SCHEMA
-    from .service import _copy_entry, _place, _ref_spec, _sub_batches
-    from .side import side_request
+def _retro_order(windows: Sequence[Mapping], ctx, seed: int) -> dict:
+    """The retro's window order (one seeded shuffle), horizons and batches."""
+    from .service import _sub_batches
     from .stats import window_h
-    from .windows import audit_indices, opaque_ids
 
     perm = np.random.default_rng(int(seed)).permutation(len(windows))
     ordered = [(HALF, windows[int(i)]) for i in perm]
     horizons = [window_h(w, ctx.horizon) for _h, w in ordered]
     order = _sub_batches(list(range(len(ordered))), horizons, int(ctx.cfg.batch_windows))
-    req.mkdir(parents=True, exist_ok=True)
-    np.savez(req / "histories.npz", **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
-                                       for i, (_h, w) in enumerate(ordered)})
-    channels = sorted({c for _s, _d, a in kings for c in a.side_inputs})
-    if channels:
-        from .config import effective_pins
+    return {"ordered": ordered, "horizons": horizons, "order": order}
 
-        side = side_request(ordered, channels, effective_pins(ctx.cfg))
-        side["device"] = ctx.cfg.encoder_device
-        (req / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+
+def _retro_spec(*, key: str, o: Mapping, kings: Sequence[tuple], ctx, seed: int,
+                base: bool = True, extra: Mapping | None = None) -> dict:
+    """The retro pod request's ``request.json`` (``kings``: ``[(slot, entry
+    dir, artifact)]`` this pod runs)."""
+    from .pod_job import REQUEST_SCHEMA
+    from .service import _ref_spec
+    from .windows import audit_indices, opaque_ids
+
+    ordered, horizons = o["ordered"], o["horizons"]
+    retro = {"kings": [{"slot": s, "context": int(a.context),
+                        "side_inputs": list(a.side_inputs)} for s, _d, a in kings],
+             "audit": audit_indices(len(ordered), seed=int(seed) ^ 0x5A5A,
+                                    fraction=float(ctx.cfg.singleton_audit_fraction)),
+             # re-audit 3 (H-A): each king's own total wall
+             "king_deadline_s": king_deadline_s(ctx.cfg, len(ordered))}
     spec = {"schema": REQUEST_SCHEMA, "job_key": key, "n": len(ordered), "horizons": horizons,
-            "contexts": list(ctx.contexts), "order": order, "smoke": [], "smoke_horizon": None,
+            "contexts": list(ctx.contexts), "order": o["order"], "smoke": [],
+            "smoke_horizon": None,
             "defence": False, "audit": [], "audit_tol": float(ctx.cfg.singleton_tol),
             "ref": _ref_spec(ctx), "king": None, "entry": None,
             # the RUN CHECK (owner direction 2026-12-29 ~00:20): every king
             # re-forecasts these hidden windows one at a time after its pass,
             # the window-independence audit a sitting king gets (batch_coupled)
-            "retro": {"kings": [{"slot": s, "context": int(a.context),
-                                 "side_inputs": list(a.side_inputs)} for s, _d, a in kings],
-                      "audit": audit_indices(len(ordered), seed=int(seed) ^ 0x5A5A,
-                                             fraction=float(ctx.cfg.singleton_audit_fraction)),
-                      # re-audit 3 (H-A): each king's own total wall
-                      "king_deadline_s": king_deadline_s(ctx.cfg, len(ordered))},
+            "retro": retro,
             "base_moe": ctx.base_moe, "param_cap": int(ctx.param_cap),
             "pyramid_sha256": ctx.pyramid_sha256, "k_arch": ctx.cfg.k_arch,
             "batch_slack": ctx.cfg.batch_slack, "min_batch_timeout": ctx.cfg.min_batch_timeout,
             "gpu_mem_cap_mb": ctx.cfg.gpu_mem_cap_mb, "host_mem_cap_mb": ctx.cfg.host_mem_cap_mb,
             "verify": {}, "ids": opaque_ids([w for _h, w in ordered], int(seed)),
-            "base": (dict(ctx.cfg.base_model)
-                     if ctx.cfg.statistic == "base_skill" and ctx.cfg.base_model else None)}
-    (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
+            "base": (dict(ctx.cfg.base_model) if base and ctx.cfg.statistic == "base_skill"
+                     and ctx.cfg.base_model else None)}
+    if extra:
+        retro.update(extra.get("retro") or {})
+        spec.update({k: v for k, v in extra.items() if k != "retro"})
+    return spec
+
+
+def _retro_side(ordered, kings: Sequence[tuple], ctx) -> dict | None:
+    from .side import side_request
+
+    channels = sorted({c for _s, _d, a in kings for c in a.side_inputs})
+    if not channels:
+        return None
+    from .config import effective_pins
+
+    side = side_request(ordered, channels, effective_pins(ctx.cfg))
+    side["device"] = ctx.cfg.encoder_device
+    return side
+
+
+def _retro_files(req: Path, kings: Sequence[tuple], ref_dir: Path) -> None:
+    from .service import _copy_entry, _place
+
     (req / "ref").mkdir()
     for f in ("config.json", "weights.safetensors"):
         src = Path(ref_dir) / f
@@ -1006,7 +1039,102 @@ def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Seq
     (req / "kings").mkdir()
     for s, d, _a in kings:
         _copy_entry(Path(d), req / "kings" / s)
+
+
+def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
+                  ctx, ref_dir: Path, seed: int) -> dict:
+    """Write the retro job's ONE-pod request under ``req`` (histories only,
+    never a target): every window in one shuffled order, batched by
+    horizon, the reference in ``ref/``, each king in ``kings/<slot>/``
+    (``kings``: ``[(slot, entry dir, artifact)]``). Returns ``{"order":
+    windows in the shuffled order}``. The layout of the attempts before the
+    fan-out (2026-12-30; a saved one is rescued by it, :func:`same_request`);
+    new attempts write :func:`retro_shards`."""
+    o = _retro_order(windows, ctx, seed)
+    ordered = o["ordered"]
+    req.mkdir(parents=True, exist_ok=True)
+    np.savez(req / "histories.npz", **{f"h{i}": np.asarray(w["history"], dtype=np.float64)
+                                       for i, (_h, w) in enumerate(ordered)})
+    side = _retro_side(ordered, kings, ctx)
+    if side is not None:
+        (req / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+    spec = _retro_spec(key=key, o=o, kings=kings, ctx=ctx, seed=seed)
+    (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
+    _retro_files(req, kings, ref_dir)
     return {"order": [w for _h, w in ordered]}
+
+
+def shard_count(n_kings: int, max_pods: int) -> int:
+    """Owner 2026-12-30 (the retro fan-out): one pod per king, at most
+    ``max_parallel_pods``, at least one (the reference and Timestral)."""
+    return max(1, min(int(n_kings), max(1, int(max_pods))))
+
+
+def shard_kings(kings: Sequence, n: int) -> list[list]:
+    """The kings (crown order) dealt to ``n`` pods in turn; Timestral runs on
+    the last pod (:data:`TIMESTRAL_SHARD`), which then holds the fewest."""
+    out: list[list] = [[] for _ in range(int(n))]
+    for i, k in enumerate(kings):
+        out[i % int(n)].append(k)
+    return out
+
+
+def TIMESTRAL_SHARD(n: int) -> int:          # noqa: N802 — a rule, read as a constant
+    return int(n) - 1
+
+
+def shard_key(key: str, j: int, n: int) -> str:
+    return f"{key}|s{int(j)}of{int(n)}"
+
+
+def retro_shards(root: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
+                 ctx, ref_dir: Path, seed: int, shards: int, timestral: Mapping) -> dict:
+    """Owner 2026-12-30 (lane B judging scales across pods): the retro's
+    requests for ``shards`` pods under ``root``: ``common/histories.npz`` (+
+    ``side.json``) written ONCE and hard-linked into every ``s<j>/req/``. Every
+    pod gets the SAME windows, order, batches, hidden audit and per-king
+    deadline as the one-pod request, the reference in ``ref/`` (its forecasts
+    give every pod's per-batch timeouts on that pod's own GPU, as before) and
+    only ITS kings (:func:`shard_kings`, slots unchanged); the last pod also
+    forecasts the Timestral reference on every copy (``timestral``, no
+    ``idx``). No pod runs the base model (the replay never reads it).
+    Returns ``{"order", "shards": [{"j", "dir", "key", "kings", "timestral"}]}``."""
+    from .service import _place, savez_streamed
+
+    o = _retro_order(windows, ctx, seed)
+    ordered = o["ordered"]
+    common = Path(root) / "common"
+    common.mkdir(parents=True, exist_ok=True)
+    savez_streamed(common / "histories.npz",
+                   ((f"h{i}", np.asarray(w["history"], dtype=np.float64))
+                    for i, (_h, w) in enumerate(ordered)))
+    side = _retro_side(ordered, kings, ctx)
+    if side is not None:
+        (common / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+    n = int(shards)
+    out = []
+    for j, ks in enumerate(shard_kings(kings, n)):
+        req = Path(root) / f"s{j}" / "req"
+        req.mkdir(parents=True)
+        _place(common / "histories.npz", req / "histories.npz")
+        if side is not None:
+            _place(common / "side.json", req / "side.json")
+        tim = j == TIMESTRAL_SHARD(n)
+        k = shard_key(key, j, n)
+        tspec = None
+        if tim:
+            from .service import TIMESTRAL_POD_MARGIN_S, timestral_allowance_s
+
+            tspec = {**dict(timestral), "timeout_s": timestral_allowance_s(len(ordered))
+                     - TIMESTRAL_POD_MARGIN_S}
+        spec = _retro_spec(key=k, o=o, kings=ks, ctx=ctx, seed=seed, base=False,
+                           extra={"retro": {"shard": j, "shards": n},
+                                  **({"timestral": tspec} if tim else {})})
+        (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
+        _retro_files(req, ks, ref_dir)
+        out.append({"j": j, "dir": Path(root) / f"s{j}", "key": k, "kings": list(ks),
+                    "timestral": tspec})
+    return {"order": [w for _h, w in ordered], "shards": out}
 
 
 def _sha_stream(fh) -> str:

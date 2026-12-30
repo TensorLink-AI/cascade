@@ -125,7 +125,56 @@ def forecast_shape(history, h: int) -> tuple[int, ...]:
 
 def window_shapes(windows: Sequence[Mapping], default_h: int | None = None
                   ) -> list[tuple[int, ...]]:
-    return [forecast_shape(w["history"], window_h(w, default_h)) for w in windows]
+    return [_window_shape(w, default_h) for w in windows]
+
+
+def _window_shape(w: Mapping, default_h: int | None) -> tuple[int, ...]:
+    """:func:`forecast_shape` of one window; a spilled window
+    (:class:`.pod_scores.SpilledRecord`) carries its row count, so its
+    history is never read just for the shape."""
+    rows = getattr(w, "forecast_rows", None)
+    h = window_h(w, default_h)
+    if rows is None:
+        return forecast_shape(w["history"], h)
+    return (int(h), N_LEVELS) if int(rows) == 1 else (int(rows), int(h), N_LEVELS)
+
+
+class _Scorer:
+    """One window's ``score_window`` of any forecast (:func:`score_half`):
+    from the active verified pod table (:mod:`.pod_scores`) when it holds
+    this window, scale flag and forecast bytes; else computed here exactly as
+    before, the history (scaled for a public half) and the target read once,
+    when first needed. ``ValueError`` as ``score_window``."""
+
+    __slots__ = ("_w", "_h", "_public", "_args")
+
+    def __init__(self, w: Mapping, h: int, public: bool) -> None:
+        self._w, self._h, self._public, self._args = w, int(h), bool(public), None
+
+    def __call__(self, q):
+        from .pod_scores import current
+
+        tab = current()
+        if tab is not None:
+            hit = tab.lookup(self._w, self._public, q)
+            if hit is not None:
+                return hit
+        from ..eval.lane_d_scorer import score_window
+
+        tgt, hist, sp = self.args()
+        return score_window(_cut(q, tgt.shape[-1]), tgt, hist, sp)
+
+    def args(self):
+        if self._args is None:
+            w = self._w
+            hist = w["history"]
+            if self._public:
+                from ..validator.lane_d_public import scale_history
+
+                hist = scale_history(hist)
+            tgt = np.asarray(w["target"], dtype=np.float64)[..., :self._h]
+            self._args = (tgt, hist, int(w["seasonal_period"]))
+        return self._args
 
 
 def pack(qs) -> np.ndarray:
@@ -350,7 +399,6 @@ def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floo
     helps its challengers. The entry's forecasts must already be clean
     (:func:`entry_forecast_problem`)."""
     from ..eval.bootstrap import clamped_log_ratios
-    from ..eval.lane_d_scorer import score_window
 
     n = len(windows)
     if n == 0:
@@ -373,26 +421,20 @@ def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floo
             raise JobFailed("base_forecast_nonfinite", "the pinned base model")
         if not 0.0 < float(base_floor) <= 1.0 or not float(base_clip) > 0.0:
             raise ValueError("base_floor must be in (0, 1] and base_clip > 0")
-    scale = None
-    if public:
-        from ..validator.lane_d_public import scale_history as scale
     lim = float(base_clip) if base else math.log(1.0 / float(floor))
     xs, cl = [], []
     dropped = faults = 0
     for i, w in enumerate(windows):
-        hist = scale(w["history"]) if scale is not None else w["history"]
-        tgt = np.asarray(w["target"], dtype=np.float64)[..., :shapes[i][-2]]
-        k = tgt.shape[-1]
-        sp = int(w["seasonal_period"])
+        sw = _Scorer(w, shapes[i][-2], public)
         try:
-            c1, m1 = score_window(_cut(b[i], k), tgt, hist, sp)
+            c1, m1 = sw(b[i])
         except ValueError:
             dropped += 1                 # the target has no scale: nobody's fault
             continue
         bar_ok = bool(np.isfinite(a[i]).all())
         if bar_ok:
             try:
-                c0, m0 = score_window(_cut(a[i], k), tgt, hist, sp)
+                c0, m0 = sw(a[i])
                 bar_ok = math.isfinite(c0) and math.isfinite(m0)
             except ValueError:
                 bar_ok = False
@@ -400,7 +442,7 @@ def score_half(windows: Sequence[Mapping], fc_bar, fc_ent, *, public: bool, floo
             raise JobFailed("score_nonfinite", str(w.get("window_id")))
         if bar_ok and base:
             try:
-                cb, _ = score_window(_cut(z[i], k), tgt, hist, sp)
+                cb, _ = sw(z[i])
             except ValueError as e:
                 raise JobFailed("base_forecast_unscorable", str(w.get("window_id"))) from e
             xs.append(base_skill_x(c0, m0, c1, m1, cb, base_floor=base_floor, clip=lim))
@@ -421,24 +463,17 @@ def _timestral_half(windows, shapes, a, b, fc_ref, *, public: bool) -> HalfScore
     ``fc_ref`` scored exactly as the bar's and the entry's. A copy whose
     reference score is not finite and positive is DROPPED (nobody's fault);
     a bar fault counts as the bar losing it at the clip (``+log 2``)."""
-    from ..eval.lane_d_scorer import score_window
     from ..shared import disguise as SD
 
     if fc_ref is None:
         raise JobFailed("reference_forecast_missing", "public" if public else "live")
     z = check_shape(fc_ref, shapes, "reference")
-    scale = None
-    if public:
-        from ..validator.lane_d_public import scale_history as scale
     xs, cl = [], []
     dropped = faults = 0
     for i, w in enumerate(windows):
-        hist = scale(w["history"]) if scale is not None else w["history"]
-        tgt = np.asarray(w["target"], dtype=np.float64)[..., :shapes[i][-2]]
-        k = tgt.shape[-1]
-        sp = int(w["seasonal_period"])
+        sw = _Scorer(w, shapes[i][-2], public)
         try:
-            c1, m1 = score_window(_cut(b[i], k), tgt, hist, sp)
+            c1, m1 = sw(b[i])
         except ValueError:
             dropped += 1                 # the target has no scale: nobody's fault
             continue
@@ -446,8 +481,7 @@ def _timestral_half(windows, shapes, a, b, fc_ref, *, public: bool) -> HalfScore
             raise JobFailed("score_nonfinite", str(w.get("window_id")))
         zi = z[i]
         try:
-            ct, mt = score_window(_cut(zi, k), tgt, hist, sp) if np.isfinite(zi).all() \
-                else (float("nan"), float("nan"))
+            ct, mt = sw(zi) if np.isfinite(zi).all() else (float("nan"), float("nan"))
         except ValueError:
             ct = mt = float("nan")
         if not bool(SD.reference_ok([ct], [mt])[0]):
@@ -456,7 +490,7 @@ def _timestral_half(windows, shapes, a, b, fc_ref, *, public: bool) -> HalfScore
         bar_ok = bool(np.isfinite(a[i]).all())
         if bar_ok:
             try:
-                c0, m0 = score_window(_cut(a[i], k), tgt, hist, sp)
+                c0, m0 = sw(a[i])
                 bar_ok = math.isfinite(c0) and math.isfinite(m0)
             except ValueError:
                 bar_ok = False

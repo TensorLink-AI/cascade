@@ -1,0 +1,654 @@
+"""Owner 2026-12-30 ~07:10 UTC ("why is so fucking slow", "can we have 14 eval
+pods to clear the deck", "i mean on more pods"): lane B judging scales across
+rented pods.
+
+1. The disguise retro scores each past king on its OWN pod in parallel (up to
+   ``max_parallel_pods``), with the one-pod run's copies, order, batches,
+   hidden audit and per-king deadline; the outcome is the one-pod outcome.
+2. The Timestral reference runs on the judge pod (never the shared lane D
+   eval host lock), and the per-window row scoring runs on the pod after the
+   box pulled every forecast; the box verifies a secret sample and only
+   aggregates (:mod:`cascade.laneb_arch.pod_scores`). A job in flight holds
+   its windows on the box disk, not in memory.
+
+Torch-free; fakes play the pods.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import shutil
+import threading
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from cascade.laneb_arch import disguise as DR
+from cascade.laneb_arch import pod_scores as PS
+from cascade.laneb_arch.jobs import Ledger
+from cascade.laneb_arch.pod import PodHandle, PodInfraError
+from cascade.laneb_arch.service import savez_streamed
+from cascade.laneb_arch.stats import (
+    TIMESTRAL,
+    LazyRows,
+    pack,
+    score_half,
+    window_shapes,
+)
+from cascade.shared import disguise as SD
+
+from .test_laneb_arch_disguise import REF, TERMS
+from .test_laneb_arch_service import LEVELS
+
+# ── the pod's row scores, verified by the box ───────────────────────────────
+
+
+def _windows(n_live=30, n_pub=30, seed=0):
+    rng = np.random.default_rng(seed)
+    out = []
+    for i in range(n_live):
+        hist = 10 + np.sin(np.arange(96) / 7.0) + rng.normal(0, .1, 96)
+        tgt = 10 + np.sin(np.arange(96, 112) / 7.0) + rng.normal(0, .1, 16)
+        out.append(("live", {"window_id": f"l{i}", "source": f"s{i % 5}", "h": 16,
+                             "history": hist, "target": tgt, "seasonal_period": 1}))
+    for i in range(n_pub):
+        c = 3 if i % 4 == 0 else 1
+        hist = 5 + rng.normal(0, 1, (c, 200)) if c > 1 else 5 + rng.normal(0, 1, 200)
+        hist[..., :20] = np.nan                       # a scaled (finite-suffix) history
+        tgt = 5 + rng.normal(0, 1, (c, 16) if c > 1 else 16)
+        if i == 5:
+            tgt = np.zeros(16)                        # no scale: unscorable for everyone
+        out.append(("public", {"window_id": f"p{i}", "source": "gift", "family": f"d{i % 3}",
+                               "h": 16, "history": hist, "target": tgt,
+                               "seasonal_period": 4}))
+    return out
+
+
+def _fc(ws, noise, seed, nan_at=()):
+    r = np.random.default_rng(seed)
+    out = []
+    for i, (_h, w) in enumerate(ws):
+        t = np.asarray(w["target"], dtype=np.float64)
+        q = (t + r.normal(0, noise, t.shape))[..., None] + (LEVELS - .5) * .5
+        if i in nan_at:
+            q = q.copy()
+            q[..., 2, 3] = np.nan
+        out.append(q)
+    return out
+
+
+def _pod_dirs(tmp: Path, ws, models: dict):
+    """A pulled job on the box: ``req/histories.npz``, ``out/forecasts.npz``
+    (each model flat), the windows spilled (``score/targets.npz``)."""
+    req, out, sd = tmp / "req", tmp / "out", tmp / "score"
+    for d in (req, out, sd):
+        d.mkdir(parents=True)
+    savez_streamed(req / "histories.npz",
+                   ((f"h{i}", np.asarray(w["history"], dtype=np.float64))
+                    for i, (_h, w) in enumerate(ws)))
+    savez_streamed(out / "forecasts.npz", ((k, pack(v)) for k, v in models.items()))
+    recs = PS.spill([w for _h, w in ws], hist_npz=req / "histories.npz",
+                    tgt_npz=sd / "targets.npz", set_name="main")
+    return req, out, sd, recs
+
+
+def _score(tmp, ws, models, *, workers=1):
+    req, out, sd, recs = _pod_dirs(tmp, ws, models)
+    shapes = window_shapes(recs, 16)
+    sets = [PS.score_set("main", hist="histories.npz", targets="targets.npz",
+                         forecasts="forecasts.npz", windows=recs,
+                         horizons=[s[-2] for s in shapes],
+                         models=[{"key": k} for k in models],
+                         scaled=[h != "live" for h, _w in ws])]
+    PS.write_request(sd, key="job", sets=sets)
+    PS.score_rows(req, out, sd, tmp / "score_out", workers=workers, chunk=16)
+    req_doc = json.loads((sd / "request.json").read_text())
+    table = PS.load(tmp / "score_out" / "scores.npz", req_doc)
+    fcs = {("main", k): LazyRows.open(out / "forecasts.npz", k, shapes) for k in models}
+    return table, recs, fcs
+
+
+def _halves(ws, recs, models, **kw):
+    li = [i for i, (h, _w) in enumerate(ws) if h == "live"]
+    pi = [i for i, (h, _w) in enumerate(ws) if h != "live"]
+    bar, ent, base = models["bar_q"], models["entry_q"], models["base_q"]
+    return [score_half([recs[i] for i in ix], [bar[i] for i in ix], [ent[i] for i in ix],
+                       public=pub, floor=0.05, horizon=16, **kw,
+                       **({"fc_base": [base[i] for i in ix]} if kw else {}))
+            for ix, pub in ((li, False), (pi, True))] + [
+        score_half([recs[i] for i in pi], [bar[i] for i in pi], [ent[i] for i in pi],
+                   public=True, floor=0.05, horizon=16, statistic=TIMESTRAL,
+                   fc_base=[models["tim_q"][i] for i in pi])]
+
+
+def _same(a, b):
+    assert np.array_equal(a.x, b.x) and a.clusters == b.clusters
+    assert (a.dropped, a.bar_faults, a.statistic) == (b.dropped, b.bar_faults, b.statistic)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_pod_scores_aggregate_exactly_as_the_box_and_never_read_a_window(tmp_path,
+                                                                          monkeypatch,
+                                                                          workers):
+    ws = _windows()
+    models = {"bar_q": _fc(ws, 0.6, 1, nan_at=(3, 40)), "entry_q": _fc(ws, 0.1, 2),
+              "base_q": _fc(ws, 0.3, 3), "tim_q": _fc(ws, 0.4, 4)}
+    table, recs, fcs = _score(tmp_path, ws, models, workers=workers)
+    assert len(table) == 4 * len(ws)
+    assert PS.verify(table, windows={"main": recs}, forecasts=fcs) == ""
+    box = [_halves(ws, recs, models), _halves(ws, recs, models, statistic="base_skill")]
+    reads = []
+    real = PS._Store.read
+    monkeypatch.setattr(PS._Store, "read", lambda self, n: reads.append(n) or real(self, n))
+    with PS.active(table):
+        pod = [_halves(ws, recs, models), _halves(ws, recs, models, statistic="base_skill")]
+    for a, b in zip(sum(box, []), sum(pod, []), strict=True):
+        _same(a, b)
+    assert reads == []                     # every (crps, mase) came from the pod's table
+    assert table.used > 0
+
+
+def test_a_forged_or_foreign_score_table_is_never_used(tmp_path):
+    ws = _windows(12, 12)
+    models = {"bar_q": _fc(ws, 0.6, 1), "entry_q": _fc(ws, 0.1, 2)}
+    table, recs, fcs = _score(tmp_path, ws, models)
+    # a pod that shifts its entry's scores on a third of the windows
+    forged = PS.PodScores()
+    for i, (s, mo, j, pos, sc, d) in enumerate(table.entries):
+        code, c, m = table.value(i)
+        if mo == "entry_q" and pos % 3 == 0 and code == PS.OK:
+            c *= 0.9
+        forged.add(s, mo, j, pos, sc, d, code, c, m)
+    assert "score" in PS.verify(forged, windows={"main": recs}, forecasts=fcs,
+                                rng=random.Random(0))
+    # scores of forecasts the box does not hold (the pod scored something else)
+    other = {("main", "bar_q"): _fc(ws, 0.6, 9), ("main", "entry_q"): fcs[("main", "entry_q")]}
+    assert "not the forecast" in PS.verify(table, windows={"main": recs}, forecasts=other,
+                                           rng=random.Random(0))
+    # a forecast the table never saw is a miss: scored on the box as before
+    with PS.active(table):
+        h = score_half(recs[:12], _fc(ws[:12], 0.6, 7), models["entry_q"][:12], public=False,
+                       floor=0.05, horizon=16)
+    _same(h, score_half(recs[:12], _fc(ws[:12], 0.6, 7), models["entry_q"][:12], public=False,
+                        floor=0.05, horizon=16))
+
+
+def test_the_sample_is_the_documented_share_and_never_the_whole_table():
+    t = PS.PodScores()
+    for i in range(50_000):
+        t.add("main", "m", i, i, True, i.to_bytes(16, "little"), PS.OK, 1.0, 1.0)
+    seen = []
+
+    class R:
+        def sample(self, pop, k):
+            seen.append(k)
+            return []
+
+    assert PS.verify(t, windows={}, forecasts={}, rng=R()) == ""
+    assert seen == [5000]                  # 10 % of 50k (min 200, max 20k)
+
+
+def test_spilled_windows_hold_no_arrays_and_read_back_the_same(tmp_path):
+    import tracemalloc
+
+    rng = np.random.default_rng(1)
+    ws = [(h, {**w, "history": np.concatenate([rng.normal(0, 1, np.shape(w["history"])[:-1]
+                                                          + (4000,)), w["history"]], axis=-1)})
+          for h, w in _windows(100, 100)]             # long histories: arrays dominate
+    req = tmp_path / "req"
+    req.mkdir()
+    savez_streamed(req / "histories.npz",
+                   ((f"h{i}", np.asarray(w["history"], dtype=np.float64))
+                    for i, (_h, w) in enumerate(ws)))
+    tracemalloc.start()
+    recs = PS.spill([w for _h, w in ws], hist_npz=req / "histories.npz",
+                    tgt_npz=tmp_path / "t.npz", set_name="main")
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    for (_h, w), r in zip(ws, recs, strict=True):
+        assert np.array_equal(r["history"], w["history"], equal_nan=True)
+        assert np.array_equal(r["target"], w["target"]) and r["window_id"] == w["window_id"]
+        assert r.get("family") == w.get("family") and "target" in r
+    assert window_shapes(recs, 16) == window_shapes([w for _h, w in ws], 16)
+    whole = sum(np.asarray(w["history"]).nbytes + np.asarray(w["target"]).nbytes
+                for _h, w in ws)
+    assert peak < whole / 20               # one window at a time, never the set
+
+
+# ── jobs: the pod scores, the box verifies (end to end) ─────────────────────
+
+
+def _scoring(ctx, log):
+    """Give the job's (fake) pod the score step: push_score / run_score /
+    fetch_file, run by the real :func:`pod_scores.score_rows` on the dirs the
+    pod holds."""
+    real = ctx.transport
+
+    def wrap(pod):
+        tr = real(pod)
+        orig_pull, orig_push = tr.pull, tr.push_dir
+        st: dict = {}
+
+        def push_dir(local, name):
+            st["req"] = Path(local)
+            orig_push(local, name)
+
+        def pull(local):
+            orig_pull(local)
+            st["out"] = Path(local)
+            log.append("pull")
+
+        def push_score(local):
+            log.append("push_score")
+            st["score"] = Path(local)
+
+        def run_score(*, timeout):
+            PS.score_rows(st["req"], st["out"], st["score"], st["out"].parent / "pod_score",
+                          workers=1)
+
+        def fetch_file(remote, local):
+            assert remote == "score_out/scores.npz"
+            shutil.copyfile(st["out"].parent / "pod_score" / "scores.npz", local)
+
+        tr.push_dir, tr.pull = push_dir, pull
+        tr.push_score, tr.run_score, tr.fetch_file = push_score, run_score, fetch_file
+        return tr
+
+    ctx.transport = wrap
+
+
+@pytest.mark.parametrize("mode", ["off", "enforce", "shadow"])
+def test_a_job_scored_on_its_pod_signs_the_row_the_box_would(tmp_path, monkeypatch, mode):
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    rows, used = {}, []
+    real = S._pod_scores
+    monkeypatch.setattr(S, "_pod_scores", lambda *a: used.append(real(*a)) or used[-1])
+    for pod_scores in (False, True):
+        ctx, key, _ = _job_ctx(tmp_path / f"{mode}{pod_scores}", monkeypatch,
+                               mode=mode if mode != "off" else "off")
+        log: list = []
+        if pod_scores:
+            _scoring(ctx, log)
+        assert S.run_job(ctx, key) == "judged"
+        rows[pod_scores] = Ledger(ctx.state).get(key)["row"]
+        if pod_scores:
+            assert log == ["pull", "push_score"]          # targets only after the pull
+    assert used[0] is None and isinstance(used[1], PS.PodScores) and used[1].used > 0
+    assert rows[True] == rows[False]
+
+
+def test_the_job_request_asks_the_pod_for_timestral_on_the_copies(tmp_path, monkeypatch):
+    from cascade.laneb_arch.service import run_job
+
+    from .test_laneb_arch_disguise import _job_ctx
+    from .test_laneb_arch_service import _spy_request
+
+    specs = {}
+    for mode in ("off", "shadow", "enforce"):
+        ctx, key, _ = _job_ctx(tmp_path / mode, monkeypatch, mode=mode)
+        seen: dict = {}
+        _spy_request(ctx, seen)
+        assert run_job(ctx, key) == "judged"
+        specs[mode] = seen["spec"]
+    assert "timestral" not in specs["off"] and "timestral" not in specs["shadow"]
+    assert specs["shadow"]["shadow_dis"]["timestral"]["name"] == "timestral-209m"
+    t = specs["enforce"]["timestral"]
+    assert t["repo"] == "mistralai/Timestral-209M" and len(t["revision"]) == 40
+    assert set(t["files"]) == {"config.json", "model.safetensors"}
+    assert t["idx"] == list(range(specs["enforce"]["n"] - len(t["idx"]),
+                                  specs["enforce"]["n"]))           # the copies, appended
+
+
+def test_an_enforce_job_without_the_pod_s_timestral_is_ours(tmp_path, monkeypatch):
+    from cascade.laneb_arch.service import run_job
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    ctx, key, prov = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    real = ctx.transport
+
+    def drop(pod):
+        tr = real(pod)
+        orig = tr.pull
+
+        def pull(local):
+            orig(local)
+            with np.load(local / "forecasts.npz") as z:
+                arrays = {k: np.array(z[k]) for k in z.files if k != "tim_q"}
+            np.savez(local / "forecasts.npz", **arrays)
+        tr.pull = pull
+        return tr
+
+    ctx.transport = drop
+    st = run_job(ctx, key)
+    job = Ledger(ctx.state).get(key)
+    assert st != "judged" and job.get("row") is None
+    assert "reference_unavailable" in job["error"]
+
+
+# ── Timestral on the pod ────────────────────────────────────────────────────
+
+
+def test_compute_timestral_runs_host_reference_over_the_pinned_local_snapshot(tmp_path):
+    import hashlib
+
+    from cascade.laneb_arch import host_reference as HR
+    from cascade.laneb_arch import pod_job as PJ
+
+    cache = tmp_path / "cache"
+    snap = cache / "org__Tim"
+    snap.mkdir(parents=True)
+    files = {}
+    for f in ("config.json", "model.safetensors"):
+        (snap / f).write_bytes(f.encode() * 3)
+        files[f] = hashlib.sha256((snap / f).read_bytes()).hexdigest()
+    tspec = {"name": "timestral-209m", "repo": "org/Tim", "revision": "a" * 40, "files": files}
+    hists = [np.arange(50.0), np.ones((3, 40))]
+    seen = {}
+
+    def run(argv, **kw):
+        seen["argv"] = argv
+        rep = HR.forecast_file(Path(argv[argv.index("--in") + 1]),
+                               Path(argv[argv.index("--out") + 1]), device="cpu",
+                               forecast=lambda rows, h: np.stack(
+                                   [np.full((h, 9), float(r[-1])) for r in rows]),
+                               snapshot=argv[argv.index("--snapshot") + 1])
+        return SimpleNamespace(returncode=0, stdout=(json.dumps(rep) + "\n").encode(),
+                               stderr=b"")
+
+    q = PJ.compute_timestral(tmp_path / "w", tspec, hists, [8, 5], run=run, cache=cache)
+    assert q.shape == (8 + 3 * 5, 9) and q[0, 0] == 49.0 and q[-1, 0] == 1.0
+    assert seen["argv"][seen["argv"].index("--snapshot") + 1] == str(snap)
+    assert "cascade.laneb_arch.host_reference" in seen["argv"]
+    # a pin the cache cannot meet (and no fetch) is ours, never a model's
+    bad = {**tspec, "files": {**files, "config.json": "0" * 64}}
+    PJ_fetch = PJ.FETCH_PINNED
+    try:
+        PJ.FETCH_PINNED = False
+        with pytest.raises(PJ.TimestralError, match="pin"):
+            PJ.compute_timestral(tmp_path / "w", bad, hists, [8, 5], run=run, cache=cache)
+    finally:
+        PJ.FETCH_PINNED = PJ_fetch
+
+
+def test_host_reference_takes_the_local_snapshot(tmp_path, monkeypatch):
+    import cascade.validator.lane_d_aug_adaptive as A
+    from cascade.laneb_arch import host_reference as HR
+
+    got = {}
+    real = A.honest_forecaster
+
+    def spy(model, **kw):
+        got["repo"], got["runs_on"] = model.repo, model.runs_on
+        return real(model, **kw)
+
+    monkeypatch.setattr(A, "honest_forecaster", spy)
+    inp = tmp_path / "in.npz"
+    savez_streamed(inp, HR.request_items([{"history": np.arange(10.0)}], [4], "timestral-209m"))
+    rep = HR.forecast_file(inp, tmp_path / "out.npz", device="cpu", snapshot="/snap/x",
+                           forecast=lambda rows, h: np.zeros((len(rows), h, 9)))
+    assert rep["ok"] and got == {"repo": "/snap/x", "runs_on": "lane_d_eval_host"}
+
+
+# ── the retro fan-out ───────────────────────────────────────────────────────
+
+
+class _RetroPods:
+    """Lium + the judge pods of a retro, played: each pod forecasts its
+    request's windows per (window, king slot) from the true targets (so a
+    king's forecasts never depend on which pod ran it), the reference as
+    ``ref_q`` and, when asked, Timestral as ``tim_q``; then scores them
+    (``score_rows``) when the box pushes the targets."""
+
+    NOISE = {"ref": 0.8, "k0": 0.4, "k1": 1.5, "k2": 0.15, "k3": 0.3, "tim": 0.5}
+
+    def __init__(self, targets, *, fail_push=None, barrier=None):
+        self.targets, self.fail_push, self.barrier = targets, fail_push, barrier
+        self.rented, self.terminated, self.reqs = [], [], []
+        self.alive = self.peak = 0
+        self.lock = threading.Lock()
+
+    # provider
+    def rent(self, *, sku, image, label, ttl_s=None):
+        with self.lock:
+            h = PodHandle(pod_id=f"pod{len(self.rented)}", host="10.0.0.1", port=22)
+            self.rented.append((h.pod_id, ttl_s))
+            self.alive += 1
+            self.peak = max(self.peak, self.alive)
+        return h
+
+    def terminate(self, pod_id):
+        with self.lock:
+            if pod_id not in self.terminated:
+                self.terminated.append(pod_id)
+                self.alive -= 1
+
+    # transport
+    def transport(self, pod):
+        return _RetroPod(self, pod)
+
+
+def _hk(h):
+    import hashlib
+
+    return hashlib.sha256(np.asarray(h, dtype=np.float64).tobytes()).hexdigest()
+
+
+class _RetroPod:
+    def __init__(self, farm, pod):
+        self.farm, self.pod, self.st = farm, pod, {}
+
+    def push_code(self, bundle, head):
+        if self.farm.fail_push == self.pod.pod_id:
+            raise PodInfraError("push_code rc=255")
+
+    def hello(self):
+        from .test_laneb_arch_service import FakeTransport
+
+        return FakeTransport(self.pod, {}, "ok").hello()
+
+    def push_dir(self, local, name):
+        self.st["req"] = Path(local)
+        self.farm.reqs.append(json.loads((Path(local) / "request.json").read_text()))
+
+    def run_job(self, *, timeout):
+        if self.farm.barrier is not None:
+            self.farm.barrier.wait()
+
+    def pull(self, local):
+        req = self.st["req"]
+        spec = json.loads((req / "request.json").read_text())
+        with np.load(req / "histories.npz") as z:
+            hs = [np.array(z[f"h{i}"]) for i in range(spec["n"])]
+
+        def fc(name):
+            out = []
+            for h, hz in zip(hs, spec["horizons"], strict=True):
+                t = np.asarray(self.farm.targets[_hk(h)], dtype=np.float64)[..., :hz]
+                r = np.random.default_rng(int(_hk(h)[:8], 16) + sum(map(ord, name)))
+                out.append((t + r.normal(0, self.farm.NOISE[name], t.shape))[..., None]
+                           + (LEVELS - .5) * .5)
+            return pack(out)
+
+        arrays = {"ref_q": fc("ref")}
+        kings = {}
+        for k in spec["retro"]["kings"]:
+            arrays[f"{k['slot']}_q"] = fc(k["slot"])
+            kings[k["slot"]] = {"ok": True, "audit_n": len(spec["retro"]["audit"])}
+        if spec.get("timestral"):
+            arrays["tim_q"] = fc("tim")
+        local.mkdir(parents=True, exist_ok=True)
+        np.savez(local / "forecasts.npz", **arrays)
+        (local / "reply.json").write_text(json.dumps(
+            {"schema": "laneb-arch-reply/2", "job_key": spec["job_key"], "kings": kings,
+             "ref": {"ok": True, "walls": [1.0]}}))
+        self.st["out"] = Path(local)
+
+    def push_score(self, local):
+        self.st["score"] = Path(local)
+
+    def run_score(self, *, timeout):
+        PS.score_rows(self.st["req"], self.st["out"], self.st["score"],
+                      self.st["out"].parent / "pod_score", workers=1)
+
+    def fetch_file(self, remote, local):
+        shutil.copyfile(self.st["out"].parent / "pod_score" / "scores.npz", local)
+
+    def scrub(self):
+        pass
+
+
+def _retro_setup(tmp_path, *, pods, fail_push=None, barrier=None, n_kings=3):
+    from cascade.laneb_arch.artifact import check_entry
+
+    from .test_laneb_arch_disguise import _copies, _disp
+    from .test_laneb_arch_service import CFG, _entry
+    from .test_laneb_arch_service import _ctx as _svc_ctx
+
+    v, d, (A, B, C) = _disp(tmp_path / "v", "enforce")
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, disguise_min_per_family=20,
+                                       max_parallel_pods=pods), state_dir=d.rt.state_dir)
+    DR.begin(v.state, settlement=900, genesis=REF)
+    wins = _copies(40)
+    targets = {_hk(w["history"]): w["target"] for w in wins}
+    farm = _RetroPods(targets, fail_push=fail_push, barrier=barrier)
+    digests = [A, B, C, "e" * 64][:n_kings]
+    kings = []
+    for i, dg in enumerate(digests):
+        kd = _entry(tmp_path / "kings" / f"e{i}")
+        kings.append((f"k{i}", dg, kd, check_entry(kd, CFG, param_cap=10 ** 12,
+                                                   contexts=(4096,))))
+    ctx, _key, _ = _svc_ctx(tmp_path / "svc")
+    ctx.transport = farm.transport
+    d.provider = farm
+    d.job_context = lambda *a, **k: ctx
+    d._retro_build = lambda p, crowns, ref: {"wins": wins, "hidden": None, "commitment": None,
+                                            "kings": kings, "crash": {}, "keep": set()}
+    d.host = SimpleNamespace(reference=lambda *a, **k: pytest.fail("never the eval host"))
+    p = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64, terms=TERMS,
+                        lane_d_cfg=SimpleNamespace(horizon=16, contexts=(4096,)),
+                        bar=SimpleNamespace(lane_d_dir=ctx.bar.lane_d_dir))
+    return v, d, p, farm, DR.crown_chain(v.state, genesis=REF)
+
+
+def _strip(out):
+    return {k: v for k, v in out.items() if k not in ("pods",)}
+
+
+def test_the_retro_runs_one_king_per_pod_and_decides_as_one_pod_does(tmp_path):
+    one = _retro_setup(tmp_path / "one", pods=1)
+    fan = _retro_setup(tmp_path / "fan", pods=3, barrier=threading.Barrier(3, timeout=20))
+    outs = {}
+    for name, (v, d, p, farm, crowns) in (("one", one), ("fan", fan)):
+        outs[name] = d._retro_run(p, v.state, crowns, REF)
+        assert outs[name]["state"] == SD.COMPLETE
+        assert sorted(farm.terminated) == sorted(pid for pid, _t in farm.rented)
+    assert _strip(outs["one"]) == _strip(outs["fan"])
+    farm = fan[3]
+    assert len(farm.rented) == 3 and farm.peak == 3          # three pods at once
+    by_pod = sorted(farm.reqs, key=lambda r: r["retro"]["shard"])
+    assert [[k["slot"] for k in r["retro"]["kings"]] for r in by_pod] == [["k0"], ["k1"],
+                                                                          ["k2"]]
+    assert [bool(r.get("timestral")) for r in by_pod] == [False, False, True]
+    assert all(r["base"] is None for r in by_pod)            # the replay never reads it
+    # every pod the same copies, order, batches, audit and per-king deadline
+    same = ("n", "horizons", "order", "ids")
+    assert all({k: r[k] for k in same} == {k: by_pod[0][k] for k in same} for r in by_pod)
+    assert len({json.dumps({k: v for k, v in r["retro"].items() if k not in
+                            ("kings", "shard")}, sort_keys=True) for r in by_pod}) == 1
+    assert [x["pod_scores"] for x in outs["fan"]["pods"]] == [True, True, True]
+    assert one[3].peak == 1 and len(one[3].rented) == 1
+    rec = DR.run_record(fan[0].state)
+    assert len(rec["pods"]) == 3 and all(r["terminated"] for r in rec["pods"].values())
+
+
+def test_a_failed_pod_makes_the_attempt_incomplete_and_stops_its_siblings(tmp_path):
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3, fail_push="pod1")
+    out = d._retro_run(p, v.state, crowns, REF)
+    assert out["state"] == SD.INCOMPLETE and "push_code" in out["why"]
+    assert sorted(farm.terminated) == sorted(pid for pid, _t in farm.rented)
+    assert farm.alive == 0
+
+
+def test_every_retro_pod_is_terminated_at_the_wall_and_by_the_startup_sweep(tmp_path):
+    from cascade.laneb_arch.service import terminate_leftovers
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    rec = DR.run_record(v.state)
+    rec["pods"] = {f"x{i}": {"pod_id": f"x{i}", "host": "h", "port": 22,
+                             "terminated": i == 2} for i in range(3)}
+    rec["pod"] = dict(rec["pods"]["x1"])
+    d._retro_stop()
+    assert sorted(farm.terminated) == ["x0", "x1"]
+    assert all(r["terminated"] for r in rec["pods"].values()) and rec["pod"]["terminated"]
+    farm.terminated.clear()
+    for r in rec["pods"].values():
+        r["terminated"] = False
+    assert terminate_leftovers(v.state, farm, lambda: None, spare_retro=True) == 0
+    assert terminate_leftovers(v.state, farm, lambda: None, spare_retro=False) == 3
+    assert sorted(farm.terminated) == ["x0", "x1", "x2"]
+
+
+def test_each_retro_pod_rental_carries_its_own_bound(tmp_path):
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    assert d._retro_run(p, v.state, crowns, REF)["state"] == SD.COMPLETE
+    cfg = d.rt.cfg
+    from cascade.laneb_arch.dispatch import RETRO_BOUND_MARGIN_S
+    from cascade.laneb_arch.service import timestral_allowance_s
+
+    want = DR.retro_pod_timeout_s(cfg, 80, 1) + RETRO_BOUND_MARGIN_S + 3600.0
+    ttls = sorted(t for _p, t in farm.rented)
+    assert ttls == [want, want, want + timestral_allowance_s(80)]
+    # the pod stops its own Timestral run before the box's bound
+    (tim,) = [r["timestral"] for r in farm.reqs if r.get("timestral")]
+    assert tim["timeout_s"] < timestral_allowance_s(80)
+
+
+def test_a_fanned_out_attempt_a_killed_box_pulled_is_rescued_without_a_pod(tmp_path,
+                                                                          monkeypatch):
+    import cascade.laneb_arch.dispatch as D
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    first = d._retro_run(p, v.state, crowns, REF)
+    # the same attempt, the box killed after every pull (its dir survives)
+    v2, d2, p2, farm2, crowns2 = _retro_setup(tmp_path / "again", pods=3)
+    real_rm = shutil.rmtree
+
+    def keep(path, *a, **k):
+        if "laneb_disguise_retro_" in str(path):
+            return None
+        return real_rm(path, *a, **k)
+
+    def killed(*a, **k):
+        raise SystemExit("OOM-killed")
+
+    monkeypatch.setattr(D.shutil, "rmtree", keep)
+    d2._retro_score = killed
+    try:
+        with pytest.raises(SystemExit):
+            d2._retro_run(p2, v2.state, crowns2, REF)
+    finally:
+        monkeypatch.undo()
+        del d2._retro_score
+    saved = sorted(Path(d2.cfg.work_dir).glob("laneb_disguise_retro_*"))
+    assert len(saved) == 1 and (saved[0] / "s2" / "scores.npz").is_file()
+    n_rented = len(farm2.rented)
+    d2.prepare = lambda b, chain, force=False: p2
+    d2.chain_factory = lambda: None
+    out = d2._retro_run(SimpleNamespace(boundary=1800), v2.state, crowns2, REF)
+    assert out["rescued_from"] == str(saved[0]) and len(farm2.rented) == n_rented
+    assert _strip({k: v for k, v in out.items() if k != "rescued_from"}) == _strip(first)
+    assert [x["pod_scores"] for x in out["pods"]] == [True, True, True]
+
+
+def test_the_shard_rule():
+    assert [DR.shard_count(k, 6) for k in (0, 1, 6, 7)] == [1, 1, 6, 6]
+    assert DR.shard_kings(list("abcdefg"), 3) == [["a", "d", "g"], ["b", "e"], ["c", "f"]]
+    assert DR.TIMESTRAL_SHARD(3) == 2                # the pod with the fewest kings
