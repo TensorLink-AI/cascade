@@ -948,6 +948,21 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     original verdict, nothing burns, the lane un-holds, and a CRIT
     `lane_d_disguise_retro_stuck cause=wall` is logged. A step whose scoring
     completed on the wall settlement is replayed, not discarded.
+  - **Measured work (owner 2026-12-30, reaudit 1159e M4 and M1 residual).**
+    Each step records its measured work beside the state (`retro_work.json`:
+    chunk calls left, measured seconds a call, calls scored that step). Past
+    the wall, a run that is making steady progress (its last step scored
+    something and it never re-pinned its copies) and whose measured remaining
+    work fits before TWICE the wall is not walled yet
+    (`lane_d_disguise_retro_wall_extended`), so an honest slow eval host is
+    not walled into the status quo; a stuck or churning run still is, and
+    nothing waits past twice the wall. At the wall, a step the measured work
+    says cannot complete is not run at all (nothing is spent on a step that
+    would be discarded; `skipped = "wall"`).
+  - The signed `extensions["disguise_retro"]` carries the run record's
+    documented keys only (`RETRO_EXTENSION_KEYS`: all public boundaries,
+    pins, counts and the draw commitment; recovery restores the record from
+    it).
   - The eval host serves the pinned public cut to a retro king at any armed
     context. The cut windows do not depend on the context, so a past king
     at a context nothing judged at the pin boundary is still scored. The wall is the

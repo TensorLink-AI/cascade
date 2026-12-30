@@ -201,6 +201,54 @@ def reply_bytes(rows: int, models: int) -> int:
     return int(rows) * int(models) * 9 * 8
 
 
+# ── box: the boundary's pull gate (audit 1162 M3, jobs) ─────────────────────
+
+JOB_SCORE_WAIT_S = 1200.0
+
+
+class PullGate:
+    """Audit 1162 M3 residual: a boundary's jobs share windows (the public
+    half is every job's), so no job's targets reach its pod while another job
+    of the boundary that is IN FLIGHT (its pod rented) has not pulled its
+    forecasts yet. A job that pulled waits (at most ``timeout``) for the jobs
+    in flight at that moment; otherwise the box scores it."""
+
+    def __init__(self) -> None:
+        self._cv = threading.Condition()
+        self._unpulled: set[str] = set()
+        self._at_pull: dict[str, set[str]] = {}
+
+    def started(self, key: str) -> None:
+        with self._cv:
+            self._unpulled.add(str(key))
+
+    def pulled(self, key: str) -> None:
+        with self._cv:
+            self._unpulled.discard(str(key))
+            self._at_pull[str(key)] = set(self._unpulled)
+            self._cv.notify_all()
+
+    def finished(self, key: str) -> None:
+        with self._cv:
+            self._unpulled.discard(str(key))
+            self._cv.notify_all()
+
+    def wait_others(self, key: str, timeout: float = JOB_SCORE_WAIT_S) -> bool:
+        """True once every job that was in flight when this one pulled has
+        pulled (or ended); False after ``timeout``."""
+        import time
+
+        with self._cv:
+            waiting = set(self._at_pull.get(str(key), self._unpulled)) - {str(key)}
+            end = time.monotonic() + float(timeout)
+            while waiting & self._unpulled:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return False
+                self._cv.wait(left)
+            return True
+
+
 # ── box: the Timestral spot check (audit M5) ────────────────────────────────
 
 TIM_SPOT_MIN = 16
@@ -672,7 +720,7 @@ def score_rows(req: Path, out: Path, score: Path, dest: Path, *, workers: int | 
     return {"ok": True, "entries": int(sum(len(g) for g in merged.values()))}
 
 
-__all__ = ["near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
+__all__ = ["PullGate", "near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
            "spot_tolerance", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
            "tim_spot_check", "near_steps", "near_threshold", "SpilledRecord", "active", "current", "digest", "load",
            "score_one", "score_rows", "score_set", "spill", "verify", "write_request",

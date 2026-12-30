@@ -1201,16 +1201,24 @@ class ValidatorRunner(
 
     def _laneb_arch_tick(self, client: object) -> None:
         """Lane B v2 Track A: hand the current settlement boundary to the
-        judge dispatcher's thread (once per boundary; never while lane D's
-        step runs, so the two never share the eval host or the box's memory).
-        No dispatcher ⇒ nothing. Never raises."""
+        judge dispatcher's thread (once per boundary). Owner 2026-12-30: also
+        while lane D's step runs, when the dispatcher needs no exclusive
+        eval-host lock (``beside_lane_d``: since #1162 the Timestral reference
+        runs on the judge pods and every lane B eval-host call yields to lane
+        D's priority on the shared lock) and the box has at least
+        :data:`LANEB_BESIDE_LANE_D_MIN_AVAIL` of memory available (the box
+        memory budget guard). No dispatcher ⇒ nothing. Never raises."""
         d = self.laneb_arch_dispatch
         if d is None:
             return
         try:
             w = self._lane_d_worker
             if w is not None and w.running:
-                return
+                if not getattr(d, "beside_lane_d", False):
+                    return
+                avail = _mem_available_bytes()
+                if avail is None or avail < LANEB_BESIDE_LANE_D_MIN_AVAIL:
+                    return
             d.submit(self._reassert_boundary(int(client.current_block())))  # type: ignore[attr-defined]
         except Exception as e:  # noqa: BLE001 — lane B must never reach the weight loop
             log.warning("lane B arch tick failed: %s", e)
@@ -2018,3 +2026,21 @@ def build_runner(
         private_eval_timeout_s=private_eval_timeout_s,
         activation_store=activation_store, netconfig=netconfig,
     )
+
+
+# Owner 2026-12-30: lane B may run beside a lane D step only with this much box
+# memory available (the 7.9 GB box; lane B's own jobs hold their windows on disk)
+LANEB_BESIDE_LANE_D_MIN_AVAIL = 3 * 2 ** 30
+
+
+def _mem_available_bytes() -> int | None:
+    """``MemAvailable`` from ``/proc/meminfo`` (None when unreadable: lane B
+    then waits for lane D, as before)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None

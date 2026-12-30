@@ -1365,6 +1365,23 @@ class LaneDInputsSource:
         spent = last = 0.0
         order = sorted(todo, key=lambda d: (d != str(ref), int(fails.get(d, 0)) > 0
                                             or int(tries.get(d, 0)) > 0, d))
+        # reaudit 1159e M1 residual: at the wall a step that cannot complete
+        # would be discarded: no eval-host time is spent on it (unless the
+        # measured work extends the wall, M4)
+        mode = "enforce" if LDD.enforced(ld) else "shadow"
+        prev = LDD.retro_work(self.state_path)
+        n_wall = LDD.wall_peek(self.state_path, mode, boundary)
+        wall = int(getattr(ld, "disguise_retro_max_boundaries", 4) or 4)
+        if prev and n_wall >= wall and LDD.steps_needed(ld, prev) > 1 \
+                and not LDD.wall_extended(ld, self.state_path, n_wall, mode=mode):
+            log.error("lane_d_disguise_retro_stuck boundary=%s cause=wall: %d call(s) left "
+                      "need %d steps; nothing scored at the wall", boundary,
+                      int(prev.get("calls_left") or 0), LDD.steps_needed(ld, prev))
+            ask = None
+            rec["skipped"] = "wall"
+        calls = 0
+        call_s = 0.0
+        left = 0
         for dg in order:
             got_rows: list = []
             done = True
@@ -1382,6 +1399,8 @@ class LaneDInputsSource:
                     except Exception as e:  # noqa: BLE001 — retried next step
                         got = {"ok": False, "code": "transport", "detail": type(e).__name__}
                     took = time.monotonic() - t0
+                    calls += 1
+                    call_s += took
                     y = float(getattr(self, "_retro_yield_s", 0.0) or 0.0)
                     if y > 0.0:
                         time.sleep(y)               # lane B's turn between chunks
@@ -1418,6 +1437,7 @@ class LaneDInputsSource:
                             failed = True       # this digest waits for the next step
                 if hit is None:
                     done = False
+                    left += 1
                     continue
                 got_rows += list(hit.get("rows") or [])
                 if hit.get("fault"):
@@ -1441,6 +1461,12 @@ class LaneDInputsSource:
         LDD.retro_fails_store(self.state_path, fails)
         rec["complete"] = not rec["pending"]
         rec["seconds"] = round(spent, 1)
+        # reaudit 1159e M4: the measured work (the wall reads it)
+        spc = call_s / calls if calls else float(prev.get("sec_per_call") or 0.0)
+        rec["calls_left"], rec["sec_per_call"] = int(left), round(spc, 3)
+        LDD.retro_work_store(self.state_path, {"pin": int(pin["boundary"]), "calls_left": left,
+                                               "sec_per_call": spc,
+                                               "fresh": int(rec["fresh"])})
         log.warning("lane_d_disguise_retro_progress boundary=%s pinned=%s complete=%s "
                     "pending=%d absent=%d seconds=%.0f", boundary, pin["boundary"],
                     rec["complete"], len(rec["pending"]), len(absent), spent)

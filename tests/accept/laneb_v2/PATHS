@@ -109,3 +109,6 @@ tests/unit/test_laneb_retro_memory.py
 # Owner 2026-12-30: the retro fans out (one king per pod), Timestral on the judge pod,
 # the pod scores its windows and the box verifies a secret sample (pod_scores.py)
 tests/unit/test_laneb_fanout.py
+# Owner 2026-12-30 "fix all these issues": disguise retro hardening (rescue budget, lane D
+# measured wall, pull gate, lane B beside lane D)
+tests/unit/test_retro_hardening.py

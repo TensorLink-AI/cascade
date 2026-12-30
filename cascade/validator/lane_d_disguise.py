@@ -1174,6 +1174,8 @@ def clear_retro_pin(state_path) -> None:
         return
     with contextlib.suppress(OSError):
         _pin_path(state_path).unlink()
+    with contextlib.suppress(OSError):
+        (record_dir(state_path) / WORK_FILE).unlink()     # the measured work is of these copies
     shutil.rmtree(_retro_cache_dir(state_path), ignore_errors=True)
 
 
@@ -1320,7 +1322,7 @@ def shadow_retro_mark(state_path, boundary: int, *, complete: bool) -> None:
     p, doc = _shadow_doc(state_path)
     if complete:
         doc = {"ok_boundary": int(boundary), "seen": []}
-        for f in ("retro_shadow_tries.json", "retro_shadow_wall.json"):
+        for f in ("retro_shadow_tries.json", "retro_shadow_wall.json", WORK_FILE):
             with contextlib.suppress(OSError):     # re-audit 3 (L-a): a fresh run's counters
                 (record_dir(state_path) / f).unlink()
         clear_retro_pin(state_path)                # re-audit 4 (N1): and fresh copies
@@ -1480,9 +1482,24 @@ def burned(state: Mapping) -> dict[str, str]:
     return dict((rec or {}).get("burned") or {})
 
 
+# reaudit 1159e L-b: the signed ``extensions["disguise_retro"]`` carries the run
+# record's documented keys only (all public: boundaries, block-hash pins, the
+# draw commitment, counts; recovery restores the record from it, so every key
+# the run record has is listed); anything else stays off the signed report
+RETRO_EXTENSION_KEYS = frozenset({"schema", "state", "started_at", "attempts", "outcome",
+                                  "burned", "tries", "wall", "counters", "applied_at",
+                                  "swap", "court_burned", "registry_sha256"})
+
+
 def extension(state: Mapping) -> dict | None:
     rec = record(state)
-    return None if rec is None else json.loads(json.dumps(rec, allow_nan=False))
+    if rec is None:
+        return None
+    extra = sorted(set(rec) - RETRO_EXTENSION_KEYS)
+    if extra:
+        log.warning("lane_d_disguise_retro_extension dropped unknown keys %s", extra)
+    return json.loads(json.dumps({k: v for k, v in rec.items() if k in RETRO_EXTENSION_KEYS},
+                                 allow_nan=False))
 
 
 def _plain(o):
@@ -1570,12 +1587,90 @@ def wall_steps(state: dict | None, state_path, mode: str, boundary: int) -> int:
     return sum(1 for x in seen if x > seen[0] and x <= b)
 
 
+WORK_FILE = "retro_work.json"
+
+
+def retro_work(state_path) -> dict:
+    """Reaudit 1159e M4: the retro's measured work after its last step
+    (:meth:`.lane_d_inputs.LaneDInputs._retro_half`): ``calls_left`` (chunk
+    calls still to score), ``sec_per_call`` (measured), ``fresh`` (calls
+    scored that step), ``pin`` (the pinned boundary)."""
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        got = json.loads((record_dir(state_path) / WORK_FILE).read_text(encoding="utf-8"))
+        if isinstance(got, dict):
+            return got
+    return {}
+
+
+def retro_work_store(state_path, doc: Mapping) -> None:
+    p = record_dir(state_path) / WORK_FILE
+    with contextlib.suppress(OSError, TypeError, ValueError):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.parent / ".retro_work.tmp"
+        tmp.write_text(json.dumps(dict(doc), sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+
+
+def steps_needed(cfg, work: Mapping) -> int:
+    """How many more steps the measured work needs (>= 1)."""
+    budget = max(1.0, float(getattr(cfg, "disguise_retro_step_seconds", 2400) or 2400))
+    spc = float(work.get("sec_per_call") or 0.0)
+    left = int(work.get("calls_left") or 0)
+    if left <= 0:
+        return 1
+    per = max(1, int(budget // spc)) if spc > 0 else left
+    return max(1, -(-left // per))
+
+
+def wall_extended(cfg, state_path, n: int, *, state: Mapping | None = None,
+                  mode: str = "enforce") -> bool:
+    """Reaudit 1159e M4: past ``disguise_retro_max_boundaries`` the wall
+    waits while the run is making steady progress (its last step scored
+    something and the run never re-pinned its copies) and its measured
+    remaining work fits before the HARD wall (twice the configured one): an
+    honest slow eval host is never walled into the status quo, a stuck or
+    churning one still is, and nothing waits forever."""
+    wall = int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4)
+    work = retro_work(state_path)
+    if n < wall or not work or int(work.get("fresh") or 0) <= 0:
+        return False
+    if state is None and mode == "enforce":
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            state = json.loads(Path(state_path).read_text(encoding="utf-8"))
+    if len(_counters(dict(state or {}), state_path, mode).get("pins") or []) > 1:
+        return False                                  # a re-pinned run is not steady
+    return n + steps_needed(cfg, work) - 1 < 2 * wall
+
+
+def wall_peek(state_path, mode: str, boundary: int) -> int:
+    """:func:`wall_steps` read only (the inputs, before the settlement step:
+    reaudit 1159e M1 residual)."""
+    b = int(boundary)
+    try:
+        if mode == "enforce":
+            st = json.loads(Path(state_path).read_text(encoding="utf-8"))
+            rec = record(st or {})
+            prior = [int(x) for x in (rec or {}).get("wall") or []] if rec else []
+            if rec is None:
+                return 0
+        else:
+            doc = json.loads((record_dir(state_path) / "retro_shadow_wall.json").read_text(
+                encoding="utf-8"))
+            prior = [int(x) for x in (doc or {}).get("seen") or []]
+    except (OSError, ValueError, TypeError):
+        return 0
+    seen = sorted({*prior, b})
+    return sum(1 for x in seen if x > seen[0] and x <= b)
+
+
 def wall_outcome(*, cfg, state: dict | None, state_path, mode: str, boundary: int,
                  king_d: str) -> dict | None:
     """The status quo once the retro reaches ``disguise_retro_max_boundaries``
     settlements after its first (CRIT ``lane_d_disguise_retro_stuck
-    cause=wall``), else None. Never raises: an unreadable chain still keeps
-    every original verdict."""
+    cause=wall``), else None; past it, a run still making measured progress
+    that fits before twice that is not walled yet (:func:`wall_extended`,
+    reaudit 1159e M4). Never raises: an unreadable chain still keeps every
+    original verdict."""
     wall = int(getattr(cfg, "disguise_retro_max_boundaries", 4) or 4)
     try:
         n = wall_steps(state, state_path, mode, boundary)
@@ -1583,6 +1678,12 @@ def wall_outcome(*, cfg, state: dict | None, state_path, mode: str, boundary: in
         log.error("lane_d_disguise_retro_wall_failed %s", type(e).__name__)
         return None
     if n < wall:
+        return None
+    if wall_extended(cfg, state_path, n, state=state, mode=mode):
+        log.warning("lane_d_disguise_retro_wall_extended boundary=%s n=%d wall=%d (hard %d): "
+                    "the run is making progress (%s)", boundary, n, wall, 2 * wall,
+                    {k: retro_work(state_path).get(k) for k in ("calls_left", "sec_per_call",
+                                                                 "fresh")})
         return None
     try:
         idx = crown_index(state_path)

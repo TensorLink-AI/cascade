@@ -1266,8 +1266,13 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
         f = Path(out) / "forecasts.npz"
     if not wins or not f.is_file():
         return
-    (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
-                      name=f.name)
+    try:
+        (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
+                          name=f.name)
+    except PodInfraError:
+        if mode == "enforce":
+            raise
+        return                                   # shadow: _Disguise records it
     if not q:
         return                                   # _Disguise: reference_unavailable / recorded
     try:
@@ -1384,6 +1389,9 @@ def run_job(ctx: JobContext, key: str) -> str:
         disk = PS.DiskReservation(ctx.work, key, job_reply_bytes(tmp / "req"))
         run_s = (ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0)
                  + _timestral_bound(tmp / "req"))
+        gate = (ctx.extra or {}).get("pull_gate")
+        if gate is not None:
+            gate.started(str(tmp))                # audit 1162 M3: in flight, unpulled
         if pod is None:
             try:
                 kw = {}
@@ -1433,9 +1441,16 @@ def run_job(ctx: JobContext, key: str) -> str:
         disk.reduce(disk.nbytes)                  # re-audit N4: the bytes are on disk now
         # owner 2026-12-30 (.pod_scores): the pod scores every window AFTER this
         # pull; the box verifies a secret sample and only aggregates. Any
-        # failure: the box scores the job itself, as before
-        table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod) \
-            if not defence else None
+        # failure: the box scores the job itself, as before. Audit 1162 M3:
+        # only once every job of the boundary in flight has pulled too
+        table = None
+        if gate is not None:
+            gate.pulled(str(tmp))
+        if not defence and (gate is None or gate.wait_others(str(tmp))):
+            table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod)
+        elif not defence:
+            _log.warning("lane B arch: %s: a sibling job still forecasts; the box scores it",
+                         key)
         # audit L3: the pod's work is done; it is never billed while the verdict
         # waits for the box lock
         _release(ctx, led, pod, key)
@@ -1489,6 +1504,9 @@ def run_job(ctx: JobContext, key: str) -> str:
     finally:
         if pod is not None:
             _release(ctx, led, pod, key)
+        g = (ctx.extra or {}).get("pull_gate")
+        if g is not None:
+            g.finished(str(tmp))
         ctx.persist()
         shutil.rmtree(tmp, ignore_errors=True)
         if disk is not None:
@@ -1526,7 +1544,8 @@ def _forecasts(out: Path, shapes, *keys, lazy: bool | str = False,
     of ``shapes``; ``None`` for an absent key, ``False`` for one that does
     not hold exactly those windows. ``lazy`` (owner 2026-12-29, the lane D
     cut): each key a :class:`.stats.LazyRows` (every window read from the
-    file when used, the same float64 values), else read whole as before.
+    file when used, the same float64 values); a key that cannot be read so
+    is :class:`.pod.PodInfraError` (audit 1161 LOW-1: never read whole).
     ``lazy = "strict"`` (2026-12-30, the box OOM: the retro read an 11.3 GB
     reply whole): a key that cannot be read lazily (not a stored C-order
     float64 member) is ``ValueError`` (ours, retried), never read whole."""
@@ -1539,13 +1558,15 @@ def _forecasts(out: Path, shapes, *keys, lazy: bool | str = False,
                 got.append(None)
                 continue
             q = LazyRows.open(out / name, k, shapes)
-            if q is None and lazy == "strict":
-                raise ValueError(f"{name}: {k} is not a stored (sum C_i h_i, 9) float64 "
-                                 "member of these windows (never read whole)")
             if q is None:
-                with np.load(out / name, allow_pickle=False) as z:
-                    q = unpack(np.array(z[k]), shapes)
-            got.append(False if q is None else q)
+                # audit 1161 LOW-1: never read whole (a reply is up to ~11 GB):
+                # ours, retried (the pod writes stored members of these windows)
+                why = (f"{name}: {k} is not a stored (sum C_i h_i, 9) float64 member of "
+                       "these windows (never read whole)")
+                if lazy == "strict":
+                    raise ValueError(why)
+                raise PodInfraError(why)
+            got.append(q)
         return got
     got = []
     with np.load(out / name, allow_pickle=False) as z:
@@ -1894,8 +1915,12 @@ class _Disguise:
             # owner 2026-12-29 (the lane D cut, box memory): read per copy
             with np.load(f, allow_pickle=False) as z:
                 names = list(z.files)
-            for k, u in zip(names, _forecasts(f.parent, shapes, *names, lazy=True,
-                                              name=f.name), strict=True):
+            for k in names:
+                try:
+                    (u,) = _forecasts(f.parent, shapes, k, lazy=True, name=f.name)
+                except PodInfraError as e:            # shadow: recorded, never a failure
+                    self.pod[f"{k}_read"] = str(e)[:200]
+                    continue
                 if u:
                     got[k] = u
         self._shadow_tim = got.get("tim_q")

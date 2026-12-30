@@ -544,6 +544,12 @@ def _retro_setup(tmp_path, *, pods, fail_push=None, barrier=None, n_kings=3, fai
         kings.append((f"k{i}", dg, kd, check_entry(kd, CFG, param_cap=10 ** 12,
                                                    contexts=(4096,))))
     ctx, _key, _ = _svc_ctx(tmp_path / "svc")
+    # audit 1161 LOW-3: the saved reference is checked against the pin
+    import hashlib
+
+    pin = {**d.rt.cfg.reference, "config_sha256": hashlib.sha256(
+        (ctx.bar.lane_d_dir / "config.json").read_bytes()).hexdigest()}
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, reference=pin), state_dir=d.rt.state_dir)
     ctx.transport = farm.transport
     d.provider = farm
     d.job_context = lambda *a, **k: ctx

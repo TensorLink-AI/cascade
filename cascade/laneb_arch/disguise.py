@@ -1230,7 +1230,7 @@ def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings
     shapes = window_shapes(list(ordered), horizon)
     keys = ["ref_q", "base_q", *[f"{s}_q" for s, _d in kings]]
     # 2026-12-30 07:43 the live validator was OOM-killed reading an 11.3 GB
-    # retro reply whole (8 models x 36k copies): every model is read per
+    # retro reply whole (8 models x 10,627 copies): every model is read per
     # window from the stored npz member (.stats.LazyRows), never at once
     got = dict(zip(keys, _forecasts(out, shapes, *keys, lazy="strict"), strict=True))
     if need_ref and (not got["ref_q"] or entry_forecast_problem(got["ref_q"], shapes)
@@ -1329,6 +1329,9 @@ def shadow_retro_done(state_dir, boundary: int) -> None:
     p, doc = _shadow_doc(state_dir)
     doc = {k: v for k, v in doc.items() if k != "run_seen"}    # re-audit 4: the next run's wall
     _atomic(p, {**doc, "ok_seen": int(doc.get("seen") or 0), "ok_boundary": int(boundary)})
+    # reaudit 1159c L-a: the next shadow run counts its own king refusals
+    with contextlib.suppress(OSError):
+        (Path(state_dir) / SIDE_DIR / "retro_tries.json").unlink()
 
 
 __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RUN_KEY",
