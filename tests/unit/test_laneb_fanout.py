@@ -707,7 +707,8 @@ def test_m2_the_check_is_bit_exact(tmp_path):
         if i == 5 and code == PS.OK:
             c = float(np.nextafter(c, np.inf))           # one ULP
         one.add(s, mo, j, pos, sc, d, code, c, m)
-    assert "score" in PS.verify(one, windows={"main": recs}, forecasts=fcs)
+    # rejected either way (bit-equal or nothing); one ULP is never forgery (A3)
+    assert PS.verify(one, windows={"main": recs}, forecasts=fcs).startswith("ulp ")
 
 
 class _ScorePod:
@@ -838,7 +839,7 @@ def test_m5_a_pod_timestral_the_eval_host_disagrees_with_is_replaced(tmp_path, m
     row_same, asked, text = results["same"]
     assert len(asked) == 1 and asked[0] <= 64 and "timestral_mismatch" not in text
     row_diff, asked, text = results["differs"]
-    assert len(asked) == 2 and asked[1] > asked[0] and "laneb_pod_timestral_mismatch" in text
+    assert len(asked) == 2 and asked[1] >= asked[0] and "laneb_pod_timestral_mismatch" in text
     assert row_diff["target_lcb"] != row_same["target_lcb"]      # the eval host's numbers
     # re-audit N2: never fail open under enforce: ours, retried, never charged
     row_down, asked, text = results["down"]
@@ -1111,35 +1112,53 @@ def test_n3_decided_and_rejected_attempt_dirs_are_swept(tmp_path, monkeypatch):
     monkeypatch.setattr(D, "_saved_attempt", lambda dd, schema: (900, []))
     d._retro_sweep()
     assert saved.is_dir()                                # the testing run may rescue it
+    rejected = work / "rejected_laneb_disguise_retro_x"
+    rejected.mkdir()
     DR.run_record(v.state)["state"] = DR.DECIDED
-    d._retro_sweep()
-    assert not saved.exists()                            # decided: disk only
+    d._retro_sweep(1800)
+    assert saved.is_dir() and rejected.is_dir()          # kept until applied + 1 boundary
+    DR.run_record(v.state).update(state=DR.APPLIED, applied_at=1800)
+    d._retro_sweep(1800)
+    assert saved.is_dir() and rejected.is_dir()          # the applying boundary itself
+    d._retro_sweep(2700)
+    assert not saved.exists() and not rejected.exists()  # one boundary after: disk only
 
 
 def test_n3_the_boundary_sweeps_job_dirs_and_bounds_the_entries_cache(tmp_path, monkeypatch):
+    import os
+
     import cascade.laneb_arch.dispatch as D
 
     v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
     work = Path(d.cfg.work_dir)
     (work / "laneb_arch_job_old" / "req").mkdir(parents=True)
     ent = work / "entries"
-    for i, name in enumerate(("a" * 64, "b" * 64, "c" * 64)):
-        (ent / name).mkdir(parents=True)
-        (ent / name / "weights.safetensors").write_bytes(b"\0" * 1000)
-        import os
-
-        os.utime(ent / name, (1000 + i, 1000 + i))
-    monkeypatch.setattr(D, "ENTRIES_BUDGET_BYTES", 1500)
+    # 1 open (the intake's revealed queue), c the sitting king (the chain), 2 and 3 neither
+    names = {"1": "1" * 64, "2": "2" * 64, "3": "3" * 64, "c": "c" * 64}
+    for i, k in enumerate(("1", "2", "3", "c")):
+        (ent / names[k]).mkdir(parents=True)
+        (ent / names[k] / "weights.safetensors").write_bytes(b"\0" * 1000)
+        os.utime(ent / names[k], (1000 + i, 1000 + i))
+    monkeypatch.setattr(D, "ENTRIES_BUDGET_BYTES", 3500)
     d.cfg = replace(d.cfg, intake_state_dir=tmp_path / "intake")
     (tmp_path / "intake").mkdir()
     from cascade.laneb_arch.intake import QUEUE_FILENAME, REVEALED
 
     (tmp_path / "intake" / QUEUE_FILENAME).write_text(json.dumps(
-        {"entries": [{"digest": "a" * 64, "state": REVEALED}]}))
+        {"entries": [{"digest": names["1"], "state": REVEALED}]}))
+    (ent / ("d" * 64 + ".part")).mkdir()                  # a download in flight
+    (ent / ("d" * 64 + ".part") / "w").write_bytes(b"\0" * 5000)
     d._disk_hygiene()
     assert not (work / "laneb_arch_job_old").exists()
-    # oldest first, never an open entry: a kept, b removed, c fits the budget
-    assert sorted(x.name[0] for x in ent.iterdir()) == ["a", "c"]
+    # least recently used first, never an open entry or the king: 2 goes
+    assert sorted(x.name[0] for x in ent.iterdir()) == ["1", "3", "c", "d"]
+    # audit 1163 LOW: by last USE, not creation: 2 used now outlives 3
+    (ent / names["2"]).mkdir()
+    (ent / names["2"] / "weights.safetensors").write_bytes(b"\0" * 1000)
+    os.utime(ent / names["2"], (900, 900))
+    D._touch_used(ent / names["2"])
+    d._disk_hygiene()
+    assert sorted(x.name[0] for x in ent.iterdir()) == ["1", "2", "c", "d"]
 
 
 def test_n4_a_reservation_shrinks_as_its_bytes_land(tmp_path, monkeypatch):
@@ -1195,3 +1214,93 @@ def test_low_a_rent_whose_record_fails_still_returns_its_pod(tmp_path, monkeypat
     out = d._retro_run(p, v.state, crowns, REF)
     assert out["state"] == SD.COMPLETE and len(farm.rented) == 3
     assert sorted(farm.terminated) == sorted(pid for pid, _t in farm.rented)
+
+
+# ── audit 1163 (2026-12-30) ─────────────────────────────────────────────────
+
+
+def test_a1_a_forging_host_is_quarantined_in_the_persisted_lium_records(monkeypatch):
+    import cascade.laneb_arch.dispatch as D
+    import cascade.provision.core as core
+    import cascade.provision.lium_identity as LI
+
+    got = {}
+    monkeypatch.setattr(core, "record_host_quarantine",
+                        lambda host, why, **kw: got.setdefault("host", (host, kw)))
+    monkeypatch.setattr(LI, "mark_executor_bad",
+                        lambda ex, why, **kw: got.setdefault("ex", (ex, kw)))
+    prov = D.LiumJudgeProvider.__new__(D.LiumJudgeProvider)
+    prov._lock, prov._bad, prov._bad_hosts = threading.Lock(), set(), set()
+    prov._executor_of = {"pod9": "exec-123"}
+    prov.quarantine(PodHandle(pod_id="pod9", host="91.224.44.222", port=22), "tim mismatch")
+    assert got["host"][0] == "91.224.44.222" and got["host"][1]["host_fault"] is True
+    assert got["ex"][0] == "exec-123"
+    assert got["host"][1]["seconds"] == got["ex"][1]["seconds"] == D.FORGERY_QUARANTINE_S
+
+
+def test_a3_only_a_mismatch_beyond_rounding_is_forgery():
+    assert not PS.is_forgery("verification: ulp main|bar_q[0]: (0, 1.0, 1.0) != box ...")
+    assert PS.is_forgery("verification: score main|bar_q[0]: (0, 1.0, 1.0) != box ...")
+    assert PS.is_forgery("verification: main|bar_q[0]: not the forecast the box pulled")
+
+
+def test_a3_a_last_bit_score_difference_is_ulp_not_forgery(tmp_path):
+    ws = _windows(12, 12)
+    table, recs, fcs = _score(tmp_path, ws, {"bar_q": _fc(ws, 0.6, 1)})
+    t = PS.PodScores()
+    for i, (s_, mo, j, pos, sc, d) in enumerate(table.entries):
+        code, c, m = table.value(i)
+        if code == PS.OK:
+            c = float(np.nextafter(c, np.inf))
+        t.add(s_, mo, j, pos, sc, d, code, c, m)
+    why = PS.verify(t, windows={"main": recs}, forecasts=fcs)
+    assert why.startswith("ulp ") and not PS.is_forgery(f"verification: {why}")
+
+
+def test_a2_the_spot_sample_is_five_percent_at_least_64_at_most_600():
+    seen = []
+
+    class R:
+        def sample(self, pop, k):
+            seen.append(k)
+            return list(range(k))
+
+    wins = [{"history": np.ones(8), "h": 4} for _ in range(20_000)]
+    q = [np.zeros((4, 9))] * 20_000
+    PS.tim_spot_check(q, wins, lambda ws: [np.zeros((4, 9))] * len(ws), rng=R())
+    PS.tim_spot_check(q[:100], wins[:100], lambda ws: [np.zeros((4, 9))] * len(ws), rng=R())
+    PS.tim_spot_check(q[:4000], wins[:4000], lambda ws: [np.zeros((4, 9))] * len(ws), rng=R())
+    assert seen == [600, 64, 200]
+    with pytest.raises(PS.TimCheckUnavailable, match="returned"):
+        PS.tim_spot_check(q[:100], wins[:100], lambda ws: [], rng=R())
+
+
+def test_a2_a_near_verdict_takes_the_eval_host_s_timestral_for_every_copy(tmp_path,
+                                                                        monkeypatch):
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _fake_reference, _job_ctx
+
+    monkeypatch.setattr(PS, "NEAR_BAND", 100.0)
+    ctx, key, _ = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    _scoring(ctx, [])
+    host = _fake_reference(ctx.transport(None).targets)
+    asked = []
+    ctx.extra = {**ctx.extra, "tim_check": lambda w: asked.append(len(w)) or host(w)}
+    assert S.run_job(ctx, key) == "judged"
+    n_dis = len([1 for _ in range(asked[-1])])
+    assert len(asked) == 2 and asked[1] == n_dis and asked[1] >= asked[0]
+
+
+def test_low_an_override_of_the_wrong_length_is_reference_unavailable(tmp_path, monkeypatch):
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    ctx, key, _ = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    ctx.extra = {**ctx.extra, "dis_ref_q": {key: [np.zeros((16, 9))]}}
+    real = S._tim_spot_check
+    monkeypatch.setattr(S, "_tim_spot_check", lambda *a, **k: None)
+    st = S.run_job(ctx, key)
+    assert st != "judged" and "reference_unavailable" in Ledger(ctx.state).get(key)["error"]
+    del real

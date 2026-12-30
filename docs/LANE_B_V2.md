@@ -903,8 +903,12 @@ pods of the retro.
   band of its bar, `near_steps`). Moving an LCB by 0.03 takes ~47 forged entries at 5,000
   windows (clip 2, weight 0.8), which pass the sample with probability < 3e-5. A table that
   fails its check is deleted (audit M8; the rescue only reloads a table marked verified, and
-  checks it again). A table that fails the check quarantines its pod's executor AND host
-  address for lane B rentals (`LiumJudgeProvider.quarantine`; re-audit N2). A near verdict's
+  checks it again). A table that fails the check beyond floating-point rounding (a mismatch at ULP
+  scale is not forgery: the table is still not used, nobody is quarantined; audit 1163
+  MED-A3) quarantines its pod's executor AND host in the PERSISTED Lium records every listing
+  consults (`record_host_quarantine` by the pod's NAT IP and `mark_executor_bad`, which also
+  blocks the executor's learned GPU / site identity, for 7 days; re-audit N2, audit 1163
+  MED-A1). A near verdict's
   re-decide reads the same Timestral override as the first pass and the job's records are
   written once (re-audit N1); every verdict `judge_both` combines is checked against the
   band, the non-binding one too (N6). Retro pods get the targets only after EVERY pod has
@@ -924,13 +928,16 @@ pods of the retro.
   890fe6d1 checker passes every row (G2 tests), and
   `test_a_job_scored_on_its_pod_signs_the_row_the_box_would` checks that the pod-scored row
   is the box-scored row in off, shadow and enforce.
-- **The Timestral spot check (audit M5, re-audit N2).** A secret sample of the copies (1 %,
-  16-64) is re-forecast by the eval host's pinned Timestral (histories only; the normal lane
+- **The Timestral spot check (audit M5, re-audit N2, audit 1163 MED-A2).** A secret sample of
+  the copies (5 %, at least 64, at most 600) is re-forecast by the eval host's pinned Timestral (histories only; the normal lane
   D lock budget: the job's pod is already released, so waiting costs nothing) and must match
   the pod's `tim_q` within 2 % of the larger of the eval host forecast's mean 10-90 % band
   and the history's mean one-step change (plus 1e-6 of the level; never a share of the
   level). A mismatch: the eval host forecasts EVERY copy and its forecasts replace the pod's
-  (`laneb_pod_timestral_mismatch`, CRIT) and the pod's host is quarantined. The check
+  (`laneb_pod_timestral_mismatch`, CRIT) and the pod's host is quarantined. A verdict (or a retro step) near its
+  threshold always takes the eval host's Timestral for EVERY copy as well as the box's
+  scores. The eval host returning fewer copies is the eval host's fault (unavailable), and an
+  override of the wrong length is `reference_unavailable` (never the pod's). The check
   unavailable (the eval host, its lock, ssh) under enforce is `reference_unavailable` (ours:
   retried, never charged; never a pass); shadow logs it. Any other exception is a bug and
   raised.
@@ -941,12 +948,13 @@ pods of the retro.
   pull; a shortfall is ours and never spends a job's attempt (`Ledger.defer`) or the
   retro's attempt cap (the wall still bounds the run), one CRIT `laneb_disk_short` line per
   shortfall (re-audit N3). A job's reservation shrinks to zero once its reply has landed
-  (re-audit N4). A retro attempt a killed box left half-pulled (never rescuable), one older
-  than the run's start, one whose rescue was rejected, and every attempt dir once no run is
-  testing (decided / applied) are removed (`_retro_sweep`, audit M7, re-audit N3). At each
-  boundary's start the box removes stale `laneb_arch_job_*` dirs and keeps the `entries/`
-  cache under 6 GiB (least recently used first, never an open entry or a sitting /
-  restored king; a removed entry is fetched again). Job pods' Lium TTL covers the job's whole bound
+  (re-audit N4). A retro attempt a killed box left half-pulled (never rescuable) or one older
+  than the run's start is removed before the next attempt; a saved attempt, and a rejected
+  one (renamed `rejected_*`, never removed on the spot), is removed one boundary after the
+  run's outcome is APPLIED (`_retro_sweep`, audit M7, re-audit N3, audit 1163). At each boundary's start the box removes stale
+  `laneb_arch_job_*` dirs and keeps the `entries/` cache under 6 GiB (least recently USED
+  first, by a touch file; never an open entry, a sitting / restored king or a `*.part`
+  download; a removed entry is fetched again). Job pods' Lium TTL covers the job's whole bound
   (its run, the Timestral and score steps, push and pull; audit M6), and a job pod is
   terminated as soon as its scores are fetched (audit L3).
 - **A job in flight holds no windows in box memory.** Right after the request is written,

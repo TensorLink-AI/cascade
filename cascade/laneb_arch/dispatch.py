@@ -115,6 +115,8 @@ RTX6000_ADA_MAX_VRAM_GB = 50.0
 # rent re-lists for up to OFFER_WAIT_S before it burns an attempt
 OFFER_WAIT_S = 900.0
 OFFER_POLL_S = 60.0
+# audit 1163 MED-A1: how long a forging host / executor is never rented again
+FORGERY_QUARANTINE_S = 7 * 24 * 3600.0
 # a launch that loses the race for its executor (another renter took it between
 # the listing and `lium up`) moves to the next fitting offer, up to this many
 LAUNCH_CANDIDATES = 4
@@ -321,11 +323,17 @@ class LiumJudgeProvider:
             log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
 
     def quarantine(self, pod, why: str) -> None:
-        """Re-audit N2 (#1162): a pod caught forging (its Timestral forecasts
-        disagree with the eval host's, or its score table failed the box's
-        check): its executor AND every executor on its host address are never
-        rented by this process again (Lium NATs several executor ids behind
-        one address)."""
+        """Re-audit N2 / audit 1163 MED-A1 (#1162): a pod caught forging (its
+        Timestral forecasts disagree with the eval host's beyond tolerance, or
+        its score table failed the box's check beyond ULP noise) is never
+        rented again: its executor id AND its host address go into the
+        PERSISTED Lium quarantine every listing consults
+        (:func:`cascade.provision.core.record_host_quarantine`, by the pod's
+        NAT IP, and :func:`cascade.provision.lium_identity.mark_executor_bad`,
+        which also blocks the executor's learned GPU / site identity: Lium
+        listings carry no IP, so the identity is what matches the host's other
+        executor ids), for :data:`FORGERY_QUARANTINE_S`; and in this
+        process's own exclusion sets."""
         host = str(getattr(pod, "host", "") or "")
         with self._lock:
             ex = self._executor_of.get(str(pod.pod_id))
@@ -333,6 +341,24 @@ class LiumJudgeProvider:
                 self._bad.add(ex)
             if host:
                 self._bad_hosts.add(host)
+        reason = f"lane B forgery: {str(why)[:200]}"
+        try:
+            from ..provision.core import record_host_quarantine
+
+            if host:
+                record_host_quarantine(host, reason, seconds=FORGERY_QUARANTINE_S,
+                                       host_fault=True)
+        except Exception as e:  # noqa: BLE001 — the in-process sets still hold
+            log.warning("lane B arch: host quarantine of %s not persisted (%s)", host,
+                        type(e).__name__)
+        try:
+            from ..provision.lium_identity import mark_executor_bad
+
+            if ex:
+                mark_executor_bad(ex, reason, seconds=FORGERY_QUARANTINE_S)
+        except Exception as e:  # noqa: BLE001
+            log.warning("lane B arch: executor quarantine of %s not persisted (%s)", ex,
+                        type(e).__name__)
         log.error("laneb_pod_quarantined pod=%s executor=%s host=%s: %s", pod.pod_id, ex,
                   host, str(why)[:200])
 
@@ -1060,6 +1086,25 @@ def _reply_complete(sd: Path, spec: Mapping) -> bool:
     return True
 
 
+ENTRY_USED = ".laneb_last_used"
+
+
+def _touch_used(d: Path) -> None:
+    """Audit 1163 LOW: the entries cache's LRU is by LAST USE (this file's
+    mtime, touched each time the dispatcher uses the entry)."""
+    with contextlib.suppress(OSError):
+        (Path(d) / ENTRY_USED).touch()
+
+
+def _last_used(d: Path) -> float:
+    f = Path(d) / ENTRY_USED
+    with contextlib.suppress(OSError):
+        return f.stat().st_mtime
+    with contextlib.suppress(OSError):
+        return Path(d).stat().st_mtime
+    return 0.0
+
+
 def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
     """A complete pulled retro attempt in ``d`` (:meth:`Dispatcher._retro_rescue`):
     ``(B, [{"dir", "rep", "legacy"}] per pod in order)``, or None. Every pod's
@@ -1333,6 +1378,7 @@ class Dispatcher:
                 continue
             try:
                 path = fetch_entry(self.arch_vault, hk, d, self.cfg.work_dir / "entries" / d)
+                _touch_used(path)
             except Exception as e:  # noqa: BLE001 — this settlement only
                 log.warning("lane B arch: entry %s fetch skipped (%s)", d[:12],
                             type(e).__name__)
@@ -1405,6 +1451,7 @@ class Dispatcher:
 
             king_dir = fetch_entry(self.arch_vault, win.hotkey, bar_digest,
                                    self.cfg.work_dir / "entries" / bar_digest)
+            _touch_used(king_dir)
             ej = json.loads((king_dir / "entry.json").read_text(encoding="utf-8"))
             bar.arch_dir = king_dir
             bar.arch_context = int(ej.get("context") or 0)
@@ -2161,40 +2208,55 @@ class Dispatcher:
         return PS.spill(list(order), hist_npz=Path(common) / "histories.npz",
                         tgt_npz=Path(common) / "targets.npz", set_name="main")
 
-    def _retro_sweep(self) -> None:
-        """Audit M7: remove every ``laneb_disguise_retro_*`` directory that can
-        never be rescued (an attempt a killed box left before all its pods
-        were pulled, or one older than this run's start) and the rescue's
-        scratch directories. Runs before any attempt of this process starts
-        (no attempt is in flight)."""
+    def _retro_sweep(self, boundary: int | None = None) -> None:
+        """Audit M7 / re-audit N3 / audit 1163 LOW: remove the retro attempt
+        dirs nothing can use any more: one a killed box left half-pulled (never
+        rescuable), one older than the testing run's start, the rescue's
+        scratch dirs, and, once the run's outcome has been APPLIED and at least
+        one boundary has passed since (``boundary`` > ``applied_at``), every
+        saved and every rejected (``rejected_*``) attempt dir. While a run is
+        testing or decided-not-applied, a rescuable or rejected dir is kept."""
         from . import disguise as DR
         from .pod_job import REPLY_SCHEMA
 
         work = Path(self.cfg.work_dir)
-        started = None
-        # re-audit N3: only a TESTING run can still rescue a saved attempt (in
-        # any mode: a run paused in shadow / off keeps its saved reply); with no
-        # testing run every attempt dir is removed (decided, applied, never)
+        started = done = None
         with self.access.lock:
             rec = DR.run_record(self.access.state())
             if rec is not None and rec.get("state") == DR.TESTING:
                 started = int(rec.get("started_at") or 0)
+            elif rec is not None and rec.get("state") == DR.APPLIED:
+                done = int(rec.get("applied_at") or 0)
+        over = rec is None or (done is not None and boundary is not None
+                               and int(boundary) > done)
         for d in sorted([*work.glob("laneb_disguise_retro_*"),
+                         *work.glob("rejected_laneb_disguise_retro_*"),
                          *work.glob("laneb_retro_rescue_check_*"),
                          *work.glob("laneb_retro_rescue_t_*")]):
             if not d.is_dir():
                 continue
-            found = _saved_attempt(d, REPLY_SCHEMA) \
-                if d.name.startswith("laneb_disguise_retro_") else None
-            if found is not None and started is not None and found[0] >= started:
-                continue                     # rescuable (kept until its run is decided)
+            if d.name.startswith("laneb_retro_rescue_"):
+                why = "rescue scratch"
+            elif d.name.startswith("rejected_"):
+                if not over:
+                    continue                     # removed one boundary after the outcome
+                why = "rejected"
+            else:
+                found = _saved_attempt(d, REPLY_SCHEMA)
+                if found is None:
+                    why = "never rescuable"
+                elif over:
+                    why = "the run is applied"
+                elif started is not None and found[0] < started:
+                    why = "stale"
+                else:
+                    continue                     # rescuable / kept until applied + 1
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
             shutil.rmtree(d, ignore_errors=True)
             log.warning("laneb_disguise_retro_sweep removed %s (%.1f GiB, %s)", d,
-                        size / 2 ** 30, ("never rescuable" if found is None else
-                                         "no testing run" if started is None else "stale"))
+                        size / 2 ** 30, why)
 
-    def _disk_hygiene(self) -> None:
+    def _disk_hygiene(self, boundary: int | None = None) -> None:
         """Re-audit N3: at a boundary's start (no job of this process in
         flight): every ``laneb_arch_job_*`` temp dir a killed box left is
         removed, and the ``entries/`` cache is kept under
@@ -2210,6 +2272,10 @@ class Dispatcher:
             if d.is_dir():
                 shutil.rmtree(d, ignore_errors=True)
                 log.warning("lane B arch: removed a stale job dir %s", d.name)
+        if boundary is not None:
+            # audit 1163 LOW: saved retro dirs go one boundary after the outcome
+            with contextlib.suppress(Exception):
+                self._retro_sweep(boundary)
         root = work / "entries"
         if not root.is_dir():
             return
@@ -2231,10 +2297,11 @@ class Dispatcher:
                     keep.add(str(win.rebased_pointer))
         dirs = []
         for d in root.iterdir():
-            if not d.is_dir():
+            # audit 1163 LOW: never a download in flight (``<digest>.part``)
+            if not d.is_dir() or ".part" in d.name:
                 continue
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-            dirs.append((d.stat().st_mtime, d, size))
+            dirs.append((_last_used(d), d, size))
         total = sum(sz for _t, _d, sz in dirs)
         for _t, d, size in sorted(dirs):
             if total <= ENTRIES_BUDGET_BYTES:
@@ -2494,7 +2561,8 @@ class Dispatcher:
         except Exception as e:  # noqa: BLE001 — never a verdict change: the box scores
             log.warning("laneb_pod_scores_rejected %s (%s: %s): the box scores it",
                         sh.get("key"), type(e).__name__, str(e)[:200])
-            if pod is not None and str(e).startswith("verification"):
+            if pod is not None and str(e).startswith("verification") \
+                    and PS.is_forgery(str(e)):
                 from .service import quarantine
 
                 quarantine(self.provider, pod, f"score table rejected: {e}")
@@ -2680,11 +2748,20 @@ class Dispatcher:
 
         out = walk(table)
         near = PS.near_steps(out, margin=float(out.get("margin") or 0.0),
-                             tau_public=float(p.terms.tau_public)) if table is not None else ""
-        if near:
-            # audit M4: a step near its bar never takes the pod's numbers
-            log.warning("lane B arch: disguise retro step near its bar with pod scores (%s): "
-                        "every copy re-scored on the box", near)
+                             tau_public=float(p.terms.tau_public))
+        if near and (table is not None or ref_q is None):
+            # audit M4: a step near its bar never takes the pod's numbers; audit
+            # 1163 MED-A2: nor the pod's Timestral (the eval host forecasts
+            # every copy)
+            log.warning("lane B arch: disguise retro step near its bar (%s): every copy "
+                        "re-scored on the box with the eval host's Timestral", near)
+            if ref_q is None:
+                try:
+                    tim = self._tim_check(hz)(list(ordered))
+                except PS.TimCheckUnavailable as e:
+                    return {"state": SD.INCOMPLETE, "survivor": None, "steps": [],
+                            "passed": [], "failed": [], "genesis": ref,
+                            "why": f"reference: eval host Timestral for a near step: {e}"[:300]}
             out = walk(None)
             for x in info:
                 x["pod_scores"] = False
@@ -3279,7 +3356,7 @@ class Dispatcher:
 
         # re-audit N3 (#1162): lane B never starves on the box disk
         with contextlib.suppress(Exception):
-            self._disk_hygiene()
+            self._disk_hygiene(int(boundary))
 
         if self.paused:
             out = self.pause_boundary(boundary)

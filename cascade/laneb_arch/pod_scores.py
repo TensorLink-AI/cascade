@@ -251,9 +251,9 @@ class PullGate:
 
 # ── box: the Timestral spot check (audit M5) ────────────────────────────────
 
-TIM_SPOT_MIN = 16
-TIM_SPOT_MAX = 64
-TIM_SPOT_FRACTION = 0.01
+TIM_SPOT_MIN = 64                  # audit 1163 MED-A2: >= 5 %, at least 64, at most 600
+TIM_SPOT_MAX = 600
+TIM_SPOT_FRACTION = 0.05
 # re-audit N2: the tolerance is scaled by what the duel statistic measures, the
 # forecast's own spread (the eval host's mean 10-90 % band) or the history's
 # naive one-step error, whichever is larger, never by the series' level: a
@@ -278,7 +278,9 @@ def tim_spot_check(q, wins: Sequence[Mapping], forecast, *, rng=None) -> str:
                                          ("window_id", f"spot{j}")) if v is not None}
                     for j, i in enumerate(idx)])
     if len(got) != len(idx):
-        return f"the eval host returned {len(got)} of {len(idx)} sampled copies"
+        # audit 1163 LOW: the eval host's fault, never the pod's
+        raise TimCheckUnavailable(f"the eval host returned {len(got)} of {len(idx)} sampled "
+                                  "copies")
     for i, a in zip(idx, got, strict=True):
         a, b = np.asarray(a, dtype=np.float64), np.asarray(q[i], dtype=np.float64)
         if a.shape != b.shape or not np.array_equal(np.isfinite(a), np.isfinite(b)):
@@ -540,8 +542,31 @@ def verify(table: PodScores, *, windows: Mapping[str, Sequence[Mapping]],
         code, c, m = table.value(i)
         got = score_one(q, w["target"], w["history"], w["seasonal_period"], scaled=scaled)
         if got[0] != code or not (_close(got[1], c) and _close(got[2], m)):
-            return f"{s}|{mo}[{j}]: score {(code, c, m)} != box {got}"
+            # audit 1163 MED-A3: a difference at floating-point rounding scale
+            # (another CPU's SIMD path) is not forgery: the table is still not
+            # used (bit-equal or nothing), but nobody is quarantined
+            tag = "ulp" if got[0] == code and _near(got[1], c) and _near(got[2], m) \
+                else "score"
+            return f"{tag} {s}|{mo}[{j}]: {(code, c, m)} != box {got}"
     return ""
+
+
+ULP_RTOL = 1e-9
+
+
+def _near(a: float, b: float) -> bool:
+    if math.isnan(a) or math.isnan(b):
+        return math.isnan(a) and math.isnan(b)
+    return abs(a - b) <= ULP_RTOL * max(1.0, abs(a), abs(b))
+
+
+def is_forgery(why: str) -> bool:
+    """Audit 1163 MED-A3: a rejected table whose mismatch is beyond rounding
+    (or scored forecasts the box never pulled): its pod's host is quarantined."""
+    w = str(why)
+    if w.startswith("verification: "):
+        w = w[len("verification: "):]
+    return not w.startswith("ulp ")
 
 
 def near_threshold(row: Mapping, *, terms, cfg) -> str:
@@ -720,7 +745,7 @@ def score_rows(req: Path, out: Path, score: Path, dest: Path, *, workers: int | 
     return {"ok": True, "entries": int(sum(len(g) for g in merged.values()))}
 
 
-__all__ = ["PullGate", "near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
+__all__ = ["PullGate", "is_forgery", "near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
            "spot_tolerance", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
            "tim_spot_check", "near_steps", "near_threshold", "SpilledRecord", "active", "current", "digest", "load",
            "score_one", "score_rows", "score_set", "spill", "verify", "write_request",
