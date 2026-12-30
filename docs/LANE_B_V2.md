@@ -591,7 +591,12 @@ attempt runs. Owner 2026-12-30 (audit 1161 MED-1 and LOWs):
   rejected like a mismatch and the next matching directory, or a fresh attempt, follows at
   once (never sticky). Audit 1163 B2: a failure of OUR side (the chain, the eval host or its
   lock, the vault, a king's refusal retry, the eval host's Timestral) is never counted: the
-  same saved reply is retried next boundary (the wall still bounds the run);
+  same saved reply is retried next boundary (the wall still bounds the run). Final audit of
+  #1163 (MED-4): neither is an INCOMPLETE score whose cause is the eval host (`cause:
+  "eval_host"`: the Timestral spot check or a near step's Timestral could not run) nor a
+  ValueError / KeyError / IndexError while the chain inputs are prepared or OUR request is
+  rebuilt (`_rescue_built`); a dir that cannot be read right now (an OSError) is kept and
+  tried next time;
 - a rejected directory is never removed on the spot: it is renamed `rejected_*` and swept
   one boundary after the run's outcome is applied;
 - a directory whose `forecasts.npz` is not a whole stored zip of `(rows, 9)` float64
@@ -618,9 +623,14 @@ lock to itself (the Timestral reference runs on the judge pods; every lane B eva
 polls the shared lock with lane D's priority), so the validator loop hands lane B a boundary
 while a lane D step runs when (a) it holds no retro work (`Dispatcher.beside_lane_d_ok`: the
 disguise off, or its enforce retro applied; never in shadow) and (b) the box has at least
-3 GiB available. Beside lane D at most 2 jobs run at once (`BESIDE_LANE_D_WIDTH`), and each
-job re-checks the memory before its start, its pull and any box re-score
-(`pod_scores.mem_guard`): short of it, the job is deferred (ours, no attempt spent).
+3 GiB available. Beside lane D at most 2 jobs hold a pod at once (`BESIDE_LANE_D_WIDTH`),
+re-evaluated before EVERY job attempt (`pod_scores.BesideLimiter`; final audit MED-6: a lane D
+step starting mid-boundary narrows it, one ending widens it again), and each job re-checks
+the memory before its start, its pull and any box re-score (`pod_scores.mem_guard`). Short of
+it at the start, the job is deferred at once (ours, no attempt spent); at the pull and a box
+re-score (the pod's work is already paid for) it re-checks every 30 s for up to 10 min
+(`MEM_WAIT_S`; final audit MED-5) before it defers. A memory shortfall logs its own CRIT
+`laneb_mem_short` (a disk one `laneb_disk_short`).
 
 **The statistic.** Each challenger job also gets ONE copy per family of EVERY parent
 WITHHELD from the job (the host's `dis_public`, above; at most `disguise_windows_per_family`

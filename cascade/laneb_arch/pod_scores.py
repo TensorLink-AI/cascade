@@ -252,18 +252,69 @@ def mem_available_bytes() -> int | None:
     return None
 
 
-def mem_guard(lane_d_running, stage: str, *, read=None) -> None:
+# final audit of #1163 (MED-5): how long a phase AFTER the pod's work (the
+# pull, a box re-score) waits for memory beside a lane D step before the job
+# is deferred (paid pod work is kept rather than discarded), re-checking
+MEM_WAIT_S = 600.0
+MEM_POLL_S = 30.0
+
+
+def mem_guard(lane_d_running, stage: str, *, read=None, wait_s: float = 0.0,
+              sleep=None, clock=None) -> None:
     """Audit 1163: while a lane D step runs, every memory-heavy lane B phase
     (a job's start, its pull, a box re-score) needs :data:`MEM_MIN_AVAIL`
     available, else :class:`MemShort` (ours: the job is deferred, never an
-    attempt spent)."""
-    if not callable(lane_d_running) or not lane_d_running():
-        return
-    avail = (read or mem_available_bytes)()
-    if avail is None or avail < MEM_MIN_AVAIL:
-        raise MemShort(f"memory before the {stage} beside a lane D step: "
-                       f"{(avail or 0) / 2 ** 30:.1f} GiB available < "
-                       f"{MEM_MIN_AVAIL / 2 ** 30:.0f} GiB")
+    attempt spent). ``wait_s`` (final audit MED-5): re-check every
+    :data:`MEM_POLL_S` for up to that long first; it returns as soon as the
+    memory is there or lane D's step has ended."""
+    import time as _t
+
+    sleep = sleep or _t.sleep
+    clock = clock or _t.monotonic
+    t0 = clock()
+    while True:
+        if not callable(lane_d_running) or not lane_d_running():
+            return
+        avail = (read or mem_available_bytes)()
+        if avail is not None and avail >= MEM_MIN_AVAIL:
+            return
+        left = float(wait_s) - (clock() - t0)
+        if left <= 0:
+            raise MemShort(f"memory before the {stage} beside a lane D step: "
+                           f"{(avail or 0) / 2 ** 30:.1f} GiB available < "
+                           f"{MEM_MIN_AVAIL / 2 ** 30:.0f} GiB")
+        sleep(min(MEM_POLL_S, left))
+
+
+class BesideLimiter:
+    """Final audit of #1163 (MED-6): at most ``width`` lane B jobs hold a pod
+    at once WHILE a lane D step runs, re-evaluated before every job attempt
+    (a lane D step that starts mid-boundary narrows it; one that ends widens
+    it again). A waiting job re-checks every ``poll_s``."""
+
+    def __init__(self, lane_d_running, width: int, poll_s: float = MEM_POLL_S):
+        self._running = lane_d_running
+        self.width = max(1, int(width))
+        self.poll_s = float(poll_s)
+        self._cv = threading.Condition()
+        self.active = 0
+
+    def _narrow(self) -> bool:
+        try:
+            return bool(self._running()) if callable(self._running) else False
+        except Exception:  # noqa: BLE001 — unknown: treat as running (guarded)
+            return True
+
+    def acquire(self) -> None:
+        with self._cv:
+            while self._narrow() and self.active >= self.width:
+                self._cv.wait(self.poll_s)
+            self.active += 1
+
+    def release(self) -> None:
+        with self._cv:
+            self.active = max(0, self.active - 1)
+            self._cv.notify_all()
 
 
 # ── box: the Timestral spot check (audit M5) ────────────────────────────────

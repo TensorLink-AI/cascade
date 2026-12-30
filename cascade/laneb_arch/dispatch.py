@@ -1110,8 +1110,8 @@ def _reply_complete(sd: Path, spec: Mapping) -> bool:
                     continue                     # a subset (jobs only; the retro has none)
                 if int(shape[0]) != rows or zi.file_size < rows * 72:
                     return False
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile, EOFError):
-        return False
+    except (ValueError, KeyError, zipfile.BadZipFile, EOFError):
+        return False                     # final audit MED-1: an OSError is raised (kept)
     return True
 
 
@@ -1266,6 +1266,20 @@ def _attempt_state(d: Path, reply_schema: str) -> tuple[str, object]:
         return "dead", "unreadable reply.json"
     except OSError as e:
         return "unknown", f"{type(e).__name__}"
+
+
+def _rescue_built(ref: str, build, *args, **kw):
+    """Final audit MED-4: rebuilding OUR request for a saved dir (the copies,
+    the kings, the reference) is never that dir's fault: a ValueError /
+    KeyError / IndexError there is :class:`_RescueInfra` (not counted)."""
+    from ..shared import disguise as SD
+
+    try:
+        return build(*args, **kw)
+    except (ValueError, KeyError, IndexError) as e:
+        raise _RescueInfra({"state": SD.INCOMPLETE, "survivor": None, "steps": [],
+                            "passed": [], "failed": [], "genesis": ref,
+                            "why": f"rescue rebuild: {type(e).__name__}: {e}"[:300]}) from e
 
 
 class LaneBStateAccess:
@@ -2863,7 +2877,7 @@ class Dispatcher:
             host_tim = tim is not pod_tim               # a mismatch: the eval host's
             if tim is None:
                 return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
-                        "failed": [], "genesis": ref,
+                        "failed": [], "genesis": ref, "cause": "eval_host",
                         "why": "reference: the Timestral spot check could not run"}
         fc.update(crash)
         checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
@@ -2890,7 +2904,7 @@ class Dispatcher:
                     tim = self._tim_check(hz)(list(ordered))
                 except PS.TimCheckUnavailable as e:
                     return {"state": SD.INCOMPLETE, "survivor": None, "steps": [],
-                            "passed": [], "failed": [], "genesis": ref,
+                            "passed": [], "failed": [], "genesis": ref, "cause": "eval_host",
                             "why": f"reference: eval host Timestral for a near step: {e}"[:300]}
             out = walk(None)
             for x in info:
@@ -3020,6 +3034,9 @@ class Dispatcher:
             else:
                 fail = "" if res is None or res.get("state") == SD.COMPLETE \
                     else str(res.get("why") or "incomplete")
+                # final audit MED-4: the eval host's fault, never this dir's
+                infra = bool(fail) and isinstance(res, Mapping) \
+                    and res.get("cause") == "eval_host"
             if why:
                 self._rescue_reject(d, B, why)
                 continue
@@ -3049,7 +3066,7 @@ class Dispatcher:
         with self.access.lock:
             rec = DR.run_record(self.access.state())
             if rec is None:
-                return RESCUE_MAX_FAILS
+                return 0                 # final audit LOW: no record, nothing counted
             r = rec.setdefault("rescue", {})
             e = r.setdefault(d.name, {"fails": 0})
             e["fails"] = int(e.get("fails") or 0) + 1
@@ -3100,20 +3117,26 @@ class Dispatcher:
         work = Path(self.cfg.work_dir)
         log.warning("laneb_disguise_retro_rescue boundary=%d dir=%s pods=%d: rebuilding "
                     "the request to prove the saved replies", B, d, len(layout))
-        chain = self.chain_factory()
         try:
-            pb = self.prepare(B, chain, force=True)
-        finally:
-            close = getattr(chain, "close", None)       # audit 1161 LOW-7
-            if callable(close):
-                with contextlib.suppress(Exception):
-                    close()
-        # audit 1161 LOW-3 / 1163 B2: a cached king copy is re-verified against
-        # its vault manifest (entry.json: every file's sha256, the manifest's own
-        # digest); only one that fails is fetched again, so the proof compares the
-        # saved files with VERIFIED bytes without a vault round trip per try
-        _drop_unverified_entries(work / "retro_entries")
-        b = self._retro_build(pb, crowns, ref)
+            chain = self.chain_factory()
+            try:
+                pb = self.prepare(B, chain, force=True)
+            finally:
+                close = getattr(chain, "close", None)       # audit 1161 LOW-7
+                if callable(close):
+                    with contextlib.suppress(Exception):
+                        close()
+            # audit 1161 LOW-3 / 1163 B2: a cached king copy is re-verified against
+            # its vault manifest (entry.json: every file's sha256, the manifest's own
+            # digest); only one that fails is fetched again, so the proof compares the
+            # saved files with VERIFIED bytes without a vault round trip per try
+            _drop_unverified_entries(work / "retro_entries")
+            b = self._retro_build(pb, crowns, ref)
+        except (ValueError, KeyError, IndexError) as e:
+            # final audit MED-4: the chain / the boundary's build, never this dir
+            raise _RescueInfra({"state": SD.INCOMPLETE, "survivor": None, "steps": [],
+                                "passed": [], "failed": [], "genesis": ref,
+                                "why": f"rescue build: {type(e).__name__}: {e}"[:300]}) from e
         if "state" in b:
             raise _RescueInfra(b)                  # the eval host, the vault, a king's retry
         kings = b["kings"]
@@ -3130,16 +3153,17 @@ class Dispatcher:
             ctx = self.job_context(pb, snap, [], [], None)
             kt = [(s_, kd, a) for s_, _d, kd, a in kings]
             if layout[0]["legacy"]:
-                got = DR.retro_request(scratch / "req", key=key, windows=b["wins"],
-                                       kings=kt, ctx=ctx, ref_dir=pb.bar.lane_d_dir,
-                                       seed=seed)
+                got = _rescue_built(ref, DR.retro_request, scratch / "req", key=key,
+                                    windows=b["wins"], kings=kt, ctx=ctx,
+                                    ref_dir=pb.bar.lane_d_dir, seed=seed)
                 why = DR.same_request(d / "req", scratch / "req")
                 shard_kings = [kt]
                 shard_tim = [False]
             else:
-                got = DR.retro_shards(scratch, key=key, windows=b["wins"], kings=kt,
-                                      ctx=ctx, ref_dir=pb.bar.lane_d_dir, seed=seed,
-                                      shards=len(layout), timestral=timestral_spec(cfg))
+                got = _rescue_built(ref, DR.retro_shards, scratch, key=key,
+                                    windows=b["wins"], kings=kt, ctx=ctx,
+                                    ref_dir=pb.bar.lane_d_dir, seed=seed,
+                                    shards=len(layout), timestral=timestral_spec(cfg))
                 shard_kings = [sh["kings"] for sh in got["shards"]]
                 shard_tim = [bool(sh["timestral"]) for sh in got["shards"]]
                 for sh in got["shards"]:
@@ -3702,21 +3726,22 @@ class Dispatcher:
         if not keys:
             return []
         width = self._width(len(keys))
-        if self._lane_d_running():
-            # audit 1163: beside a lane D step at most this many jobs at once
-            width = min(width, BESIDE_LANE_D_WIDTH)
         emit("dispatch", "info", "", boundary=p.boundary, jobs=len(keys), parallel=width)
         results: dict[str, str] = {}
         errors: list[tuple[str, BaseException]] = []
         shadows: dict[str, object] = {}
-        from .pod_scores import PullGate
+        from .pod_scores import BesideLimiter, PullGate
 
         gate = PullGate(keys)             # audit 1162 M3 / 1163 B1: the boundary's pull gate
+        # audit 1163 / final audit MED-6: beside a lane D step at most
+        # BESIDE_LANE_D_WIDTH jobs at once, re-evaluated before each attempt
+        limiter = BesideLimiter(self._lane_d_running, BESIDE_LANE_D_WIDTH)
         try:
             with ThreadPoolExecutor(max_workers=width,
                                     thread_name_prefix=f"laneb-arch-{p.boundary}") as pool:
                 futs = {pool.submit(self._run_one, p, k, live.get(k, []), public, entries,
-                                    shadows=shadows, fetch=fetch, gate=gate): k
+                                    shadows=shadows, fetch=fetch, gate=gate,
+                                    limiter=limiter): k
                         for k in keys}
                 for f in as_completed(futs):
                     k = futs[f]
@@ -3858,7 +3883,8 @@ class Dispatcher:
 
     def _run_one(self, p: Prepared, key: str, live, public, entries, *,
                  shadows: dict | None = None,
-                 fetch: Callable[[str], list] | None = None, gate=None) -> str:
+                 fetch: Callable[[str], list] | None = None, gate=None,
+                 limiter=None) -> str:
         """Run ``key`` on a SHADOW of its ledger record (merged back at every
         transition) until it is judged or terminal (``max_attempts``). Runs
         on a pool worker beside its sibling jobs; ``shadows`` lets the
@@ -3889,7 +3915,13 @@ class Dispatcher:
         status = "skip"
         try:
             for _ in range(max(1, int(self.rt.cfg.max_attempts))):
-                status = self._run_job(ctx, key)
+                if limiter is not None:
+                    limiter.acquire()
+                try:
+                    status = self._run_job(ctx, key)
+                finally:
+                    if limiter is not None:
+                        limiter.release()
                 self.access.merge_job(key, shadow.arch_jobs[key])
                 if status in TERMINAL or status == "judged":
                     break

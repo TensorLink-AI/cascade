@@ -1340,12 +1340,13 @@ def _disk_crit(why: str) -> None:
     job or boundary."""
     import re
 
-    tag = re.sub(r"[0-9.]+ GiB free", "", str(why))[:120]
+    code = "laneb_mem_short" if str(why).startswith("memory") else "laneb_disk_short"
+    tag = re.sub(r"[0-9.]+ GiB (free|available)", "", str(why))[:120]
     if tag in _DISK_CRIT:
-        _log.warning("laneb_disk_short (again): %s", str(why)[:200])
+        _log.warning("%s (again): %s", code, str(why)[:200])
         return
     _DISK_CRIT.add(tag)
-    _log.error("laneb_disk_short CRIT: %s", str(why)[:300])
+    _log.error("%s CRIT: %s", code, str(why)[:300])
 
 
 def run_job(ctx: JobContext, key: str) -> str:
@@ -1471,7 +1472,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         # the pull is streamed to disk (2026-12-29) and every reply is read per
         # window (2026-12-30): no box memory, so it no longer waits on the box lock
         disk.check("pull")                        # audit H1: still room for the reply
-        PS.mem_guard(lane_d, "pull")
+        PS.mem_guard(lane_d, "pull", wait_s=PS.MEM_WAIT_S)   # final audit MED-5
         tr.pull(tmp / "out")
         emit("pull", "ok", key)
         disk.reduce(disk.nbytes)                  # re-audit N4: the bytes are on disk now
@@ -1498,7 +1499,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         # quarantines the pod's host (re-audit N2)
         _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done)
         if table is None:
-            PS.mem_guard(lane_d, "box re-score")
+            PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
             _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
@@ -1521,7 +1522,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("score", "info", key, vs="pod", near=str(near)[:80])
         # final audit LOW: the eval host is asked OUTSIDE lane B's box lock
         _tim_from_host(ctx, key, ordered, shadow_ws)
-        PS.mem_guard(lane_d, "box re-score")
+        PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
                            pub_idx, facts, shadow_ws=shadow_ws)

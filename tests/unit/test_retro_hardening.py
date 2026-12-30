@@ -95,7 +95,8 @@ def test_a_rescue_that_keeps_failing_is_rejected_then_a_fresh_attempt_runs(tmp_p
     assert len(farm.rented) == n0 + 3
 
 
-@pytest.mark.parametrize("fault", ["chain", "vault", "eval_host"])
+@pytest.mark.parametrize("fault", ["chain", "vault", "eval_host", "eval_host_tim",
+                                   "build_value"])
 def test_an_infra_rescue_failure_is_never_counted(tmp_path, monkeypatch, fault):
     from cascade.laneb_arch.dispatch import DispatchError
 
@@ -107,6 +108,16 @@ def test_an_infra_rescue_failure_is_never_counted(tmp_path, monkeypatch, fault):
         d.prepare = prepare
     elif fault == "vault":
         d._retro_build = lambda pp, cc, rr: {"state": SD.INCOMPLETE, "why": "fetch k1: vault"}
+    elif fault == "eval_host_tim":
+        # final audit MED-4: the eval host could not run the Timestral check
+        d._retro_score = lambda *a, **k: {
+            "state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+            "failed": [], "genesis": REF, "cause": "eval_host",
+            "why": "reference: the Timestral spot check could not run"}
+    elif fault == "build_value":
+        def build(pp, cc, rr):                           # final audit MED-4: ours
+            raise KeyError("lane D cut: window 17")
+        d._retro_build = build
     else:
         def build(pp, cc, rr):
             raise OSError("ssh to the eval host: connection reset")
@@ -131,6 +142,12 @@ def test_a_truncated_reply_is_never_tried_and_is_swept(tmp_path, monkeypatch):
     assert D._saved_attempt(saved, REPLY_SCHEMA) is None
     called = []
     d.prepare = lambda b, chain, force=False: called.append(b) or p
+    d._retro_sweep()
+    assert saved.exists()                    # final audit MED-1: a recent dir is kept
+    import os
+
+    old_t = _time.time() - 2 * D.DEAD_MIN_AGE_S
+    os.utime(saved, (old_t, old_t))
     d._retro_sweep()
     assert not saved.exists() and called == []
 
@@ -450,3 +467,118 @@ def test_m_b3_fast_failures_do_not_shorten_the_measured_work(tmp_path, monkeypat
     hist, host, cfg = _lane_d_drive(tmp_path, monkeypatch, {"took": 2200.0})
     rec, _out = hist[0]
     assert rec["sec_per_call"] == 2200.0
+
+
+# ── final audit of #1163 (2026-12-30) ───────────────────────────────────────
+
+
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+        self.slept = []
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.t += s
+
+
+def test_med5_the_pull_waits_for_memory_beside_lane_d_before_deferring():
+    clock = _Clock()
+    avail = iter([1 * 2 ** 30, 2 * 2 ** 30, 5 * 2 ** 30])
+    PS.mem_guard(lambda: True, "pull", read=lambda: next(avail), wait_s=PS.MEM_WAIT_S,
+                 sleep=clock.sleep, clock=clock)
+    assert clock.slept == [PS.MEM_POLL_S, PS.MEM_POLL_S]          # kept the pod's work
+    clock = _Clock()
+    with pytest.raises(PS.MemShort, match="before the pull"):
+        PS.mem_guard(lambda: True, "pull", read=lambda: 1 * 2 ** 30, wait_s=PS.MEM_WAIT_S,
+                     sleep=clock.sleep, clock=clock)
+    assert abs(sum(clock.slept) - PS.MEM_WAIT_S) < 1e-9                  # bounded
+    running = iter([True, True, False])                       # lane D's step ends
+    clock = _Clock()
+    PS.mem_guard(lambda: next(running), "box re-score", read=lambda: 0, wait_s=600,
+                 sleep=clock.sleep, clock=clock)
+    assert clock.slept == [PS.MEM_POLL_S, PS.MEM_POLL_S]
+    with pytest.raises(PS.MemShort):                          # job start: no wait
+        PS.mem_guard(lambda: True, "job start", read=lambda: 0)
+
+
+def test_med5_run_job_waits_at_the_pull_and_box_scores_its_reply(tmp_path, monkeypatch):
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    ctx, key, prov = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    ctx.extra = {**ctx.extra, "lane_d_running": lambda: True}
+    seen = []
+    real = PS.mem_guard
+
+    def guard(lane_d, stage, **kw):
+        seen.append((stage, kw.get("wait_s", 0.0)))
+        return real(lane_d, stage, read=lambda: 8 * 2 ** 30, **kw)
+
+    monkeypatch.setattr(PS, "mem_guard", guard)
+    S.run_job(ctx, key)
+    waits = dict(seen)
+    assert waits["job start"] == 0.0 and waits["pull"] == PS.MEM_WAIT_S
+    assert waits.get("box re-score", PS.MEM_WAIT_S) == PS.MEM_WAIT_S
+
+
+def test_med6_the_beside_lane_d_width_is_re_evaluated_before_each_job():
+    flag = {"on": False}
+    lim = PS.BesideLimiter(lambda: flag["on"], 2, poll_s=0.01)
+    for _ in range(3):
+        lim.acquire()                                         # no lane D step: no cap
+    assert lim.active == 3
+    for _ in range(3):
+        lim.release()
+    flag["on"] = True                                         # a lane D step starts
+    lim.acquire()
+    lim.acquire()
+    got = threading.Event()
+    t = threading.Thread(target=lambda: (lim.acquire(), got.set()), daemon=True)
+    t.start()
+    assert not got.wait(0.1)                                  # a 3rd waits beside lane D
+    lim.release()
+    assert got.wait(2)
+    flag["on"] = False
+    got.clear()
+    t = threading.Thread(target=lambda: (lim.acquire(), got.set()), daemon=True)
+    t.start()
+    assert got.wait(2) and lim.active == 3                    # lane D ended: wider again
+
+
+def test_low_a_memory_shortfall_logs_its_own_crit_code(caplog):
+    import logging
+
+    import cascade.laneb_arch.service as S
+
+    S._DISK_CRIT.clear()
+    with caplog.at_level(logging.ERROR):
+        S._disk_crit("memory before the pull beside a lane D step: 1.0 GiB available < 3 GiB")
+        S._disk_crit("box disk short: 2.0 GiB free < 20.0 GiB")
+    assert "laneb_mem_short CRIT" in caplog.text and "laneb_disk_short CRIT" in caplog.text
+    S._DISK_CRIT.clear()
+
+
+def test_med1_an_os_error_reading_a_saved_reply_keeps_it(tmp_path, monkeypatch):
+    import os
+
+    import cascade.laneb_arch.dispatch as D
+    from cascade.laneb_arch.pod_job import REPLY_SCHEMA
+
+    v, d, p, farm, crowns, saved = _killed_attempt(tmp_path, monkeypatch)
+    old_t = _time.time() - 2 * D.DEAD_MIN_AGE_S
+    os.utime(saved, (old_t, old_t))
+
+    def eio(*a, **k):
+        raise OSError(5, "Input/output error")
+
+    import zipfile
+
+    monkeypatch.setattr(zipfile, "ZipFile", eio)
+    assert D._attempt_state(saved, REPLY_SCHEMA)[0] == "unknown"
+    d._retro_sweep()
+    assert saved.is_dir()
