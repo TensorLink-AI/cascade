@@ -199,18 +199,23 @@ def test_lazy_forecast_rows_are_the_unpacked_values(tmp_path):
     savez_streamed(tmp_path / "forecasts.npz", [("bar_q", pack(qs)), ("x_q", pack(qs[:2]))])
     with np.load(tmp_path / "forecasts.npz") as z:      # the same npz np.savez writes
         assert np.array_equal(z["bar_q"], pack(qs)) and sorted(z.files) == ["bar_q", "x_q"]
-    lz, bad, none = _forecasts(tmp_path, shapes, "bar_q", "x_q", "nope_q", lazy=True)
+    from cascade.laneb_arch.pod import PodInfraError
+
+    lz, none = _forecasts(tmp_path, shapes, "bar_q", "nope_q", lazy=True)
+    # audit 1161 LOW-1: a member that is not these windows is ours, never read whole
+    with pytest.raises(PodInfraError, match="never read whole"):
+        _forecasts(tmp_path, shapes, "x_q", lazy=True)
     eager = _forecasts(tmp_path, shapes, "bar_q")[0]
-    assert isinstance(lz, LazyRows) and bad is False and none is None and len(lz) == 4
+    assert isinstance(lz, LazyRows) and none is None and len(lz) == 4
     assert all(np.array_equal(a, b) for a, b in zip(lz, eager, strict=True))
     assert all(np.array_equal(a, b) for a, b in zip(lz, unpack(pack(qs), shapes),
                                                      strict=True))
     sub = lz.take([3, 1])
     assert isinstance(sub, LazyRows) and np.array_equal(sub[0], qs[3])
     assert np.array_equal(sub.take([1])[0], qs[1])
-    np.savez_compressed(tmp_path / "c.npz", bar_q=pack(qs))     # not stored: read whole
-    (c,) = _forecasts(tmp_path, shapes, "bar_q", lazy=True, name="c.npz")
-    assert isinstance(c, list) and np.array_equal(c[1], qs[1])
+    np.savez_compressed(tmp_path / "c.npz", bar_q=pack(qs))     # not stored: refused
+    with pytest.raises(PodInfraError, match="never read whole"):
+        _forecasts(tmp_path, shapes, "bar_q", lazy=True, name="c.npz")
 
 
 # ── a job on the lane D cut ─────────────────────────────────────────────────

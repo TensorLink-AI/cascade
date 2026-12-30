@@ -191,6 +191,11 @@ def _disk_short_cls():
 DiskShort = _disk_short_cls()
 
 
+class MemShort(DiskShort):
+    """Audit 1163: the box lacks memory for a lane B phase beside a lane D
+    step (ours; never counted, the job is deferred)."""
+
+
 class TimCheckUnavailable(RuntimeError):
     """Re-audit N2: the eval host could not answer the Timestral spot check
     (its lock, ssh, a timeout): never a code bug, never a pass."""
@@ -199,6 +204,117 @@ class TimCheckUnavailable(RuntimeError):
 def reply_bytes(rows: int, models: int) -> int:
     """A pulled reply of ``models`` flat ``(rows, 9)`` float64 members."""
     return int(rows) * int(models) * 9 * 8
+
+
+# ── box: the boundary's pull gate (audit 1162 M3, jobs) ─────────────────────
+
+class PullGate:
+    """Audit 1162 M3 residual / audit 1163 B1: a boundary's jobs share windows
+    (the public half is every job's), so a job's targets go to its pod only
+    when EVERY other job of the boundary (``expected``: the started ones and
+    the queued ones alike) has pulled its forecasts or ended. A job that
+    pulled earlier never waits with a paid pod: its pod is terminated and the
+    box scores it (so in practice the last job(s) of a boundary are scored on
+    their pods)."""
+
+    def __init__(self, expected=()) -> None:
+        self._lock = threading.Lock()
+        self._expected = {str(k) for k in expected}
+        self._settled: set[str] = set()
+
+    def pulled(self, key: str) -> None:
+        with self._lock:
+            self._expected.add(str(key))
+            self._settled.add(str(key))
+
+    done = pulled                     # the job ended (judged, failed, abandoned)
+
+    def ready(self, key: str) -> bool:
+        """True when every other job of the boundary has pulled or ended."""
+        with self._lock:
+            return not (self._expected - self._settled - {str(key)})
+
+
+# ── box: memory beside a lane D step (audit 1163) ───────────────────────────
+
+MEM_MIN_AVAIL = 3 * 2 ** 30
+
+
+def mem_available_bytes() -> int | None:
+    """``MemAvailable`` from ``/proc/meminfo`` (None when unreadable)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+# final audit of #1163 (MED-5): how long a phase AFTER the pod's work (the
+# pull, a box re-score) waits for memory beside a lane D step before the job
+# is deferred (paid pod work is kept rather than discarded), re-checking
+MEM_WAIT_S = 600.0
+MEM_POLL_S = 30.0
+
+
+def mem_guard(lane_d_running, stage: str, *, read=None, wait_s: float = 0.0,
+              sleep=None, clock=None) -> None:
+    """Audit 1163: while a lane D step runs, every memory-heavy lane B phase
+    (a job's start, its pull, a box re-score) needs :data:`MEM_MIN_AVAIL`
+    available, else :class:`MemShort` (ours: the job is deferred, never an
+    attempt spent). ``wait_s`` (final audit MED-5): re-check every
+    :data:`MEM_POLL_S` for up to that long first; it returns as soon as the
+    memory is there or lane D's step has ended."""
+    import time as _t
+
+    sleep = sleep or _t.sleep
+    clock = clock or _t.monotonic
+    t0 = clock()
+    while True:
+        if not callable(lane_d_running) or not lane_d_running():
+            return
+        avail = (read or mem_available_bytes)()
+        if avail is not None and avail >= MEM_MIN_AVAIL:
+            return
+        left = float(wait_s) - (clock() - t0)
+        if left <= 0:
+            raise MemShort(f"memory before the {stage} beside a lane D step: "
+                           f"{(avail or 0) / 2 ** 30:.1f} GiB available < "
+                           f"{MEM_MIN_AVAIL / 2 ** 30:.0f} GiB")
+        sleep(min(MEM_POLL_S, left))
+
+
+class BesideLimiter:
+    """Final audit of #1163 (MED-6): at most ``width`` lane B jobs hold a pod
+    at once WHILE a lane D step runs, re-evaluated before every job attempt
+    (a lane D step that starts mid-boundary narrows it; one that ends widens
+    it again). A waiting job re-checks every ``poll_s``."""
+
+    def __init__(self, lane_d_running, width: int, poll_s: float = MEM_POLL_S):
+        self._running = lane_d_running
+        self.width = max(1, int(width))
+        self.poll_s = float(poll_s)
+        self._cv = threading.Condition()
+        self.active = 0
+
+    def _narrow(self) -> bool:
+        try:
+            return bool(self._running()) if callable(self._running) else False
+        except Exception:  # noqa: BLE001 — unknown: treat as running (guarded)
+            return True
+
+    def acquire(self) -> None:
+        with self._cv:
+            while self._narrow() and self.active >= self.width:
+                self._cv.wait(self.poll_s)
+            self.active += 1
+
+    def release(self) -> None:
+        with self._cv:
+            self.active = max(0, self.active - 1)
+            self._cv.notify_all()
 
 
 # ── box: the Timestral spot check (audit M5) ────────────────────────────────
@@ -697,7 +813,7 @@ def score_rows(req: Path, out: Path, score: Path, dest: Path, *, workers: int | 
     return {"ok": True, "entries": int(sum(len(g) for g in merged.values()))}
 
 
-__all__ = ["is_forgery", "near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
+__all__ = ["MemShort", "PullGate", "is_forgery", "mem_available_bytes", "mem_guard", "near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
            "spot_tolerance", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
            "tim_spot_check", "near_steps", "near_threshold", "SpilledRecord", "active", "current", "digest", "load",
            "score_one", "score_rows", "score_set", "spill", "verify", "write_request",

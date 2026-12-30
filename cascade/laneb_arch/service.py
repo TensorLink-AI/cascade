@@ -1274,8 +1274,17 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
         f = Path(out) / "forecasts.npz"
     if not wins or not f.is_file():
         return
-    (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
-                      name=f.name)
+    try:
+        (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
+                          name=f.name)
+    except PodInfraError as e:
+        # audit 1163 LOW: our pod code writes a stored member of these windows;
+        # anything else is the host's doing: infra, and the host is marked bad
+        if pod is not None:
+            quarantine(ctx.provider, pod, f"unreadable tim_q: {e}")
+        if mode == "enforce":
+            raise
+        return                                   # shadow: _Disguise records it
     if not q:
         return                                   # _Disguise: reference_unavailable / recorded
     try:
@@ -1331,12 +1340,13 @@ def _disk_crit(why: str) -> None:
     job or boundary."""
     import re
 
-    tag = re.sub(r"[0-9.]+ GiB free", "", str(why))[:120]
+    code = "laneb_mem_short" if str(why).startswith("memory") else "laneb_disk_short"
+    tag = re.sub(r"[0-9.]+ GiB (free|available)", "", str(why))[:120]
     if tag in _DISK_CRIT:
-        _log.warning("laneb_disk_short (again): %s", str(why)[:200])
+        _log.warning("%s (again): %s", code, str(why)[:200])
         return
     _DISK_CRIT.add(tag)
-    _log.error("laneb_disk_short CRIT: %s", str(why)[:300])
+    _log.error("%s CRIT: %s", code, str(why)[:300])
 
 
 def run_job(ctx: JobContext, key: str) -> str:
@@ -1415,6 +1425,9 @@ def run_job(ctx: JobContext, key: str) -> str:
         disk = PS.DiskReservation(ctx.work, key, job_reply_bytes(tmp / "req"))
         run_s = (ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0)
                  + _timestral_bound(tmp / "req"))
+        gate = (ctx.extra or {}).get("pull_gate")
+        lane_d = (ctx.extra or {}).get("lane_d_running")
+        PS.mem_guard(lane_d, "job start")         # audit 1163: beside a lane D step
         if pod is None:
             try:
                 kw = {}
@@ -1459,14 +1472,24 @@ def run_job(ctx: JobContext, key: str) -> str:
         # the pull is streamed to disk (2026-12-29) and every reply is read per
         # window (2026-12-30): no box memory, so it no longer waits on the box lock
         disk.check("pull")                        # audit H1: still room for the reply
+        PS.mem_guard(lane_d, "pull", wait_s=PS.MEM_WAIT_S)   # final audit MED-5
         tr.pull(tmp / "out")
         emit("pull", "ok", key)
         disk.reduce(disk.nbytes)                  # re-audit N4: the bytes are on disk now
         # owner 2026-12-30 (.pod_scores): the pod scores every window AFTER this
         # pull; the box verifies a secret sample and only aggregates. Any
-        # failure: the box scores the job itself, as before
-        table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod) \
-            if not defence else None
+        # failure: the box scores the job itself, as before. Audit 1162 M3:
+        # only once every job of the boundary in flight has pulled too
+        table = None
+        if gate is not None:
+            gate.pulled(key)
+        if not defence and (gate is None or gate.ready(key)):
+            table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod)
+        elif not defence:
+            # audit 1163 B1: another job of the boundary has not pulled yet (it
+            # may still start): no target leaves the box; the pod is released
+            # at once and the box scores this job
+            _log.info("lane B arch: %s: a sibling job has not pulled; the box scores it", key)
         # audit L3: the pod's work is done; it is never billed while the verdict
         # waits for the box lock
         _release(ctx, led, pod, key)
@@ -1475,6 +1498,8 @@ def run_job(ctx: JobContext, key: str) -> str:
         # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
         # quarantines the pod's host (re-audit N2)
         _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done)
+        if table is None:
+            PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
             _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
@@ -1497,14 +1522,16 @@ def run_job(ctx: JobContext, key: str) -> str:
         emit("score", "info", key, vs="pod", near=str(near)[:80])
         # final audit LOW: the eval host is asked OUTSIDE lane B's box lock
         _tim_from_host(ctx, key, ordered, shadow_ws)
+        PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
                            pub_idx, facts, shadow_ws=shadow_ws)
     except PS.DiskShort as e:
-        # re-audit N3: the box disk is ours and never spends an attempt; CRIT
-        # once per shortfall (not once per job)
-        st = led.defer(key, f"disk: {e}"[:200])
-        emit("run", "fail", key, code="disk", outcome=st)
+        # re-audit N3: the box disk (audit 1163: or its memory beside a lane D
+        # step) is ours and never spends an attempt; CRIT once per shortfall
+        what = "memory" if isinstance(e, PS.MemShort) else "disk"
+        st = led.defer(key, f"{what}: {e}"[:200])
+        emit("run", "fail", key, code=what, outcome=st)
         _disk_crit(str(e))
         return st
     except (PodInfraError, JobFailed) as e:
@@ -1562,7 +1589,8 @@ def _forecasts(out: Path, shapes, *keys, lazy: bool | str = False,
     of ``shapes``; ``None`` for an absent key, ``False`` for one that does
     not hold exactly those windows. ``lazy`` (owner 2026-12-29, the lane D
     cut): each key a :class:`.stats.LazyRows` (every window read from the
-    file when used, the same float64 values), else read whole as before.
+    file when used, the same float64 values); a key that cannot be read so
+    is :class:`.pod.PodInfraError` (audit 1161 LOW-1: never read whole).
     ``lazy = "strict"`` (2026-12-30, the box OOM: the retro read an 11.3 GB
     reply whole): a key that cannot be read lazily (not a stored C-order
     float64 member) is ``ValueError`` (ours, retried), never read whole."""
@@ -1575,13 +1603,15 @@ def _forecasts(out: Path, shapes, *keys, lazy: bool | str = False,
                 got.append(None)
                 continue
             q = LazyRows.open(out / name, k, shapes)
-            if q is None and lazy == "strict":
-                raise ValueError(f"{name}: {k} is not a stored (sum C_i h_i, 9) float64 "
-                                 "member of these windows (never read whole)")
             if q is None:
-                with np.load(out / name, allow_pickle=False) as z:
-                    q = unpack(np.array(z[k]), shapes)
-            got.append(False if q is None else q)
+                # audit 1161 LOW-1: never read whole (a reply is up to ~11 GB):
+                # ours, retried (the pod writes stored members of these windows)
+                why = (f"{name}: {k} is not a stored (sum C_i h_i, 9) float64 member of "
+                       "these windows (never read whole)")
+                if lazy == "strict":
+                    raise ValueError(why)
+                raise PodInfraError(why)
+            got.append(q)
         return got
     got = []
     with np.load(out / name, allow_pickle=False) as z:
@@ -1937,8 +1967,12 @@ class _Disguise:
             # owner 2026-12-29 (the lane D cut, box memory): read per copy
             with np.load(f, allow_pickle=False) as z:
                 names = list(z.files)
-            for k, u in zip(names, _forecasts(f.parent, shapes, *names, lazy=True,
-                                              name=f.name), strict=True):
+            for k in names:
+                try:
+                    (u,) = _forecasts(f.parent, shapes, k, lazy=True, name=f.name)
+                except PodInfraError as e:            # shadow: recorded, never a failure
+                    self.pod[f"{k}_read"] = str(e)[:200]
+                    continue
                 if u:
                     got[k] = u
         self._shadow_tim = got.get("tim_q")
