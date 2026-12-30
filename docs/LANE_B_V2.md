@@ -879,10 +879,14 @@ pods of the retro.
   fails its check is deleted (audit M8; the rescue only reloads a table marked verified, and
   checks it again). A table that fails the check beyond floating-point rounding (a mismatch at ULP
   scale is not forgery: the table is still not used, nobody is quarantined; audit 1163
-  MED-A3) quarantines its pod's executor AND host in the PERSISTED Lium records every listing
-  consults (`record_host_quarantine` by the pod's NAT IP and `mark_executor_bad`, which also
-  blocks the executor's learned GPU / site identity, for 7 days; re-audit N2, audit 1163
-  MED-A1). A near verdict's
+  MED-A3) is a mismatch of its pod. Final audit of #1163 (MED-2/3): until a live
+  pod-vs-eval-host comparison has been reviewed, a mismatch (a table, a Timestral sample, an
+  unreadable `tim_q`) is LOG-ONLY (CRIT `laneb_pod_mismatch`); with `[lane_b_arch]
+  laneb_quarantine_on_mismatch = true` (default false) the pod's executor id and NAT IP are
+  excluded from LANE B rentals for 24 h (lane B's own `laneb_quarantine.json` beside its work
+  dir; never the shared Lium records other lanes and the trainer rent from, never the
+  executor's GPU / site identity). The verdict never depends on it: the eval host's numbers and
+  the box's scores are used either way. A near verdict's
   re-decide reads the same Timestral override as the first pass and the job's records are
   written once (re-audit N1); every verdict `judge_both` combines is checked against the
   band, the non-binding one too (N6). Retro pods get the targets only after EVERY pod has
@@ -907,7 +911,7 @@ pods of the retro.
   the pod's `tim_q` within 2 % of the larger of the eval host forecast's mean 10-90 % band
   and the history's mean one-step change (plus 1e-6 of the level; never a share of the
   level). A mismatch: the eval host forecasts EVERY copy and its forecasts replace the pod's
-  (`laneb_pod_timestral_mismatch`, CRIT) and the pod's host is quarantined. A verdict (or a retro step) near its
+  (`laneb_pod_timestral_mismatch`, CRIT; the pod's mismatch as above). A verdict (or a retro step) near its
   threshold always takes the eval host's Timestral for EVERY copy as well as the box's
   scores. The eval host returning fewer copies is the eval host's fault (unavailable), and an
   override of the wrong length is `reference_unavailable` (never the pod's). The check
@@ -924,7 +928,11 @@ pods of the retro.
   (re-audit N4). A retro attempt a killed box left half-pulled (never rescuable) or one older
   than the run's start is removed before the next attempt; a saved attempt, and a rejected
   one (renamed `rejected_*`, never removed on the spot), is removed one boundary after the
-  run's outcome is APPLIED (`_retro_sweep`, audit M7, re-audit N3, audit 1163). At each boundary's start the box removes stale
+  run's outcome is APPLIED (`_retro_sweep`, audit M7, re-audit N3, audit 1163). The sweep never
+  runs while a background retro attempt or rescue is in flight, and it removes a dir only on a
+  positive proof (a pod never pulled, an unreadable / foreign / infra reply, at least 15 min
+  old); any read error keeps it (final audit HIGH-1, MED-1). At each boundary's start the box
+  removes stale
   `laneb_arch_job_*` dirs and keeps the `entries/` cache under 6 GiB (least recently USED
   first, by a touch file; never an open entry, a sitting / restored king or a `*.part`
   download; a removed entry is fetched again). Job pods' Lium TTL covers the job's whole bound
