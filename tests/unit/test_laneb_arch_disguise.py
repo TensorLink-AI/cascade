@@ -1216,14 +1216,17 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
     ctx = SimpleNamespace(transport=lambda pod: Tr(), code_bundle=lambda: (b"", "h"),
                           expected_git_head="h", expected_package_hash="x")
     d.job_context = lambda *a, **k: ctx
-    def shards(root, **k):
+    def common(root, **k):
         (Path(root) / "common").mkdir(parents=True)
-        (Path(root) / "s0" / "req").mkdir(parents=True)
-        return {"order": [], "shards": [{"j": 0, "dir": Path(root) / "s0", "kings": [],
-                                         "key": DR.shard_key(k["key"], 0, 1),
-                                         "timestral": {"timeout_s": 600.0}}]}
+        return {"o": {}, "side": None, "order": []}
 
-    monkeypatch.setattr(DR, "retro_shards", shards)
+    def shards(root, c, **k):
+        (Path(root) / "s0" / "req").mkdir(parents=True)
+        return [{"j": 0, "dir": Path(root) / "s0", "kings": [],
+                 "key": DR.shard_key(k["key"], 0, 1), "timestral": {"timeout_s": 600.0}}]
+
+    monkeypatch.setattr(DR, "retro_common", common)
+    monkeypatch.setattr(DR, "retro_shard_requests", shards)
     DR.begin(v.state, settlement=900, genesis=REF)
     p = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64,
                         lane_d_cfg=SimpleNamespace(horizon=16, contexts=(4096,)),

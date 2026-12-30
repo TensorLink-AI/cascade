@@ -1171,7 +1171,10 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
     difference beyond ``audit_tol`` is ``batch_coupled`` (its own fault)."""
     from .sandbox import EntryFault, SandboxInfraError
 
-    arrays["ref_q"] = pack(rq)
+    if spec["retro"].get("ref_out", True):
+        # audit H1 (box disk): only the first retro pod returns the reference's
+        # forecasts (every pod still runs it: its walls are this pod's timeouts)
+        arrays["ref_q"] = pack(rq)
     reply["kings"] = {}
     audit = [int(i) for i in spec["retro"].get("audit") or ()]
     if any(not 0 <= i < len(horizons) for i in audit) or len(set(audit)) != len(audit):

@@ -22,9 +22,13 @@ Ordering (the pod never holds a target while a model runs):
    is bound to the box's own copy of the forecast by a digest of its bytes,
    and a secret uniform sample of ``max(SCORE_CHECK_MIN, SCORE_CHECK_FRACTION
    x entries)`` entries (at most ``SCORE_CHECK_MAX``) is re-scored on the box
-   and must agree (``SCORE_TOL``). A pod that forges ``f`` of the entries the
-   verdict uses passes with probability at most ``(1 - fraction)^f``
-   (0.9^f: f = 50 -> 0.5 %). Any failure (the phase, a missing file, a
+   and must agree BIT FOR BIT (audit M2). A pod that forges ``f`` of the
+   entries the verdict uses passes with probability at most ``(1 -
+   fraction)^f`` (0.8^f), which is weak for a small ``f`` (3-5 forged entries
+   pass with ~33-51 %), so a verdict within :data:`NEAR_BAND` of any of its
+   thresholds is ALWAYS re-scored entirely on the box (audit M4,
+   :func:`near_threshold`): a few forged entries can only move a verdict that
+   is near a threshold, and that one never uses the pod's numbers. Any failure (the phase, a missing file, a
    digest or a score that does not match) means the table is not used: the
    box scores the job itself exactly as before (never a verdict change,
    never a charge, logged ``laneb_pod_scores_rejected``).
@@ -50,6 +54,7 @@ import json
 import logging
 import math
 import secrets
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -58,10 +63,18 @@ import numpy as np
 log = logging.getLogger("cascade.laneb_arch.pod_scores")
 
 SCHEMA = "laneb-arch-score/1"
-SCORE_CHECK_FRACTION = 0.10
-SCORE_CHECK_MIN = 200
-SCORE_CHECK_MAX = 20_000
-SCORE_TOL = 1e-9                  # relative (both sides run lane D's numpy scorer)
+SCORE_CHECK_FRACTION = 0.20       # audit M4: 10 % -> 20 %
+SCORE_CHECK_MIN = 400
+# audit M4: a signed verdict whose LCB (or a guard's) is within this band of its
+# threshold is re-scored ENTIRELY on the box. Moving an LCB by 0.03 takes
+# f >= 0.03 n / (2 clip w) forged entries in a half of n windows (each x is
+# clipped to +-clip; w the half's weight): ~47 at n = 5,000, clip 2, w 0.8,
+# which pass the 20 % sample with probability 0.8^47 < 3e-5
+NEAR_BAND = 0.03
+SCORE_CHECK_MAX = 50_000           # audit L1: 10 % up to 500k entries (a retro pod <= ~110k)
+# audit M2: the check is EXACT (bit-equal): any difference, even one ULP from
+# another CPU's SIMD path, rejects the table and the box scores the job itself
+# (so a used pod value is always the value the box would have computed)
 SCORE_TIMEOUT_S = 1800.0
 OK, UNSCORABLE = 0, 1             # score_window returned / raised ValueError
 
@@ -95,6 +108,113 @@ def score_one(q, target, history, seasonal_period, *, scaled: bool) -> tuple[int
     except ValueError:
         return UNSCORABLE, float("nan"), float("nan")
     return OK, float(c), float(m)
+
+
+# ── box: disk (audit H1) ────────────────────────────────────────────────────
+
+# never let lane B's pulls take the box below this much free disk (the
+# validator's state writes, journald, the trainer)
+DISK_MARGIN_BYTES = 6 * 2 ** 30
+
+
+class DiskReservation:
+    """Audit H1: the box disk a job's (or a retro pod's) pulled reply will
+    take, reserved before anything is rented. Every reservation of the
+    process counts, so 16 jobs in flight are checked together; ``check`` re-
+    reads the free space before the pull. A shortfall is ``PodInfraError``
+    (ours: retried, never charged)."""
+
+    _lock = threading.Lock()
+    _held: dict = {}
+
+    def __init__(self, path, key: str, nbytes: int, *, margin: int | None = None) -> None:
+        self.path, self.key, self.nbytes = Path(path), f"{key}|{id(self)}", int(nbytes)
+        self.margin = DISK_MARGIN_BYTES if margin is None else int(margin)
+        with self._lock:
+            others = sum(self._held.values())
+            free = self._free()
+            if free - others < self.nbytes + self.margin:
+                raise _infra(f"disk: {self.nbytes / 2 ** 30:.1f} GiB needed for {key} + "
+                             f"{self.margin / 2 ** 30:.0f} GiB margin, "
+                             f"{free / 2 ** 30:.1f} GiB free, "
+                             f"{others / 2 ** 30:.1f} GiB reserved by other pulls")
+            self._held[self.key] = self.nbytes
+
+    def _free(self) -> int:
+        import shutil
+
+        return int(shutil.disk_usage(self.path).free)
+
+    def check(self, stage: str) -> None:
+        check_free(self.path, self.nbytes, stage, margin=self.margin)
+
+    def release(self) -> None:
+        with self._lock:
+            self._held.pop(self.key, None)
+
+
+def check_free(path, nbytes: int, stage: str, *, margin: int | None = None) -> None:
+    """Audit H1: ``nbytes`` (+ the margin) free on ``path``'s disk right now,
+    else ``PodInfraError`` (ours: retried, never charged)."""
+    import shutil
+
+    m = DISK_MARGIN_BYTES if margin is None else int(margin)
+    free = int(shutil.disk_usage(Path(path)).free)
+    if free < int(nbytes) + m:
+        raise _infra(f"disk before the {stage}: {int(nbytes) / 2 ** 30:.1f} GiB needed + "
+                     f"{m / 2 ** 30:.0f} GiB margin, {free / 2 ** 30:.1f} GiB free")
+
+
+def _infra(why: str):
+    from .pod import PodInfraError
+
+    return PodInfraError(why)
+
+
+def reply_bytes(rows: int, models: int) -> int:
+    """A pulled reply of ``models`` flat ``(rows, 9)`` float64 members."""
+    return int(rows) * int(models) * 9 * 8
+
+
+# ── box: the Timestral spot check (audit M5) ────────────────────────────────
+
+TIM_SPOT_MIN = 16
+TIM_SPOT_MAX = 64
+TIM_SPOT_FRACTION = 0.01
+# the pod's and the eval host's GPUs differ (fp32 kernels): a sampled copy's
+# forecast may differ from the eval host's by at most 1 % of its scale; a forged
+# reference that moves a sampled copy further is caught
+TIM_SPOT_RTOL = 1e-2
+TIM_SPOT_TIMEOUT_S = 900.0
+
+
+def tim_spot_check(q, wins: Sequence[Mapping], forecast, *, rng=None) -> str:
+    """``""`` when a secret sample of the copies, re-forecast by ``forecast``
+    (the eval host's pinned Timestral, histories only), matches the pod's
+    Timestral forecasts ``q`` (per window, ``wins`` order), else why not."""
+    n = len(wins)
+    if n == 0:
+        return ""
+    k = min(n, max(TIM_SPOT_MIN, int(math.ceil(TIM_SPOT_FRACTION * n))), TIM_SPOT_MAX)
+    r = rng or secrets.SystemRandom()
+    idx = sorted(r.sample(range(n), k))
+    got = forecast([{k_: v for k_, v in (("history", wins[i]["history"]),
+                                         ("h", wins[i].get("h")),
+                                         ("window_id", f"spot{j}")) if v is not None}
+                    for j, i in enumerate(idx)])
+    if len(got) != len(idx):
+        return f"the eval host returned {len(got)} of {len(idx)} sampled copies"
+    for i, a in zip(idx, got, strict=True):
+        a, b = np.asarray(a, dtype=np.float64), np.asarray(q[i], dtype=np.float64)
+        if a.shape != b.shape or not np.array_equal(np.isfinite(a), np.isfinite(b)):
+            return f"copy {i}: shape / finite pattern differs"
+        fin = np.isfinite(b)
+        if fin.any():
+            scale = max(float(np.max(np.abs(b[fin]))), 1e-9)
+            d = float(np.max(np.abs(a[fin] - b[fin])))
+            if d > TIM_SPOT_RTOL * scale:
+                return f"copy {i}: max |pod - eval host| {d:.3g} > {TIM_SPOT_RTOL:g} x {scale:.3g}"
+    return ""
 
 
 # ── box: the spilled windows ────────────────────────────────────────────────
@@ -299,9 +419,10 @@ def load(path: Path, request: Mapping) -> PodScores:
 
 
 def _close(a: float, b: float) -> bool:
+    """Bit-equal (audit M2); two NaNs are equal (an unscorable entry)."""
     if math.isnan(a) or math.isnan(b):
         return math.isnan(a) and math.isnan(b)
-    return abs(a - b) <= SCORE_TOL * max(1.0, abs(a), abs(b))
+    return float(a) == float(b)
 
 
 def verify(table: PodScores, *, windows: Mapping[str, Sequence[Mapping]],
@@ -330,6 +451,49 @@ def verify(table: PodScores, *, windows: Mapping[str, Sequence[Mapping]],
         got = score_one(q, w["target"], w["history"], w["seasonal_period"], scaled=scaled)
         if got[0] != code or not (_close(got[1], c) and _close(got[2], m)):
             return f"{s}|{mo}[{j}]: score {(code, c, m)} != box {got}"
+    return ""
+
+
+def near_threshold(row: Mapping, *, terms, cfg) -> str:
+    """Audit M4: why the signed ``row`` is within :data:`NEAR_BAND` of any
+    threshold its verdict compared against, or ``""``: the combined LCB vs
+    ``gain_margin`` and ``disguise_margin``, the public half's LCB vs
+    ``-tau_public``, the live guard, the aug guard's combined LCB."""
+    def near(v, t) -> bool:
+        try:
+            v, t = float(v), float(t)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(v) and abs(v - t) <= NEAR_BAND
+
+    lcb = row.get("target_lcb")
+    for t in {float(terms.gain_margin), float(getattr(cfg, "disguise_margin", 0.0) or 0.0)}:
+        if t and near(lcb, t):
+            return f"target_lcb {lcb} near {t}"
+    pub = (row.get("public_lcbs") or {}).get("public")
+    if near(pub, -float(terms.tau_public)):
+        return f"public lcb {pub} near {-float(terms.tau_public)}"
+    tau = getattr(cfg, "live_guard_tau", None)
+    if tau is not None and float(tau) >= 0.0 and near(row.get("live_lcb"), -float(tau)):
+        return f"live lcb {row.get('live_lcb')} near {-float(tau)}"
+    if near(row.get("aug_combined_lcb"), float(terms.gain_margin)):
+        return f"aug lcb {row.get('aug_combined_lcb')} near {float(terms.gain_margin)}"
+    return ""
+
+
+def near_steps(out: Mapping, *, margin: float, tau_public: float) -> str:
+    """Audit M4 for the retro replay: a judged step whose seed LCB is within
+    :data:`NEAR_BAND` of the bar, or whose disguised LCB is within it of
+    ``-tau_public``, or ``""``."""
+    for st in out.get("steps") or []:
+        for r in (st.get("judge") or st).get("seeds") or []:
+            for v, t in ((r.get("lcb"), margin),
+                         ((r.get("disguised") or {}).get("lcb"), -float(tau_public))):
+                try:
+                    if math.isfinite(float(v)) and abs(float(v) - float(t)) <= NEAR_BAND:
+                        return f"a step's lcb {v} near {t}"
+                except (TypeError, ValueError):
+                    continue
     return ""
 
 
@@ -458,6 +622,7 @@ def score_rows(req: Path, out: Path, score: Path, dest: Path, *, workers: int | 
     return {"ok": True, "entries": int(sum(len(g) for g in merged.values()))}
 
 
-__all__ = ["PodScores", "SCHEMA", "SpilledRecord", "active", "current", "digest", "load",
+__all__ = ["DiskReservation", "check_free", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
+           "tim_spot_check", "near_steps", "near_threshold", "SpilledRecord", "active", "current", "digest", "load",
            "score_one", "score_rows", "score_set", "spill", "verify", "write_request",
            "write_targets"]

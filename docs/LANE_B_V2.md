@@ -411,8 +411,10 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   (a charged loss). The trusted reference forecasts the main batches and
   then the fresh ones, so the wall caps line up batch for batch. Ids are
   `aug|<parent id>|<family>` on the box. The pod sees only per-job opaque ids
-  in the shuffled order. Aug copies are never smoke windows. Targets never
-  leave the box.
+  in the shuffled order. Aug copies are never smoke windows. No model ever
+  runs on a pod that holds a target: targets reach a pod only after its
+  forecasts were pulled, for the pod's own scoring step (owner 2026-12-30,
+  [Scaling across pods](#scaling-across-pods-owner-2026-12-30)).
 - **Statistic and rule** (`stats.aug_guard`). The aug windows are scored
   with the VERDICT's own per-window statistic (`score_half`, base skill:
   `0.5` CRPS term `+ 0.5` MASE term, each clipped to `+-base_clip`) against
@@ -847,12 +849,19 @@ pods of the retro.
   and per-king deadline (`king_deadline_s`) as the one-pod request, and runs the 69.02M
   reference too (its walls give that pod's per-batch timeouts on its own GPU, as before; the
   genesis forecasts are the first pod's). The last pod (the fewest kings) also forecasts
-  Timestral. No retro pod runs the base model (the replay never read it). Each pod's rental
-  TTL and bound are its own (`retro_pod_timeout_s` for its kings, + the Timestral allowance
-  on the last); the wall waits while any pod is inside its bound. Any pod's infra makes the
-  attempt incomplete (one try, as before) and its siblings are terminated at once. The run
-  record keeps every pod (`pods`, besides `pod`): the wall and the startup sweep terminate
-  all of them. A king's result is the one-pod result: the test
+  Timestral. No retro pod runs the base model (the replay never read it). Only the first pod
+  returns the reference's forecasts (`retro.ref_out`; audit H1: the others still run it for
+  their timeouts). The pods are rented FIRST, all at once (audit M1): a failed rent is
+  retried (`RETRO_RENT_TRIES` = 2, each with the provider's own offer wait); with fewer pods
+  than asked but at least half of them, the kings are dealt to the pods obtained (the
+  rental TTL covers that many kings a pod: `retro_pod_timeout_s` for them, + the Timestral
+  allowance); with fewer, the attempt is incomplete (one try) and the pods are terminated.
+  Each pod's bound is its own; the wall waits while any pod is inside its bound. Any pod's
+  infra makes the attempt incomplete and its siblings are terminated at once. The run record
+  keeps every pod (`pods`, besides `pod`): the wall and the startup sweep terminate all of
+  them. Kings on different pods (possibly different SKUs) are not bit-equal to a one-pod run
+  (GPU numerics; audit L2): the result is the same rule on the same copies, and the
+  Timestral numbers now come from the judge GPU. A king's result is the one-pod result: the test
   `test_the_retro_runs_one_king_per_pod_and_decides_as_one_pod_does` decides the same chain
   with 1 and 3 pods and compares the outcomes.
 - **The pod scores its own windows; the box verifies and aggregates** (`pod_scores.py`). The
@@ -860,9 +869,20 @@ pods of the retro.
   trusted parent runs `pod_job score` (numpy only: lane D's `score_window` per window and
   model, the plain history on a live window, `scale_history` on every other half). The box
   fetches the small `scores.npz`, binds every entry to its OWN copy of that forecast by a
-  digest of its bytes, and re-scores a secret uniform sample (10 %, at least 200, at most
-  20,000 entries) to within 1e-9; a pod that forges `f` of the entries the verdict uses
-  passes with probability at most 0.9^f. Only a verified table is used, and only for the
+  digest of its bytes, and re-scores a secret uniform sample (20 %, at least 400, at most
+  50,000 entries) BIT FOR BIT (audit M2); a pod that forges `f` of the entries the verdict
+  uses passes with probability at most 0.8^f, which is weak for a small `f` (audit M4), so a
+  signed verdict whose LCB (or a guard's) is within `NEAR_BAND` = 0.03 of its threshold is
+  re-scored ENTIRELY on the box (`pod_scores.near_threshold`; the retro: any step within the
+  band of its bar, `near_steps`). Moving an LCB by 0.03 takes ~47 forged entries at 5,000
+  windows (clip 2, weight 0.8), which pass the sample with probability < 3e-5. A table that
+  fails its check is deleted (audit M8; the rescue only reloads a table marked verified, and
+  checks it again). Retro pods get the targets only after EVERY pod has pulled (audit M3; a
+  pod waits at most `RETRO_SCORE_WAIT_S` = 1,800 s, else the box scores its forecasts).
+  Jobs: a job's targets go to its own pod after its own pull; the public half (lane D's
+  public GIFT-Eval / rmisc cut) is shared by every job of the boundary, so a Lium host that
+  ran two pods of one boundary could see one job's targets while another job forecasts
+  (residual, host-level only: miner code never sees a target). Only a verified table is used, and only for the
   exact window, scale flag and forecast bytes it was computed for; anything else is scored
   on the box exactly as before. Any failure of the step is `laneb_pod_scores_rejected` and
   the box scores the job itself (never a verdict change, never a charge). The aggregation
@@ -870,6 +890,21 @@ pods of the retro.
   890fe6d1 checker passes every row (G2 tests), and
   `test_a_job_scored_on_its_pod_signs_the_row_the_box_would` checks that the pod-scored row
   is the box-scored row in off, shadow and enforce.
+- **The Timestral spot check (audit M5).** A secret sample of the copies (1 %, 16-64) is
+  re-forecast by the eval host's pinned Timestral (histories only, bounded by
+  `TIM_SPOT_TIMEOUT_S` = 900 s so it never waits out a lane D step) and must match the pod's
+  `tim_q` within 1 % of each copy's scale (the GPUs differ). A mismatch: the eval host
+  forecasts EVERY copy and its forecasts replace the pod's (`laneb_pod_timestral_mismatch`,
+  CRIT). The check unavailable: the pod's forecasts stand (logged).
+- **Box disk (audit H1).** Before anything is rented, the box reserves the disk the pulled
+  replies will take (`pod_scores.DiskReservation`: every model's flat float64 forecasts,
+  from the request; a retro: each king + the reference once + Timestral once) on top of
+  every other reservation in flight and a 6 GiB margin, and checks it again before each
+  pull; a shortfall is infra (retried, never charged). A retro attempt a killed box left
+  half-pulled (never rescuable) or one older than the run's start is removed before the
+  next attempt (`_retro_sweep`, audit M7). Job pods' Lium TTL covers the job's whole bound
+  (its run, the Timestral and score steps, push and pull; audit M6), and a job pod is
+  terminated as soon as its scores are fetched (audit L3).
 - **A job in flight holds no windows in box memory.** Right after the request is written,
   every window becomes a `pod_scores.SpilledRecord`: its history is read back from the
   request's own `histories.npz`, its target from `score/targets.npz`, only when used; its
@@ -880,7 +915,8 @@ pods of the retro.
   as before, in a fraction of the wall time; a boundary's challengers cost the same pod-hours
   whatever the width. What still grows with the width on the box is DISK: each job in flight
   keeps its request (histories) and its pulled forecasts until its verdict, ~1-2 GB at the
-  lane D cut. Check free disk before raising the knob (14 pods ~ 15-30 GB).
+  lane D cut; the disk reservation refuses what does not fit (infra) instead of filling the
+  disk. A 6-king retro at ~10.6k copies pulls (6 + 2) x 1.4 GB.
 - **Timing (estimates from the 2026-12-30 run, not measurements of this code).** That retro:
   one A6000 pod 04:37 -> 07:42 (~3 h 05) for the reference, the base model and six kings on
   ~36k copies, i.e. ~23 min a model, after ~26 min of eval host windows + Timestral. At 6

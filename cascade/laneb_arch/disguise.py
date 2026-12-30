@@ -1087,19 +1087,12 @@ def shard_key(key: str, j: int, n: int) -> str:
     return f"{key}|s{int(j)}of{int(n)}"
 
 
-def retro_shards(root: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
-                 ctx, ref_dir: Path, seed: int, shards: int, timestral: Mapping) -> dict:
-    """Owner 2026-12-30 (lane B judging scales across pods): the retro's
-    requests for ``shards`` pods under ``root``: ``common/histories.npz`` (+
-    ``side.json``) written ONCE and hard-linked into every ``s<j>/req/``. Every
-    pod gets the SAME windows, order, batches, hidden audit and per-king
-    deadline as the one-pod request, the reference in ``ref/`` (its forecasts
-    give every pod's per-batch timeouts on that pod's own GPU, as before) and
-    only ITS kings (:func:`shard_kings`, slots unchanged); the last pod also
-    forecasts the Timestral reference on every copy (``timestral``, no
-    ``idx``). No pod runs the base model (the replay never reads it).
-    Returns ``{"order", "shards": [{"j", "dir", "key", "kings", "timestral"}]}``."""
-    from .service import _place, savez_streamed
+def retro_common(root: Path, *, windows: Sequence[Mapping], kings: Sequence[tuple], ctx,
+                 seed: int) -> dict:
+    """The fan-out's shared request part under ``root/common/``: the copies'
+    ``histories.npz`` written ONCE (+ ``side.json``); ``{"o", "side", "order"}``
+    (the windows in the shuffled order)."""
+    from .service import savez_streamed
 
     o = _retro_order(windows, ctx, seed)
     ordered = o["ordered"]
@@ -1111,30 +1104,64 @@ def retro_shards(root: Path, *, key: str, windows: Sequence[Mapping], kings: Seq
     side = _retro_side(ordered, kings, ctx)
     if side is not None:
         (common / "side.json").write_text(json.dumps(side, sort_keys=True), encoding="utf-8")
+    return {"o": o, "side": side, "order": [w for _h, w in ordered]}
+
+
+def retro_shard_requests(root: Path, common: Mapping, *, key: str, kings: Sequence[tuple], ctx,
+                         ref_dir: Path, seed: int, shards: int, timestral: Mapping) -> list[dict]:
+    """Owner 2026-12-30 (lane B judging scales across pods): one request per
+    pod under ``root/s<j>/req/``, the shared ``common/`` files hard-linked.
+    Every pod gets the SAME windows, order, batches, hidden audit and per-king
+    deadline as the one-pod request, the reference in ``ref/`` (its walls give
+    every pod's per-batch timeouts on that pod's own GPU, as before; only the
+    first pod returns its forecasts, ``retro.ref_out``, audit H1) and only ITS
+    kings (:func:`shard_kings`, slots unchanged); the last pod also forecasts
+    the Timestral reference on every copy (``timestral``, no ``idx``). No pod
+    runs the base model (the replay never reads it). Returns ``[{"j", "dir",
+    "key", "kings", "timestral"}]``."""
+    from .service import TIMESTRAL_POD_MARGIN_S, _place, timestral_allowance_s
+
+    o = common["o"]
     n = int(shards)
+    cdir = Path(root) / "common"
     out = []
     for j, ks in enumerate(shard_kings(kings, n)):
         req = Path(root) / f"s{j}" / "req"
         req.mkdir(parents=True)
-        _place(common / "histories.npz", req / "histories.npz")
-        if side is not None:
-            _place(common / "side.json", req / "side.json")
-        tim = j == TIMESTRAL_SHARD(n)
+        _place(cdir / "histories.npz", req / "histories.npz")
+        if common.get("side") is not None:
+            _place(cdir / "side.json", req / "side.json")
         k = shard_key(key, j, n)
         tspec = None
-        if tim:
-            from .service import TIMESTRAL_POD_MARGIN_S, timestral_allowance_s
-
-            tspec = {**dict(timestral), "timeout_s": timestral_allowance_s(len(ordered))
+        if j == TIMESTRAL_SHARD(n):
+            tspec = {**dict(timestral), "timeout_s": timestral_allowance_s(len(o["ordered"]))
                      - TIMESTRAL_POD_MARGIN_S}
         spec = _retro_spec(key=k, o=o, kings=ks, ctx=ctx, seed=seed, base=False,
-                           extra={"retro": {"shard": j, "shards": n},
-                                  **({"timestral": tspec} if tim else {})})
+                           extra={"retro": {"shard": j, "shards": n, "ref_out": j == 0},
+                                  **({"timestral": tspec} if tspec else {})})
         (req / "request.json").write_text(json.dumps(spec, sort_keys=True), encoding="utf-8")
         _retro_files(req, ks, ref_dir)
         out.append({"j": j, "dir": Path(root) / f"s{j}", "key": k, "kings": list(ks),
                     "timestral": tspec})
-    return {"order": [w for _h, w in ordered], "shards": out}
+    return out
+
+
+def retro_shards(root: Path, *, key: str, windows: Sequence[Mapping], kings: Sequence[tuple],
+                 ctx, ref_dir: Path, seed: int, shards: int, timestral: Mapping) -> dict:
+    """:func:`retro_common` + :func:`retro_shard_requests` (the rescue's
+    rebuild): ``{"order", "shards"}``."""
+    c = retro_common(root, windows=windows, kings=kings, ctx=ctx, seed=seed)
+    return {"order": c["order"],
+            "shards": retro_shard_requests(root, c, key=key, kings=kings, ctx=ctx,
+                                           ref_dir=ref_dir, seed=seed, shards=shards,
+                                           timestral=timestral)}
+
+
+def retro_rows(windows: Sequence[Mapping], horizon: int) -> int:
+    """Audit H1: the forecast rows of one model on the retro's copies."""
+    from .stats import window_shapes
+
+    return int(sum(int(np.prod(sh[:-1])) for sh in window_shapes(list(windows), horizon)))
 
 
 def _sha_stream(fh) -> str:
@@ -1193,7 +1220,7 @@ def same_request(saved: Path, rebuilt: Path) -> str:
 
 
 def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings: Sequence[tuple],
-                    *, horizon: int, genesis: str) -> tuple[dict, object]:
+                    *, horizon: int, genesis: str, need_ref: bool = True) -> tuple[dict, object]:
     """``({digest: per-window arrays | {"crash": code}}, base_q)`` of a retro
     reply (``kings``: ``[(slot, digest)]``). A missing / malformed reference
     or base forecast is ours (``ValueError``: retried)."""
@@ -1206,11 +1233,12 @@ def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings
     # retro reply whole (8 models x 36k copies): every model is read per
     # window from the stored npz member (.stats.LazyRows), never at once
     got = dict(zip(keys, _forecasts(out, shapes, *keys, lazy="strict"), strict=True))
-    if not got["ref_q"] or entry_forecast_problem(got["ref_q"], shapes) is not None:
+    if need_ref and (not got["ref_q"] or entry_forecast_problem(got["ref_q"], shapes)
+                     is not None):
         raise ValueError("the reference's forecasts are missing or unusable")
     if got["base_q"] is False:
         raise ValueError("the base model's forecast shape")
-    fc: dict = {str(genesis): got["ref_q"]}
+    fc: dict = {str(genesis): got["ref_q"]} if need_ref else {}
     per = reply.get("kings") or {}
     for s, d in kings:
         r = per.get(s) or {}
