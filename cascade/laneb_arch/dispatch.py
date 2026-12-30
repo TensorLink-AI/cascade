@@ -115,6 +115,10 @@ RTX6000_ADA_MAX_VRAM_GB = 50.0
 # rent re-lists for up to OFFER_WAIT_S before it burns an attempt
 OFFER_WAIT_S = 900.0
 OFFER_POLL_S = 60.0
+# final audit of #1163 (MED-2): how long a mismatching executor / NAT IP is
+# excluded from lane B rentals (with laneb_quarantine_on_mismatch on)
+QUARANTINE_S = 24 * 3600.0
+QUARANTINE_FILE = "laneb_quarantine.json"
 # a launch that loses the race for its executor (another renter took it between
 # the listing and `lium up`) moves to the next fitting offer, up to this many
 LAUNCH_CANDIDATES = 4
@@ -301,6 +305,7 @@ class LiumJudgeProvider:
         # re-rented by this process (2026-12-22 dry run: the retry re-picked
         # the same cheap host that had just been refused)
         self._bad: set[str] = set()
+        self._bad_hosts: set[str] = set()      # re-audit N2: quarantined addresses
         self._executor_of: dict[str, str] = {}
         # executors held by an in-flight launch or a live pod of THIS process
         # (parallel jobs of one boundary): never offered to a sibling rent.
@@ -318,6 +323,25 @@ class LiumJudgeProvider:
                 self._bad.add(ex)
         if ex:
             log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
+
+    def quarantine(self, pod, why: str) -> None:
+        """Final audit of #1163 (MED-2/3), called only with
+        ``laneb_quarantine_on_mismatch`` on (:func:`.service.quarantine`): the
+        pod's executor id and NAT IP are excluded from LANE B rentals for
+        :data:`QUARANTINE_S` (24 h), in this process and in lane B's own file
+        beside the work dir (a restart keeps it). Never the shared Lium
+        records and never the executor's GPU / site identity: other lanes and
+        other executors on that site are untouched."""
+        host = str(getattr(pod, "host", "") or "")
+        with self._lock:
+            ex = self._executor_of.get(str(pod.pod_id))
+            if ex:
+                self._bad.add(ex)
+            if host:
+                self._bad_hosts.add(host)
+        _quarantine_store(Path(self.cfg.work_dir), ex, host, why)
+        log.error("laneb_pod_quarantined pod=%s executor=%s host=%s (24 h, lane B only): %s",
+                  pod.pod_id, ex, host, str(why)[:200])
 
     def claimed(self) -> set[str]:
         with self._lock:
@@ -356,10 +380,14 @@ class LiumJudgeProvider:
         except Exception as e:  # noqa: BLE001 — a failed listing is "nothing yet"
             log.warning("lane B arch: offer listing failed (%s: %s)", type(e).__name__, e)
             return [], []
+        ids_q, hosts_q = _quarantine_load(Path(self.cfg.work_dir))
         with self._lock:
-            skip = self._bad | self._claimed
+            skip = self._bad | self._claimed | ids_q
+            hosts = set(self._bad_hosts) | hosts_q
         fit = [(s, e) for s, e in offers
-               if self._fits(e, s) and str(e.get("id")) not in skip]
+               if self._fits(e, s) and str(e.get("id")) not in skip
+               and not ({str(e.get(k) or "") for k in ("ip", "host", "ip_address",
+                                                       "executor_ip_address")} & hosts)]
         rank = {s: i for i, s in enumerate(ladder)}
         fit.sort(key=lambda se: (executor_price_per_hour(se[1]) or 0.0, rank.get(se[0], 99)))
         return offers, fit
@@ -484,6 +512,17 @@ class LiumJudgeProvider:
 RETRO_HOST_BOUND_S = 6 * 3600.0
 RETRO_BOUND_MARGIN_S = 1800.0
 RETRO_STOP_JOIN_S = 120
+# audit M1: a retro pod's rent is tried this many times (each with the
+# provider's own offer wait) before the kings are dealt to fewer pods
+RETRO_RENT_TRIES = 2
+# audit M3 / re-audit N5: a pod that has pulled waits for its siblings' pulls
+# until the slowest sibling's own deadline (its run bound + the pull) plus this
+# slack, then it is given the targets (else the box scores its forecasts)
+RETRO_SCORE_SLACK_S = 600.0
+# re-audit N3: the entries/ cache budget (the least recently used entries no
+# open entry or king needs are removed past it; a removed one is fetched again)
+ENTRIES_BUDGET_BYTES = 6 * 2 ** 30
+RETRO_PULL_ALLOWANCE_S = 1800.0
 RETRO_OUT_KEY = "finished_out"     # re-audit 6 (M-B3): a finished result, persisted
 
 
@@ -581,18 +620,20 @@ class HostWindows:
         return reply, arrays
 
     def reference(self, windows: Sequence[Mapping], horizon: int | None,
-                  reference: str = "timestral-209m"):
+                  reference: str = "timestral-209m", *, timeout_s: float | None = None):
         """:meth:`_reference_chunk` over chunks of :data:`REFERENCE_CHUNK`
         windows (re-audit N6): each chunk takes and releases the eval host's
         shared lock, so a lane D step waits at most one chunk (~2 min), never
         a whole job's copies."""
         wins = list(windows)
-        parts = [self._reference_chunk(wins[i:i + REFERENCE_CHUNK], horizon, reference)
+        kw = {} if timeout_s is None else {"timeout_s": timeout_s}
+        parts = [self._reference_chunk(wins[i:i + REFERENCE_CHUNK], horizon, reference, **kw)
                  for i in range(0, len(wins), REFERENCE_CHUNK)]
         return _Chunks(parts)
 
     def _reference_chunk(self, windows: Sequence[Mapping], horizon: int | None,
-                         reference: str = "timestral-209m"):
+                         reference: str = "timestral-209m", *,
+                         timeout_s: float | None = None):
         """Owner 2026-12-29 ~13:00 (the duel rule): the pinned reference's
         forecasts on ``windows`` (the disguised copies), from the lane D eval
         host (:mod:`.host_reference`; histories only go out, one at a time
@@ -618,6 +659,10 @@ class HostWindows:
             base = f"{self.cfg.eval_cache_dir.rstrip('/')}/laneb_arch"
             rin, rout = f"{base}/ref_{tag}_in.npz", f"{base}/ref_{tag}_out.npz"
             bound = max(60, int(self.cfg.host_timeout_s) - REMOTE_KILL_GRACE_S)
+            wait = self._wait()
+            if timeout_s is not None:
+                # audit M5: a spot check never waits out a lane D step
+                bound, wait = max(60, int(timeout_s) - REMOTE_KILL_GRACE_S), 0
             lock = f"{self.cfg.eval_cache_dir.rstrip('/')}/{HOST_LOCK_NAME}"
             # lane D has PRIORITY on the shared lock (lanes B and D flip at the
             # same boundary): lane B never waits in the lock's queue; it polls
@@ -627,7 +672,7 @@ class HostWindows:
             loop = _priority_poll(lock, [host.remote_python, "-P", "-m",
                                          "cascade.laneb_arch.host_reference", "--in", rin,
                                          "--out", rout])
-            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + self._wait()),
+            argv = ["timeout", "-k", str(REMOTE_KILL_GRACE_S), str(bound + wait),
                     "sh", "-c", loop]
             cmd = (f"cd {shlex.quote(host.workdir)} && mkdir -p {shlex.quote(base)} && "
                    f"cat > {shlex.quote(rin)} && "
@@ -637,7 +682,8 @@ class HostWindows:
 
             with open(req, "rb") as fh:
                 proc = self._run(build_ssh_argv(host, cmd), stdin=fh, capture_output=True,
-                                 timeout=float(self.cfg.host_timeout_s) + self._wait(),
+                                 timeout=(float(timeout_s) if timeout_s is not None else
+                                          float(self.cfg.host_timeout_s) + wait),
                                  check=False)
         finally:
             with contextlib.suppress(OSError):
@@ -921,6 +967,170 @@ def reference_context(ref_dir: Path) -> int:
 # ── shared lane B state (the validator's) ───────────────────────────────────
 
 
+def _quarantine_load(work: Path) -> tuple[set, set]:
+    """Lane B's own persisted rental exclusions still in force: ``(executor
+    ids, host IPs)``."""
+    try:
+        doc = json.loads((Path(work) / QUARANTINE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set()
+    now = time.time()
+    ids = {str(k) for k, v in (doc.get("executors") or {}).items()
+           if float((v or {}).get("until") or 0) > now}
+    hosts = {str(k) for k, v in (doc.get("hosts") or {}).items()
+             if float((v or {}).get("until") or 0) > now}
+    return ids, hosts
+
+
+def _quarantine_store(work: Path, executor: str | None, host: str, why: str) -> None:
+    p = Path(work) / QUARANTINE_FILE
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    now = time.time()
+    until = now + QUARANTINE_S
+    for kind, key in (("executors", executor), ("hosts", host)):
+        if key:
+            d = {k: v for k, v in (doc.get(kind) or {}).items()
+                 if float((v or {}).get("until") or 0) > now}
+            d[str(key)] = {"until": until, "why": str(why)[:200]}
+            doc[kind] = d
+    with contextlib.suppress(OSError):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+
+
+def retro_ttl_s(cfg, dcfg, n_windows: int, kings_a_pod: int, timestral_s: float,
+                score_s: float) -> float:
+    """Re-audit N5: a retro pod's Lium TTL from its rent: the rent phase (its
+    siblings' second tries), the slowest pod's own bound (``kings_a_pod``
+    kings + Timestral), the pull, the wait for the slowest sibling, its own
+    score step, and the bound / ready margins."""
+    from . import disguise as DR
+
+    rent_phase = RETRO_RENT_TRIES * (OFFER_WAIT_S + float(getattr(dcfg, "ready_timeout_s",
+                                                                  1500.0)))
+    return (rent_phase + DR.retro_pod_timeout_s(cfg, n_windows, kings_a_pod) + timestral_s
+            + RETRO_PULL_ALLOWANCE_S + RETRO_SCORE_SLACK_S + float(score_s)
+            + RETRO_BOUND_MARGIN_S + 3600.0)
+
+
+def _wait_all_pulled(all_pulled, stop, pulled: dict | None, lock) -> bool:
+    """Re-audit N5: wait for every sibling's pull, at most until the slowest
+    sibling's own deadline (set when it starts its run) + the slack. True
+    when every pod pulled (and nothing stopped the attempt)."""
+    if pulled is None:
+        return all_pulled.wait(RETRO_SCORE_SLACK_S)
+    while not all_pulled.is_set() and not stop.is_set():
+        with lock:
+            dl = dict(pulled["deadlines"])
+        if len(dl) >= int(pulled["of"]) and \
+                time.monotonic() > max(dl.values()) + RETRO_SCORE_SLACK_S:
+            return False
+        all_pulled.wait(5.0)
+    return all_pulled.is_set() and not stop.is_set()
+
+
+ENTRY_USED = ".laneb_last_used"
+
+
+def _touch_used(d: Path) -> None:
+    """Audit 1163 LOW: the entries cache's LRU is by LAST USE (this file's
+    mtime, touched each time the dispatcher uses the entry)."""
+    with contextlib.suppress(OSError):
+        (Path(d) / ENTRY_USED).touch()
+
+
+def _last_used(d: Path) -> float:
+    f = Path(d) / ENTRY_USED
+    with contextlib.suppress(OSError):
+        return f.stat().st_mtime
+    with contextlib.suppress(OSError):
+        return Path(d).stat().st_mtime
+    return 0.0
+
+
+def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
+    """A complete pulled retro attempt in ``d`` (:meth:`Dispatcher._retro_rescue`):
+    ``(B, [{"dir", "rep", "legacy"}] per pod in order)``, or None. Every pod's
+    ``out/reply.json`` must carry its ``req/request.json`` key, the reply
+    schema and no ``infra``, beside its ``out/forecasts.npz``."""
+    import re
+
+    def one(sd: Path) -> dict | None:
+        files = (sd / "out" / "reply.json", sd / "out" / "forecasts.npz",
+                 sd / "req" / "request.json", sd / "req" / "histories.npz")
+        if not all(f.is_file() for f in files):
+            return None
+        try:
+            rep = json.loads(files[0].read_text(encoding="utf-8"))
+            spec = json.loads(files[2].read_text(encoding="utf-8"))
+        except ValueError:
+            return None
+        # final audit MED-1: an OSError is raised (the caller keeps the dir)
+        if rep.get("job_key") != spec.get("job_key") or rep.get("schema") != reply_schema \
+                or rep.get("infra"):
+            return None
+        return {"dir": sd, "rep": rep, "key": str(rep.get("job_key") or "")}
+
+    d = Path(d)
+    if (d / "req").is_dir():
+        got = one(d)
+        m = re.fullmatch(r"disguise_retro:(\d+)", got["key"]) if got else None
+        return (int(m.group(1)), [{**got, "legacy": True}]) if m else None
+    pods = sorted((p for p in d.glob("s*") if re.fullmatch(r"s\d+", p.name)),
+                  key=lambda p: int(p.name[1:]))
+    if not pods:
+        return None
+    out, B = [], None
+    for j, sd in enumerate(pods):
+        got = one(sd)
+        m = re.fullmatch(r"disguise_retro:(\d+)\|s(\d+)of(\d+)", got["key"]) if got else None
+        if m is None or int(m.group(2)) != j or int(m.group(3)) != len(pods) \
+                or (B is not None and int(m.group(1)) != B) or sd.name != f"s{j}":
+            return None
+        B = int(m.group(1))
+        out.append({**got, "legacy": False})
+    return B, out
+
+
+# final audit MED-1: an attempt dir younger than this is never classed dead
+DEAD_MIN_AGE_S = 900.0
+
+
+def _attempt_state(d: Path, reply_schema: str) -> tuple[str, object]:
+    """Final audit MED-1: ``("ok", (B, layout))`` for a rescuable attempt,
+    ``("dead", why)`` only on a POSITIVE, deterministic proof that it can never
+    be rescued (a pod never pulled, an unreadable / foreign / infra reply), and
+    ``("unknown", why)`` on any read error or for a dir younger than
+    :data:`DEAD_MIN_AGE_S`: the sweep keeps it."""
+    import re
+
+    try:
+        found = _saved_attempt(d, reply_schema)
+        if found is not None:
+            return "ok", found
+        if time.time() - Path(d).stat().st_mtime < DEAD_MIN_AGE_S:
+            return "unknown", "too recent"
+        pods = [Path(d)] if (Path(d) / "req").is_dir() else sorted(
+            p for p in Path(d).glob("s*") if re.fullmatch(r"s\d+", p.name))
+        if not pods:
+            return "dead", "no pod dir"
+        for sd in pods:
+            r = sd / "out" / "reply.json"
+            if not r.is_file():
+                return "dead", "never pulled"
+            json.loads(r.read_text(encoding="utf-8"))
+        return "dead", "a foreign / infra / incomplete reply"
+    except ValueError:
+        return "dead", "unreadable reply.json"
+    except OSError as e:
+        return "unknown", f"{type(e).__name__}"
+
+
 class LaneBStateAccess:
     """The validator's lane B state under its lock. ``state()`` is re-read
     on every use (a settlement rollback may replace the object)."""
@@ -1151,6 +1361,7 @@ class Dispatcher:
                 continue
             try:
                 path = fetch_entry(self.arch_vault, hk, d, self.cfg.work_dir / "entries" / d)
+                _touch_used(path)
             except Exception as e:  # noqa: BLE001 — this settlement only
                 log.warning("lane B arch: entry %s fetch skipped (%s)", d[:12],
                             type(e).__name__)
@@ -1223,6 +1434,7 @@ class Dispatcher:
 
             king_dir = fetch_entry(self.arch_vault, win.hotkey, bar_digest,
                                    self.cfg.work_dir / "entries" / bar_digest)
+            _touch_used(king_dir)
             ej = json.loads((king_dir / "entry.json").read_text(encoding="utf-8"))
             bar.arch_dir = king_dir
             bar.arch_context = int(ej.get("context") or 0)
@@ -1810,13 +2022,23 @@ class Dispatcher:
                         # thread; not a try (the wall bounds it; info, never a page)
                         log.info("lane B arch: disguise retro pod still running at %s",
                                  boundary)
+                    elif out.get("cause") == "disk":
+                        # re-audit N3 (#1162): the box disk is never a try (the
+                        # wall still bounds the run); CRIT once per shortfall
+                        from .service import _disk_crit
+
+                        _disk_crit(str(out.get("why")))
                     else:
                         # re-audit N2: every incomplete retro is alerted; re-audit 2:
                         # past the cap the retro completes with the STATUS QUO
                         _retro_infra(st, boundary, str(out.get("why")), self.rt.cfg)
                     self.v._persist_lane_b()
                     still = (DR.run_record(st) or {}).get("state") == DR.TESTING
-                if still and out.get("cause") != "running":
+                if not still and m == "enforce":
+                    # re-audit N3: a decided run's saved attempts are disk only
+                    with contextlib.suppress(Exception):
+                        self._retro_sweep()
+                if still and out.get("cause") not in ("running", "disk"):
                     if at_wall:
                         # re-audit 5 (H1): the finished result was read and did
                         # not decide: the wall decides (no new run past it)
@@ -1868,27 +2090,39 @@ class Dispatcher:
         return self.disguise_retro(int(boundary), self.chain_factory(), None, paused=True)
 
     def _retro_run(self, p: Prepared, snap, crowns: Sequence[Mapping], ref: str) -> dict:
-        """Score every past king and the reference on ONE judge pod on fresh
-        disguised copies and walk the chain (:func:`.disguise.replay`). An
-        infra problem is ``{"state": "incomplete", "why"}``."""
+        """Score every past king and the reference on fresh disguised copies
+        and walk the chain (:func:`.disguise.replay`). Owner 2026-12-30 (lane
+        B judging scales across pods): each king on its OWN judge pod, in
+        parallel, up to ``max_parallel_pods`` pods (same copies, order,
+        batches, hidden audit and per-king deadline on every pod, so each
+        king's run is the one-pod run); the Timestral reference is forecast
+        by the last pod. The box disk must hold every pod's reply before
+        anything is rented (audit H1); the pods are rented first, the kings
+        dealt to the pods obtained (audit M1, :meth:`_retro_rent`). An infra
+        problem on ANY pod is ``{"state": "incomplete", "why"}`` (its siblings
+        are terminated: one try, as before)."""
         import tempfile
 
         from ..shared import disguise as SD
         from . import disguise as DR
-        from .handshake import check_hello
-
-        cfg = self.rt.cfg
+        from . import pod_scores as PS
+        from .service import timestral_spec
 
         def incomplete(why: str) -> dict:
             return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
                     "failed": [], "why": why, "genesis": ref}
 
+        # audit M7: an attempt a killed box left half-pulled can never be
+        # rescued: its directory (up to ~20 GB) is removed first
+        self._retro_sweep()
         # 2026-12-30 07:43 (the box OOM while scoring a finished retro reply):
         # a reply a killed box already pulled is scored, never re-run
         # (an exception is an infra try: the saved reply is tried again next
         # boundary; only a PROVEN mismatch falls through to a fresh pod run)
         try:
             rescued = self._retro_rescue(snap, crowns, ref)
+        except PS.DiskShort as e:
+            return {**incomplete(f"rescue disk: {e}"[:300]), "cause": "disk"}
         except Exception as e:  # noqa: BLE001 — ours: retried, the saved reply stays
             log.error("laneb_disguise_retro_rescue failed (%s: %s); retried next boundary",
                       type(e).__name__, str(e)[:200])
@@ -1898,86 +2132,443 @@ class Dispatcher:
         b = self._retro_build(p, crowns, ref)
         if "state" in b:
             return b
-        wins, hidden, commitment = b["wins"], b["hidden"], b["commitment"]
         kings, crash, keep = b["kings"], b["crash"], b["keep"]
+        hidden, commitment = b["hidden"], b["commitment"]
         key = f"disguise_retro:{p.boundary}"
         ctx = self.job_context(p, snap, [], [], None)
         tmp = Path(tempfile.mkdtemp(prefix="laneb_disguise_retro_", dir=str(self.cfg.work_dir)))
-        pod = tr = None
+        disk = None
+        pods: list = []
         try:
-            got = DR.retro_request(tmp / "req", key=key, windows=wins,
-                                   kings=[(s, kd, a) for s, _d, kd, a in kings], ctx=ctx,
-                                   ref_dir=p.bar.lane_d_dir,
-                                   seed=DR.seed_of(p.block_hash, p.boundary, "retro_order"))
-            ordered = got["order"]
-            del wins
-            try:
-                # re-audit 2 (M3): the reference BEFORE any pod is rented (a
-                # reference failure is ours: retried, never a pod re-rent)
-                ref_q = self.host.reference(ordered, int(p.lane_d_cfg.horizon),
-                                            str(cfg.disguise_floor_reference or
-                                                "timestral-209m"))
-            except Exception as e:  # noqa: BLE001 — ours: retried
-                return incomplete(f"reference: {type(e).__name__}: {e}"[:300])
-            label = f"laneb-dretro-{hashlib.sha256(key.encode()).hexdigest()[:10]}"
-            box_s = DR.retro_pod_timeout_s(cfg, len(ordered), len(kings))
+            kt = [(s, kd, a) for s, _d, kd, a in kings]
+            seed = DR.seed_of(p.block_hash, p.boundary, "retro_order")
+            common = DR.retro_common(tmp, windows=b["wins"], kings=kt, ctx=ctx, seed=seed)
+            del b
+            # owner 2026-12-30 (box memory): the copies live on the box disk
+            # from here (the request's histories, their targets beside them)
+            ordered = self._retro_spill(tmp / "common", common.pop("order"))
+            hz = int(p.lane_d_cfg.horizon)
+            # audit H1: every model the pods return (each king, the genesis
+            # reference once, Timestral once) must fit on the box disk
+            rows = DR.retro_rows(ordered, hz)
+            disk = PS.DiskReservation(self.cfg.work_dir, key,
+                                      PS.reply_bytes(rows, len(kings) + 2))
             if self._retro_cancelled() or not self._retro_testing():
                 # re-audit 5 (M3): never rent after the wall decided
                 return incomplete("cancelled: the retro is no longer testing")
+            n = self._width(max(1, len(kings)))
+            pods, why = self._retro_rent(p, key, n, kings, len(ordered))
+            if why:
+                return incomplete(why)
+            shards = DR.retro_shard_requests(tmp, common, key=key, kings=kt, ctx=ctx,
+                                             ref_dir=p.bar.lane_d_dir, seed=seed,
+                                             shards=len(pods),
+                                             timestral=timestral_spec(self.rt.cfg))
+            res = self._retro_fanout(p, shards, pods, kings, ctx, ordered, rows)
+            pods = []                                  # every pod's own finally ran
+            if isinstance(res, str):
+                return {**incomplete(res), "cause": "disk"} if res.startswith("disk") \
+                    else incomplete(res)
+            return self._retro_score(p, snap, crowns, ref, res, ordered, kings, crash, keep,
+                                     hidden, commitment)
+        except PS.DiskShort as e:
+            # re-audit N3: the box disk is not a try (the wall still bounds the run)
+            return {**incomplete(f"disk: {e}"[:300]), "cause": "disk"}
+        except (PodInfraError, ValueError, OSError) as e:
+            return incomplete(f"{type(e).__name__}: {e}"[:300])
+        finally:
+            for pod in pods:                           # rented, never handed to a shard
+                self._retro_drop(pod, key)
+            if disk is not None:
+                disk.release()
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(self.cfg.work_dir / "retro_entries", ignore_errors=True)
+
+    @staticmethod
+    def _retro_spill(common: Path, order: Sequence[Mapping]) -> list:
+        from . import pod_scores as PS
+
+        return PS.spill(list(order), hist_npz=Path(common) / "histories.npz",
+                        tgt_npz=Path(common) / "targets.npz", set_name="main")
+
+    def _retro_sweep(self, boundary: int | None = None) -> None:
+        """Audit M7 / re-audit N3 / audit 1163 LOW: remove the retro attempt
+        dirs nothing can use any more: one a killed box left half-pulled (never
+        rescuable), one older than the testing run's start, the rescue's
+        scratch dirs, and, once the run's outcome has been APPLIED and at least
+        one boundary has passed since (``boundary`` > ``applied_at``), every
+        saved and every rejected (``rejected_*``) attempt dir. While a run is
+        testing or decided-not-applied, a rescuable or rejected dir is kept."""
+        from . import disguise as DR
+        from .pod_job import REPLY_SCHEMA
+
+        if self._retro_bg_alive() and self._my_bg() is None:
+            # final audit HIGH-1: a background retro attempt (or rescue) is in
+            # flight: its dir and its scratch are never swept under it
+            return
+        work = Path(self.cfg.work_dir)
+        started = done = None
+        with self.access.lock:
+            rec = DR.run_record(self.access.state())
+            if rec is not None and rec.get("state") == DR.TESTING:
+                started = int(rec.get("started_at") or 0)
+            elif rec is not None and rec.get("state") == DR.APPLIED:
+                done = int(rec.get("applied_at") or 0)
+        over = rec is None or (done is not None and boundary is not None
+                               and int(boundary) > done)
+        for d in sorted([*work.glob("laneb_disguise_retro_*"),
+                         *work.glob("rejected_laneb_disguise_retro_*"),
+                         *work.glob("laneb_retro_rescue_check_*"),
+                         *work.glob("laneb_retro_rescue_t_*")]):
+            if not d.is_dir():
+                continue
+            if d.name.startswith("laneb_retro_rescue_"):
+                why = "rescue scratch"
+            elif d.name.startswith("rejected_"):
+                if not over:
+                    continue                     # removed one boundary after the outcome
+                why = "rejected"
+            else:
+                state, found = _attempt_state(d, REPLY_SCHEMA)
+                if state == "unknown":
+                    continue                     # final audit MED-1: never on a read error
+                if state == "dead":
+                    why = f"never rescuable ({found})"
+                elif over:
+                    why = "the run is applied"
+                elif started is not None and found[0] < started:
+                    why = "stale"                # a run that began after it cannot use it
+                else:
+                    continue                     # rescuable / kept until applied + 1
+            size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+            shutil.rmtree(d, ignore_errors=True)
+            log.warning("laneb_disguise_retro_sweep removed %s (%.1f GiB, %s)", d,
+                        size / 2 ** 30, why)
+
+    def _disk_hygiene(self, boundary: int | None = None) -> None:
+        """Re-audit N3: at a boundary's start (no job of this process in
+        flight): every ``laneb_arch_job_*`` temp dir a killed box left is
+        removed, and the ``entries/`` cache is kept under
+        :data:`ENTRIES_BUDGET_BYTES` by removing the least recently used
+        entries that no open entry (the intake's revealed queue) and no
+        sitting / restored king needs (a removed one is fetched again)."""
+        from . import SLOT
+        from .crown import effective_win
+        from .intake import QUEUE_FILENAME, REVEALED
+
+        work = Path(self.cfg.work_dir)
+        for d in work.glob("laneb_arch_job_*"):
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+                log.warning("lane B arch: removed a stale job dir %s", d.name)
+        if boundary is not None and not self._retro_bg_alive():
+            # audit 1163 LOW: saved retro dirs go one boundary after the outcome;
+            # final audit HIGH-1: never while a background retro is in flight
+            with contextlib.suppress(Exception):
+                self._retro_sweep(boundary)
+        root = work / "entries"
+        if not root.is_dir():
+            return
+        keep: set[str] = set()
+        qp = self.cfg.intake_state_dir / QUEUE_FILENAME
+        if qp.is_file():
+            doc = json.loads(qp.read_text(encoding="utf-8"))
+            keep |= {str(r.get("digest")) for r in doc.get("entries") or []
+                     if r.get("state") == REVEALED}
+        with self.access.lock:
+            st = self.access.state()
+            sit = (getattr(st, "wins", None) or {}).get(SLOT)
+            if sit is not None:
+                keep.add(str(sit.rebased_pointer))
+            with contextlib.suppress(Exception):
+                win = effective_win(st, strikes=self.rt.cfg.bar_fault_strikes,
+                                    reference_digest=self._reference_digest())
+                if win is not None:
+                    keep.add(str(win.rebased_pointer))
+        dirs = []
+        for d in root.iterdir():
+            # audit 1163 LOW: never a download in flight (``<digest>.part``)
+            if not d.is_dir() or ".part" in d.name:
+                continue
+            size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
+            dirs.append((_last_used(d), d, size))
+        total = sum(sz for _t, _d, sz in dirs)
+        for _t, d, size in sorted(dirs):
+            if total <= ENTRIES_BUDGET_BYTES:
+                break
+            if d.name in keep:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            total -= size
+            log.warning("lane B arch: entries cache over budget: removed %s (%.2f GiB)",
+                        d.name[:16], size / 2 ** 30)
+
+    def _retro_rent(self, p: Prepared, key: str, n: int, kings, n_windows: int
+                    ) -> tuple[list, str]:
+        """Audit M1: rent ``n`` retro pods at once; a failed rent is retried
+        (:data:`RETRO_RENT_TRIES`, each with the provider's own offer wait).
+        Fewer pods than ``n`` but at least half of them: the kings are dealt
+        to the pods obtained (their TTL covers that many kings a pod); fewer
+        than that: the pods obtained are terminated and the attempt is
+        incomplete (one try). Returns ``(pods, why)``."""
+        from . import pod_scores as PS
+        from .service import TIMESTRAL_POD_MARGIN_S, timestral_allowance_s
+
+        cfg = self.rt.cfg
+        floor = max(1, -(-int(n) // 2))
+        per = -(-max(1, len(kings)) // floor)          # kings a pod after a shrink
+        ttl = retro_ttl_s(cfg, self.cfg, n_windows, per,
+                          timestral_allowance_s(n_windows) + TIMESTRAL_POD_MARGIN_S,
+                          PS.SCORE_TIMEOUT_S)
+        kw = {"ttl_s": ttl} if "ttl_s" in inspect.signature(self.provider.rent).parameters \
+            else {}
+        errors: list[str] = []
+        bg = self._my_bg()
+
+        def cancelled() -> bool:
+            # re-audit LOW: the wall's cancel reaches the rent threads too
+            return (bg is not None and bg["cancel"].is_set()) or self._retro_cancelled() \
+                or not self._retro_testing()
+
+        def one(j: int):
+            label = f"laneb-dretro-{hashlib.sha256(f'{key}|{j}'.encode()).hexdigest()[:10]}"
+            for t in range(RETRO_RENT_TRIES):
+                if cancelled():
+                    return None
+                try:
+                    pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label,
+                                             **kw)
+                except Exception as e:  # noqa: BLE001 — ours: retried, then fewer pods
+                    errors.append(f"rent {j + 1}/{n} try {t + 1}: {type(e).__name__}")
+                    continue
+                try:
+                    self._retro_pod(pod, alive=True)
+                    emit("rent", "ok", key, sku=getattr(pod, "sku", "") or cfg.pod_sku, pod=j)
+                except Exception as e:  # noqa: BLE001 — re-audit LOW: the pod is still ours
+                    errors.append(f"record {j + 1}/{n}: {type(e).__name__}")
+                return pod
+            return None
+
+        with ThreadPoolExecutor(max_workers=max(1, n),
+                                thread_name_prefix="laneb-dretro-rent") as ex:
+            got = [pod for pod in ex.map(one, range(n)) if pod is not None]
+        if len(got) >= floor:
+            if len(got) < n:
+                log.warning("laneb_disguise_retro_pods %d of %d rented (%s): the kings are "
+                            "dealt to %d pods", len(got), n, "; ".join(errors[-3:]), len(got))
+            return got, ""
+        for pod in got:
+            self._retro_drop(pod, key)
+        return [], (f"rent: {len(got)} of {n} pods (at least {floor}): "
+                    + "; ".join(errors[-3:]))[:300]
+
+    def _retro_drop(self, pod, key: str) -> None:
+        try:
+            self.provider.terminate(pod.pod_id)
+            self._retro_pod(pod, alive=False)
+            emit("terminate", "ok", key)
+        except Exception as e:  # noqa: BLE001 — the startup sweep retries it
+            emit("terminate", "fail", key, err=type(e).__name__)
+
+    def _retro_fanout(self, p: Prepared, shards: Sequence[Mapping], pods: Sequence, kings, ctx,
+                      ordered, rows: int) -> list[dict] | str:
+        """Every shard on its rented pod at once (:meth:`_retro_shard`).
+        Returns the shards' results in order, or why the attempt is
+        incomplete: the first shard that failed (infra, a key mismatch, a
+        cancel); the other shards' pods are then terminated at once (their
+        results cannot complete this attempt). Audit M3: no pod gets the
+        targets before EVERY pod's forecasts are pulled."""
+        from . import disguise as DR
+
+        bg = self._my_bg()
+        stop = threading.Event()
+        live = {pod.pod_id: pod for pod in pods}
+        lock = threading.Lock()
+        pulled = {"n": 0, "all": threading.Event(), "deadlines": {}, "of": len(shards)}
+
+        def cancelled() -> bool:
+            return stop.is_set() or (bg is not None and bg["cancel"].is_set()) \
+                or (bg is None and self._retro_cancelled()) or not self._retro_testing()
+
+        def on_pulled() -> None:
+            with lock:
+                pulled["n"] += 1
+                if pulled["n"] == len(shards):
+                    pulled["all"].set()
+
+        digest_of = {s: d for s, d, _kd, _a in kings}
+        emit("dispatch", "info", DR.RUN_KEY, boundary=p.boundary, retro_pods=len(shards),
+             kings=len(kings))
+        results: dict[int, dict] = {}
+        errors: list[str] = []
+        with ThreadPoolExecutor(max_workers=max(1, len(shards)),
+                                thread_name_prefix="laneb-dretro-shard") as ex:
+            futs = {ex.submit(self._retro_shard, p, sh, pod, ctx, ordered, digest_of, rows,
+                              cancelled=cancelled, bg=bg, live=live, lock=lock,
+                              on_pulled=on_pulled, all_pulled=pulled["all"],
+                              stop=stop, pulled=pulled): sh["j"]
+                    for sh, pod in zip(shards, pods, strict=True)}
+            for f in as_completed(futs):
+                j = futs[f]
+                try:
+                    results[j] = f.result()
+                except Exception as e:  # noqa: BLE001 — ours: the attempt is incomplete
+                    from .pod_scores import DiskShort
+
+                    tag = "disk: " if isinstance(e, DiskShort) else ""
+                    errors.append(f"{tag}pod {j + 1}/{len(shards)}: {type(e).__name__}: "
+                                  f"{e}"[:300])
+                    if not stop.is_set():
+                        stop.set()
+                        pulled["all"].set()           # release the waiters (no scoring)
+                        self._retro_kill(live, lock)
+        if errors:
+            return errors[0]
+        return [results[j] for j in sorted(results)]
+
+    def _retro_kill(self, live: Mapping, lock) -> None:
+        from . import disguise as DR
+
+        with lock:
+            pods = list(live.values())
+        for pod in pods:
             try:
-                # re-audit 5: the rental's TTL covers the pod's own bound (the
-                # job pods' ttl_hours would kill a long retro silently)
-                kw = {}
-                if "ttl_s" in inspect.signature(self.provider.rent).parameters:
-                    kw["ttl_s"] = box_s + RETRO_BOUND_MARGIN_S + 3600.0
-                pod = self.provider.rent(sku=cfg.pod_sku, image=cfg.pod_image, label=label,
-                                         **kw)
-            except Exception as e:  # noqa: BLE001 — ours
-                return incomplete(f"rent: {type(e).__name__}")
-            self._retro_pod(pod, alive=True)
-            emit("rent", "ok", key, sku=getattr(pod, "sku", "") or cfg.pod_sku)
+                self.provider.terminate(pod.pod_id)
+                emit("terminate", "ok", DR.RUN_KEY, reason="retro_sibling_failed")
+            except Exception as e:  # noqa: BLE001 — the shard's own finally retries it
+                emit("terminate", "fail", DR.RUN_KEY, err=type(e).__name__)
+
+    def _retro_shard(self, p: Prepared, sh: Mapping, pod, ctx, ordered, digest_of: Mapping,
+                     rows: int, *, cancelled: Callable[[], bool], bg, live: dict, lock,
+                     on_pulled: Callable[[], None], all_pulled, stop,
+                     pulled: dict | None = None) -> dict:
+        """One retro pod (rented by :meth:`_retro_rent`): push the release +
+        its request, run (the reference, its kings; Timestral on the last
+        pod), pull; then, once EVERY pod has pulled (audit M3; at most until
+        the slowest sibling's deadline + :data:`RETRO_SCORE_SLACK_S`, re-audit
+        N5), the pod scores its forecasts
+        (:mod:`.pod_scores`, verified; best effort); scrub and terminate.
+        Raises on anything that leaves it without a usable reply (ours: the
+        attempt is incomplete)."""
+        from . import disguise as DR
+        from . import pod_scores as PS
+        from .handshake import check_hello
+        from .service import TIMESTRAL_POD_MARGIN_S
+
+        cfg = self.rt.cfg
+        d = Path(sh["dir"])
+        key = str(sh["key"])
+        box_s = DR.retro_pod_timeout_s(cfg, len(ordered), len(sh["kings"])) \
+            + (float(sh["timestral"]["timeout_s"]) + TIMESTRAL_POD_MARGIN_S
+               if sh["timestral"] else 0.0)
+        tr = None
+        try:
+            if cancelled():
+                raise RuntimeError("cancelled after the rental")
             tr = ctx.transport(pod)
             bundle, head = ctx.code_bundle()
             tr.push_code(bundle, head)
             check_hello(tr.hello(), expected_git_head=ctx.expected_git_head,
                         expected_package_hash=ctx.expected_package_hash, cfg=cfg,
                         expected_sku=getattr(pod, "sku", ""))
-            tr.push_dir(tmp / "req", "req")
-            # re-audit 3 (H-A): above every king's own deadline + the reference
-            if self._retro_cancelled():
-                return incomplete("cancelled at the wall")
-            self._retro_bound(box_s + RETRO_BOUND_MARGIN_S)     # re-audit 5 (H1)
+            tr.push_dir(d / "req", "req")
+            if cancelled():
+                raise RuntimeError("cancelled at the wall")
+            # re-audit 3 (H-A) / 5 (H1): above every king's own deadline + the
+            # reference (+ Timestral); the wall waits for a live pod inside it
+            self._retro_bump(bg, box_s + RETRO_BOUND_MARGIN_S)
+            if pulled is not None:
+                with lock:            # re-audit N5: when this pod's reply is due at the latest
+                    pulled["deadlines"][int(sh["j"])] = (time.monotonic() + box_s
+                                                         + RETRO_PULL_ALLOWANCE_S)
             tr.run_job(timeout=box_s)
-            tr.pull(tmp / "out")
+            # audit H1: this pod's reply still fits on the box disk
+            n_models = len(sh["kings"]) + (int(sh["j"]) == 0) + bool(sh["timestral"])
+            PS.check_free(self.cfg.work_dir, PS.reply_bytes(rows, n_models), f"pull {key}")
+            tr.pull(d / "out")
             emit("pull", "ok", key)
-            rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
+            rep = json.loads((d / "out" / "reply.json").read_text(encoding="utf-8"))
             if rep.get("job_key") != key:
-                return incomplete("reply key mismatch")
+                raise ValueError("reply key mismatch")
             if rep.get("infra"):
-                return incomplete(f"pod infra: {str(rep['infra'])[:200]}")
-            return self._retro_score(p, snap, crowns, ref, tmp / "out", rep, ordered, kings,
-                                     crash, keep, hidden, commitment, ref_q)
-        except (PodInfraError, ValueError, OSError) as e:
-            return incomplete(f"{type(e).__name__}: {e}"[:300])
+                raise PodInfraError(f"pod infra: {str(rep['infra'])[:200]}")
+            kings = [(s, str(digest_of[s])) for s, _kd, _a in sh["kings"]]
+            on_pulled()
+            scores = None
+            # audit M3: the targets reach a pod only when no pod still forecasts
+            if _wait_all_pulled(all_pulled, stop, pulled, lock) and not stop.is_set():
+                scores = self._retro_pod_scores(tr, sh, d, ordered, kings,
+                                                int(p.lane_d_cfg.horizon), pod)
+            return {"j": int(sh["j"]), "out": d / "out", "rep": rep, "kings": kings,
+                    "timestral": bool(sh["timestral"]), "scores": scores,
+                    "sku": str(getattr(pod, "sku", "") or ""), "pod": pod}
         finally:
-            if pod is not None:
-                # 2026-12-29 dry run: the retro pod held every past king's
-                # weights and was terminated unscrubbed; scrubbed first like
-                # every judge job (service._scrub; a failed scrub never blocks
-                # the terminate)
-                try:
-                    (tr if tr is not None else ctx.transport(pod)).scrub()
-                    emit("scrub", "ok", key)
-                except Exception as e:  # noqa: BLE001 — the terminate still runs
-                    emit("scrub", "fail", key, err=type(e).__name__)
-                try:
-                    self.provider.terminate(pod.pod_id)
-                    self._retro_pod(pod, alive=False)
-                    emit("terminate", "ok", key)
-                except Exception as e:  # noqa: BLE001 — the startup sweep retries it
-                    emit("terminate", "fail", key, err=type(e).__name__)
-            shutil.rmtree(tmp, ignore_errors=True)
-            shutil.rmtree(self.cfg.work_dir / "retro_entries", ignore_errors=True)
+            # 2026-12-29 dry run: scrubbed first like every judge job (a failed
+            # scrub never blocks the terminate)
+            try:
+                (tr if tr is not None else ctx.transport(pod)).scrub()
+                emit("scrub", "ok", key)
+            except Exception as e:  # noqa: BLE001 — the terminate still runs
+                emit("scrub", "fail", key, err=type(e).__name__)
+            self._retro_drop(pod, key)
+            with lock:
+                live.pop(pod.pod_id, None)
+
+    def _retro_pod_scores(self, tr, sh: Mapping, d: Path, ordered, kings, horizon: int,
+                          pod=None):
+        """The shard's verified pod score table (its kings, the genesis
+        reference on the first pod, Timestral on the last), or None (the box
+        scores those forecasts itself, as before)."""
+        from . import pod_scores as PS
+        from .service import _place, pod_score_phase
+        from .stats import LazyRows, window_shapes
+
+        try:
+            out = d / "out"
+            shapes = window_shapes(ordered, horizon)
+            keys = [f"{s}_q" for s, _d in kings]
+            if int(sh["j"]) == 0:
+                keys.append("ref_q")
+            if sh["timestral"]:
+                keys.append("tim_q")
+            fcs, models = {}, []
+            for k in keys:
+                q = LazyRows.open(out / "forecasts.npz", k, shapes)
+                if q is not None:
+                    fcs[("main", k)] = q
+                    models.append({"key": k})
+            if not models:
+                return None
+            sd = d / "score"
+            sd.mkdir(parents=True, exist_ok=True)
+            _place(d.parent / "common" / "targets.npz", sd / "targets.npz")
+            spec = json.loads((d / "req" / "request.json").read_text(encoding="utf-8"))
+            sets = [PS.score_set("main", hist="histories.npz", targets="targets.npz",
+                                 forecasts="forecasts.npz", windows=ordered,
+                                 horizons=spec["horizons"], models=models,
+                                 scaled=[True] * len(ordered))]
+            table = pod_score_phase(tr, str(sh["key"]), d, sets, fcs, {"main": ordered})
+        except Exception as e:  # noqa: BLE001 — never a verdict change: the box scores
+            log.warning("laneb_pod_scores_rejected %s (%s: %s): the box scores it",
+                        sh.get("key"), type(e).__name__, str(e)[:200])
+            if pod is not None and str(e).startswith("verification") \
+                    and PS.is_forgery(str(e)):
+                from .service import quarantine
+
+                quarantine(self.provider, pod, f"score table rejected: {e}", self.rt.cfg)
+            return None
+        emit("score", "ok", str(sh["key"]), vs="pod", entries=len(table))
+        return table
+
+    def _retro_bump(self, bg, seconds: float) -> None:
+        """Re-audit 5 (H1): the retro's bound is the LATEST of its pods' own
+        bounds (the wall waits for a live pod inside it)."""
+        if bg is not None:
+            with self._retro_lock:
+                bg["bound_at"] = max(float(bg.get("bound_at") or 0.0),
+                                     time.monotonic() + float(seconds))
+        else:
+            self._retro_bound(seconds)
 
     def _retro_build(self, p: Prepared, crowns: Sequence[Mapping], ref: str) -> dict:
         """The retro's disguised copies and its kings at ``p`` (deterministic in
@@ -2077,56 +2668,154 @@ class Dispatcher:
         return {"wins": wins, "hidden": hidden, "commitment": commitment, "kings": kings,
                 "crash": crash, "keep": keep}
 
-    def _retro_score(self, p: Prepared, snap, crowns, ref: str, out_dir: Path, rep: Mapping,
-                     ordered, kings, crash, keep, hidden, commitment, ref_q) -> dict:
-        """The pulled retro reply scored and the chain walked. Every model's
-        forecasts are read per window from the reply's stored npz (2026-12-30:
-        an 11.3 GB reply read whole OOM-killed the validator), so box memory
-        grows by one window's arrays, never by the file."""
+    def _retro_score(self, p: Prepared, snap, crowns, ref: str, shards: Sequence[Mapping],
+                     ordered, kings, crash, keep, hidden, commitment, ref_q=None) -> dict:
+        """The pulled retro replies scored and the chain walked. ``shards``:
+        ``[{"out", "rep", "kings": [(slot, digest)], "timestral", "scores"}]``
+        (the first holds the genesis reference's forecasts, the Timestral one
+        ``tim_q``; ``ref_q`` = Timestral forecasts from elsewhere, the rescue
+        of a pre-fan-out reply). Every model's forecasts are read per window
+        from its reply's stored npz (2026-12-30: an 11.3 GB reply read whole
+        OOM-killed the validator); the pods' verified score tables give each
+        window's (crps, mase) (:mod:`.pod_scores`), any other forecast is
+        scored here as before."""
+        from ..shared import disguise as SD
         from . import disguise as DR
+        from . import pod_scores as PS
+        from .service import _forecasts
+        from .stats import window_shapes
 
         cfg = self.rt.cfg
-        fc, base_q = DR.retro_forecasts(out_dir, rep, ordered,
-                                        [(s, d) for s, d, _kd, _a in kings],
-                                        horizon=int(p.lane_d_cfg.horizon), genesis=ref)
+        hz = int(p.lane_d_cfg.horizon)
+        fc: dict = {}
+        checks: dict = {}
+        tim = ref_q
+        table = None
+        info = []
+        for k, r in enumerate(shards):
+            f, _base_q = DR.retro_forecasts(Path(r["out"]), r["rep"], ordered, r["kings"],
+                                            horizon=hz, genesis=ref, need_ref=k == 0)
+            if k == 0:
+                fc[str(ref)] = f[str(ref)]
+            for _s, d in r["kings"]:
+                fc[d] = f[d]
+            checks.update(DR.run_checks(r["rep"], r["kings"], f))
+            if r.get("timestral"):
+                (tim,) = _forecasts(Path(r["out"]), window_shapes(ordered, hz), "tim_q",
+                                    lazy="strict")
+            if r.get("scores") is not None:
+                if table is None:
+                    table = PS.PodScores()
+                table.merge(r["scores"])
+            info.append({"pod": k, "kings": [s for s, _d in r["kings"]],
+                         "sku": r.get("sku", ""), "timestral": bool(r.get("timestral")),
+                         "pod_scores": r.get("scores") is not None})
+        if not tim:
+            return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                    "failed": [], "genesis": ref,
+                    "why": "reference: no Timestral forecasts (tim_q) in the pod replies"}
+        # audit M5: a secret sample of the pod's Timestral copies re-forecast on
+        # the eval host; a mismatch takes the eval host's forecasts for every copy
+        host_tim = ref_q is not None
+        if ref_q is None:
+            tim_pod = next((r.get("pod") for r in shards if r.get("timestral")), None)
+            pod_tim = tim
+            tim = self._retro_tim_check(tim, ordered, hz, tim_pod)
+            host_tim = tim is not pod_tim               # a mismatch: the eval host's
+            if tim is None:
+                return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                        "failed": [], "genesis": ref,
+                        "why": "reference: the Timestral spot check could not run"}
         fc.update(crash)
-        checks = DR.run_checks(rep, [(s, d) for s, d, _kd, _a in kings], fc)
         checks.update({d: {"ok": False, "code": c["crash"], "slot": None, "audit_n": None,
                            "audit_max_rel": None} for d, c in crash.items()})
-        out = DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
-                        forecasts=fc, base_q=base_q, horizon=int(p.lane_d_cfg.horizon),
-                        seed=f"laneb-arch-disguise-retro|{p.boundary}", crowns=crowns,
-                        ref_q=ref_q, keep=keep)
+
+        def walk(t):
+            with PS.active(t):
+                return DR.replay(snap, cfg=cfg, terms=p.terms, genesis=ref, windows=ordered,
+                                 forecasts=fc, base_q=None, horizon=hz,
+                                 seed=f"laneb-arch-disguise-retro|{p.boundary}",
+                                 crowns=crowns, ref_q=tim, keep=keep)
+
+        out = walk(table)
+        near = PS.near_steps(out, margin=float(out.get("margin") or 0.0),
+                             tau_public=float(p.terms.tau_public))
+        if near and (table is not None or not host_tim):
+            # audit M4: a step near its bar never takes the pod's numbers; audit
+            # 1163 MED-A2: nor the pod's Timestral (the eval host forecasts
+            # every copy)
+            log.warning("lane B arch: disguise retro step near its bar (%s): every copy "
+                        "re-scored on the box with the eval host's Timestral", near)
+            if not host_tim:                    # final audit LOW: reuse, never twice
+                try:
+                    tim = self._tim_check(hz)(list(ordered))
+                except PS.TimCheckUnavailable as e:
+                    return {"state": SD.INCOMPLETE, "survivor": None, "steps": [],
+                            "passed": [], "failed": [], "genesis": ref,
+                            "why": f"reference: eval host Timestral for a near step: {e}"[:300]}
+            out = walk(None)
+            for x in info:
+                x["pod_scores"] = False
         out["run_checks"] = checks
         out["registry_sha256"] = (hidden or {}).get("registry_sha256")
         out["draw_commitment"] = commitment
+        out["pods"] = info
         return out
+
+    def _retro_tim_check(self, tim, ordered, hz: int, pod=None):
+        """Audit M5 (:func:`.pod_scores.tim_spot_check`): the pod's Timestral
+        forecasts, or the eval host's for every copy after a mismatch (the
+        pod's host quarantined). Re-audit N2: the check unavailable is None
+        under enforce (an infra try, never a pass); shadow keeps the pod's."""
+        from . import disguise as DR
+        from . import pod_scores as PS
+        from .service import quarantine
+
+        try:
+            why = PS.tim_spot_check(tim, ordered, self._tim_check(hz))
+        except PS.TimCheckUnavailable as e:
+            log.warning("lane B arch: retro Timestral spot check unavailable (%s)",
+                        str(e)[:160])
+            return None if DR.mode(self.rt.cfg) == "enforce" else tim
+        if not why:
+            return tim
+        log.error("laneb_pod_timestral_mismatch retro: %s; the eval host forecasts every copy",
+                  why)
+        if pod is not None:
+            quarantine(self.provider, pod, f"Timestral mismatch: {why}", self.rt.cfg)
+        try:
+            return self._tim_check(hz)(list(ordered))
+        except PS.TimCheckUnavailable:
+            return None
 
     def _retro_rescue(self, snap, crowns: Sequence[Mapping], ref: str) -> dict | None:
         """2026-12-30 07:43: the live validator was OOM-killed while scoring a
         FINISHED retro reply it had already pulled; the attempt's directory
-        (``<work_dir>/laneb_disguise_retro_*/``, ``req/`` as pushed + ``out/``
-        as pulled) survived. Enforce only, while the run record is TESTING: a
-        complete pulled reply (``out/reply.json`` key ``disguise_retro:<B>`` =
-        ``req/request.json``'s, no infra, ``out/forecasts.npz``) of a boundary
-        ``B >= started_at`` of this run is scored instead of renting a pod
-        again, once its request is PROVEN to be the one this code builds:
-        the copies and kings are rebuilt at ``B`` (:meth:`prepare` at ``B``,
-        :meth:`_retro_build`: ``B``'s block hash, the eval host's lane D cut,
-        the run record's pinned registry) and the rebuilt request must equal
-        the saved one: ``request.json`` and ``side.json`` byte for byte, every
-        ``histories.npz`` member's bytes, every king's and the reference's
-        files by sha256. Then the reference (Timestral) forecasts are asked as
-        the attempt asked them and the reply is scored exactly as the attempt
-        would have (:meth:`_retro_score`, seed of ``B``). A mismatch is
-        logged (``laneb_disguise_retro_rescue_rejected``) and that directory
-        is never tried again by this process; None = nothing to rescue."""
-        import re
+        (``<work_dir>/laneb_disguise_retro_*/``) survived. Enforce only, while
+        the run record is TESTING: a complete pulled attempt of a boundary
+        ``B >= started_at`` of this run is scored instead of renting again,
+        once its requests are PROVEN to be the ones this code builds at ``B``
+        (:meth:`prepare` at ``B``, :meth:`_retro_build`: ``B``'s block hash,
+        the eval host's lane D cut, the run record's pinned registry; then
+        :func:`.disguise.same_request`: ``request.json`` and ``side.json``
+        byte for byte, every ``histories.npz`` member, the reference's and
+        every king's files by sha256). Two layouts: the one-pod attempt
+        before the fan-out (``req/`` + ``out/``, key ``disguise_retro:<B>``;
+        its Timestral forecasts are asked of the eval host as that attempt
+        asked them) and the fan-out's (``s<j>/req`` + ``s<j>/out`` for every
+        pod, keys ``disguise_retro:<B>|s<j>of<n>``; ``tim_q`` in the last
+        pod's reply; a pod score table it fetched is re-verified). A mismatch
+        is logged (``laneb_disguise_retro_rescue_rejected``) and that
+        directory is never tried again by this process; None = nothing to
+        rescue."""
         import tempfile
 
         from ..shared import disguise as SD
         from . import disguise as DR
+        from . import pod_scores as PS
         from .pod_job import REPLY_SCHEMA
+        from .service import timestral_spec
+        from .stats import LazyRows, window_shapes
 
         cfg = self.rt.cfg
         if DR.mode(cfg) != "enforce":
@@ -2139,59 +2828,118 @@ class Dispatcher:
         rejected = self.__dict__.setdefault("_rescue_rejected", set())
         work = Path(self.cfg.work_dir)
         for d in sorted(work.glob("laneb_disguise_retro_*")):
-            out, req = d / "out", d / "req"
-            if str(d) in rejected or not all(
-                    f.is_file() for f in (out / "reply.json", out / "forecasts.npz",
-                                          req / "request.json", req / "histories.npz")):
+            if str(d) in rejected:
                 continue
             try:
-                rep = json.loads((out / "reply.json").read_text(encoding="utf-8"))
-                spec = json.loads((req / "request.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                found = _saved_attempt(d, REPLY_SCHEMA)
+            except OSError:
+                continue                          # unreadable now: kept, tried next time
+            if found is None:
                 continue
-            key = str(rep.get("job_key") or "")
-            m = re.fullmatch(r"disguise_retro:(\d+)", key)
-            if m is None or spec.get("job_key") != key or rep.get("schema") != REPLY_SCHEMA \
-                    or rep.get("infra") or int(m.group(1)) < started:
+            B, layout = found
+            if started > B:
                 continue
-            B = int(m.group(1))
-            log.warning("laneb_disguise_retro_rescue boundary=%d dir=%s: rebuilding the "
-                        "request to prove the saved reply", B, d)
+            log.warning("laneb_disguise_retro_rescue boundary=%d dir=%s pods=%d: rebuilding "
+                        "the request to prove the saved replies", B, d, len(layout))
             pb = self.prepare(B, self.chain_factory(), force=True)
             b = self._retro_build(pb, crowns, ref)
             if "state" in b:
                 return b                               # infra (or a king's refusal): a try
             kings = b["kings"]
+            key = f"disguise_retro:{B}"
+            seed = DR.seed_of(pb.block_hash, pb.boundary, "retro_order")
+            # audit H1: the rebuilt request (its histories) fits on the box disk
+            hist0 = d / "req" / "histories.npz" if layout[0]["legacy"] \
+                else d / "s0" / "req" / "histories.npz"
+            room = PS.DiskReservation(work, f"rescue {d.name}",
+                                      int(hist0.stat().st_size * 1.1))
             scratch = Path(tempfile.mkdtemp(prefix="laneb_retro_rescue_check_", dir=str(work)))
+            why = ""
             try:
                 ctx = self.job_context(pb, snap, [], [], None)
-                got = DR.retro_request(scratch / "req", key=key, windows=b["wins"],
-                                       kings=[(s_, kd, a) for s_, _d, kd, a in kings], ctx=ctx,
-                                       ref_dir=pb.bar.lane_d_dir,
-                                       seed=DR.seed_of(pb.block_hash, pb.boundary,
-                                                       "retro_order"))
-                why = DR.same_request(req, scratch / "req")
+                kt = [(s_, kd, a) for s_, _d, kd, a in kings]
+                if layout[0]["legacy"]:
+                    got = DR.retro_request(scratch / "req", key=key, windows=b["wins"],
+                                           kings=kt, ctx=ctx, ref_dir=pb.bar.lane_d_dir,
+                                           seed=seed)
+                    why = DR.same_request(d / "req", scratch / "req")
+                    shard_kings = [kt]
+                    shard_tim = [False]
+                else:
+                    got = DR.retro_shards(scratch, key=key, windows=b["wins"], kings=kt,
+                                          ctx=ctx, ref_dir=pb.bar.lane_d_dir, seed=seed,
+                                          shards=len(layout), timestral=timestral_spec(cfg))
+                    shard_kings = [sh["kings"] for sh in got["shards"]]
+                    shard_tim = [bool(sh["timestral"]) for sh in got["shards"]]
+                    for sh in got["shards"]:
+                        why = why or DR.same_request(d / f"s{sh['j']}" / "req",
+                                                     Path(sh["dir"]) / "req")
+                order = got["order"]
             finally:
                 shutil.rmtree(scratch, ignore_errors=True)
                 shutil.rmtree(work / "retro_entries", ignore_errors=True)
+                room.release()
             if why:
                 rejected.add(str(d))
-                log.error("laneb_disguise_retro_rescue_rejected boundary=%d dir=%s: %s", B, d,
-                          why)
+                # audit 1163: never removed on the spot: renamed out of the rescue's
+                # glob, removed one boundary after the run's outcome (_retro_sweep)
+                to = d.with_name(f"rejected_{d.name}")
+                with contextlib.suppress(OSError):
+                    d.rename(to)
+                log.error("laneb_disguise_retro_rescue_rejected boundary=%d dir=%s: %s; "
+                          "kept as %s until the run is applied", B, d, why, to.name)
                 continue
-            ordered = got["order"]
+            # the saved histories ARE these copies' (proven): spilled over them
+            hist = d / "req" / "histories.npz" if layout[0]["legacy"] \
+                else d / "s0" / "req" / "histories.npz"
+            tdir = Path(tempfile.mkdtemp(prefix="laneb_retro_rescue_t_", dir=str(work)))
             try:
-                ref_q = self.host.reference(ordered, int(pb.lane_d_cfg.horizon),
-                                            str(cfg.disguise_floor_reference or
-                                                "timestral-209m"))
-            except Exception as e:  # noqa: BLE001 — ours: retried (the saved reply stays)
-                return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
-                        "failed": [], "genesis": ref,
-                        "why": f"rescue reference: {type(e).__name__}: {e}"[:300]}
-            res = self._retro_score(pb, snap, crowns, ref, out, rep, ordered, kings,
-                                    b["crash"], b["keep"], b["hidden"], b["commitment"], ref_q)
+                ordered = PS.spill(list(order), hist_npz=hist, tgt_npz=tdir / "targets.npz",
+                                   set_name="main")
+                crash, keep = b["crash"], b["keep"]
+                hidden, commitment = b["hidden"], b["commitment"]
+                del order, b
+                ref_q = None
+                if layout[0]["legacy"]:
+                    try:
+                        ref_q = self.host.reference(ordered, int(pb.lane_d_cfg.horizon),
+                                                    str(cfg.disguise_floor_reference or
+                                                        "timestral-209m"))
+                    except Exception as e:  # noqa: BLE001 — ours: retried (the reply stays)
+                        return {"state": SD.INCOMPLETE, "survivor": None, "steps": [],
+                                "passed": [], "failed": [], "genesis": ref,
+                                "why": f"rescue reference: {type(e).__name__}: {e}"[:300]}
+                digest_of = {s_: d_ for s_, d_, _kd, _a in kings}
+                shards = []
+                for j, (lay, ks) in enumerate(zip(layout, shard_kings, strict=True)):
+                    scores = None
+                    sdir = Path(lay["dir"])
+                    # audit M8: only a table that passed its verify (a rejected
+                    # one is deleted) is reloaded, and checked again
+                    if (sdir / "scores.npz").is_file() and (sdir / "scores.verified").is_file() \
+                            and (sdir / "score" / "request.json").is_file():
+                        try:
+                            sreq = json.loads((sdir / "score" / "request.json").read_text(
+                                encoding="utf-8"))
+                            t = PS.load(sdir / "scores.npz", sreq)
+                            shp = window_shapes(ordered, int(pb.lane_d_cfg.horizon))
+                            fcs = {("main", m["key"]): LazyRows.open(
+                                sdir / "out" / "forecasts.npz", m["key"], shp)
+                                for s_ in sreq["sets"] for m in s_["models"]}
+                            if not PS.verify(t, windows={"main": ordered}, forecasts=fcs):
+                                scores = t
+                        except Exception as e:  # noqa: BLE001 — the box scores it
+                            log.warning("laneb_pod_scores_rejected rescue %s (%s)", sdir,
+                                        type(e).__name__)
+                    shards.append({"out": sdir / "out", "rep": lay["rep"],
+                                   "kings": [(s_, str(digest_of[s_])) for s_, _kd, _a in ks],
+                                   "timestral": shard_tim[j], "scores": scores})
+                res = self._retro_score(pb, snap, crowns, ref, shards, ordered, kings, crash,
+                                        keep, hidden, commitment, ref_q=ref_q)
+            finally:
+                shutil.rmtree(tdir, ignore_errors=True)
             res["rescued_from"] = str(d)
-            log.warning("laneb_disguise_retro_rescue boundary=%d scored the saved reply "
+            log.warning("laneb_disguise_retro_rescue boundary=%d scored the saved replies "
                         "(state %s); %s may be removed once the run is decided", B,
                         res.get("state"), d)
             return res
@@ -2199,6 +2947,7 @@ class Dispatcher:
 
     _retro_async = False      # re-audit 4 (L-2): the production dispatcher sets True
     _retro_bg: dict | None = None
+    _retro_lock = threading.Lock()   # the retro's pods move its bound concurrently
 
     def _my_bg(self) -> dict | None:
         """The calling retro thread's holder (None on the dispatcher thread)."""
@@ -2250,11 +2999,11 @@ class Dispatcher:
             bg["cancel"].set()
         with self.access.lock:
             rec = DR.run_record(self.access.state()) or {}
-            pod = rec.get("pod") or {}
-            if pod.get("pod_id") and not pod.get("terminated"):
+            # owner 2026-12-30 (the fan-out): EVERY recorded retro pod
+            for pod in DR.retro_pods(rec):
                 try:
                     self.provider.terminate(pod["pod_id"])
-                    pod["terminated"] = True
+                    DR.mark_retro_pod(rec, pod["pod_id"])
                     emit("terminate", "ok", DR.RUN_KEY, reason="retro_wall")
                 except Exception as e:  # noqa: BLE001 — the startup sweep retries it
                     emit("terminate", "fail", DR.RUN_KEY, err=type(e).__name__)
@@ -2416,7 +3165,11 @@ class Dispatcher:
             rec = DR.run_record(self.access.state())
             if rec is None:
                 return
-            rec["pod"] = {**pod.record(), "terminated": not alive}
+            r = {**pod.record(), "terminated": not alive}
+            rec["pod"] = r
+            # owner 2026-12-30 (the fan-out): every retro pod, so the wall and
+            # the startup sweep terminate all of them
+            rec.setdefault("pods", {})[str(pod.pod_id)] = r
             self.v._persist_lane_b()
 
     def host_request(self, p: Prepared, jobs: Sequence[Mapping], *,
@@ -2490,6 +3243,10 @@ class Dispatcher:
     def run_boundary(self, boundary: int) -> list[str]:
         """Plan and run this boundary's jobs; returns their final statuses."""
         from .service import plan_jobs
+
+        # re-audit N3 (#1162): lane B never starves on the box disk
+        with contextlib.suppress(Exception):
+            self._disk_hygiene(int(boundary))
 
         if self.paused:
             out = self.pause_boundary(boundary)
@@ -2741,20 +3498,33 @@ class Dispatcher:
                       if getattr(self.rt.cfg, "aug_adaptive_mode", "off") != "off" else {}),
                    # owner 2026-12-28 ~23:40: the disguised half's parents and
                    # records (main-only, beside the validator state)
+                   # (owner 2026-12-30: the Timestral reference on the copies is
+                   # forecast by each judge pod, never the lane D eval host)
+                   # audit M5: the eval host re-forecasts a secret sample of the
+                   # pod's Timestral copies (bounded: never a lane D step's wait)
                    **({"dis_public": tuple(p.extra.get("dis_public") or ()),
                        "disguise_dir": str(Path(self.rt.state_dir)),
-                       # owner 2026-12-29 ~13:00: the reference (Timestral)
-                       # forecasts on the copies, from the lane D eval host
-                       "dis_reference": self._dis_reference(int(p.lane_d_cfg.horizon))}
+                       "tim_check": self._tim_check(int(p.lane_d_cfg.horizon))}
                       if getattr(self.rt.cfg, "disguise_mode", "off") != "off" else {})},
             pool_sha256=str(p.pin["sha256"]),
             timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
 
-    def _dis_reference(self, horizon: int) -> Callable:
-        """The disguised half's reference forecaster (``windows ->
-        per-window arrays``; :meth:`HostWindows.reference`)."""
+    def _tim_check(self, horizon: int) -> Callable:
+        """Audit M5: the eval host's pinned Timestral on copies (histories
+        only), with the normal lane D lock budget (re-audit N2: the pod is
+        already released, so waiting costs nothing). The host / ssh / lock
+        failing is :class:`.pod_scores.TimCheckUnavailable`."""
+        from .pod_scores import TimCheckUnavailable
+
         ref = str(getattr(self.rt.cfg, "disguise_floor_reference", "") or "timestral-209m")
-        return lambda wins: self.host.reference(list(wins), horizon, ref)
+
+        def check(wins):
+            try:
+                return self.host.reference(list(wins), horizon, ref)
+            except (DispatchError, OSError, subprocess.SubprocessError, TimeoutError) as e:
+                raise TimCheckUnavailable(f"{type(e).__name__}: {e}"[:200]) from e
+
+        return check
 
     def _bundle_once(self, root: Path) -> Callable[[], tuple[bytes, str]]:
         """The release git bundle, built once per boundary and shared by its

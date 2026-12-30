@@ -411,8 +411,10 @@ owner's 2026-12-26 design (`tsmix` / `tirex` / `mvmix`, below).
   (a charged loss). The trusted reference forecasts the main batches and
   then the fresh ones, so the wall caps line up batch for batch. Ids are
   `aug|<parent id>|<family>` on the box. The pod sees only per-job opaque ids
-  in the shuffled order. Aug copies are never smoke windows. Targets never
-  leave the box.
+  in the shuffled order. Aug copies are never smoke windows. No model ever
+  runs on a pod that holds a target: targets reach a pod only after its
+  forecasts were pulled, for the pod's own scoring step (owner 2026-12-30,
+  [Scaling across pods](#scaling-across-pods-owner-2026-12-30)).
 - **Statistic and rule** (`stats.aug_guard`). The aug windows are scored
   with the VERDICT's own per-window statistic (`score_half`, base skill:
   `0.5` CRPS term `+ 0.5` MASE term, each clipped to `+-base_clip`) against
@@ -624,7 +626,9 @@ as the proxy.
 with each crowning job's signed row; genesis = the pinned reference. Vacates for a king's
 OWN cause (could not run, window faults in `bar_fault_strikes` jobs, a lost re-check, the
 lineage rule) are walk events at the settlement of their cause: a vacated survivor hands the
-throne back to the reference. ONE judge pod (`pod_job` request `retro`) scores every past
+throne back to the reference. The judge pods (`pod_job` request `retro`; owner 2026-12-30:
+one king per pod, in parallel, up to `max_parallel_pods`, see
+[Scaling across pods](#scaling-across-pods-owner-2026-12-30)) score every past
 king (each in its own sandbox launch) and the reference on fresh disguised copies drawn at
 that settlement (no live, no public window), with the RUN CHECK a sitting king gets: every
 batch, finite well-formed forecasts, and the hidden singleton audit (`retro.audit`,
@@ -687,21 +691,24 @@ Tests: `tests/unit/test_laneb_arch_disguise.py`; G2 (frozen 890fe6d1):
 
 docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
 
-- **Timestral on the copies.** The judge image has no Timestral runner, so
-  the box streams the copies' HISTORIES (never a target, never a transform
-  name) to the lane D eval host (`cascade/laneb_arch/host_reference.py`,
-  under the host's request lock), which forecasts the pinned Timestral-209M;
-  the box scores those forecasts with lane B's own scorer, exactly as the
-  entry's and the bar's. A failure is ours (`reference_unavailable`,
-  retried, never charged). The calls go in chunks of 1,000 windows, with the
-  host's shared lock released between them, and lane D has priority on that
-  lock: lane B polls it non-blocking every 15 s (`flock -n`, the windows
-  request too), so a waiting lane D call always goes first and waits at most
-  one chunk (~2 min). A lane B call may wait out a whole lane D step (its
-  bound gains 2 x `disguise_retro_step_seconds` + 3,600 + 600 s). A job's reference is fetched before its pod is
-  rented and outside the box lock, so no paid pod idles on it. This
-  holds with lanes B and D flipped at the same boundary and several lane B
-  pods. The floor's scale is the job's bar.
+- **Timestral on the copies.** Owner 2026-12-30: the judge pod itself forecasts the pinned
+  Timestral-209M on the copies (request `timestral`: the pin's repo, revision and both files'
+  sha256, plus the copies' positions; `pod_job.compute_timestral`). The trusted parent fetches
+  the pinned files like the base model's (`ensure_pinned`, sha256-checked) and runs
+  `cascade.laneb_arch.host_reference` (the code the eval host ran) in its own process over
+  that local snapshot (`--snapshot`; the weights' sha256 is checked again before load), on
+  the judge image's frozen environment (its `uv sync --frozen --all-extras` carries the
+  `[marketcast]` extra: timestral a534bdbd on torch 2.4.1). Only histories go in. The
+  forecasts come back as `tim_q` (`shadow_dis.npz` under shadow) and the box scores them
+  with lane B's own scorer, exactly as the entry's and the bar's. A failure is ours
+  (enforce: the pod's `infra`, or `reference_unavailable` when `tim_q` is missing; retried,
+  never charged; shadow: recorded). The box's bound on the pod grows by
+  `timestral_allowance_s(copies)` (900 s + 0.12 s a copy: the weights fetch plus 4x the
+  eval host's measured ~0.03 s a copy), and the pod stops its own Timestral run 300 s
+  before that (`timestral.timeout_s`). Nothing of lane B waits on the lane D eval host's lock
+  for the reference any more (before: chunks of 1,000 windows under the shared lock, serial
+  across every lane B pod). `HostWindows.reference` is kept only for the rescue of a
+  pre-fan-out retro reply. The floor's scale is the job's bar.
 - **Rows.** A disguised verdict passes only at `LCB >= disguise_margin`
   (3%): a row with `1% <= LCB < 3%` is signed `passed = false`, so the
   frozen 890fe6d1 rule `passed => LCB >= gain_margin` holds.
@@ -721,8 +728,9 @@ docs/LANE_D.md "The duel rule" is the rule; lane B specifics:
     fails, nothing reopens).
   - Infrastructure (the vault, the pod, the reference, no hidden draw) is
     alerted and retried, never a failed crown; past the cap the retro
-    completes with the status quo. The reference is fetched before any pod
-    is rented, so a reference failure never re-rents a pod.
+    completes with the status quo. The Timestral reference is forecast on
+    the last retro pod (owner 2026-12-30); its failure is that pod's infra
+    (the attempt is incomplete, one try).
   - A retro never stalls forever and never fails a crown for a cause that is
     not the king's own (coordinator policy 2026-12-29). An exception out of
     the retro (the windows build, a timeout, a state read) is an infra try.
@@ -826,6 +834,129 @@ frozen shape (no new field).
   Measured with `scripts/laneb_public_cut_memory.py` (the real host request / reply / npz
   path against the real `host_windows.serve` in a separate process, then the real `run_job`
   with a pod in a separate process; see the PR for the numbers).
+
+## Scaling across pods (owner 2026-12-30)
+
+Owner 2026-12-30 ~07:10 UTC, after the one-time disguise retro took more than 2.5 h replaying
+six kings on one pod and the queue of 28 challengers was capped at 6 parallel pods by the box:
+"why is so fucking slow", "can we have 14 eval pods to clear the deck", "i mean on more pods".
+`max_parallel_pods` is the ONLY knob (default 6, at most 16): the jobs of a boundary AND the
+pods of the retro.
+
+- **The retro fans out.** Each past king runs on its OWN judge pod, in parallel, up to
+  `max_parallel_pods` pods (`disguise.retro_shards`; kings dealt to the pods in crown order;
+  slots unchanged). Every pod gets the same copies, order, batches, hidden singleton audit
+  and per-king deadline (`king_deadline_s`) as the one-pod request, and runs the 69.02M
+  reference too (its walls give that pod's per-batch timeouts on its own GPU, as before; the
+  genesis forecasts are the first pod's). The last pod (the fewest kings) also forecasts
+  Timestral. No retro pod runs the base model (the replay never read it). Only the first pod
+  returns the reference's forecasts (`retro.ref_out`; audit H1: the others still run it for
+  their timeouts). The pods are rented FIRST, all at once (audit M1): a failed rent is
+  retried (`RETRO_RENT_TRIES` = 2, each with the provider's own offer wait); with fewer pods
+  than asked but at least half of them, the kings are dealt to the pods obtained (the
+  rental TTL covers that many kings a pod: `retro_pod_timeout_s` for them, + the Timestral
+  allowance); with fewer, the attempt is incomplete (one try) and the pods are terminated.
+  Each pod's bound is its own; the wall waits while any pod is inside its bound. Any pod's
+  infra makes the attempt incomplete and its siblings are terminated at once. The run record
+  keeps every pod (`pods`, besides `pod`): the wall and the startup sweep terminate all of
+  them. Kings on different pods (possibly different SKUs) are not bit-equal to a one-pod run
+  (GPU numerics; audit L2): the result is the same rule on the same copies, and the
+  Timestral numbers now come from the judge GPU. A king's result is the one-pod result: the test
+  `test_the_retro_runs_one_king_per_pod_and_decides_as_one_pod_does` decides the same chain
+  with 1 and 3 pods and compares the outcomes.
+- **The pod scores its own windows; the box verifies and aggregates** (`pod_scores.py`). The
+  box pulls every forecast first; only then it pushes the targets (`score/`), and the
+  trusted parent runs `pod_job score` (numpy only: lane D's `score_window` per window and
+  model, the plain history on a live window, `scale_history` on every other half). The box
+  fetches the small `scores.npz`, binds every entry to its OWN copy of that forecast by a
+  digest of its bytes, and re-scores a secret uniform sample (20 %, at least 400, at most
+  50,000 entries) BIT FOR BIT (audit M2); a pod that forges `f` of the entries the verdict
+  uses passes with probability at most 0.8^f, which is weak for a small `f` (audit M4), so a
+  signed verdict whose LCB (or a guard's) is within `NEAR_BAND` = 0.03 of its threshold is
+  re-scored ENTIRELY on the box (`pod_scores.near_threshold`; the retro: any step within the
+  band of its bar, `near_steps`). Moving an LCB by 0.03 takes ~47 forged entries at 5,000
+  windows (clip 2, weight 0.8), which pass the sample with probability < 3e-5. A table that
+  fails its check is deleted (audit M8; the rescue only reloads a table marked verified, and
+  checks it again). A table that fails the check beyond floating-point rounding (a mismatch at ULP
+  scale is not forgery: the table is still not used, nobody is quarantined; audit 1163
+  MED-A3) is a mismatch of its pod. Final audit of #1163 (MED-2/3): until a live
+  pod-vs-eval-host comparison has been reviewed, a mismatch (a table, a Timestral sample, an
+  unreadable `tim_q`) is LOG-ONLY (CRIT `laneb_pod_mismatch`); with `[lane_b_arch]
+  laneb_quarantine_on_mismatch = true` (default false) the pod's executor id and NAT IP are
+  excluded from LANE B rentals for 24 h (lane B's own `laneb_quarantine.json` beside its work
+  dir; never the shared Lium records other lanes and the trainer rent from, never the
+  executor's GPU / site identity). The verdict never depends on it: the eval host's numbers and
+  the box's scores are used either way. A near verdict's
+  re-decide reads the same Timestral override as the first pass and the job's records are
+  written once (re-audit N1); every verdict `judge_both` combines is checked against the
+  band, the non-binding one too (N6). Retro pods get the targets only after EVERY pod has
+  pulled (audit M3), waiting at most until the slowest sibling's own deadline (its run bound
+  + `RETRO_PULL_ALLOWANCE_S`) + `RETRO_SCORE_SLACK_S` (600 s; re-audit N5), else the box
+  scores its forecasts; every retro pod's TTL covers the rent phase, the slowest sibling,
+  the pull, that wait and its own score step (`retro_ttl_s`).
+  Jobs: a job's targets go to its own pod after its own pull; the public half (lane D's
+  public GIFT-Eval / rmisc cut) is shared by every job of the boundary, so a Lium host that
+  ran two pods of one boundary could see one job's targets while another job forecasts
+  (residual, host-level only: miner code never sees a target). Only a verified table is used, and only for the
+  exact window, scale flag and forecast bytes it was computed for; anything else is scored
+  on the box exactly as before. Any failure of the step is `laneb_pod_scores_rejected` and
+  the box scores the job itself (never a verdict change, never a charge). The aggregation
+  (halves, bootstraps, guards, the verdict, the signed row) is unchanged, so the frozen
+  890fe6d1 checker passes every row (G2 tests), and
+  `test_a_job_scored_on_its_pod_signs_the_row_the_box_would` checks that the pod-scored row
+  is the box-scored row in off, shadow and enforce.
+- **The Timestral spot check (audit M5, re-audit N2, audit 1163 MED-A2).** A secret sample of
+  the copies (5 %, at least 64, at most 600) is re-forecast by the eval host's pinned Timestral (histories only; the normal lane
+  D lock budget: the job's pod is already released, so waiting costs nothing) and must match
+  the pod's `tim_q` within 2 % of the larger of the eval host forecast's mean 10-90 % band
+  and the history's mean one-step change (plus 1e-6 of the level; never a share of the
+  level). A mismatch: the eval host forecasts EVERY copy and its forecasts replace the pod's
+  (`laneb_pod_timestral_mismatch`, CRIT; the pod's mismatch as above). A verdict (or a retro step) near its
+  threshold always takes the eval host's Timestral for EVERY copy as well as the box's
+  scores. The eval host returning fewer copies is the eval host's fault (unavailable), and an
+  override of the wrong length is `reference_unavailable` (never the pod's). The check
+  unavailable (the eval host, its lock, ssh) under enforce is `reference_unavailable` (ours:
+  retried, never charged; never a pass); shadow logs it. Any other exception is a bug and
+  raised.
+- **Box disk (audit H1).** Before anything is rented, the box reserves the disk the pulled
+  replies will take (`pod_scores.DiskReservation`: every model's flat float64 forecasts,
+  from the request; a retro: each king + the reference once + Timestral once) on top of
+  every other reservation in flight and a 6 GiB margin, and checks it again before each
+  pull; a shortfall is ours and never spends a job's attempt (`Ledger.defer`) or the
+  retro's attempt cap (the wall still bounds the run), one CRIT `laneb_disk_short` line per
+  shortfall (re-audit N3). A job's reservation shrinks to zero once its reply has landed
+  (re-audit N4). A retro attempt a killed box left half-pulled (never rescuable) or one older
+  than the run's start is removed before the next attempt; a saved attempt, and a rejected
+  one (renamed `rejected_*`, never removed on the spot), is removed one boundary after the
+  run's outcome is APPLIED (`_retro_sweep`, audit M7, re-audit N3, audit 1163). The sweep never
+  runs while a background retro attempt or rescue is in flight, and it removes a dir only on a
+  positive proof (a pod never pulled, an unreadable / foreign / infra reply, at least 15 min
+  old); any read error keeps it (final audit HIGH-1, MED-1). At each boundary's start the box
+  removes stale
+  `laneb_arch_job_*` dirs and keeps the `entries/` cache under 6 GiB (least recently USED
+  first, by a touch file; never an open entry, a sitting / restored king or a `*.part`
+  download; a removed entry is fetched again). Job pods' Lium TTL covers the job's whole bound
+  (its run, the Timestral and score steps, push and pull; audit M6), and a job pod is
+  terminated as soon as its scores are fetched (audit L3).
+- **A job in flight holds no windows in box memory.** Right after the request is written,
+  every window becomes a `pod_scores.SpilledRecord`: its history is read back from the
+  request's own `histories.npz`, its target from `score/targets.npz`, only when used; its
+  scalars and its forecast row count stay in memory. The pull no longer waits on the box
+  lock (it is streamed to disk and every reply is read per window, #1161).
+- **Cost and limits.** Lium only, never a Shadeform GPU; ~$0.5-0.8/h a judge pod (the SKU
+  ladder's cheapest first, `max_price_per_hour` 2.0). The retro costs about the same pod-hours
+  as before, in a fraction of the wall time; a boundary's challengers cost the same pod-hours
+  whatever the width. What still grows with the width on the box is DISK: each job in flight
+  keeps its request (histories) and its pulled forecasts until its verdict, ~1-2 GB at the
+  lane D cut; the disk reservation refuses what does not fit (infra) instead of filling the
+  disk. A 6-king retro at ~10.6k copies pulls (6 + 2) x 1.4 GB.
+- **Timing (estimates from the 2026-12-30 run, not measurements of this code).** That retro:
+  one A6000 pod 04:37 -> 07:42 (~3 h 05) for the reference, the base model and six kings on
+  ~36k copies, i.e. ~23 min a model, after ~26 min of eval host windows + Timestral. At 6
+  pods each pod runs the reference + one king (~45 min) plus boot / push / pull / its own
+  scoring (~15-25 min), the last one also Timestral (~10-20 min): ~1-1.3 h for the whole
+  retro. 28 challengers at N pods: ceil(28 / N) waves of one job each (a job is bounded by
+  `job_timeout_seconds` 5,400 s; ~1-1.5 h): ~5 waves at 6 pods, 2 at 14 or 16.
 
 ## Window independence: flips vs coupling (owner 2026-12-29)
 
@@ -1082,15 +1213,17 @@ sit there as a commented block (the template stays unarmed).
      2026-12-26; event `stage=scrub`), so a failed terminate never leaves
      a miner's weights on a third-party host.
    - A boundary's jobs run in parallel, each on its own pod, up to
-     `max_parallel_pods` (default 4, at most 8) at once, so they finish
+     `max_parallel_pods` (default 6, at most 16; owner 2026-12-30) at once, so they finish
      together and the next fold sees every verdict. On 2026-12-23 at 9785700
      three jobs ran one after another, only the first finished before the
      fold, and the other two folded stale. Two sibling rents never take the
      same executor: an executor is claimed under the provider's lock when it
      is launched and released when its pod is terminated. The box-side
-     heavy steps (building the request; pulling and scoring the forecasts)
-     run one job at a time under a box lock, so N pods do not multiply the
-     box's memory. A job that raises does not stop its siblings. When every
+     heavy steps (building the request; aggregating the verdict) run one
+     job at a time under a box lock, so N pods do not multiply the box's
+     memory; the pull (streamed to disk) and the pod's own scoring run
+     outside it (owner 2026-12-30, see
+     [Scaling across pods](#scaling-across-pods-owner-2026-12-30)). A job that raises does not stop its siblings. When every
      job has ended, any pod still recorded alive is terminated, then the
      boundary is retried as before.
    Our-side failures retry up to `max_attempts`, then the job is abandoned

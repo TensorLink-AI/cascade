@@ -328,6 +328,75 @@ def _run_base(root: Path, st: Path, base: dict, hists, row_h: list[int], *, run,
     return q.astype(np.float64)
 
 
+class TimestralError(RuntimeError):
+    """The pinned Timestral reference could not forecast the copies: always
+    OUR fault (``infra``, retried), never charged to a miner."""
+
+
+# Owner 2026-12-30 (lane B judging scales across pods): the duel rule's
+# Timestral-209M reference runs ON the judge pod (the judge image's frozen
+# uv.lock environment carries the [marketcast] extra: timestral a534bdbd on
+# torch 2.4.1), in its own process (the trusted parent never imports torch),
+# instead of serially on the lane D eval host. Its pinned files are fetched
+# by the trusted parent like the base model's (``ensure_pinned``).
+TIMESTRAL_CACHE = os.environ.get("CASCADE_LANEB_TIMESTRAL", BASE_CACHE)
+TIMESTRAL_TIMEOUT_S = 3600          # unless the request's timestral.timeout_s says less
+
+
+def compute_timestral(work: Path, tspec: dict, hists, horizons, *, run=None,
+                      cache: Path | None = None, python: str | None = None) -> np.ndarray:
+    """The pinned reference's forecasts of ``hists`` (each at its own
+    ``horizons[i]``), flat ``(sum C_i * h_i, 9)`` (the :func:`.stats.pack`
+    layout), by :mod:`.host_reference` (the very code the eval host ran) in a
+    subprocess over a local snapshot whose files are the pin's sha256s
+    (``tspec``: ``name``, ``repo``, ``revision``, ``files`` ``{name: sha256}``).
+    Any failure is :class:`TimestralError`."""
+    import subprocess
+
+    from .host_reference import request_items
+    from .service import savez_streamed
+
+    root = Path(work) / "timestral"
+    shutil.rmtree(root, ignore_errors=True)
+    root.mkdir(parents=True)
+    c = Path(cache or TIMESTRAL_CACHE)
+    try:
+        ensure_pinned(str(tspec["repo"]), str(tspec.get("revision") or ""),
+                      dict(tspec["files"]), c)
+    except (ValueError, KeyError) as e:
+        raise TimestralError(f"pin: {e}") from e
+    snap = c / str(tspec["repo"]).replace("/", "__")
+    inp, outp = root / "in.npz", root / "out.npz"
+    hz = [int(h) for h in horizons]
+    savez_streamed(inp, request_items([{"history": h} for h in hists], hz, str(tspec["name"])))
+    argv = [python or sys.executable, "-P", "-m", "cascade.laneb_arch.host_reference",
+            "--in", str(inp), "--out", str(outp), "--device", "cuda", "--snapshot", str(snap)]
+    try:
+        to = min(float(tspec.get("timeout_s") or TIMESTRAL_TIMEOUT_S), TIMESTRAL_TIMEOUT_S * 4)
+        res = (run or subprocess.run)(argv, capture_output=True, timeout=to)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TimestralError(f"run: {type(e).__name__}") from e
+    lines = [ln for ln in (res.stdout or b"").decode("utf-8", "replace").splitlines()
+             if ln.strip()]
+    try:
+        rep = json.loads(lines[-1])
+    except (IndexError, ValueError):
+        raise TimestralError(f"exit {res.returncode}: {_tail(res.stderr)}") from None
+    if not rep.get("ok") or int(rep.get("windows", -1)) != len(hz):
+        raise TimestralError(str(rep.get("error") or "window count")[:300])
+    try:
+        with np.load(outp, allow_pickle=False) as z:
+            q = np.array(z["ref_q"], dtype=np.float64)
+    except (OSError, KeyError, ValueError) as e:
+        raise TimestralError(f"no readable forecasts ({type(e).__name__})") from e
+    _rows, row_h = base_rows(hists, hz)
+    want = int(sum(row_h))
+    if q.shape != (want, 9):
+        raise TimestralError(f"shape {q.shape} != {(want, 9)}")
+    shutil.rmtree(root, ignore_errors=True)
+    return q
+
+
 def audit_problem(batch_q: np.ndarray, single_q: np.ndarray, tol: float) -> float | None:
     """Relative mean-absolute difference of a window's batched forecast vs
     its singleton re-run; ``inf`` when the finite pattern differs; None
@@ -791,6 +860,18 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
         except BaseModelError as e:
             reply["infra"] = str(e)
             return _write(out, reply, arrays)
+    # 0c. owner 2026-12-30: the pinned Timestral reference on the disguised
+    #     copies (``timestral.idx``; trusted, no miner code, before any model
+    #     launch): ``tim_q`` flat over those windows in that order
+    if spec.get("timestral"):
+        try:
+            tix = [int(i) for i in spec["timestral"].get("idx") or range(len(hists))]
+            arrays["tim_q"] = compute_timestral(work, spec["timestral"],
+                                                [hists[i] for i in tix],
+                                                [horizons[i] for i in tix])
+        except (TimestralError, IndexError, TypeError, ValueError) as e:
+            reply["infra"] = f"timestral: {e}"
+            return _write(out, reply, arrays)
     # 1. the lane D king: the wall REFERENCE always (k_arch is "x the lane D
     #    king forward"), and the bar while the arch slot is vacant. Repo code
     #    only (which = king): a fault here is ours.
@@ -1020,6 +1101,14 @@ def _shadow_dis(work: Path, code_root: Path, req: Path, out: Path, spec: dict, r
             rec["base"] = {"ok": True}
         except Exception as e:  # noqa: BLE001
             rec["base"] = fault(e)
+    if sd.get("timestral"):
+        # owner 2026-12-30: the Timestral reference on the copies, on this pod
+        try:
+            arrays["tim_q"] = compute_timestral(work / "shadow_dis", sd["timestral"], hists,
+                                                horizons)
+            rec["timestral"] = {"ok": True}
+        except Exception as e:  # noqa: BLE001 — shadow: recorded only
+            rec["timestral"] = fault(e)
 
     def run(name: str, model_dir: Path, mspec: dict, gpu: int) -> None:
         if left() <= 0.0:
@@ -1082,7 +1171,10 @@ def _retro_kings(work: Path, code_root: Path, req: Path, out: Path, spec: dict, 
     difference beyond ``audit_tol`` is ``batch_coupled`` (its own fault)."""
     from .sandbox import EntryFault, SandboxInfraError
 
-    arrays["ref_q"] = pack(rq)
+    if spec["retro"].get("ref_out", True):
+        # audit H1 (box disk): only the first retro pod returns the reference's
+        # forecasts (every pod still runs it: its walls are this pod's timeouts)
+        arrays["ref_q"] = pack(rq)
     reply["kings"] = {}
     audit = [int(i) for i in spec["retro"].get("audit") or ()]
     if any(not 0 <= i < len(horizons) for i in audit) or len(set(audit)) != len(audit):
@@ -1150,12 +1242,23 @@ def main(argv: list[str] | None = None) -> int:  # pragma: no cover — pod CLI
     r = sub.add_parser("run")
     r.add_argument("--req", required=True)
     r.add_argument("--out", required=True)
+    sc = sub.add_parser("score")
+    for a in ("--req", "--out", "--score", "--dest"):
+        sc.add_argument(a, required=True)
     args = ap.parse_args(argv)
     root = Path(__file__).resolve().parents[2]
     if args.cmd == "hello":
         from .handshake import pod_hello
 
         print(json.dumps(pod_hello(str(root)), sort_keys=True))
+        return 0
+    if args.cmd == "score":
+        # owner 2026-12-30 (.pod_scores): numpy only, after the box pulled
+        # every forecast; the box verifies a secret sample before any use
+        from .pod_scores import score_rows
+
+        print(json.dumps(score_rows(Path(args.req), Path(args.out), Path(args.score),
+                                    Path(args.dest)), sort_keys=True))
         return 0
     reply = run_job(Path(args.req), Path(args.out), code_root=root)
     print(json.dumps({"job_key": reply["job_key"], "done": True}))

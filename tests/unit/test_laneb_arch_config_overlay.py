@@ -86,11 +86,13 @@ def test_loader_refuses_unknown_keys_and_absent_is_off(tmp_path):
 def test_max_parallel_pods_round_trips_through_the_loader(tmp_path):
     """2026-12-23: a boundary's judge jobs run in parallel; the cap is a
     loader-parsed knob (a dataclass field the loader drops would no-op)."""
-    assert ArchConfig().max_parallel_pods == 4
+    assert ArchConfig().max_parallel_pods == 6          # owner 2026-12-30: the fan-out
     p = tmp_path / "laneb_arch.toml"
     p.write_text("[lane_b_arch]\nmax_parallel_pods = 2\n")
     assert load_arch_config(p).max_parallel_pods == 2
-    for bad in ("0", "9", "true", "2.5"):
+    p.write_text("[lane_b_arch]\nmax_parallel_pods = 16\n")
+    assert load_arch_config(p).max_parallel_pods == 16
+    for bad in ("0", "17", "true", "2.5"):
         p.write_text(f"[lane_b_arch]\nmax_parallel_pods = {bad}\n")
         with pytest.raises(ValueError, match="max_parallel_pods"):
             load_arch_config(p)

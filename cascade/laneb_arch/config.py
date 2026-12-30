@@ -33,9 +33,15 @@ PINNED_TORCH = "2.4.1+cu124"
 # card (the handshake's gpu_model match refuses "RTX PRO 6000 Blackwell").
 ALLOWED_SKUS = ("L40S", "L40", "RTX6000", "A100", "A6000", "A40", "H100", "RTX4090")
 WEIGHT_DTYPES = ("F32", "BF16")
-# hard ceiling on concurrent judge pods per boundary: each job streams its
-# pushes and holds ssh / tar children on the 4-core / 7 GB box
-MAX_PARALLEL_PODS = 8
+# hard ceiling on concurrent judge pods per boundary (and per retro): each job
+# streams its pushes and holds ssh / tar children on the 4-core / 7.9 GB box.
+# 8 -> 16 (owner 2026-12-30 "can we have 14 eval pods to clear the deck"): a job
+# in flight no longer holds its windows in box memory (.pod_scores.spill), the
+# pod scores its own windows (the box verifies a sample) and the Timestral
+# reference runs on the pod, so neither box memory nor the eval host's lock
+# grows with the pod count; the box DISK does (each job keeps its request and
+# its pulled forecasts until its verdict, ~1-2 GB at the lane D cut)
+MAX_PARALLEL_PODS = 16
 
 
 # Owner 2026-12-26 (red team): with the augmentation guard on, the public half
@@ -376,8 +382,19 @@ class ArchConfig:
     max_attempts: int = 5
     # a boundary's jobs run IN PARALLEL, each on its own judge pod, at most
     # this many at once (2026-12-23 @9785700: three jobs ran one after another,
-    # only the first finished before the fold, the other two folded stale)
-    max_parallel_pods: int = 4
+    # only the first finished before the fold, the other two folded stale).
+    # Owner 2026-12-30: the ONLY lane B scaling knob, also the disguise retro's
+    # pod count (one king per pod). Safe default 6 (the live value since
+    # 2026-12-30 05:40); up to MAX_PARALLEL_PODS with box disk free for ~2 GB
+    # a job. Lium only (never a Shadeform GPU), ~$0.5-0.8/h a pod
+    max_parallel_pods: int = 6
+    # final audit of #1163 (MED-2/3): a pod whose Timestral forecasts or score
+    # table disagree with the box / the eval host is only LOGGED (CRIT) until a
+    # live pod-vs-eval-host comparison has been reviewed; true = its executor id
+    # and NAT IP are excluded from lane B rentals for 24 h (lane B only; never
+    # the shared Lium records, never its GPU / site identity). The verdict uses
+    # the eval host's numbers / the box's scores either way
+    laneb_quarantine_on_mismatch: bool = False
     # owner 2026-12-28 ~23:55 ("Pause lane B crowns" until the disguised
     # public scoring is live): true = plan no job, abandon every open job as
     # infra (never charged; the entry stays open and keeps its place) and
@@ -430,6 +447,8 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append('lineage_design_match must be "all" or "any"')
     if not isinstance(c.lineage_vacate_king, bool):
         out.append("lineage_vacate_king must be true or false")
+    if not isinstance(c.laneb_quarantine_on_mismatch, bool):
+        out.append("laneb_quarantine_on_mismatch must be true or false")
     v = c.lineage_entry_timeout_seconds
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
             or not 0.0 < float(v) <= 3600.0:
@@ -448,7 +467,7 @@ def config_problems(c: ArchConfig) -> list[str]:
     if not 0.0 < c.ablate_layer_min <= c.ablate_all_min <= 1.0:
         out.append("need 0 < ablate_layer_min <= ablate_all_min <= 1")
     if isinstance(c.max_parallel_pods, int) and c.max_parallel_pods > MAX_PARALLEL_PODS:
-        out.append(f"max_parallel_pods must be <= {MAX_PARALLEL_PODS} (the 7 GB box)")
+        out.append(f"max_parallel_pods must be <= {MAX_PARALLEL_PODS} (the box)")
     if c.smoke_windows > c.batch_windows:
         out.append("smoke_windows must be <= batch_windows (one export batch)")
     if c.precommit_forecasts:
