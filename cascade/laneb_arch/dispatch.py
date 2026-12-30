@@ -115,8 +115,10 @@ RTX6000_ADA_MAX_VRAM_GB = 50.0
 # rent re-lists for up to OFFER_WAIT_S before it burns an attempt
 OFFER_WAIT_S = 900.0
 OFFER_POLL_S = 60.0
-# audit 1163 MED-A1: how long a forging host / executor is never rented again
-FORGERY_QUARANTINE_S = 7 * 24 * 3600.0
+# final audit of #1163 (MED-2): how long a mismatching executor / NAT IP is
+# excluded from lane B rentals (with laneb_quarantine_on_mismatch on)
+QUARANTINE_S = 24 * 3600.0
+QUARANTINE_FILE = "laneb_quarantine.json"
 # a launch that loses the race for its executor (another renter took it between
 # the listing and `lium up`) moves to the next fitting offer, up to this many
 LAUNCH_CANDIDATES = 4
@@ -323,17 +325,13 @@ class LiumJudgeProvider:
             log.warning("lane B arch: executor %s (pod %s) excluded from rentals", ex, pod_id)
 
     def quarantine(self, pod, why: str) -> None:
-        """Re-audit N2 / audit 1163 MED-A1 (#1162): a pod caught forging (its
-        Timestral forecasts disagree with the eval host's beyond tolerance, or
-        its score table failed the box's check beyond ULP noise) is never
-        rented again: its executor id AND its host address go into the
-        PERSISTED Lium quarantine every listing consults
-        (:func:`cascade.provision.core.record_host_quarantine`, by the pod's
-        NAT IP, and :func:`cascade.provision.lium_identity.mark_executor_bad`,
-        which also blocks the executor's learned GPU / site identity: Lium
-        listings carry no IP, so the identity is what matches the host's other
-        executor ids), for :data:`FORGERY_QUARANTINE_S`; and in this
-        process's own exclusion sets."""
+        """Final audit of #1163 (MED-2/3), called only with
+        ``laneb_quarantine_on_mismatch`` on (:func:`.service.quarantine`): the
+        pod's executor id and NAT IP are excluded from LANE B rentals for
+        :data:`QUARANTINE_S` (24 h), in this process and in lane B's own file
+        beside the work dir (a restart keeps it). Never the shared Lium
+        records and never the executor's GPU / site identity: other lanes and
+        other executors on that site are untouched."""
         host = str(getattr(pod, "host", "") or "")
         with self._lock:
             ex = self._executor_of.get(str(pod.pod_id))
@@ -341,26 +339,9 @@ class LiumJudgeProvider:
                 self._bad.add(ex)
             if host:
                 self._bad_hosts.add(host)
-        reason = f"lane B forgery: {str(why)[:200]}"
-        try:
-            from ..provision.core import record_host_quarantine
-
-            if host:
-                record_host_quarantine(host, reason, seconds=FORGERY_QUARANTINE_S,
-                                       host_fault=True)
-        except Exception as e:  # noqa: BLE001 — the in-process sets still hold
-            log.warning("lane B arch: host quarantine of %s not persisted (%s)", host,
-                        type(e).__name__)
-        try:
-            from ..provision.lium_identity import mark_executor_bad
-
-            if ex:
-                mark_executor_bad(ex, reason, seconds=FORGERY_QUARANTINE_S)
-        except Exception as e:  # noqa: BLE001
-            log.warning("lane B arch: executor quarantine of %s not persisted (%s)", ex,
-                        type(e).__name__)
-        log.error("laneb_pod_quarantined pod=%s executor=%s host=%s: %s", pod.pod_id, ex,
-                  host, str(why)[:200])
+        _quarantine_store(Path(self.cfg.work_dir), ex, host, why)
+        log.error("laneb_pod_quarantined pod=%s executor=%s host=%s (24 h, lane B only): %s",
+                  pod.pod_id, ex, host, str(why)[:200])
 
     def claimed(self) -> set[str]:
         with self._lock:
@@ -399,12 +380,14 @@ class LiumJudgeProvider:
         except Exception as e:  # noqa: BLE001 — a failed listing is "nothing yet"
             log.warning("lane B arch: offer listing failed (%s: %s)", type(e).__name__, e)
             return [], []
+        ids_q, hosts_q = _quarantine_load(Path(self.cfg.work_dir))
         with self._lock:
-            skip = self._bad | self._claimed
-            hosts = set(self._bad_hosts)
+            skip = self._bad | self._claimed | ids_q
+            hosts = set(self._bad_hosts) | hosts_q
         fit = [(s, e) for s, e in offers
                if self._fits(e, s) and str(e.get("id")) not in skip
-               and not ({str(e.get(k) or "") for k in ("ip", "host", "ip_address")} & hosts)]
+               and not ({str(e.get(k) or "") for k in ("ip", "host", "ip_address",
+                                                       "executor_ip_address")} & hosts)]
         rank = {s: i for i, s in enumerate(ladder)}
         fit.sort(key=lambda se: (executor_price_per_hour(se[1]) or 0.0, rank.get(se[0], 99)))
         return offers, fit
@@ -991,6 +974,42 @@ def reference_context(ref_dir: Path) -> int:
 # ── shared lane B state (the validator's) ───────────────────────────────────
 
 
+def _quarantine_load(work: Path) -> tuple[set, set]:
+    """Lane B's own persisted rental exclusions still in force: ``(executor
+    ids, host IPs)``."""
+    try:
+        doc = json.loads((Path(work) / QUARANTINE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set(), set()
+    now = time.time()
+    ids = {str(k) for k, v in (doc.get("executors") or {}).items()
+           if float((v or {}).get("until") or 0) > now}
+    hosts = {str(k) for k, v in (doc.get("hosts") or {}).items()
+             if float((v or {}).get("until") or 0) > now}
+    return ids, hosts
+
+
+def _quarantine_store(work: Path, executor: str | None, host: str, why: str) -> None:
+    p = Path(work) / QUARANTINE_FILE
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc = {}
+    now = time.time()
+    until = now + QUARANTINE_S
+    for kind, key in (("executors", executor), ("hosts", host)):
+        if key:
+            d = {k: v for k, v in (doc.get(kind) or {}).items()
+                 if float((v or {}).get("until") or 0) > now}
+            d[str(key)] = {"until": until, "why": str(why)[:200]}
+            doc[kind] = d
+    with contextlib.suppress(OSError):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps(doc, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, p)
+
+
 def retro_ttl_s(cfg, dcfg, n_windows: int, kings_a_pod: int, timestral_s: float,
                 score_s: float) -> float:
     """Re-audit N5: a retro pod's Lium TTL from its rent: the rent phase (its
@@ -1186,8 +1205,9 @@ def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
         try:
             rep = json.loads(files[0].read_text(encoding="utf-8"))
             spec = json.loads(files[2].read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except ValueError:
             return None
+        # final audit MED-1: an OSError is raised (the caller keeps the dir)
         if rep.get("job_key") != spec.get("job_key") or rep.get("schema") != reply_schema \
                 or rep.get("infra") or not _reply_complete(sd, spec):
             return None
@@ -1212,6 +1232,40 @@ def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
         B = int(m.group(1))
         out.append({**got, "legacy": False})
     return B, out
+
+
+# final audit MED-1: an attempt dir younger than this is never classed dead
+DEAD_MIN_AGE_S = 900.0
+
+
+def _attempt_state(d: Path, reply_schema: str) -> tuple[str, object]:
+    """Final audit MED-1: ``("ok", (B, layout))`` for a rescuable attempt,
+    ``("dead", why)`` only on a POSITIVE, deterministic proof that it can never
+    be rescued (a pod never pulled, an unreadable / foreign / infra reply), and
+    ``("unknown", why)`` on any read error or for a dir younger than
+    :data:`DEAD_MIN_AGE_S`: the sweep keeps it."""
+    import re
+
+    try:
+        found = _saved_attempt(d, reply_schema)
+        if found is not None:
+            return "ok", found
+        if time.time() - Path(d).stat().st_mtime < DEAD_MIN_AGE_S:
+            return "unknown", "too recent"
+        pods = [Path(d)] if (Path(d) / "req").is_dir() else sorted(
+            p for p in Path(d).glob("s*") if re.fullmatch(r"s\d+", p.name))
+        if not pods:
+            return "dead", "no pod dir"
+        for sd in pods:
+            r = sd / "out" / "reply.json"
+            if not r.is_file():
+                return "dead", "never pulled"
+            json.loads(r.read_text(encoding="utf-8"))
+        return "dead", "a foreign / infra / incomplete reply"
+    except ValueError:
+        return "dead", "unreadable reply.json"
+    except OSError as e:
+        return "unknown", f"{type(e).__name__}"
 
 
 class LaneBStateAccess:
@@ -2285,6 +2339,10 @@ class Dispatcher:
         from . import disguise as DR
         from .pod_job import REPLY_SCHEMA
 
+        if self._retro_bg_alive() and self._my_bg() is None:
+            # final audit HIGH-1: a background retro attempt (or rescue) is in
+            # flight: its dir and its scratch are never swept under it
+            return
         work = Path(self.cfg.work_dir)
         started = done = None
         with self.access.lock:
@@ -2308,13 +2366,15 @@ class Dispatcher:
                     continue                     # removed one boundary after the outcome
                 why = "rejected"
             else:
-                found = _saved_attempt(d, REPLY_SCHEMA)
-                if found is None:
-                    why = "never rescuable"
+                state, found = _attempt_state(d, REPLY_SCHEMA)
+                if state == "unknown":
+                    continue                     # final audit MED-1: never on a read error
+                if state == "dead":
+                    why = f"never rescuable ({found})"
                 elif over:
                     why = "the run is applied"
                 elif started is not None and found[0] < started:
-                    why = "stale"
+                    why = "stale"                # a run that began after it cannot use it
                 else:
                     continue                     # rescuable / kept until applied + 1
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
@@ -2338,8 +2398,9 @@ class Dispatcher:
             if d.is_dir():
                 shutil.rmtree(d, ignore_errors=True)
                 log.warning("lane B arch: removed a stale job dir %s", d.name)
-        if boundary is not None:
-            # audit 1163 LOW: saved retro dirs go one boundary after the outcome
+        if boundary is not None and not self._retro_bg_alive():
+            # audit 1163 LOW: saved retro dirs go one boundary after the outcome;
+            # final audit HIGH-1: never while a background retro is in flight
             with contextlib.suppress(Exception):
                 self._retro_sweep(boundary)
         root = work / "entries"
@@ -2631,7 +2692,7 @@ class Dispatcher:
                     and PS.is_forgery(str(e)):
                 from .service import quarantine
 
-                quarantine(self.provider, pod, f"score table rejected: {e}")
+                quarantine(self.provider, pod, f"score table rejected: {e}", self.rt.cfg)
             return None
         emit("score", "ok", str(sh["key"]), vs="pod", entries=len(table))
         return table
@@ -2794,9 +2855,12 @@ class Dispatcher:
                     "why": "reference: no Timestral forecasts (tim_q) in the pod replies"}
         # audit M5: a secret sample of the pod's Timestral copies re-forecast on
         # the eval host; a mismatch takes the eval host's forecasts for every copy
+        host_tim = ref_q is not None
         if ref_q is None:
             tim_pod = next((r.get("pod") for r in shards if r.get("timestral")), None)
+            pod_tim = tim
             tim = self._retro_tim_check(tim, ordered, hz, tim_pod)
+            host_tim = tim is not pod_tim               # a mismatch: the eval host's
             if tim is None:
                 return {"state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
                         "failed": [], "genesis": ref,
@@ -2815,13 +2879,13 @@ class Dispatcher:
         out = walk(table)
         near = PS.near_steps(out, margin=float(out.get("margin") or 0.0),
                              tau_public=float(p.terms.tau_public))
-        if near and (table is not None or ref_q is None):
+        if near and (table is not None or not host_tim):
             # audit M4: a step near its bar never takes the pod's numbers; audit
             # 1163 MED-A2: nor the pod's Timestral (the eval host forecasts
             # every copy)
             log.warning("lane B arch: disguise retro step near its bar (%s): every copy "
                         "re-scored on the box with the eval host's Timestral", near)
-            if ref_q is None:
+            if not host_tim:                    # final audit LOW: reuse, never twice
                 try:
                     tim = self._tim_check(hz)(list(ordered))
                 except PS.TimCheckUnavailable as e:
@@ -2870,7 +2934,7 @@ class Dispatcher:
         log.error("laneb_pod_timestral_mismatch retro: %s; the eval host forecasts every copy",
                   why)
         if pod is not None:
-            quarantine(self.provider, pod, f"Timestral mismatch: {why}")
+            quarantine(self.provider, pod, f"Timestral mismatch: {why}", self.rt.cfg)
         try:
             return self._tim_check(hz)(list(ordered))
         except PS.TimCheckUnavailable:
@@ -2924,7 +2988,10 @@ class Dispatcher:
             if d.name in rejected:
                 self._rescue_park(d)                       # never removed on the spot
                 continue
-            found = _saved_attempt(d, REPLY_SCHEMA)
+            try:
+                found = _saved_attempt(d, REPLY_SCHEMA)
+            except OSError:
+                continue                          # unreadable now: kept, tried next time
             if found is None:
                 continue
             B, layout = found

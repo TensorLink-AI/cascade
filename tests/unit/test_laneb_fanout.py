@@ -972,6 +972,11 @@ def test_m7_the_sweep_removes_what_can_never_be_rescued(tmp_path, monkeypatch):
         dd.mkdir()
     found = {str(keep): (900, []), str(stale): (0, [])}
     monkeypatch.setattr(D, "_saved_attempt", lambda dd, schema: found.get(str(dd)))
+    import os
+
+    old_t = _time_now() - 2 * D.DEAD_MIN_AGE_S             # final audit MED-1: not recent
+    for dd in (partial, stale, keep):
+        os.utime(dd, (old_t, old_t))
     d._retro_sweep()
     assert keep.is_dir() and not partial.exists() and not scratch.exists()
     assert not stale.exists()                     # older than this run's start (900)
@@ -1052,6 +1057,7 @@ def test_n2_a_caught_pod_is_quarantined_and_the_tolerance_follows_the_spread(tmp
     from .test_laneb_arch_disguise import _fake_reference, _job_ctx
 
     ctx, key, prov = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    ctx.cfg = replace(ctx.cfg, laneb_quarantine_on_mismatch=True)     # final audit: the knob
     host = _fake_reference(ctx.transport(None).targets, noise=3.0)
     ctx.extra = {**ctx.extra, "tim_check": lambda wins: host(wins)}
     got = []
@@ -1060,6 +1066,7 @@ def test_n2_a_caught_pod_is_quarantined_and_the_tolerance_follows_the_spread(tmp
     assert got and got[0][0] == "pod0" and "Timestral mismatch" in got[0][1]
     # a forged score table quarantines its pod too
     ctx2, key2, prov2 = _job_ctx(tmp_path / "b", monkeypatch, mode="enforce")
+    ctx2.cfg = replace(ctx2.cfg, laneb_quarantine_on_mismatch=True)
     log: list = []
     _scoring(ctx2, log)
     q2 = []
@@ -1219,23 +1226,55 @@ def test_low_a_rent_whose_record_fails_still_returns_its_pod(tmp_path, monkeypat
 # ── audit 1163 (2026-12-30) ─────────────────────────────────────────────────
 
 
-def test_a1_a_forging_host_is_quarantined_in_the_persisted_lium_records(monkeypatch):
+def test_a1_the_quarantine_is_lane_b_s_own_24_h_record_never_the_shared_lium_one(
+        tmp_path, monkeypatch):
     import cascade.laneb_arch.dispatch as D
     import cascade.provision.core as core
     import cascade.provision.lium_identity as LI
 
-    got = {}
-    monkeypatch.setattr(core, "record_host_quarantine",
-                        lambda host, why, **kw: got.setdefault("host", (host, kw)))
-    monkeypatch.setattr(LI, "mark_executor_bad",
-                        lambda ex, why, **kw: got.setdefault("ex", (ex, kw)))
+    shared = []
+    monkeypatch.setattr(core, "record_host_quarantine", lambda *a, **k: shared.append(a))
+    monkeypatch.setattr(LI, "mark_executor_bad", lambda *a, **k: shared.append(a))
     prov = D.LiumJudgeProvider.__new__(D.LiumJudgeProvider)
     prov._lock, prov._bad, prov._bad_hosts = threading.Lock(), set(), set()
     prov._executor_of = {"pod9": "exec-123"}
+    prov.cfg = SimpleNamespace(work_dir=tmp_path)
     prov.quarantine(PodHandle(pod_id="pod9", host="91.224.44.222", port=22), "tim mismatch")
-    assert got["host"][0] == "91.224.44.222" and got["host"][1]["host_fault"] is True
-    assert got["ex"][0] == "exec-123"
-    assert got["host"][1]["seconds"] == got["ex"][1]["seconds"] == D.FORGERY_QUARANTINE_S
+    assert shared == []                                 # never the shared Lium records
+    ids, hosts = D._quarantine_load(tmp_path)
+    assert ids == {"exec-123"} and hosts == {"91.224.44.222"}
+    doc = json.loads((tmp_path / D.QUARANTINE_FILE).read_text())
+    assert abs(doc["executors"]["exec-123"]["until"] - _time_now() - D.QUARANTINE_S) < 60
+
+
+def _time_now():
+    import time
+
+    return time.time()
+
+
+def test_a1_the_mismatch_quarantine_is_log_only_unless_the_knob_is_on(tmp_path, caplog):
+    import logging
+
+    from cascade.laneb_arch.config import ArchConfig, config_problems, load_arch_config
+    from cascade.laneb_arch.service import quarantine
+
+    got = []
+    prov = SimpleNamespace(quarantine=lambda pod, why: got.append(why))
+    pod = PodHandle(pod_id="p", host="h", port=22)
+    with caplog.at_level(logging.ERROR):
+        quarantine(prov, pod, "Timestral mismatch", ArchConfig())
+    assert got == [] and "laneb_pod_mismatch" in caplog.text
+    quarantine(prov, pod, "Timestral mismatch",
+               replace(ArchConfig(), laneb_quarantine_on_mismatch=True))
+    assert got == ["Timestral mismatch"]
+    f = tmp_path / "laneb_arch.toml"
+    f.write_text("[lane_b_arch]\nlaneb_quarantine_on_mismatch = true\n")
+    assert load_arch_config(f).laneb_quarantine_on_mismatch is True
+    with pytest.raises(ValueError, match="laneb_quarantine_on_mismatch must be true or false"):
+        replace(ArchConfig(), laneb_quarantine_on_mismatch="yes")
+    assert config_problems(ArchConfig()) == [] or all(
+        "laneb_quarantine" not in x for x in config_problems(ArchConfig()))
 
 
 def test_a3_only_a_mismatch_beyond_rounding_is_forgery():
@@ -1304,3 +1343,61 @@ def test_low_an_override_of_the_wrong_length_is_reference_unavailable(tmp_path, 
     st = S.run_job(ctx, key)
     assert st != "judged" and "reference_unavailable" in Ledger(ctx.state).get(key)["error"]
     del real
+
+
+# ── final audit of #1163 (2026-12-30) ───────────────────────────────────────
+
+
+def test_high1_a_background_retro_s_dirs_survive_the_boundary_sweep(tmp_path):
+    import os
+
+    import cascade.laneb_arch.dispatch as D
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    work = Path(d.cfg.work_dir)
+    inflight = work / "laneb_disguise_retro_inflight"            # its pods still forecast
+    (inflight / "s0" / "req").mkdir(parents=True)
+    scratch = work / "laneb_retro_rescue_t_x"                    # a running rescue's targets
+    scratch.mkdir()
+    old_t = _time_now() - 10 * D.DEAD_MIN_AGE_S
+    for dd in (inflight, scratch):
+        os.utime(dd, (old_t, old_t))
+    stop = threading.Event()
+    t = threading.Thread(target=stop.wait, name="laneb-disguise-retro", daemon=True)
+    t.start()
+    d._retro_bg = {"thread": t, "cancel": threading.Event(), "bound_at": 0.0}
+    try:
+        d._disk_hygiene(9_000)                                   # a boundary spans the retro
+        d._retro_sweep(9_000)
+        assert inflight.is_dir() and scratch.is_dir()
+    finally:
+        stop.set()
+        t.join(5)
+    d._disk_hygiene(9_900)                                       # the thread is gone
+    assert not inflight.exists() and not scratch.exists()
+
+
+def test_med1_a_read_error_or_a_recent_dir_is_kept_never_deleted(tmp_path, monkeypatch):
+    import os
+
+    import cascade.laneb_arch.dispatch as D
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    work = Path(d.cfg.work_dir)
+    flaky = work / "laneb_disguise_retro_flaky"
+    (flaky / "req").mkdir(parents=True)
+    young = work / "laneb_disguise_retro_young"
+    (young / "s0" / "req").mkdir(parents=True)
+    old_t = _time_now() - 10 * D.DEAD_MIN_AGE_S
+    os.utime(flaky, (old_t, old_t))
+
+    def flaky_read(dd, schema):
+        if Path(dd) == flaky:
+            raise OSError("EIO")
+        return None
+
+    monkeypatch.setattr(D, "_saved_attempt", flaky_read)
+    d._retro_sweep()
+    assert flaky.is_dir() and young.is_dir()
+    assert D._attempt_state(flaky, "x")[0] == "unknown"
+    assert D._attempt_state(young, "x") == ("unknown", "too recent")

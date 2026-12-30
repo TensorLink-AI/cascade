@@ -1025,10 +1025,18 @@ def _check_pins(ctx: JobContext, job: dict, live: list) -> None:
         raise JobFailed("draw_drift", f"{bad} differ from the plan-time pins")
 
 
-def quarantine(provider, pod, why: str) -> None:
-    """Re-audit N2: a pod caught forging is never rented again (its executor
-    and host address, :meth:`.dispatch.LiumJudgeProvider.quarantine`;
-    providers without it: :func:`_mark_bad`)."""
+def quarantine(provider, pod, why: str, cfg=None) -> None:
+    """A pod whose Timestral forecasts or score table disagree with the eval
+    host / the box beyond tolerance. Final audit of #1163 (MED-2/3): LOG-ONLY
+    (CRIT ``laneb_pod_mismatch``) unless ``laneb_quarantine_on_mismatch``;
+    then its executor id + NAT IP leave lane B's rentals for 24 h
+    (:meth:`.dispatch.LiumJudgeProvider.quarantine`). The verdict never
+    depends on it: the eval host's numbers / the box's scores are used."""
+    if not bool(getattr(cfg, "laneb_quarantine_on_mismatch", False)):
+        _log.error("laneb_pod_mismatch pod=%s host=%s (log only: "
+                   "laneb_quarantine_on_mismatch is off): %s", getattr(pod, "pod_id", "?"),
+                   getattr(pod, "host", "?"), str(why)[:200])
+        return
     q = getattr(provider, "quarantine", None)
     try:
         if callable(q):
@@ -1182,7 +1190,7 @@ def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws, pod=None
                      type(e).__name__, str(e)[:200])
         emit("score", "fail", key, vs="pod", err=type(e).__name__)
         if pod is not None and str(e).startswith("verification") and PS.is_forgery(str(e)):
-            quarantine(ctx.provider, pod, f"score table rejected: {e}")
+            quarantine(ctx.provider, pod, f"score table rejected: {e}", ctx.cfg)
         return None
     emit("score", "ok", key, vs="pod", entries=len(table))
     return table
@@ -1293,7 +1301,7 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
     _log.error("laneb_pod_timestral_mismatch %s: %s; the eval host forecasts every copy",
                key, why)
     if pod is not None:
-        quarantine(ctx.provider, pod, f"Timestral mismatch: {why}")
+        quarantine(ctx.provider, pod, f"Timestral mismatch: {why}", ctx.cfg)
     try:
         ctx.extra.setdefault("dis_ref_q", {})[key] = check(wins)
     except PS.TimCheckUnavailable as e:  # ours: retried, never charged
@@ -1498,22 +1506,25 @@ def run_job(ctx: JobContext, key: str) -> str:
             if defence:
                 return _decide_defence(ctx, led, key, job, tmp / "out", ordered, live_idx,
                                        ident=ident)
+            # audit M4 / 1163 MED-A2: a verdict near a threshold takes neither
+            # the pod's scores nor the pod's Timestral
+            pod_tim = key not in ((ctx.extra or {}).get("dis_ref_q") or {})
             try:
                 with PS.active(table):
                     return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered,
                                    live_idx, pub_idx, facts, shadow_ws=shadow_ws,
-                                   near_check=table is not None)
+                                   near_check=table is not None or pod_tim)
             except NearThreshold as e:
-                # audit M4: a verdict near a threshold never takes the pod's
-                # numbers: every entry is scored on the box, and (audit 1163
-                # MED-A2) every copy's Timestral is the eval host's
-                _log.warning("lane B arch: %s near a threshold with pod scores (%s): every "
-                             "window re-scored on the box", key, e)
-                emit("score", "info", key, vs="pod", near=str(e)[:80])
-                PS.mem_guard(lane_d, "box re-score")
-                _tim_from_host(ctx, key, ordered, shadow_ws)
-                return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered,
-                               live_idx, pub_idx, facts, shadow_ws=shadow_ws)
+                near = e
+        _log.warning("lane B arch: %s near a threshold (%s): every window re-scored on the "
+                     "box with the eval host's Timestral", key, near)
+        emit("score", "info", key, vs="pod", near=str(near)[:80])
+        # final audit LOW: the eval host is asked OUTSIDE lane B's box lock
+        _tim_from_host(ctx, key, ordered, shadow_ws)
+        PS.mem_guard(lane_d, "box re-score")
+        with _box(ctx):
+            return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
+                           pub_idx, facts, shadow_ws=shadow_ws)
     except PS.DiskShort as e:
         # re-audit N3: the box disk (audit 1163: or its memory beside a lane D
         # step) is ours and never spends an attempt; CRIT once per shortfall

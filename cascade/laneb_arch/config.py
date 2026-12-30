@@ -388,6 +388,13 @@ class ArchConfig:
     # 2026-12-30 05:40); up to MAX_PARALLEL_PODS with box disk free for ~2 GB
     # a job. Lium only (never a Shadeform GPU), ~$0.5-0.8/h a pod
     max_parallel_pods: int = 6
+    # final audit of #1163 (MED-2/3): a pod whose Timestral forecasts or score
+    # table disagree with the box / the eval host is only LOGGED (CRIT) until a
+    # live pod-vs-eval-host comparison has been reviewed; true = its executor id
+    # and NAT IP are excluded from lane B rentals for 24 h (lane B only; never
+    # the shared Lium records, never its GPU / site identity). The verdict uses
+    # the eval host's numbers / the box's scores either way
+    laneb_quarantine_on_mismatch: bool = False
     # owner 2026-12-28 ~23:55 ("Pause lane B crowns" until the disguised
     # public scoring is live): true = plan no job, abandon every open job as
     # infra (never charged; the entry stays open and keeps its place) and
@@ -440,6 +447,8 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append('lineage_design_match must be "all" or "any"')
     if not isinstance(c.lineage_vacate_king, bool):
         out.append("lineage_vacate_king must be true or false")
+    if not isinstance(c.laneb_quarantine_on_mismatch, bool):
+        out.append("laneb_quarantine_on_mismatch must be true or false")
     v = c.lineage_entry_timeout_seconds
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
             or not 0.0 < float(v) <= 3600.0:
