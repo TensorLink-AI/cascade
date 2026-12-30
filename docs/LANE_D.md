@@ -950,7 +950,8 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     completed on the wall settlement is replayed, not discarded.
   - **Measured work (owner 2026-12-30, reaudit 1159e M4 and M1 residual).**
     Each step records its measured work beside the state (`retro_work.json`:
-    chunk calls left, measured seconds a call, calls scored that step). Past
+    chunk calls left, measured seconds per COMPLETED call (a fast failure never
+    makes the work look short; audit 1163 B3), calls scored that step). Past
     the wall, a run that is making steady progress (its last step scored
     something and it never re-pinned its copies) and whose measured remaining
     work fits before TWICE the wall is not walled yet

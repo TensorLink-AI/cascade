@@ -1399,8 +1399,6 @@ class LaneDInputsSource:
                     except Exception as e:  # noqa: BLE001 — retried next step
                         got = {"ok": False, "code": "transport", "detail": type(e).__name__}
                     took = time.monotonic() - t0
-                    calls += 1
-                    call_s += took
                     y = float(getattr(self, "_retro_yield_s", 0.0) or 0.0)
                     if y > 0.0:
                         time.sleep(y)               # lane B's turn between chunks
@@ -1412,6 +1410,10 @@ class LaneDInputsSource:
                         LDD.retro_cache_store(self.state_path, key, got)
                         hit = got
                         rec["fresh"] += 1           # re-audit 4: scored this step
+                        # audit 1163 B3: only a COMPLETED scoring call measures
+                        # the work (a fast failure would make it look short)
+                        calls += 1
+                        call_s += time.monotonic() - t0 - y
                     else:
                         code = str((got or {}).get("code") or "malformed")
                         rec["codes"][dg] = code

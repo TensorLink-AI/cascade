@@ -586,16 +586,21 @@ reference is asked as the attempt asked it, and the reply is scored and walked w
 seeds. A mismatch is `laneb_disguise_retro_rescue_rejected`: the directory is removed and
 recorded in the run record (`rescue_rejected`, so a restart never re-proves it) and a fresh
 attempt runs. Owner 2026-12-30 (audit 1161 MED-1 and LOWs):
-- any other failure (the boundary's inputs no longer reproducible, the eval host, a reply
-  that cannot be scored) is counted per directory in the run record (`rescue`); after
-  `RESCUE_MAX_FAILS` = 2 the directory is rejected like a mismatch and the next matching
-  directory, or a fresh attempt, follows at once (never sticky);
+- a failure of the saved reply itself (a member that cannot be read or scored) is counted
+  per directory in the run record (`rescue`); after `RESCUE_MAX_FAILS` = 2 the directory is
+  rejected like a mismatch and the next matching directory, or a fresh attempt, follows at
+  once (never sticky). Audit 1163 B2: a failure of OUR side (the chain, the eval host or its
+  lock, the vault, a king's refusal retry, the eval host's Timestral) is never counted: the
+  same saved reply is retried next boundary (the wall still bounds the run);
+- a rejected directory is never removed on the spot: it is renamed `rejected_*` and swept
+  one boundary after the run's outcome is applied;
 - a directory whose `forecasts.npz` is not a whole stored zip of `(rows, 9)` float64
   members of exactly its request's windows (a pull the box died in) is never tried and is
   swept;
-- the proof fetches the kings afresh from the vault (never the same hardlinked bytes) and
-  re-hashes the saved reference files against their pin; the per-rescue chain connection
-  is closed;
+- the proof re-verifies every cached king copy against its vault manifest (`entry.json`'s
+  digest and every file's sha256; only a copy that fails is fetched again) and re-hashes the
+  saved reference files against their pin once per directory; the per-rescue chain
+  connection is closed;
 - once no run is testing (decided / applied) the saved directories are removed.
 
 **The host phase's bound (reaudit 1159f M-B2).** The off-thread retro's first bound is at
@@ -608,11 +613,14 @@ lock is never walled for it.
 lazily (not stored, not these windows) is infra (`PodInfraError` / `DispatchError`, retried),
 never read whole (audit 1161 LOW-1).
 
-**Beside lane D (owner 2026-12-30).** No lane B step needs the eval host's lock to itself
-any more (the Timestral reference runs on the judge pods; every lane B eval-host call polls
-the shared lock with lane D's priority), so the validator loop hands lane B its boundary
-while a lane D step runs too, when the box has at least 3 GiB of memory available
-(`LANEB_BESIDE_LANE_D_MIN_AVAIL`; otherwise it waits for lane D as before).
+**Beside lane D (owner 2026-12-30; audit 1163).** No lane B JOB step needs the eval host's
+lock to itself (the Timestral reference runs on the judge pods; every lane B eval-host call
+polls the shared lock with lane D's priority), so the validator loop hands lane B a boundary
+while a lane D step runs when (a) it holds no retro work (`Dispatcher.beside_lane_d_ok`: the
+disguise off, or its enforce retro applied; never in shadow) and (b) the box has at least
+3 GiB available. Beside lane D at most 2 jobs run at once (`BESIDE_LANE_D_WIDTH`), and each
+job re-checks the memory before its start, its pull and any box re-score
+(`pod_scores.mem_guard`): short of it, the job is deferred (ours, no attempt spent).
 
 **The statistic.** Each challenger job also gets ONE copy per family of EVERY parent
 WITHHELD from the job (the host's `dis_public`, above; at most `disguise_windows_per_family`
@@ -916,11 +924,12 @@ pods of the retro.
   + `RETRO_PULL_ALLOWANCE_S`) + `RETRO_SCORE_SLACK_S` (600 s; re-audit N5), else the box
   scores its forecasts; every retro pod's TTL covers the rent phase, the slowest sibling,
   the pull, that wait and its own score step (`retro_ttl_s`).
-  Jobs (audit 1162 M3 residual): the public half (lane D's public GIFT-Eval / rmisc cut) is
-  shared by every job of the boundary, so a job's targets go to its pod only once every job
-  of the boundary in flight when it pulled has pulled too (`pod_scores.PullGate`, at most
-  `JOB_SCORE_WAIT_S` = 1,200 s; else the box scores the job). Miner code never sees a
-  target. Only a verified table is used, and only for the
+  Jobs (audit 1162 M3 residual, audit 1163 B1): the public half (lane D's public GIFT-Eval /
+  rmisc cut) is shared by every job of the boundary, so a job's targets go to its pod only
+  once EVERY other job of the boundary (started or still queued) has pulled or ended
+  (`pod_scores.PullGate`); an earlier job never waits with a paid pod: its pod is released and
+  the box scores it (in practice the boundary's last job is scored on its pod). Miner code
+  never sees a target. Only a verified table is used, and only for the
   exact window, scale flag and forecast bytes it was computed for; anything else is scored
   on the box exactly as before. Any failure of the step is `laneb_pod_scores_rejected` and
   the box scores the job itself (never a verdict change, never a charge). The aggregation

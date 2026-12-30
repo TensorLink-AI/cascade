@@ -1213,9 +1213,13 @@ class ValidatorRunner(
             return
         try:
             w = self._lane_d_worker
+            if hasattr(d, "lane_d_running"):
+                # audit 1163: the dispatcher re-checks it before every heavy phase
+                d.lane_d_running = lambda w=w: bool(w is not None and w.running)
             if w is not None and w.running:
-                if not getattr(d, "beside_lane_d", False):
-                    return
+                ok = getattr(d, "beside_lane_d_ok", None)
+                if not getattr(d, "beside_lane_d", False) or (callable(ok) and not ok()):
+                    return                  # no retro work beside a lane D step
                 avail = _mem_available_bytes()
                 if avail is None or avail < LANEB_BESIDE_LANE_D_MIN_AVAIL:
                     return

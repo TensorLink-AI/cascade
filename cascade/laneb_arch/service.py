@@ -1269,7 +1269,11 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
     try:
         (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
                           name=f.name)
-    except PodInfraError:
+    except PodInfraError as e:
+        # audit 1163 LOW: our pod code writes a stored member of these windows;
+        # anything else is the host's doing: infra, and the host is marked bad
+        if pod is not None:
+            quarantine(ctx.provider, pod, f"unreadable tim_q: {e}")
         if mode == "enforce":
             raise
         return                                   # shadow: _Disguise records it
@@ -1413,8 +1417,8 @@ def run_job(ctx: JobContext, key: str) -> str:
         run_s = (ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0)
                  + _timestral_bound(tmp / "req"))
         gate = (ctx.extra or {}).get("pull_gate")
-        if gate is not None:
-            gate.started(str(tmp))                # audit 1162 M3: in flight, unpulled
+        lane_d = (ctx.extra or {}).get("lane_d_running")
+        PS.mem_guard(lane_d, "job start")         # audit 1163: beside a lane D step
         if pod is None:
             try:
                 kw = {}
@@ -1459,6 +1463,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         # the pull is streamed to disk (2026-12-29) and every reply is read per
         # window (2026-12-30): no box memory, so it no longer waits on the box lock
         disk.check("pull")                        # audit H1: still room for the reply
+        PS.mem_guard(lane_d, "pull")
         tr.pull(tmp / "out")
         emit("pull", "ok", key)
         disk.reduce(disk.nbytes)                  # re-audit N4: the bytes are on disk now
@@ -1468,12 +1473,14 @@ def run_job(ctx: JobContext, key: str) -> str:
         # only once every job of the boundary in flight has pulled too
         table = None
         if gate is not None:
-            gate.pulled(str(tmp))
-        if not defence and (gate is None or gate.wait_others(str(tmp))):
+            gate.pulled(key)
+        if not defence and (gate is None or gate.ready(key)):
             table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod)
         elif not defence:
-            _log.warning("lane B arch: %s: a sibling job still forecasts; the box scores it",
-                         key)
+            # audit 1163 B1: another job of the boundary has not pulled yet (it
+            # may still start): no target leaves the box; the pod is released
+            # at once and the box scores this job
+            _log.info("lane B arch: %s: a sibling job has not pulled; the box scores it", key)
         # audit L3: the pod's work is done; it is never billed while the verdict
         # waits for the box lock
         _release(ctx, led, pod, key)
@@ -1482,6 +1489,8 @@ def run_job(ctx: JobContext, key: str) -> str:
         # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
         # quarantines the pod's host (re-audit N2)
         _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done)
+        if table is None:
+            PS.mem_guard(lane_d, "box re-score")
         with _box(ctx):
             _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
@@ -1501,14 +1510,16 @@ def run_job(ctx: JobContext, key: str) -> str:
                 _log.warning("lane B arch: %s near a threshold with pod scores (%s): every "
                              "window re-scored on the box", key, e)
                 emit("score", "info", key, vs="pod", near=str(e)[:80])
+                PS.mem_guard(lane_d, "box re-score")
                 _tim_from_host(ctx, key, ordered, shadow_ws)
                 return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered,
                                live_idx, pub_idx, facts, shadow_ws=shadow_ws)
     except PS.DiskShort as e:
-        # re-audit N3: the box disk is ours and never spends an attempt; CRIT
-        # once per shortfall (not once per job)
-        st = led.defer(key, f"disk: {e}"[:200])
-        emit("run", "fail", key, code="disk", outcome=st)
+        # re-audit N3: the box disk (audit 1163: or its memory beside a lane D
+        # step) is ours and never spends an attempt; CRIT once per shortfall
+        what = "memory" if isinstance(e, PS.MemShort) else "disk"
+        st = led.defer(key, f"{what}: {e}"[:200])
+        emit("run", "fail", key, code=what, outcome=st)
         _disk_crit(str(e))
         return st
     except (PodInfraError, JobFailed) as e:
@@ -1529,9 +1540,6 @@ def run_job(ctx: JobContext, key: str) -> str:
     finally:
         if pod is not None:
             _release(ctx, led, pod, key)
-        g = (ctx.extra or {}).get("pull_gate")
-        if g is not None:
-            g.finished(str(tmp))
         ctx.persist()
         shutil.rmtree(tmp, ignore_errors=True)
         if disk is not None:

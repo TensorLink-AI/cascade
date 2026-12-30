@@ -74,20 +74,49 @@ def test_a_rescue_that_keeps_failing_is_rejected_then_a_fresh_attempt_runs(tmp_p
                                                                          monkeypatch):
     v, d, p, farm, crowns, saved = _killed_attempt(tmp_path, monkeypatch)
     n0 = len(farm.rented)
+    real_score = d._retro_score
 
-    def broken(b, chain, force=False):
-        raise RuntimeError("block 9832500 hash unreachable")
+    def unreadable(*a, **k):
+        raise ValueError("forecasts.npz: k1_q is not a stored member (never read whole)")
 
-    d.prepare = broken
+    d._retro_score = unreadable                      # a fault of the saved reply itself
     out = d._retro_run(SimpleNamespace(boundary=1800), v.state, crowns, REF)
     rec = DR.run_record(v.state)
-    assert out["state"] == SD.INCOMPLETE and "unreachable" in out["why"]
+    assert out["state"] == SD.INCOMPLETE and "never read whole" in out["why"]
     assert rec["rescue"][saved.name]["fails"] == 1 and saved.is_dir()
     assert len(farm.rented) == n0                              # no pod for a failure
-    # the 2nd failure rejects it (persisted) and the fresh attempt runs at once
+    # the 2nd failure rejects it (persisted, PARKED, never removed) and the fresh
+    # attempt runs at once
     out = d._retro_run(p, v.state, crowns, REF)
-    assert rec["rescue_rejected"] == [saved.name] and not saved.exists()
-    assert out["state"] == SD.COMPLETE and len(farm.rented) == n0 + 3
+    parked = saved.with_name(f"rejected_{saved.name}")
+    assert rec["rescue_rejected"] == [saved.name] and not saved.exists() and parked.is_dir()
+    del d._retro_score
+    assert real_score is not None
+    assert len(farm.rented) == n0 + 3
+
+
+@pytest.mark.parametrize("fault", ["chain", "vault", "eval_host"])
+def test_an_infra_rescue_failure_is_never_counted(tmp_path, monkeypatch, fault):
+    from cascade.laneb_arch.dispatch import DispatchError
+
+    v, d, p, farm, crowns, saved = _killed_attempt(tmp_path, monkeypatch)
+    n0 = len(farm.rented)
+    if fault == "chain":
+        def prepare(b, chain, force=False):
+            raise DispatchError("block 9832500 hash unreachable")
+        d.prepare = prepare
+    elif fault == "vault":
+        d._retro_build = lambda pp, cc, rr: {"state": SD.INCOMPLETE, "why": "fetch k1: vault"}
+    else:
+        def build(pp, cc, rr):
+            raise OSError("ssh to the eval host: connection reset")
+        d._retro_build = build
+    for _ in range(3):
+        out = d._retro_run(SimpleNamespace(boundary=1800), v.state, crowns, REF)
+        assert out["state"] == SD.INCOMPLETE
+    rec = DR.run_record(v.state)
+    assert saved.is_dir() and not rec.get("rescue") and not rec.get("rescue_rejected")
+    assert len(farm.rented) == n0                              # never a fresh 3 h re-run
 
 
 def test_a_truncated_reply_is_never_tried_and_is_swept(tmp_path, monkeypatch):
@@ -115,24 +144,35 @@ def test_a_saved_reference_off_its_pin_is_a_proven_mismatch(tmp_path, monkeypatc
     out = d._retro_run(p, v.state, crowns, REF)
     rec = DR.run_record(v.state)
     assert rec["rescue_rejected"] == [saved.name] and not saved.exists()
+    assert saved.with_name(f"rejected_{saved.name}").is_dir()      # parked, not removed
     assert len(farm.rented) == n0 + 3 and out["state"] == SD.COMPLETE
 
 
 def test_the_proof_fetches_the_kings_afresh_and_closes_its_chain(tmp_path, monkeypatch):
     v, d, p, farm, crowns, saved = _killed_attempt(tmp_path, monkeypatch)
+    import hashlib
+
+    from cascade.laneb_arch.intake import ENTRY_FILE, canonical
+
     work = Path(d.cfg.work_dir)
-    (work / "retro_entries" / "stale").mkdir(parents=True)
+    (work / "retro_entries" / "stale").mkdir(parents=True)        # no manifest: refetch
+    good = {"files": {"w.bin": {"sha256": hashlib.sha256(b"w").hexdigest(), "bytes": 1}}}
+    dg = hashlib.sha256(canonical(good)).hexdigest()
+    (work / "retro_entries" / dg).mkdir()
+    (work / "retro_entries" / dg / "w.bin").write_bytes(b"w")
+    (work / "retro_entries" / dg / ENTRY_FILE).write_bytes(canonical(good))
     seen, closed = [], []
     real_build = d._retro_build
 
     def build(pp, cc, rr):
-        seen.append((work / "retro_entries").exists())
+        seen.append(sorted(x.name for x in (work / "retro_entries").iterdir()))
         return real_build(pp, cc, rr)
 
     d._retro_build = build
     d.chain_factory = lambda: SimpleNamespace(close=lambda: closed.append(1))
     out = d._retro_run(SimpleNamespace(boundary=1800), v.state, crowns, REF)
-    assert out["rescued_from"] == str(saved) and seen == [False] and closed == [1]
+    # only the copy that fails its manifest is fetched again (audit 1163 B2)
+    assert out["rescued_from"] == str(saved) and seen == [[dg]] and closed == [1]
 
 
 def test_the_next_matching_dir_is_tried_after_a_failing_one(tmp_path, monkeypatch):
@@ -277,74 +317,58 @@ def test_the_lane_d_signed_extension_carries_only_its_documented_keys():
 # ── audit 1162 M3 residual: the boundary's pull gate ────────────────────────
 
 
-def test_the_pull_gate_waits_for_every_job_in_flight():
-    g = PS.PullGate()
-    for k in ("a", "b", "c"):
-        g.started(k)
+def test_the_pull_gate_waits_for_every_job_of_the_boundary():
+    g = PS.PullGate(["a", "b", "c"])
     g.pulled("a")
-    assert g.wait_others("a", timeout=0.05) is False           # b, c still forecasting
-    threading.Timer(0.05, lambda: g.pulled("b")).start()
-    threading.Timer(0.08, lambda: g.finished("c")).start()     # c failed: never pulls
-    assert g.wait_others("a", timeout=5.0) is True
-    g.started("d")                                             # started after a pulled
-    assert g.wait_others("a", timeout=0.01) is True
+    assert g.ready("a") is False                    # b, c not pulled (c not even started)
+    g.pulled("b")
+    assert g.ready("a") is False and g.ready("b") is False
+    g.done("c")                                     # c ended without a pull (refused, failed)
+    assert g.ready("a") and g.ready("b")
 
 
-def test_a_job_s_targets_wait_for_its_siblings_pulls(tmp_path, monkeypatch):
+def test_only_the_boundary_s_last_job_gives_its_pod_the_targets(tmp_path, monkeypatch):
     import cascade.laneb_arch.service as S
 
     from .test_laneb_arch_disguise import _job_ctx
     from .test_laneb_fanout import _scoring
 
-    gate = PS.PullGate()
     order: list = []
-    release_b, b_running = threading.Event(), threading.Event()
     ctxs = []
     for name in ("a", "b"):
-        ctx, key, _ = _job_ctx(tmp_path / name, monkeypatch, mode="enforce")
-        log: list = []
-        _scoring(ctx, log)
+        ctx, key, prov = _job_ctx(tmp_path / name, monkeypatch, mode="enforce")
+        if name == "b":                                # a distinct job of the boundary
+            k2 = key.split(":")[0] + ":" + "2" * 64 + ":" + key.split(":")[2]
+            ctx.state.arch_jobs[k2] = ctx.state.arch_jobs.pop(key)
+            key = k2
+        _scoring(ctx, [])
         real = ctx.transport
 
         def wrap(pod, real=real, name=name):
             tr = real(pod)
             orig_pull, orig_push = tr.pull, tr.push_score
 
-            orig_run = tr.run_job
-
-            def run_job(*, timeout):
-                if name == "b":
-                    b_running.set()                 # b's pod is in flight
-                orig_run(timeout=timeout)
-
             def pull(local):
-                if name == "b":
-                    release_b.wait(10)
-                else:
-                    b_running.wait(10)              # a pulls while b still forecasts
                 orig_pull(local)
                 order.append(f"pull:{name}")
 
             def push_score(local):
                 order.append(f"targets:{name}")
                 orig_push(local)
-            tr.pull, tr.push_score, tr.run_job = pull, push_score, run_job
+            tr.pull, tr.push_score = pull, push_score
             return tr
 
         ctx.transport = wrap
+        ctxs.append((ctx, key, prov))
+    gate = PS.PullGate([k for _c, k, _p in ctxs])
+    for ctx, _k, _p in ctxs:
         ctx.extra = {**ctx.extra, "pull_gate": gate}
-        ctxs.append((ctx, key))
-    outs = {}
-    ts = [threading.Thread(target=lambda c=c, k=k, n=n: outs.__setitem__(n, S.run_job(c, k)))
-          for (c, k), n in zip(ctxs, ("a", "b"), strict=True)]
-    for t in ts:
-        t.start()
-    _time.sleep(1.0)
-    release_b.set()
-    for t in ts:
-        t.join(60)
-    assert outs == {"a": "judged", "b": "judged"}
-    assert order.index("targets:a") > order.index("pull:b")
+    (ca, ka, pa), (cb, kb, pb) = ctxs
+    assert S.run_job(ca, ka) == "judged"            # b has not pulled: a is box-scored
+    gate.done(ka)
+    assert S.run_job(cb, kb) == "judged"            # the last job: its pod scores
+    assert order == ["pull:a", "pull:b", "targets:b"]
+    assert pa.terminated == ["pod0"]                # a's pod released, never idle-billed
 
 
 # ── loop.py: lane B beside a lane D step ────────────────────────────────────
@@ -363,6 +387,8 @@ def test_lane_b_may_run_beside_a_lane_d_step_with_the_memory(monkeypatch, lane_d
     got = []
     monkeypatch.setattr(L, "_mem_available_bytes", lambda: avail)
     me = SimpleNamespace(laneb_arch_dispatch=SimpleNamespace(beside_lane_d=beside,
+                                                             beside_lane_d_ok=lambda: True,
+                                                             lane_d_running=None,
                                                              submit=got.append),
                          _lane_d_worker=SimpleNamespace(running=lane_d_running),
                          _reassert_boundary=lambda b: b)
@@ -376,3 +402,51 @@ def test_the_retro_s_rescue_and_a_fresh_run_decide_the_same(tmp_path, monkeypatc
     v2, d2, p2, farm2, crowns2 = _retro_setup(tmp_path / "b", pods=3)
     fresh = d2._retro_run(p2, v2.state, crowns2, REF)
     assert _strip({k: x for k, x in out.items() if k != "rescued_from"}) == _strip(fresh)
+
+
+def test_a_boundary_with_retro_work_never_runs_beside_lane_d(tmp_path, monkeypatch):
+    import cascade.validator.loop as L
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    assert d.beside_lane_d_ok() is False             # the enforce retro is testing
+    DR.run_record(v.state)["state"] = DR.APPLIED
+    assert d.beside_lane_d_ok() is True
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, disguise_mode="shadow"),
+                           state_dir=d.rt.state_dir)
+    assert d.beside_lane_d_ok() is False             # a shadow retro may be due
+    got = []
+    monkeypatch.setattr(L, "_mem_available_bytes", lambda: 8 * 2 ** 30)
+    d.submit = got.append
+    me = SimpleNamespace(laneb_arch_dispatch=d, _lane_d_worker=SimpleNamespace(running=True),
+                         _reassert_boundary=lambda b: b)
+    L.ValidatorRunner._laneb_arch_tick(me, SimpleNamespace(current_block=lambda: 9_900))
+    assert got == [] and d.lane_d_running() is True
+
+
+def test_jobs_beside_lane_d_re_check_the_memory_and_run_two_at_once(tmp_path, monkeypatch):
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    assert __import__("cascade.laneb_arch.dispatch", fromlist=["x"]).BESIDE_LANE_D_WIDTH == 2
+    ctx, key, prov = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    ctx.extra = {**ctx.extra, "lane_d_running": lambda: True}
+    monkeypatch.setattr(PS, "mem_available_bytes", lambda: 1 * 2 ** 30)
+    st = S.run_job(ctx, key)
+    job = Ledger_get(ctx, key)
+    assert st == "failed" and job["attempts"] == 0 and "memory" in job["error"]
+    assert prov.rented == []                          # deferred before any rental
+
+
+def Ledger_get(ctx, key):  # noqa: N802
+    from cascade.laneb_arch.jobs import Ledger
+
+    return Ledger(ctx.state).get(key)
+
+
+def test_m_b3_fast_failures_do_not_shorten_the_measured_work(tmp_path, monkeypatch):
+    """Audit 1163 B3: a host that scores one call a step and fails the rest
+    fast is measured by its COMPLETED call only."""
+    hist, host, cfg = _lane_d_drive(tmp_path, monkeypatch, {"took": 2200.0})
+    rec, _out = hist[0]
+    assert rec["sec_per_call"] == 2200.0

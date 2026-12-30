@@ -539,6 +539,8 @@ RETRO_RENT_TRIES = 2
 # until the slowest sibling's own deadline (its run bound + the pull) plus this
 # slack, then it is given the targets (else the box scores its forecasts)
 RETRO_SCORE_SLACK_S = 600.0
+# audit 1163: lane B jobs at once while a lane D step runs on the box
+BESIDE_LANE_D_WIDTH = 2
 # audit 1161 MED-1: a saved retro attempt that fails this many rescues (for a
 # cause other than a proven mismatch) is rejected and a fresh attempt follows
 RESCUE_MAX_FAILS = 2
@@ -1030,6 +1032,12 @@ def _ref_pin_problem(d: Path, layout, pinned) -> str:
         return ""
     want = {"config.json": str(pinned.get("config_sha256") or ""),
             "weights.safetensors": str(pinned.get("weights_sha256") or "")}
+    # audit 1163 LOW: checked once per saved dir (a marker naming the pins)
+    mark = Path(d) / ".laneb_ref_pin_ok"
+    tag = json.dumps(want, sort_keys=True)
+    with contextlib.suppress(OSError):
+        if mark.read_text(encoding="utf-8") == tag:
+            return ""
     for lay in layout:
         ref = Path(lay["dir"]) / "req" / "ref"
         for name, sha in want.items():
@@ -1042,6 +1050,8 @@ def _ref_pin_problem(d: Path, layout, pinned) -> str:
                     h.update(chunk)
             if h.hexdigest() != sha:
                 return f"saved reference {name} is not the pinned sha256"
+    with contextlib.suppress(OSError):
+        mark.write_text(tag, encoding="utf-8")
     return ""
 
 
@@ -1103,6 +1113,62 @@ def _last_used(d: Path) -> float:
     with contextlib.suppress(OSError):
         return Path(d).stat().st_mtime
     return 0.0
+
+
+class _RescueInfra(Exception):
+    """Audit 1163 B2: a rescue stopped by OUR side (an incomplete build, the
+    eval host's reference): retried, never counted against the saved dir."""
+
+    def __init__(self, outcome: Mapping) -> None:
+        super().__init__(str(outcome.get("why") or "infra"))
+        self.outcome = dict(outcome)
+
+
+def _entry_intact(d: Path, digest: str) -> bool:
+    """A cached entry dir matches its vault manifest: ``entry.json``'s
+    canonical sha256 is the digest and every listed file has its sha256 and
+    size (:func:`.intake._fetch_entry`'s own checks)."""
+    import hashlib
+
+    from .intake import ENTRY_FILE, canonical
+
+    try:
+        m = json.loads((Path(d) / ENTRY_FILE).read_text(encoding="utf-8"))
+        if hashlib.sha256(canonical(m)).hexdigest() != str(digest):
+            return False
+        for rel, rec in (m.get("files") or {}).items():
+            f = Path(d) / rel
+            h = hashlib.sha256()
+            n = 0
+            with f.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 22), b""):
+                    h.update(chunk)
+                    n += len(chunk)
+            if n != int(rec["bytes"]) or h.hexdigest() != rec["sha256"]:
+                return False
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
+
+
+def _drop_unverified_entries(root: Path) -> None:
+    """Audit 1163 B2: every cached retro king copy that fails its manifest is
+    removed (so it is fetched again); intact ones are kept (marked once)."""
+    if not Path(root).is_dir():
+        return
+    for sub in Path(root).iterdir():
+        if not sub.is_dir() or ".part" in sub.name:
+            continue
+        mark = sub / ".laneb_intact"
+        if mark.is_file():
+            continue
+        if _entry_intact(sub, sub.name):
+            with contextlib.suppress(OSError):
+                mark.write_text("1", encoding="ascii")
+        else:
+            log.warning("lane B arch: retro king copy %s failed its manifest; fetched again",
+                        sub.name[:16])
+            shutil.rmtree(sub, ignore_errors=True)
 
 
 def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
@@ -2856,7 +2922,7 @@ class Dispatcher:
         last = None
         for d in sorted(work.glob("laneb_disguise_retro_*")):
             if d.name in rejected:
-                shutil.rmtree(d, ignore_errors=True)
+                self._rescue_park(d)                       # never removed on the spot
                 continue
             found = _saved_attempt(d, REPLY_SCHEMA)
             if found is None:
@@ -2865,18 +2931,25 @@ class Dispatcher:
             if started > B:
                 continue
             why = ""
+            infra = False
             try:
                 res, why = self._rescue_one(d, B, layout, snap, crowns, ref)
-            except PodInfraError as e:
+            except _RescueInfra as e:
+                # audit 1163 B2: the chain, the eval host, the vault, a king's
+                # refusal retry: never this dir's fault, never counted
+                res, infra, fail = e.outcome, True, str(e.outcome.get("why") or "infra")
+            except (PodInfraError, DispatchError, OSError, TimeoutError,
+                    subprocess.SubprocessError) as e:
                 from .pod_scores import DiskShort
 
                 if isinstance(e, DiskShort):
                     raise                                  # not this dir's failure
-                res = None
-                fail = f"{type(e).__name__}: {e}"
-            except Exception as e:  # noqa: BLE001 — a failure of this dir (counted)
-                res = None
-                fail = f"{type(e).__name__}: {e}"
+                res, infra, fail = None, True, f"{type(e).__name__}: {e}"
+            except (ValueError, KeyError, IndexError) as e:
+                # the saved reply itself cannot be read / scored: deterministic
+                res, fail = None, f"{type(e).__name__}: {e}"
+            except Exception as e:  # noqa: BLE001 — unknown: infra, never counted
+                res, infra, fail = None, True, f"{type(e).__name__}: {e}"
             else:
                 fail = "" if res is None or res.get("state") == SD.COMPLETE \
                     else str(res.get("why") or "incomplete")
@@ -2885,6 +2958,13 @@ class Dispatcher:
                 continue
             if not fail:
                 return res
+            if infra:
+                log.error("laneb_disguise_retro_rescue_infra boundary=%d dir=%s (not counted; "
+                          "retried): %s", B, d, fail[:200])
+                last = res if isinstance(res, Mapping) else {
+                    "state": SD.INCOMPLETE, "survivor": None, "steps": [], "passed": [],
+                    "failed": [], "genesis": ref, "why": f"rescue: {fail}"[:300]}
+                continue
             n = self._rescue_failed(d, fail)
             log.error("laneb_disguise_retro_rescue_failed boundary=%d dir=%s try=%d/%d: %s", B,
                       d, n, RESCUE_MAX_FAILS, fail[:200])
@@ -2912,7 +2992,7 @@ class Dispatcher:
 
     def _rescue_reject(self, d: Path, B: int, why: str) -> None:
         """Audit 1161 LOW-4: a rejected saved dir is persisted in the run
-        record (a restart never re-proves it) and removed."""
+        record (a restart never re-proves it) and parked (:meth:`_rescue_park`)."""
         from . import disguise as DR
 
         with self.access.lock:
@@ -2921,9 +3001,22 @@ class Dispatcher:
                 rec["rescue_rejected"] = sorted({*(rec.get("rescue_rejected") or ()), d.name})
                 self.v._persist_lane_b()
         self.__dict__.setdefault("_rescue_rejected", set()).add(str(d))
-        log.error("laneb_disguise_retro_rescue_rejected boundary=%d dir=%s: %s; removed", B, d,
-                  str(why)[:200])
-        shutil.rmtree(d, ignore_errors=True)
+        to = self._rescue_park(d)
+        log.error("laneb_disguise_retro_rescue_rejected boundary=%d dir=%s: %s; kept as %s "
+                  "until one boundary after the run is applied", B, d, str(why)[:200],
+                  getattr(to, "name", "?"))
+
+    @staticmethod
+    def _rescue_park(d: Path) -> Path | None:
+        """Audit 1163 B2: a rejected saved dir is never removed on the spot:
+        renamed out of the rescue's glob (``rejected_*``); the sweep removes it
+        one boundary after the run's outcome is applied."""
+        to = d.with_name(f"rejected_{d.name}")
+        try:
+            d.rename(to)
+            return to
+        except OSError:
+            return None
 
     def _rescue_one(self, d: Path, B: int, layout, snap, crowns, ref: str):
         """One saved dir: ``(outcome | None, why rejected | "")``
@@ -2948,13 +3041,14 @@ class Dispatcher:
             if callable(close):
                 with contextlib.suppress(Exception):
                     close()
-        # audit 1161 LOW-3: the kings are fetched afresh (verified by the vault
-        # fetch), so the proof compares the saved files with NEW bytes, never
-        # with the same hardlinked inodes
-        shutil.rmtree(work / "retro_entries", ignore_errors=True)
+        # audit 1161 LOW-3 / 1163 B2: a cached king copy is re-verified against
+        # its vault manifest (entry.json: every file's sha256, the manifest's own
+        # digest); only one that fails is fetched again, so the proof compares the
+        # saved files with VERIFIED bytes without a vault round trip per try
+        _drop_unverified_entries(work / "retro_entries")
         b = self._retro_build(pb, crowns, ref)
         if "state" in b:
-            return b, ""                           # infra (or a king's refusal): a failure
+            raise _RescueInfra(b)                  # the eval host, the vault, a king's retry
         kings = b["kings"]
         key = f"disguise_retro:{B}"
         seed = DR.seed_of(pb.block_hash, pb.boundary, "retro_order")
@@ -3010,10 +3104,12 @@ class Dispatcher:
                     ref_q = self.host.reference(ordered, int(pb.lane_d_cfg.horizon),
                                                 str(cfg.disguise_floor_reference or
                                                     "timestral-209m"))
-                except Exception as e:  # noqa: BLE001 — ours: a failure (the reply stays)
-                    return {"state": SD.INCOMPLETE, "survivor": None, "steps": [],
-                            "passed": [], "failed": [], "genesis": ref,
-                            "why": f"rescue reference: {type(e).__name__}: {e}"[:300]}, ""
+                except Exception as e:  # noqa: BLE001 — ours: infra (the reply stays)
+                    raise _RescueInfra({"state": SD.INCOMPLETE, "survivor": None,
+                                        "steps": [], "passed": [], "failed": [],
+                                        "genesis": ref,
+                                        "why": f"rescue reference: {type(e).__name__}: "
+                                               f"{e}"[:300]}) from e
             digest_of = {s_: d_ for s_, d_, _kd, _a in kings}
             shards = []
             for j, (lay, ks) in enumerate(zip(layout, shard_kings, strict=True)):
@@ -3049,11 +3145,35 @@ class Dispatcher:
                     res.get("state"), d)
         return res, ""
 
-    # owner 2026-12-30: no lane B step needs the eval host's lock to itself (the
-    # Timestral reference runs on the judge pods; every eval-host call polls the
-    # shared lock with lane D's priority), so it may run beside a lane D step
-    # (validator loop ``_laneb_arch_tick``, with the box memory guard)
+    # owner 2026-12-30: no lane B JOB step needs the eval host's lock to itself
+    # (the Timestral reference runs on the judge pods; every eval-host call polls
+    # the shared lock with lane D's priority), so a boundary may run beside a lane
+    # D step (validator loop ``_laneb_arch_tick``) when it holds no retro work
+    # (:meth:`beside_lane_d_ok`), with the box memory guard before every heavy
+    # job phase and at most BESIDE_LANE_D_WIDTH jobs at once (audit 1163)
     beside_lane_d = True
+    lane_d_running: Callable[[], bool] | None = None
+
+    def _lane_d_running(self) -> bool:
+        f = self.lane_d_running
+        try:
+            return bool(f()) if callable(f) else False
+        except Exception:  # noqa: BLE001 — unknown: treat as running (guarded)
+            return True
+
+    def beside_lane_d_ok(self) -> bool:
+        """Audit 1163: a lane B boundary may start beside a lane D step only
+        when it holds NO retro work (the build, the rescue, its eval-host
+        calls and its copies in memory): the disguise is off, or its enforce
+        retro is already applied."""
+        from . import disguise as DR
+
+        m = DR.mode(self.rt.cfg)
+        if m == "off":
+            return True
+        if m == "shadow":
+            return False
+        return self.retro_hold() is None and not self._retro_bg_alive()
     _retro_async = False      # re-audit 4 (L-2): the production dispatcher sets True
     _retro_bg: dict | None = None
     _retro_lock = threading.Lock()   # the retro's pods move its bound concurrently
@@ -3515,13 +3635,16 @@ class Dispatcher:
         if not keys:
             return []
         width = self._width(len(keys))
+        if self._lane_d_running():
+            # audit 1163: beside a lane D step at most this many jobs at once
+            width = min(width, BESIDE_LANE_D_WIDTH)
         emit("dispatch", "info", "", boundary=p.boundary, jobs=len(keys), parallel=width)
         results: dict[str, str] = {}
         errors: list[tuple[str, BaseException]] = []
         shadows: dict[str, object] = {}
         from .pod_scores import PullGate
 
-        gate = PullGate()                 # audit 1162 M3: the boundary's pull gate
+        gate = PullGate(keys)             # audit 1162 M3 / 1163 B1: the boundary's pull gate
         try:
             with ThreadPoolExecutor(max_workers=width,
                                     thread_name_prefix=f"laneb-arch-{p.boundary}") as pool:
@@ -3692,15 +3815,20 @@ class Dispatcher:
                                None if entry is None else entry.entry_dir)
         ctx.persist = lambda: self.access.merge_job(key, shadow.arch_jobs[key])
         if gate is not None:
-            ctx.extra = {**(getattr(ctx, "extra", None) or {}), "pull_gate": gate}
+            ctx.extra = {**(getattr(ctx, "extra", None) or {}), "pull_gate": gate,
+                         "lane_d_running": self._lane_d_running}
         if fetch is not None:
             ctx.fetch_live = lambda: fetch(key)
         status = "skip"
-        for _ in range(max(1, int(self.rt.cfg.max_attempts))):
-            status = self._run_job(ctx, key)
-            self.access.merge_job(key, shadow.arch_jobs[key])
-            if status in TERMINAL or status == "judged":
-                break
+        try:
+            for _ in range(max(1, int(self.rt.cfg.max_attempts))):
+                status = self._run_job(ctx, key)
+                self.access.merge_job(key, shadow.arch_jobs[key])
+                if status in TERMINAL or status == "judged":
+                    break
+        finally:
+            if gate is not None:
+                gate.done(key)            # audit 1163 B1: this job no longer forecasts
         emit("dispatch", "ok", key, outcome=status)
         return status
 
