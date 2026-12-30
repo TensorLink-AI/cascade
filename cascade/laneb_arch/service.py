@@ -1181,7 +1181,7 @@ def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws, pod=None
         _log.warning("laneb_pod_scores_rejected %s (%s: %s): the box scores the job", key,
                      type(e).__name__, str(e)[:200])
         emit("score", "fail", key, vs="pod", err=type(e).__name__)
-        if pod is not None and str(e).startswith("verification"):
+        if pod is not None and str(e).startswith("verification") and PS.is_forgery(str(e)):
             quarantine(ctx.provider, pod, f"score table rejected: {e}")
         return None
     emit("score", "ok", key, vs="pod", entries=len(table))
@@ -1290,6 +1290,29 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
     except PS.TimCheckUnavailable as e:  # ours: retried, never charged
         raise JobFailed("reference_unavailable", f"eval host after a pod mismatch: "
                         f"{e}"[:200]) from None
+
+
+def _tim_from_host(ctx, key: str, ordered, shadow_ws) -> None:
+    """Audit 1163 MED-A2: the eval host's Timestral for EVERY copy of a
+    near-threshold verdict (``ctx.extra["dis_ref_q"][key]``), unless it is
+    there already (a mismatch). Unavailable under enforce: ours, retried."""
+    from . import disguise as DR
+
+    mode = DR.mode(ctx.cfg)
+    check = (ctx.extra or {}).get("tim_check")
+    if mode == "off" or not callable(check) or \
+            key in ((ctx.extra or {}).get("dis_ref_q") or {}):
+        return
+    wins = list(shadow_ws or ()) if mode == "shadow" else [w for h, w in ordered if h == DIS]
+    if not wins:
+        return
+    try:
+        ctx.extra.setdefault("dis_ref_q", {})[key] = check(wins)
+    except PS.TimCheckUnavailable as e:
+        if mode == "enforce":
+            raise JobFailed("reference_unavailable",
+                            f"eval host Timestral for a near verdict: {e}"[:200]) from None
+        _log.warning("lane B arch: %s eval host Timestral unavailable in shadow (%s)", key, e)
 
 
 _DISK_CRIT: set = set()
@@ -1458,10 +1481,12 @@ def run_job(ctx: JobContext, key: str) -> str:
                                    near_check=table is not None)
             except NearThreshold as e:
                 # audit M4: a verdict near a threshold never takes the pod's
-                # numbers: every entry is scored on the box
+                # numbers: every entry is scored on the box, and (audit 1163
+                # MED-A2) every copy's Timestral is the eval host's
                 _log.warning("lane B arch: %s near a threshold with pod scores (%s): every "
                              "window re-scored on the box", key, e)
                 emit("score", "info", key, vs="pod", near=str(e)[:80])
+                _tim_from_host(ctx, key, ordered, shadow_ws)
                 return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered,
                                live_idx, pub_idx, facts, shadow_ws=shadow_ws)
     except PS.DiskShort as e:
@@ -1860,7 +1885,14 @@ class _Disguise:
         # re-audit N1: read, never consumed (a re-decide reads it again);
         # run_job drops it when the job ends
         over = ((self.ctx.extra or {}).get("dis_ref_q") or {}).get(self.key)
-        if over is not None and len(over) == len(self.wins):
+        if over is not None:
+            if len(over) != len(self.wins):
+                # audit 1163 LOW: never back to the pod's rejected tim_q
+                why = f"eval host override holds {len(over)} of {len(self.wins)} copies"
+                if self.mode == "enforce":
+                    raise JobFailed("reference_unavailable", why)
+                self.error = self.error or f"reference: {why}"
+                return
             self.ref_q = over                 # audit M5: the eval host's, after a mismatch
             return
         if self.mode == "shadow":
