@@ -159,6 +159,17 @@ class Ledger:
         job["status"] = "abandoned" if int(job["attempts"]) >= int(max_attempts) else "failed"
         return job["status"]
 
+    def defer(self, key: str, code: str) -> str:
+        """Re-audit N3 (owner 2026-12-30): a running attempt our side could not
+        even start (the box disk): back to ``failed`` WITHOUT spending an
+        attempt (never charged, never abandoned for it)."""
+        job = self._job(key)
+        if job["status"] != "running":
+            raise LedgerError(f"{key}: defer on a {job['status']} job")
+        job["attempts"] = max(0, int(job["attempts"]) - 1)
+        job.update(status="failed", stage="", error=str(code))
+        return job["status"]
+
     def pause_abandon(self) -> list[str]:
         """Owner 2026-12-28 (``judging_paused``): every open job (queued,
         running or failed; challenger or defence) is abandoned as infra,

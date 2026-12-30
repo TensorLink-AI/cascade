@@ -244,6 +244,8 @@ class _Pod:
                 "n_gpus": 1, "credentials": [], "sandbox": "", "mem_limit_mb": 65536}
 
     def push_dir(self, local, name):
+        if name != "req":                 # owner 2026-12-30: the score step's targets
+            return
         self.req = Path(local)
         if self.seen is not None:
             self.seen["tr"] = self
@@ -288,6 +290,11 @@ class _Pod:
                             "ablate": {"all_experts_zero": 0.3,
                                        "blocks.1.ffn": {"experts_permuted": 0.01,
                                                         "router_zero": 0.02}}}}
+        if self.spec.get("timestral"):
+            # owner 2026-12-30: the pod's own Timestral run on the copies
+            ix = self.spec["timestral"]["idx"]
+            arrays["tim_q"] = pack(_fake_reference([{"history": self.hists[i], "h": hz[i]}
+                                                    for i in ix]))
         (local / "reply.json").write_text(json.dumps(reply))
         np.savez(local / "forecasts.npz", **arrays)
 
@@ -326,8 +333,7 @@ def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
                      code_bundle=lambda: (b"bundle", "a" * 40), live=live, public=pub,
                      block_hash=BH, work=tmp_path,
                      extra={"entry_dir": _entry(tmp_path / "entry"),
-                            "disguise_dir": str(tmp_path / "dis"),
-                            "dis_reference": _fake_reference})
+                            "disguise_dir": str(tmp_path / "dis")})
     key = job_key(9680400, "1" * 64, KD)
     Ledger(state).ensure(key, hotkey="hk", uid=5, reveal_ts=100, king_kind="lane_d")
     seen: dict = {}

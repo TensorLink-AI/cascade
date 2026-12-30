@@ -49,20 +49,6 @@ LENGTHS = ((40, 2048), (30, 8192), (20, 32768), (8, 65536), (2, 131072))
 HORIZONS = (48, 64, 336, 480, 720)
 
 
-def _fake_reference(wins):
-    """The lane D eval host's Timestral forecasts (host_reference), faked:
-    each window's last finite value with a small spread (finite, scorable)."""
-    import numpy as np
-
-    from cascade.laneb_arch.stats import window_shapes
-
-    out = []
-    for w, sh in zip(wins, window_shapes(list(wins), 64), strict=True):
-        h = np.asarray(w["history"], dtype=np.float64)
-        last = float(np.nanmean(h[..., -8:])) if np.isfinite(h).any() else 0.0
-        out.append(np.full(sh, last) + np.linspace(-0.5, 0.5, sh[-1]))
-    return out
-
 def _length(i: int) -> int:
     k = i % 100
     for share, n in LENGTHS:
@@ -156,6 +142,21 @@ def pod(argv) -> int:
                     last = np.nan_to_num(hist[:, -1:], nan=10.0)
                     base = np.repeat(last, h, axis=1)[..., None] + noise * lv
                     fh.write(np.ascontiguousarray(base.reshape(c * h, len(LEVELS)),
+                                                  dtype=np.float64).tobytes())
+        tix = (spec.get("timestral") or {}).get("idx")
+        if tix is not None:
+            # owner 2026-12-30: the pod's own Timestral run on the copies, faked
+            # each window's last finite value with a small spread
+            trows = sum(shapes[i][0] * shapes[i][1] for i in tix)
+            with zf.open("tim_q.npy", "w", force_zip64=True) as fh:
+                npf.write_array_header_2_0(fh, {"descr": "<f8", "fortran_order": False,
+                                                "shape": (trows, len(LEVELS))})
+                for i in tix:
+                    c, h = shapes[i]
+                    hist = np.asarray(z[f"h{i}"], dtype=np.float64)
+                    last = float(np.nanmean(hist[..., -8:])) if np.isfinite(hist).any() else 0.0
+                    q = np.full((c, h, len(LEVELS)), last) + np.linspace(-0.5, 0.5, len(LEVELS))
+                    fh.write(np.ascontiguousarray(q.reshape(c * h, len(LEVELS)),
                                                   dtype=np.float64).tobytes())
     reply = {"schema": spec["_reply_schema"], "job_key": spec["job_key"],
              "ref": {"ok": True, "walls": [1.0]},
@@ -354,6 +355,8 @@ def box(argv) -> int:
                         "n_gpus": 1, "credentials": [], "sandbox": "", "mem_limit_mb": 65536}
 
             def push_dir(self, local, name):
+                if name != "req":         # owner 2026-12-30: the score step's targets
+                    return
                 self.req = Path(local)
                 spec = json.loads((self.req / "request.json").read_text())
                 spec["_reply_schema"] = REPLY_SCHEMA
@@ -390,9 +393,7 @@ def box(argv) -> int:
                          code_bundle=lambda: (b"bundle", "a" * 40), live=live, public=public,
                          block_hash=BH, work=work / "jobs",
                          extra={"entry_dir": _entry(work / "entry"),
-                                "disguise_dir": str(work / "dis"),
-                                # the lane D eval host's reference forecasts, faked
-                                "dis_reference": _fake_reference})
+                                "disguise_dir": str(work / "dis")})
         k = job_key(9680400, "1" * 64, "d" * 64)
         Ledger(state).ensure(k, hotkey="hk", uid=5, reveal_ts=100, king_kind="lane_d")
         status = run_job(ctx, k)

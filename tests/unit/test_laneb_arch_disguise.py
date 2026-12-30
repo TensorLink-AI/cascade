@@ -310,6 +310,11 @@ def _det(ctx):
                                + (LEVELS - .5) * .5)
                 assert len(unpack(arrays[k], shapes)) == len(out)
                 arrays[k] = pack(out)
+            if spec.get("timestral"):
+                # owner 2026-12-30: the pod's own Timestral run on the copies
+                ix = spec["timestral"]["idx"]
+                arrays["tim_q"] = pack(_fake_tim(targets, [hs[i] for i in ix],
+                                                 [spec["horizons"][i] for i in ix]))
             np.savez(local / "forecasts.npz", **arrays)
             sd = spec.get("shadow_dis")
             if sd:
@@ -343,10 +348,20 @@ def _fake_shadow(req, local, sd, targets, fault):
         arrays[f"{k}_q"] = pack(out)
         rec[k] = {"ok": True, "walls": [9.9] * len(sd["order"]),
                   "finite": not (k == "entry" and fault == "nan")}
+    if sd.get("timestral"):
+        arrays["tim_q"] = pack(_fake_tim(targets, hs, sd["horizons"]))
+        rec["timestral"] = {"ok": True}
     np.savez(local / "shadow_dis.npz", **arrays)
     reply = json.loads((local / "reply.json").read_text())
     reply["shadow_dis"] = {"main_elapsed_s": 12.0, **rec}
     (local / "reply.json").write_text(json.dumps(reply))
+
+
+def _fake_tim(targets, hists, horizons, noise=0.5):
+    """The judge pod's Timestral forecasts (owner 2026-12-30, pod_job
+    compute_timestral), played as :func:`_fake_reference` plays them."""
+    fetch = _fake_reference(targets, noise)
+    return fetch([{"history": h, "h": int(hz)} for h, hz in zip(hists, horizons, strict=True)])
 
 
 def _fake_reference(targets, noise=0.5):
@@ -391,9 +406,8 @@ def _job_ctx(tmp_path, monkeypatch, *, mode, fault=None):
         return out
 
     monkeypatch.setattr(A, "augment_windows", spy)
-    ctx.extra = {**ctx.extra, "disguise_dir": str(tmp_path / "state"),
-                 # owner 2026-12-29 ~13:00: the eval host's Timestral forecasts
-                 "dis_reference": _fake_reference(targets)}
+    # owner 2026-12-30: the Timestral forecasts come from the (fake) pod
+    ctx.extra = {**ctx.extra, "disguise_dir": str(tmp_path / "state")}
     ctx.shadow_fault = fault
     _det(ctx)
     return ctx, key, prov
@@ -1177,8 +1191,8 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
         return ({"ok": True, "dis_public": [H.split_record(w, f"d.{i}", arrays)
                                             for i, w in enumerate(wins)]}, arrays)
 
-    # re-audit 2 (M3): the reference is fetched before the rental
-    d.host = SimpleNamespace(windows=windows, reference=lambda wins, h, r="": [])
+    # owner 2026-12-30: the Timestral reference is forecast by the retro pod
+    d.host = SimpleNamespace(windows=windows)
     monkeypatch.setattr(d, "host_request", lambda p, jobs, **kw: asked.append(kw) or {
         "public": None, "dis_public": {"draws": []}})
 
@@ -1202,7 +1216,17 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
     ctx = SimpleNamespace(transport=lambda pod: Tr(), code_bundle=lambda: (b"", "h"),
                           expected_git_head="h", expected_package_hash="x")
     d.job_context = lambda *a, **k: ctx
-    monkeypatch.setattr(DR, "retro_request", lambda *a, **k: {"order": []})
+    def common(root, **k):
+        (Path(root) / "common").mkdir(parents=True)
+        return {"o": {}, "side": None, "order": []}
+
+    def shards(root, c, **k):
+        (Path(root) / "s0" / "req").mkdir(parents=True)
+        return [{"j": 0, "dir": Path(root) / "s0", "kings": [],
+                 "key": DR.shard_key(k["key"], 0, 1), "timestral": {"timeout_s": 600.0}}]
+
+    monkeypatch.setattr(DR, "retro_common", common)
+    monkeypatch.setattr(DR, "retro_shard_requests", shards)
     DR.begin(v.state, settlement=900, genesis=REF)
     p = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64,
                         lane_d_cfg=SimpleNamespace(horizon=16, contexts=(4096,)),

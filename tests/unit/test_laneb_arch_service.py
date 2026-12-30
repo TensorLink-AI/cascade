@@ -630,8 +630,10 @@ class _TrackingLock:
 
 def test_parallel_jobs_run_pods_together_but_score_one_at_a_time(tmp_path):
     """2026-12-23: a boundary's jobs run in parallel on their own pods; the
-    box-side request build and pull + score hold one box lock (4 cores /
-    7 GB), so N pods never multiply the box's RSS."""
+    box-side request build and the scoring hold one box lock (4 cores /
+    7 GB), so N pods never multiply the box's RSS. Owner 2026-12-30: the pull
+    is streamed to disk and every reply is read per window, so pulls run
+    together OUTSIDE the lock (a slow pull never queues the others)."""
     box = _TrackingLock()
     on_pod = threading.Barrier(3, timeout=20)
     seen_locked = []
@@ -664,8 +666,8 @@ def test_parallel_jobs_run_pods_together_but_score_one_at_a_time(tmp_path):
     for t in ts:
         t.join(60)
     assert out == ["judged"] * 3
-    assert box.peak == 1 and box.entered == 6           # request + pull/score, per job
-    assert seen_locked == [True] * 3
+    assert box.peak == 1 and box.entered == 6           # request + score, per job
+    assert seen_locked == [False] * 3
     assert all(p.terminated == ["pod0"] for _c, _k, p in runs)
 
 
@@ -729,7 +731,8 @@ def test_the_scrub_command_removes_the_entry_king_and_stages(tmp_path):
     (argv,) = seen
     assert argv[0] == "ssh" and argv[-1] == (
         "rm -rf /workspace/laneb_arch/req /workspace/laneb_arch/out "
-        "/workspace/laneb_arch/bench /tmp/_laneb_arch_* /tmp/laneb-base-*")
+        "/workspace/laneb_arch/bench /workspace/laneb_arch/score "
+        "/workspace/laneb_arch/score_out /tmp/_laneb_arch_* /tmp/laneb-base-*")
 
 
 # ── augmentation guard ("edge retention", owner 2026-12-26 + red team) ─────

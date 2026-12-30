@@ -39,7 +39,7 @@ REMOTE_ROOT = "/workspace/laneb_arch"
 # the job dirs under REMOTE_ROOT (``bench``: bench_entry_drive's) and the
 # sandbox / base-model stages under /tmp (sandbox.SANDBOX_STAGE,
 # pod_job.BASE_STAGE defaults; globs, left unquoted)
-SCRUB_DIRS = ("req", "out", "bench")
+SCRUB_DIRS = ("req", "out", "bench", "score", "score_out")   # score: 2026-12-30
 SCRUB_STAGE_GLOBS = ("/tmp/_laneb_arch_*", "/tmp/laneb-base-*")
 
 
@@ -131,6 +131,14 @@ class Transport:
         """``local`` streamed as tar straight into the pod (``tar | ssh``):
         never held in box memory. A job dir carries two ~2.5 GB weight files
         (the lane D king + the entry); buffering them OOMs the 7 GB box."""
+        self._push_tar(local, remote_name)
+
+    def push_score(self, local: Path) -> None:
+        """Owner 2026-12-30 (:mod:`.pod_scores`): the targets + score request,
+        pushed to ``score/`` only AFTER the job's forecasts were pulled."""
+        self._push_tar(local, "score")
+
+    def _push_tar(self, local: Path, remote_name: str) -> None:
         r = shlex.quote(f"{self.remote_root}/{remote_name}")
         remote = self._ssh_argv(f"rm -rf {r} && mkdir -p {r} && tar -C {r} -xf -")
         pipe = (f"set -o pipefail; tar -C {shlex.quote(str(local))} -cf - . | "
@@ -204,6 +212,15 @@ class Transport:
         r = self.remote_root
         self.ssh(f"cd {r}/code && .venv/bin/python -P -m cascade.laneb_arch.pod_job run "
                  f"--req {r}/req --out {r}/out", timeout=timeout)
+
+    def run_score(self, *, timeout: float) -> None:
+        """Owner 2026-12-30 (:mod:`.pod_scores`): the trusted parent scores
+        every window of the pulled job against the targets the box pushed to
+        ``score/`` (after the pull) into ``score_out/scores.npz``."""
+        r = self.remote_root
+        self.ssh(f"cd {r}/code && .venv/bin/python -P -m cascade.laneb_arch.pod_job score "
+                 f"--req {r}/req --out {r}/out --score {r}/score --dest {r}/score_out",
+                 timeout=timeout)
 
     def scrub_command(self) -> str:
         """The remote command :meth:`scrub` runs: the job request (entry,
