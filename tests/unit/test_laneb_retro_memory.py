@@ -1,6 +1,6 @@
 """2026-12-30 07:43 UTC: the live validator was OOM-killed (anon RSS 5.9 GB on
 the 7.9 GB box) scoring a FINISHED lane B disguise retro reply: the pod's
-forecasts.npz was 11.3 GB (8 models x ~36k copies) and the box read every
+forecasts.npz was 11.3 GB (8 models x 10,627 copies) and the box read every
 array whole. The box now reads each model per window from the stored npz
 member (``LazyRows`` / ``LazyPick``), so scoring grows box memory by O(one
 window), never O(the file); and a reply a killed box already pulled is scored
@@ -172,6 +172,12 @@ def _rescue_setup(tmp_path, monkeypatch):
     wins = _copies(40)
     kings = _entry_kings(tmp_path / "kings", [A, B, C])
     ctx, _key, _ = _svc_ctx(tmp_path / "svc")
+    # audit 1161 LOW-3: the saved reference is checked against the pin
+    import hashlib
+
+    pin = {**d.rt.cfg.reference, "config_sha256": hashlib.sha256(
+        (ctx.bar.lane_d_dir / "config.json").read_bytes()).hexdigest()}
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, reference=pin), state_dir=d.rt.state_dir)
     pb = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64, terms=TERMS,
                          lane_d_cfg=SimpleNamespace(horizon=H, contexts=(4096,)),
                          bar=SimpleNamespace(lane_d_dir=ctx.bar.lane_d_dir))

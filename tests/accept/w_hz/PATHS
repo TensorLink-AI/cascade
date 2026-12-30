@@ -76,3 +76,5 @@ tests/unit/test_disguise_reaudit.py
 tests/unit/test_disguise_wall.py
 tests/unit/test_retro_followups.py
 tests/unit/test_retro_half_cap.py
+# Owner 2026-12-30: the lane D retro wall from the measured work; the signed extension keys
+tests/unit/test_retro_hardening.py
