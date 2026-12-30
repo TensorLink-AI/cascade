@@ -1025,6 +1025,20 @@ def _check_pins(ctx: JobContext, job: dict, live: list) -> None:
         raise JobFailed("draw_drift", f"{bad} differ from the plan-time pins")
 
 
+def quarantine(provider, pod, why: str) -> None:
+    """Re-audit N2: a pod caught forging is never rented again (its executor
+    and host address, :meth:`.dispatch.LiumJudgeProvider.quarantine`;
+    providers without it: :func:`_mark_bad`)."""
+    q = getattr(provider, "quarantine", None)
+    try:
+        if callable(q):
+            q(pod, why)
+        else:
+            _mark_bad(provider, pod)
+    except Exception as e:  # noqa: BLE001 — never masks the job's own outcome
+        _log.warning("lane B arch: quarantine %s failed: %s", getattr(pod, "pod_id", "?"), e)
+
+
 def _mark_bad(provider, pod: PodHandle) -> None:
     """A pod unreachable or refused before any work ran: keep its executor out
     of the retry's rental (providers without ``mark_bad`` skip this)."""
@@ -1150,9 +1164,11 @@ def pod_score_phase(tr, key: str, tmp: Path, sets: Sequence[Mapping], fcs: Mappi
     return table
 
 
-def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws) -> PS.PodScores | None:
+def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws, pod=None
+                ) -> PS.PodScores | None:
     """The verified pod score table of a pulled job, or None (the box scores
-    it itself, exactly as before; logged)."""
+    it itself, exactly as before; logged). A table that failed the box's
+    check quarantines its pod's host (re-audit N2)."""
     try:
         rep = json.loads((tmp / "out" / "reply.json").read_text(encoding="utf-8"))
         if rep.get("infra") or not (tmp / "out" / "forecasts.npz").is_file() \
@@ -1165,6 +1181,8 @@ def _pod_scores(ctx, tr, key: str, tmp: Path, ordered, shadow_ws) -> PS.PodScore
         _log.warning("laneb_pod_scores_rejected %s (%s: %s): the box scores the job", key,
                      type(e).__name__, str(e)[:200])
         emit("score", "fail", key, vs="pod", err=type(e).__name__)
+        if pod is not None and str(e).startswith("verification"):
+            quarantine(ctx.provider, pod, f"score table rejected: {e}")
         return None
     emit("score", "ok", key, vs="pod", entries=len(table))
     return table
@@ -1225,12 +1243,15 @@ def _rows_of(npz: Path, horizons) -> list[int]:
     return out
 
 
-def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws) -> None:
+def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -> None:
     """Audit M5: re-forecast a secret sample of the copies on the eval host
-    (``ctx.extra["tim_check"]``) and compare with the pod's ``tim_q``. A
-    mismatch: the eval host's forecasts for EVERY copy replace the pod's
-    (``ctx.extra["dis_ref_q"][key]``), CRIT-logged. The check unavailable (no
-    host, a timeout): the pod's forecasts stand (logged)."""
+    (``ctx.extra["tim_check"]``, the normal lane D lock budget: the pod is
+    already released) and compare with the pod's ``tim_q``. A mismatch: the
+    eval host's forecasts for EVERY copy replace the pod's (``ctx.extra
+    ["dis_ref_q"][key]``), CRIT, and the pod's host is quarantined. Re-audit
+    N2: the check unavailable (:class:`.pod_scores.TimCheckUnavailable` only;
+    anything else is a bug, raised) is ``reference_unavailable`` under enforce
+    (ours: retried, never charged; never a pass) and logged under shadow."""
     from . import disguise as DR
 
     mode = DR.mode(ctx.cfg)
@@ -1239,32 +1260,52 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws) -> None:
         return
     if mode == "shadow":
         wins = list(shadow_ws or ())
-        f, idx = Path(out) / "shadow_dis.npz", None
+        f = Path(out) / "shadow_dis.npz"
     else:
-        idx = [i for i, (h, _w) in enumerate(ordered) if h == DIS]
-        wins = [ordered[i][1] for i in idx]
+        wins = [w for h, w in ordered if h == DIS]
         f = Path(out) / "forecasts.npz"
     if not wins or not f.is_file():
         return
+    (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
+                      name=f.name)
+    if not q:
+        return                                   # _Disguise: reference_unavailable / recorded
     try:
-        (q,) = _forecasts(f.parent, window_shapes(wins, ctx.horizon), "tim_q", lazy=True,
-                          name=f.name)
-        if not q:
-            return
         why = PS.tim_spot_check(q, wins, check)
-    except Exception as e:  # noqa: BLE001 — the pod's forecasts stand
-        _log.warning("lane B arch: %s Timestral spot check unavailable (%s: %s)", key,
-                     type(e).__name__, str(e)[:160])
+    except PS.TimCheckUnavailable as e:
+        if mode == "enforce":
+            raise JobFailed("reference_unavailable",
+                            f"Timestral spot check unavailable: {e}"[:200]) from None
+        _log.warning("lane B arch: %s Timestral spot check unavailable in shadow (%s)", key,
+                     str(e)[:160])
         return
     if not why:
         return
     _log.error("laneb_pod_timestral_mismatch %s: %s; the eval host forecasts every copy",
                key, why)
+    if pod is not None:
+        quarantine(ctx.provider, pod, f"Timestral mismatch: {why}")
     try:
         ctx.extra.setdefault("dis_ref_q", {})[key] = check(wins)
-    except Exception as e:  # noqa: BLE001 — ours: retried, never charged
+    except PS.TimCheckUnavailable as e:  # ours: retried, never charged
         raise JobFailed("reference_unavailable", f"eval host after a pod mismatch: "
-                        f"{type(e).__name__}: {e}"[:200]) from None
+                        f"{e}"[:200]) from None
+
+
+_DISK_CRIT: set = set()
+
+
+def _disk_crit(why: str) -> None:
+    """Re-audit N3: one CRIT line per distinct shortfall (rounded), not one per
+    job or boundary."""
+    import re
+
+    tag = re.sub(r"[0-9.]+ GiB free", "", str(why))[:120]
+    if tag in _DISK_CRIT:
+        _log.warning("laneb_disk_short (again): %s", str(why)[:200])
+        return
+    _DISK_CRIT.add(tag)
+    _log.error("laneb_disk_short CRIT: %s", str(why)[:300])
 
 
 def run_job(ctx: JobContext, key: str) -> str:
@@ -1389,17 +1430,20 @@ def run_job(ctx: JobContext, key: str) -> str:
         disk.check("pull")                        # audit H1: still room for the reply
         tr.pull(tmp / "out")
         emit("pull", "ok", key)
+        disk.reduce(disk.nbytes)                  # re-audit N4: the bytes are on disk now
         # owner 2026-12-30 (.pod_scores): the pod scores every window AFTER this
         # pull; the box verifies a secret sample and only aggregates. Any
         # failure: the box scores the job itself, as before
-        table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws) if not defence else None
+        table = _pod_scores(ctx, tr, key, tmp, ordered, shadow_ws, pod) \
+            if not defence else None
         # audit L3: the pod's work is done; it is never billed while the verdict
         # waits for the box lock
         _release(ctx, led, pod, key)
-        pod = None
+        done, pod = pod, None
         # audit M5: a secret sample of the pod's Timestral forecasts re-forecast
-        # on the eval host; a mismatch takes the eval host's forecasts (logged)
-        _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws)
+        # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
+        # quarantines the pod's host (re-audit N2)
+        _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done)
         with _box(ctx):
             _keep_reply(ctx, key, tmp / "out")
             if shadow_ws:
@@ -1420,6 +1464,13 @@ def run_job(ctx: JobContext, key: str) -> str:
                 emit("score", "info", key, vs="pod", near=str(e)[:80])
                 return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered,
                                live_idx, pub_idx, facts, shadow_ws=shadow_ws)
+    except PS.DiskShort as e:
+        # re-audit N3: the box disk is ours and never spends an attempt; CRIT
+        # once per shortfall (not once per job)
+        st = led.defer(key, f"disk: {e}"[:200])
+        emit("run", "fail", key, code="disk", outcome=st)
+        _disk_crit(str(e))
+        return st
     except (PodInfraError, JobFailed) as e:
         code = getattr(e, "code", None) or "infra"
         st = led.fail(key, f"{code}: {e}"[:200], max_attempts=ctx.cfg.max_attempts)
@@ -1442,6 +1493,8 @@ def run_job(ctx: JobContext, key: str) -> str:
         shutil.rmtree(tmp, ignore_errors=True)
         if disk is not None:
             disk.release()
+        # re-audit N1: the eval host's Timestral override lives for this job only
+        ((ctx.extra or {}).get("dis_ref_q") or {}).pop(key, None)
 
 
 def _reply(out: Path, key: str) -> dict:
@@ -1684,6 +1737,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     pub_w = [ordered[i][1] for i in pub_idx]
     floor = ctx.cfg.window_ratio_floor
     halves: dict = {}
+    verdicts: list = []
     dis = _Disguise(ctx, key, job, ordered, ent_q, base_q, shadow_ws=shadow_ws, out=out,
                     reply=reply)
 
@@ -1701,7 +1755,9 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
                     live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None))
         # owner 2026-12-28 ~23:40: the disguised public half (enforce: the
         # verdict; shadow: recorded only)
-        return dis.verdict(tag, lh, bq, seed, old)
+        got = dis.verdict(tag, lh, bq, seed, old)
+        verdicts.append(got)
+        return got
 
     v = verdict_vs(bar_q, "bar")
     extra = {}
@@ -1715,15 +1771,20 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         dis.both()
     v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
                          bar_q, base_q, v)
-    dis.record(v)
-    _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, live_idx,
-                 pub_idx)
     row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
                       provenance={**prov, **extra, **aug})
     if near_check:
-        why = PS.near_threshold(row, terms=ctx.terms, cfg=ctx.cfg)
+        # audit M4 / re-audit N6: the signed row AND every verdict it was
+        # combined from (judge_both's non-binding one too); before any record
+        # is written, so a re-decide writes them once
+        why = PS.near_threshold(row, terms=ctx.terms, cfg=ctx.cfg) or next(
+            (w for w in (PS.near_verdict(x, terms=ctx.terms, cfg=ctx.cfg) for x in verdicts)
+             if w), "")
         if why:
             raise NearThreshold(why)
+    dis.record(v)
+    _augx_record(ctx, key, job, ordered, halves, ent_q, ref_q, bar_q, base_q, live_idx,
+                 pub_idx)
     led.judged(key, row)
     emit("verdict", "ok", key, passed=v.passed, lcb=v.target_lcb)
     return "judged"
@@ -1796,7 +1857,9 @@ class _Disguise:
         shadow: ``shadow_dis.npz``), read per window. Infrastructure only:
         enforce raises :class:`JobFailed` ``reference_unavailable`` (ours:
         retried, never charged); shadow records it."""
-        over = ((self.ctx.extra or {}).get("dis_ref_q") or {}).pop(self.key, None)
+        # re-audit N1: read, never consumed (a re-decide reads it again);
+        # run_job drops it when the job ends
+        over = ((self.ctx.extra or {}).get("dis_ref_q") or {}).get(self.key)
         if over is not None and len(over) == len(self.wins):
             self.ref_q = over                 # audit M5: the eval host's, after a mismatch
             return

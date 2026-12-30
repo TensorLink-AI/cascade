@@ -148,6 +148,15 @@ class DiskReservation:
     def check(self, stage: str) -> None:
         check_free(self.path, self.nbytes, stage, margin=self.margin)
 
+    def reduce(self, nbytes: int) -> None:
+        """Re-audit N4: ``nbytes`` of the reply have landed on the disk (now in
+        the free space): no longer reserved on top of it."""
+        with self._lock:
+            left = max(0, self.nbytes - int(nbytes))
+            self.nbytes = left
+            if self.key in self._held:
+                self._held[self.key] = left
+
     def release(self) -> None:
         with self._lock:
             self._held.pop(self.key, None)
@@ -166,9 +175,25 @@ def check_free(path, nbytes: int, stage: str, *, margin: int | None = None) -> N
 
 
 def _infra(why: str):
+    return DiskShort(why)
+
+
+def _disk_short_cls():
     from .pod import PodInfraError
 
-    return PodInfraError(why)
+    class DiskShort(PodInfraError):
+        """Re-audit N3: the box disk cannot take a reply (ours; never counted
+        against a job's attempts or the retro's attempt cap)."""
+
+    return DiskShort
+
+
+DiskShort = _disk_short_cls()
+
+
+class TimCheckUnavailable(RuntimeError):
+    """Re-audit N2: the eval host could not answer the Timestral spot check
+    (its lock, ssh, a timeout): never a code bug, never a pass."""
 
 
 def reply_bytes(rows: int, models: int) -> int:
@@ -181,11 +206,13 @@ def reply_bytes(rows: int, models: int) -> int:
 TIM_SPOT_MIN = 16
 TIM_SPOT_MAX = 64
 TIM_SPOT_FRACTION = 0.01
-# the pod's and the eval host's GPUs differ (fp32 kernels): a sampled copy's
-# forecast may differ from the eval host's by at most 1 % of its scale; a forged
-# reference that moves a sampled copy further is caught
-TIM_SPOT_RTOL = 1e-2
-TIM_SPOT_TIMEOUT_S = 900.0
+# re-audit N2: the tolerance is scaled by what the duel statistic measures, the
+# forecast's own spread (the eval host's mean 10-90 % band) or the history's
+# naive one-step error, whichever is larger, never by the series' level: a
+# sampled copy may differ by at most TIM_SPOT_RTOL of that (GPU fp32 noise is
+# orders of magnitude below it), plus TIM_SPOT_LEVEL_RTOL of the level
+TIM_SPOT_RTOL = 0.02
+TIM_SPOT_LEVEL_RTOL = 1e-6
 
 
 def tim_spot_check(q, wins: Sequence[Mapping], forecast, *, rng=None) -> str:
@@ -210,11 +237,26 @@ def tim_spot_check(q, wins: Sequence[Mapping], forecast, *, rng=None) -> str:
             return f"copy {i}: shape / finite pattern differs"
         fin = np.isfinite(b)
         if fin.any():
-            scale = max(float(np.max(np.abs(b[fin]))), 1e-9)
+            tol = spot_tolerance(a, wins[i]["history"])
             d = float(np.max(np.abs(a[fin] - b[fin])))
-            if d > TIM_SPOT_RTOL * scale:
-                return f"copy {i}: max |pod - eval host| {d:.3g} > {TIM_SPOT_RTOL:g} x {scale:.3g}"
+            if not d <= tol:
+                return f"copy {i}: max |pod - eval host| {d:.3g} > tolerance {tol:.3g}"
     return ""
+
+
+def spot_tolerance(host_q, history) -> float:
+    """Re-audit N2: :data:`TIM_SPOT_RTOL` x max(the eval host forecast's mean
+    10-90 % band, the history's mean absolute one-step change) +
+    :data:`TIM_SPOT_LEVEL_RTOL` x its level (``host_q``: ``(..., h, 9)``)."""
+    q = np.asarray(host_q, dtype=np.float64)
+    band = q[..., -1] - q[..., 0]
+    spread = float(np.nanmean(np.abs(band))) if np.isfinite(band).any() else 0.0
+    h = np.asarray(history, dtype=np.float64)
+    dh = np.abs(np.diff(h, axis=-1))
+    naive = float(np.nanmean(dh)) if np.isfinite(dh).any() else 0.0
+    fin = q[np.isfinite(q)]
+    level = float(np.max(np.abs(fin))) if fin.size else 0.0
+    return TIM_SPOT_RTOL * max(spread, naive, 1e-12) + TIM_SPOT_LEVEL_RTOL * level
 
 
 # ── box: the spilled windows ────────────────────────────────────────────────
@@ -481,6 +523,14 @@ def near_threshold(row: Mapping, *, terms, cfg) -> str:
     return ""
 
 
+def near_verdict(v, *, terms, cfg) -> str:
+    """Re-audit N6: :func:`near_threshold` of one :class:`.stats.Verdict`
+    (each verdict ``judge_both`` combines, the non-binding one too)."""
+    return near_threshold({"target_lcb": getattr(v, "target_lcb", None),
+                           "public_lcbs": {"public": getattr(v, "public_lcb", None)},
+                           "live_lcb": getattr(v, "live_lcb", None)}, terms=terms, cfg=cfg)
+
+
 def near_steps(out: Mapping, *, margin: float, tau_public: float) -> str:
     """Audit M4 for the retro replay: a judged step whose seed LCB is within
     :data:`NEAR_BAND` of the bar, or whose disguised LCB is within it of
@@ -622,7 +672,8 @@ def score_rows(req: Path, out: Path, score: Path, dest: Path, *, workers: int | 
     return {"ok": True, "entries": int(sum(len(g) for g in merged.values()))}
 
 
-__all__ = ["DiskReservation", "check_free", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
+__all__ = ["near_verdict", "DiskReservation", "DiskShort", "TimCheckUnavailable", "check_free",
+           "spot_tolerance", "NEAR_BAND", "PodScores", "SCHEMA", "reply_bytes",
            "tim_spot_check", "near_steps", "near_threshold", "SpilledRecord", "active", "current", "digest", "load",
            "score_one", "score_rows", "score_set", "spill", "verify", "write_request",
            "write_targets"]

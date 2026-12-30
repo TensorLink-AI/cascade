@@ -624,13 +624,21 @@ def test_each_retro_pod_rental_carries_its_own_bound(tmp_path):
     v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
     assert d._retro_run(p, v.state, crowns, REF)["state"] == SD.COMPLETE
     cfg = d.rt.cfg
-    from cascade.laneb_arch.dispatch import RETRO_BOUND_MARGIN_S
+    from cascade.laneb_arch.dispatch import (
+        OFFER_WAIT_S,
+        RETRO_BOUND_MARGIN_S,
+        RETRO_RENT_TRIES,
+        retro_ttl_s,
+    )
     from cascade.laneb_arch.service import TIMESTRAL_POD_MARGIN_S, timestral_allowance_s
 
-    # audit M1: every pod's TTL covers a shrink to half the pods (2 kings a pod)
-    want = (DR.retro_pod_timeout_s(cfg, 80, 2) + RETRO_BOUND_MARGIN_S + 3600.0
-            + timestral_allowance_s(80) + TIMESTRAL_POD_MARGIN_S)
+    # audit M1: every pod's TTL covers a shrink to half the pods (2 kings a pod);
+    # re-audit N5: and the rent phase, the slowest sibling, the score step
+    want = retro_ttl_s(cfg, d.cfg, 80, 2, timestral_allowance_s(80) + TIMESTRAL_POD_MARGIN_S,
+                       PS.SCORE_TIMEOUT_S)
     assert [t for _p, t in farm.rented] == [want] * 3
+    assert want >= (DR.retro_pod_timeout_s(cfg, 80, 2) + RETRO_BOUND_MARGIN_S
+                    + RETRO_RENT_TRIES * OFFER_WAIT_S + PS.SCORE_TIMEOUT_S)
     # the pod stops its own Timestral run before the box's bound
     (tim,) = [r["timestral"] for r in farm.reqs if r.get("timestral")]
     assert tim["timeout_s"] < timestral_allowance_s(80)
@@ -811,21 +819,24 @@ def test_m5_a_pod_timestral_the_eval_host_disagrees_with_is_replaced(tmp_path, m
         def check(wins, host=host, asked=asked, case=case):
             asked.append(len(wins))
             if case == "down":
-                raise TimeoutError("eval host busy")
+                raise PS.TimCheckUnavailable("eval host busy")
             return host(wins)
 
         ctx.extra = {**ctx.extra, "tim_check": check}
         caplog.clear()
         with caplog.at_level(logging.WARNING):
-            assert run_job(ctx, key) == "judged"
-        results[case] = (Ledger(ctx.state).get(key)["row"], list(asked), caplog.text)
+            st = run_job(ctx, key)
+        job = Ledger(ctx.state).get(key)
+        assert (st == "judged") == (case != "down")
+        results[case] = (job.get("row"), list(asked), caplog.text + str(job.get("error")))
     row_same, asked, text = results["same"]
     assert len(asked) == 1 and asked[0] <= 64 and "timestral_mismatch" not in text
     row_diff, asked, text = results["differs"]
     assert len(asked) == 2 and asked[1] > asked[0] and "laneb_pod_timestral_mismatch" in text
     assert row_diff["target_lcb"] != row_same["target_lcb"]      # the eval host's numbers
+    # re-audit N2: never fail open under enforce: ours, retried, never charged
     row_down, asked, text = results["down"]
-    assert row_down == row_same and "spot check unavailable" in text
+    assert row_down is None and "reference_unavailable" in text
 
 
 def test_m5_the_retro_takes_the_eval_host_s_timestral_after_a_mismatch(tmp_path, caplog):
@@ -982,3 +993,199 @@ def test_m8_the_rescue_reloads_only_a_verified_table(tmp_path, monkeypatch):
     d2.chain_factory = lambda: None
     out = d2._retro_run(SimpleNamespace(boundary=1800), v2.state, crowns2, REF)
     assert [x["pod_scores"] for x in out["pods"]] == [True, False, True]
+
+
+# ── re-audit of 66b57fd4 (2026-12-30) ───────────────────────────────────────
+
+
+def test_n1_a_near_verdict_after_a_timestral_mismatch_keeps_the_eval_host_s(tmp_path,
+                                                                           monkeypatch):
+    """The re-audit probe, inverted: every load of the reference after a
+    mismatch is the eval host's, the near re-decide signs the far row, and the
+    disguise record is written once."""
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _fake_reference, _job_ctx
+
+    real_load, real_rec = S._Disguise._load_reference, S._Disguise.record
+
+    def run(tmp, near):
+        monkeypatch.setattr(PS, "NEAR_BAND", 100.0 if near else -1.0)
+        ctx, key, _ = _job_ctx(tmp, monkeypatch, mode="enforce")
+        _scoring(ctx, [])
+        host = _fake_reference(ctx.transport(None).targets, noise=3.0)
+        used, records = [], []
+
+        def load(self, out):
+            over = ((self.ctx.extra or {}).get("dis_ref_q") or {}).get(self.key)
+            used.append("eval_host" if over is not None else "pod")
+            return real_load(self, out)
+
+        def rec(self, v):
+            records.append(1)
+            return real_rec(self, v)
+
+        monkeypatch.setattr(S._Disguise, "_load_reference", load)
+        monkeypatch.setattr(S._Disguise, "record", rec)
+        ctx.extra = {**ctx.extra, "tim_check": lambda wins: host(wins)}
+        assert S.run_job(ctx, key) == "judged"
+        assert "dis_ref_q" not in ctx.extra or key not in ctx.extra["dis_ref_q"]
+        return Ledger(ctx.state).get(key)["row"], used, records
+
+    row_far, used_far, rec_far = run(tmp_path / "far", False)
+    row_near, used_near, rec_near = run(tmp_path / "near", True)
+    assert used_far == ["eval_host"] and used_near == ["eval_host", "eval_host"]
+    assert row_near == row_far and rec_far == [1] and rec_near == [1]
+
+
+def test_n2_a_caught_pod_is_quarantined_and_the_tolerance_follows_the_spread(tmp_path,
+                                                                            monkeypatch):
+    from cascade.laneb_arch.service import run_job
+
+    from .test_laneb_arch_disguise import _fake_reference, _job_ctx
+
+    ctx, key, prov = _job_ctx(tmp_path, monkeypatch, mode="enforce")
+    host = _fake_reference(ctx.transport(None).targets, noise=3.0)
+    ctx.extra = {**ctx.extra, "tim_check": lambda wins: host(wins)}
+    got = []
+    prov.quarantine = lambda pod, why: got.append((pod.pod_id, why))
+    assert run_job(ctx, key) == "judged"
+    assert got and got[0][0] == "pod0" and "Timestral mismatch" in got[0][1]
+    # a forged score table quarantines its pod too
+    ctx2, key2, prov2 = _job_ctx(tmp_path / "b", monkeypatch, mode="enforce")
+    log: list = []
+    _scoring(ctx2, log)
+    q2 = []
+    prov2.quarantine = lambda pod, why: q2.append(why)
+    import cascade.laneb_arch.service as S
+
+    monkeypatch.setattr(PS, "verify", lambda *a, **k: "main|entry_q[0]: score forged")
+    assert S.run_job(ctx2, key2) == "judged"
+    assert q2 and "score table rejected" in q2[0]
+    # the tolerance: 2 % of the spread / naive change, never 1 % of a big level
+    level = np.full((16, 9), 1000.0) + np.linspace(-1, 1, 9)
+    tol = PS.spot_tolerance(level, 1000.0 + np.sin(np.arange(64)))
+    assert tol < 1.0 < 0.01 * 1000.0
+
+
+def test_n3_a_disk_refusal_spends_no_attempt_and_is_crit_once(tmp_path, monkeypatch, caplog):
+    import logging
+
+    import cascade.laneb_arch.service as S
+
+    from .test_laneb_arch_disguise import _job_ctx
+
+    S._DISK_CRIT.clear()
+    with caplog.at_level(logging.WARNING):
+        for i in range(2):
+            ctx, key, prov = _job_ctx(tmp_path / str(i), monkeypatch, mode="enforce")
+            _disk(monkeypatch, 1)
+            S.run_job(ctx, key)
+            job = Ledger(ctx.state).get(key)
+            assert job["status"] == "failed" and job["attempts"] == 0 and prov.rented == []
+            monkeypatch.undo()
+    assert caplog.text.count("laneb_disk_short CRIT") == 1
+
+
+def test_n3_a_retro_disk_refusal_is_not_a_try(tmp_path, monkeypatch):
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    _disk(monkeypatch, 1)
+    out = d._retro_run(p, v.state, crowns, REF)
+    assert out["cause"] == "disk" and farm.rented == []
+
+
+def test_n3_decided_and_rejected_attempt_dirs_are_swept(tmp_path, monkeypatch):
+    import cascade.laneb_arch.dispatch as D
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    work = Path(d.cfg.work_dir)
+    work.mkdir(parents=True, exist_ok=True)
+    saved = work / "laneb_disguise_retro_saved"
+    saved.mkdir()
+    monkeypatch.setattr(D, "_saved_attempt", lambda dd, schema: (900, []))
+    d._retro_sweep()
+    assert saved.is_dir()                                # the testing run may rescue it
+    DR.run_record(v.state)["state"] = DR.DECIDED
+    d._retro_sweep()
+    assert not saved.exists()                            # decided: disk only
+
+
+def test_n3_the_boundary_sweeps_job_dirs_and_bounds_the_entries_cache(tmp_path, monkeypatch):
+    import cascade.laneb_arch.dispatch as D
+
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    work = Path(d.cfg.work_dir)
+    (work / "laneb_arch_job_old" / "req").mkdir(parents=True)
+    ent = work / "entries"
+    for i, name in enumerate(("a" * 64, "b" * 64, "c" * 64)):
+        (ent / name).mkdir(parents=True)
+        (ent / name / "weights.safetensors").write_bytes(b"\0" * 1000)
+        import os
+
+        os.utime(ent / name, (1000 + i, 1000 + i))
+    monkeypatch.setattr(D, "ENTRIES_BUDGET_BYTES", 1500)
+    d.cfg = replace(d.cfg, intake_state_dir=tmp_path / "intake")
+    (tmp_path / "intake").mkdir()
+    from cascade.laneb_arch.intake import QUEUE_FILENAME, REVEALED
+
+    (tmp_path / "intake" / QUEUE_FILENAME).write_text(json.dumps(
+        {"entries": [{"digest": "a" * 64, "state": REVEALED}]}))
+    d._disk_hygiene()
+    assert not (work / "laneb_arch_job_old").exists()
+    # oldest first, never an open entry: a kept, b removed, c fits the budget
+    assert sorted(x.name[0] for x in ent.iterdir()) == ["a", "c"]
+
+
+def test_n4_a_reservation_shrinks_as_its_bytes_land(tmp_path, monkeypatch):
+    _disk(monkeypatch, 10)
+    a = PS.DiskReservation(tmp_path, "a", 3 * 2 ** 30)
+    with pytest.raises(PodInfraError):
+        PS.DiskReservation(tmp_path, "b", 2 * 2 ** 30)
+    a.reduce(3 * 2 ** 30)                                # pulled: in the free space now
+    PS.DiskReservation(tmp_path, "b", 2 * 2 ** 30).release()
+    a.release()
+
+
+def test_n5_a_pod_waits_for_the_slowest_sibling_s_deadline_not_a_fixed_time(monkeypatch):
+    import cascade.laneb_arch.dispatch as D
+
+    lock, stop, ev = threading.Lock(), threading.Event(), threading.Event()
+    now = [1000.0]
+    monkeypatch.setattr(D.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ev, "wait", lambda t=None: now.__setitem__(0, now[0] + 600.0))
+    pulled = {"deadlines": {0: 1000.0, 1: 9000.0}, "of": 2}
+    assert D._wait_all_pulled(ev, stop, pulled, lock) is False
+    assert now[0] > 9000.0 + D.RETRO_SCORE_SLACK_S       # waited past the slowest's deadline
+    ev2 = threading.Event()
+    ev2.set()
+    assert D._wait_all_pulled(ev2, stop, {"deadlines": {}, "of": 2}, lock) is True
+
+
+def test_n6_a_non_binding_verdict_s_live_guard_counts():
+    from cascade.laneb_arch.config import ArchConfig
+    from cascade.laneb_arch.stats import Verdict
+
+    from .test_laneb_arch_service import TERMS as T
+
+    cfg = replace(ArchConfig(), live_guard_tau=0.01)
+    v = Verdict(passed=False, target_lcb=0.3, live_gain=0.0, public_lcb=0.3, public_gain=0.3,
+                n_live=10, n_live_clusters=5, n_public=10, inconclusive="", guard_reason="",
+                live_lcb=-0.011)
+    assert "live lcb" in PS.near_verdict(v, terms=T, cfg=cfg)
+
+
+def test_low_a_rent_whose_record_fails_still_returns_its_pod(tmp_path, monkeypatch):
+    v, d, p, farm, crowns = _retro_setup(tmp_path, pods=3)
+    real = d._retro_pod
+    calls = []
+
+    def flaky(pod, *, alive):
+        calls.append(alive)
+        if alive and len(calls) == 1:
+            raise OSError("state write")
+        return real(pod, alive=alive)
+
+    d._retro_pod = flaky
+    out = d._retro_run(p, v.state, crowns, REF)
+    assert out["state"] == SD.COMPLETE and len(farm.rented) == 3
+    assert sorted(farm.terminated) == sorted(pid for pid, _t in farm.rented)
