@@ -2349,7 +2349,7 @@ class FundingIntake:
                                  if now - t0 > request_deadline_s
                                  and key not in self._reaped]
                         self._reaped.update(key for key, _ in stuck)
-                    for key, sock in stuck:
+                    for _key, sock in stuck:
                         log.warning("closing connection past the %.0fs "
                                     "deadline", request_deadline_s)
                         with contextlib.suppress(OSError):
