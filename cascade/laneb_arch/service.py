@@ -1211,14 +1211,17 @@ def _base_kw(ctx, base_q, idx) -> dict:
             "base_floor": cfg.base_floor, "base_clip": cfg.base_clip}
 
 
-def _forecasts(out: Path, shapes, *keys, lazy: bool = False, name: str = "forecasts.npz"
-               ) -> list:
+def _forecasts(out: Path, shapes, *keys, lazy: bool | str = False,
+               name: str = "forecasts.npz") -> list:
     """The pod's ``forecasts.npz`` arrays (``laneb-arch-reply/2``: each one
     flat ``(sum C_i * h_i, 9)``, :func:`.stats.pack`) as per-window arrays
     of ``shapes``; ``None`` for an absent key, ``False`` for one that does
     not hold exactly those windows. ``lazy`` (owner 2026-12-29, the lane D
     cut): each key a :class:`.stats.LazyRows` (every window read from the
-    file when used, the same float64 values), else read whole as before."""
+    file when used, the same float64 values), else read whole as before.
+    ``lazy = "strict"`` (2026-12-30, the box OOM: the retro read an 11.3 GB
+    reply whole): a key that cannot be read lazily (not a stored C-order
+    float64 member) is ``ValueError`` (ours, retried), never read whole."""
     if lazy:
         got = []
         with np.load(out / name, allow_pickle=False) as z:
@@ -1228,6 +1231,9 @@ def _forecasts(out: Path, shapes, *keys, lazy: bool = False, name: str = "foreca
                 got.append(None)
                 continue
             q = LazyRows.open(out / name, k, shapes)
+            if q is None and lazy == "strict":
+                raise ValueError(f"{name}: {k} is not a stored (sum C_i h_i, 9) float64 "
+                                 "member of these windows (never read whole)")
             if q is None:
                 with np.load(out / name, allow_pickle=False) as z:
                     q = unpack(np.array(z[k]), shapes)
@@ -1355,7 +1361,7 @@ def _decide_defence(ctx, led, key, job, out: Path, ordered, live_idx, ident=None
                           outcome="defence_bar_fault", reply=reply, slot="entry")
     shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
     ref_q, king_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "base_q",
-                                       lazy=lane_d_cut(ctx.cfg))
+                                       lazy=True)   # 2026-12-30: box memory, every source
     if ref_q is None or entry_forecast_problem(ref_q, shapes) is not None:
         raise PodInfraError("lane D king forecast unusable in a defence")
     if not king_q or base_q is False:
@@ -1405,7 +1411,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         return "judged"
     shapes = window_shapes([w for _h, w in ordered], ctx.horizon)
     bar_q, ent_q, ref_q, base_q = _forecasts(out, shapes, "bar_q", "entry_q", "ref_q", "base_q",
-                                             lazy=lane_d_cut(ctx.cfg))
+                                             lazy=True)   # 2026-12-30: box memory, every source
     if base_q is False:
         raise PodInfraError("base model forecast shape")
     if ent_q is None:
@@ -1556,7 +1562,7 @@ class _Disguise:
         shapes = window_shapes(self.wins, self.ctx.horizon)
         f = Path(out) / "shadow_dis.npz" if out is not None else None
         got: dict = {}
-        if f is not None and f.is_file() and lane_d_cut(self.ctx.cfg):
+        if f is not None and f.is_file():
             # owner 2026-12-29 (the lane D cut, box memory): read per copy
             with np.load(f, allow_pickle=False) as z:
                 names = list(z.files)
@@ -1564,12 +1570,6 @@ class _Disguise:
                                               name=f.name), strict=True):
                 if u:
                     got[k] = u
-        elif f is not None and f.is_file():
-            with np.load(f, allow_pickle=False) as z:
-                for k in z.files:
-                    u = unpack(np.array(z[k]), shapes)
-                    if u is not None:
-                        got[k] = u
         ent = got.get("entry_q")
         if ent is not None and entry_forecast_problem(ent, shapes) is not None:
             self.pod["entry_check"] = entry_forecast_problem(ent, shapes)

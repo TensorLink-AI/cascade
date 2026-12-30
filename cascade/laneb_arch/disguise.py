@@ -1009,6 +1009,61 @@ def retro_request(req: Path, *, key: str, windows: Sequence[Mapping], kings: Seq
     return {"order": [w for _h, w in ordered]}
 
 
+def _sha_stream(fh) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    for chunk in iter(lambda: fh.read(1 << 22), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def _npz_members(path: Path) -> dict[str, str]:
+    """``{member: sha256 of its bytes}`` (the ``.npy`` payloads; the zip's
+    own timestamps never enter), one member at a time."""
+    import zipfile
+
+    with zipfile.ZipFile(path) as zf:
+        out = {}
+        for zi in zf.infolist():
+            with zf.open(zi) as fh:
+                out[zi.filename] = _sha_stream(fh)
+        return out
+
+
+def _tree(root: Path) -> dict[str, str]:
+    if not root.is_dir():
+        return {}
+    out = {}
+    for f in sorted(root.rglob("*")):
+        if f.is_file():
+            with f.open("rb") as fh:
+                out[str(f.relative_to(root))] = _sha_stream(fh)
+    return out
+
+
+def same_request(saved: Path, rebuilt: Path) -> str:
+    """Why the retro pod request ``saved`` (as pushed) is NOT the one
+    ``rebuilt`` from the run's inputs, or ``""`` when it is: ``request.json``
+    and ``side.json`` byte for byte, every ``histories.npz`` member's bytes,
+    the reference's and every king's files by sha256 (2026-12-30: the
+    rescue of a pulled reply after the box OOM, :meth:`.dispatch.Dispatcher.
+    _retro_rescue`)."""
+    saved, rebuilt = Path(saved), Path(rebuilt)
+    for name in ("request.json", "side.json"):
+        a, b = saved / name, rebuilt / name
+        if a.is_file() != b.is_file():
+            return f"{name}: present in one request only"
+        if a.is_file() and a.read_bytes() != b.read_bytes():
+            return f"{name} differs"
+    if _npz_members(saved / "histories.npz") != _npz_members(rebuilt / "histories.npz"):
+        return "histories.npz differs"
+    for sub in ("ref", "kings"):
+        if _tree(saved / sub) != _tree(rebuilt / sub):
+            return f"{sub}/ files differ"
+    return ""
+
+
 def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings: Sequence[tuple],
                     *, horizon: int, genesis: str) -> tuple[dict, object]:
     """``({digest: per-window arrays | {"crash": code}}, base_q)`` of a retro
@@ -1019,7 +1074,10 @@ def retro_forecasts(out: Path, reply: Mapping, ordered: Sequence[Mapping], kings
 
     shapes = window_shapes(list(ordered), horizon)
     keys = ["ref_q", "base_q", *[f"{s}_q" for s, _d in kings]]
-    got = dict(zip(keys, _forecasts(out, shapes, *keys), strict=True))
+    # 2026-12-30 07:43 the live validator was OOM-killed reading an 11.3 GB
+    # retro reply whole (8 models x 36k copies): every model is read per
+    # window from the stored npz member (.stats.LazyRows), never at once
+    got = dict(zip(keys, _forecasts(out, shapes, *keys, lazy="strict"), strict=True))
     if not got["ref_q"] or entry_forecast_problem(got["ref_q"], shapes) is not None:
         raise ValueError("the reference's forecasts are missing or unusable")
     if got["base_q"] is False:

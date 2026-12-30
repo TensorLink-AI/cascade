@@ -560,6 +560,32 @@ stdout bytes, a BytesIO and a dict of every array), and a pod's pull is streamed
 tar -x` (`Transport.pull`). Measured with `scripts/laneb_disguise_memory.py` (the real
 `_retro_run` against a synthetic eval host): see the PR / OPSLOG entry of 2026-12-29.
 
+**Scoring a reply (2026-12-30 07:43, the box OOM).** The live validator was OOM-killed
+(anon RSS 2.0 -> 5.9 GB in ~60 s) scoring a finished retro reply: `forecasts.npz` was 11.3 GB
+(the reference, the base model and six kings on ~36k copies) and the box read every member
+whole. Now every model's forecasts are read PER WINDOW from the stored npz member
+(`stats.LazyRows`; `disguise.retro_forecasts` reads `lazy="strict"`: a member that cannot be
+read that way is ours, retried, never read whole), a pick of windows stays lazy
+(`stats.LazyPick`, also over the eval host's chunked reference forecasts), and a normal job's
+reply (and its shadow `shadow_dis.npz`) is read the same way whatever the public source. Box
+memory grows by one window's arrays, never by the file
+(`tests/unit/test_laneb_retro_memory.py`, under `tracemalloc`).
+
+**Rescue of a pulled reply.** A box killed after the pull leaves the attempt's directory
+`<work_dir>/laneb_disguise_retro_*/` (`req/` as pushed, `out/` as pulled). At the next enforce
+retro attempt, while the run record `disguise_retro:run` is `testing`, a complete reply there
+(`out/reply.json` with key `disguise_retro:<B>` equal to `req/request.json`'s, no `infra`,
+`out/forecasts.npz`, `B >=` the record's `started_at`) is scored instead of renting a pod:
+the copies and kings are rebuilt at `B` (`Dispatcher.prepare(B)`: `B`'s block hash, the eval
+host's lane D cut, the record's pinned `registry_sha256`), the rebuilt request must equal the
+saved one (`disguise.same_request`: `request.json` and `side.json` byte for byte, every
+`histories.npz` member, the reference's and every king's files by sha256), the Timestral
+reference is asked as the attempt asked it, and the reply is scored and walked with `B`'s
+seeds. A mismatch is `laneb_disguise_retro_rescue_rejected` (that directory is never tried
+again by the process; a fresh attempt runs); any other failure is an infra try (the saved
+reply is tried again next boundary). The directory is kept; remove it once the run is
+decided.
+
 **The statistic.** Each challenger job also gets ONE copy per family of EVERY parent
 WITHHELD from the job (the host's `dis_public`, above; at most `disguise_windows_per_family`
 per family when that is > 0; never a series the job scores, never an aug-guard parent; one
