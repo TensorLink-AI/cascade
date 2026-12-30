@@ -234,9 +234,44 @@ class _Fd:
             os.close(self.fd)
 
 
+class LazyPick(Sequence):
+    """The windows at ``idx`` of a lazy per-window sequence ``base`` (one with
+    ``shapes()``, e.g. :class:`dispatch._Chunks` over several
+    :class:`LazyRows`), still lazy: ``q[i]`` reads ``base[idx[i]]`` when used
+    (2026-12-30: the retro's reference forecasts were materialised per family,
+    one family's worth of every copy's forecast in box memory)."""
+
+    lazy_rows = True
+
+    def __init__(self, base, idx) -> None:
+        self._base = base
+        self._idx = [int(i) for i in idx]
+
+    def __len__(self) -> int:
+        return len(self._idx)
+
+    def __getitem__(self, i):
+        if isinstance(i, slice):
+            return [self[j] for j in range(*i.indices(len(self)))]
+        return self._base[self._idx[int(i)]]
+
+    def shapes(self) -> list[tuple[int, ...]]:
+        sh = self._base.shapes()
+        return [tuple(sh[i]) for i in self._idx]
+
+    def take(self, idx) -> LazyPick:
+        return LazyPick(self._base, [self._idx[int(i)] for i in idx])
+
+
+def is_lazy(q) -> bool:
+    """A per-window sequence read on use (:class:`LazyRows`, :class:`LazyPick`
+    or any sequence that declares ``lazy_rows``): never materialised here."""
+    return isinstance(q, LazyRows) or bool(getattr(q, "lazy_rows", False))
+
+
 def take(q, idx):
     """``[q[i] for i in idx]``; a lazy ``q`` stays lazy (nothing is read)."""
-    if isinstance(q, LazyRows):
+    if is_lazy(q):
         return q.take(idx)
     return [q[i] for i in idx]
 
@@ -247,8 +282,9 @@ def _windowed(fc, shapes) -> list[np.ndarray] | None:
     :func:`pack` layout. ``None`` when it does not fit. A lazy ``fc``
     (:class:`LazyRows`) is returned as is when its shapes are ``shapes``
     (each window is read when used)."""
-    if isinstance(fc, LazyRows):
-        return fc if fc.shapes() == [tuple(int(x) for x in s) for s in shapes] else None
+    if is_lazy(fc):
+        return fc if [tuple(int(x) for x in s) for s in fc.shapes()] == \
+            [tuple(int(x) for x in s) for s in shapes] else None
     if isinstance(fc, np.ndarray) and fc.ndim == 2:
         return unpack(fc, shapes)
     try:

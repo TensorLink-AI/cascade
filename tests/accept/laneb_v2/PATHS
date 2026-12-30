@@ -103,3 +103,6 @@ tests/unit/test_disguise_duel_rule.py
 tests/unit/test_disguise_reaudit.py
 tests/unit/test_disguise_wall.py
 tests/unit/test_retro_followups.py
+# 2026-12-30 07:43 box OOM scoring an 11.3 GB retro reply: per-window lazy reads +
+# the rescue of a pulled reply
+tests/unit/test_laneb_retro_memory.py
