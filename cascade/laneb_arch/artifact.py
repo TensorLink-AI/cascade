@@ -453,6 +453,73 @@ def check_entry(root: str | Path, cfg: ArchConfig, *, param_cap: int,
                     side_inputs=tuple(info.get("side_inputs", ())))
 
 
+def tree_fingerprint(root: str | Path) -> tuple:
+    """Every path under ``root`` (and ``root`` itself) with its kind, size,
+    mtime, ctime and inode: what :class:`CheckCache` keys on. Any write,
+    rename, replace, add or delete under ``root`` changes it (ctime and the
+    inode cannot be set back from user space)."""
+    root = Path(root)
+    out = []
+    for p in sorted([root, *root.rglob("*")]):
+        st = p.lstat()
+        kind = "l" if p.is_symlink() else ("d" if p.is_dir() else "f")
+        out.append((p.relative_to(root).as_posix(), kind, int(st.st_size),
+                    int(st.st_mtime_ns), int(st.st_ctime_ns), int(st.st_ino)))
+    return tuple(out)
+
+
+class CheckCache:
+    """One boundary's :func:`check_entry` results (owner 2026-12-31: lane B
+    entries average ~0.5 GB, so hashing each at plan time AND in ``run_job``
+    doubled the box's disk reads). Keyed by the entry digest, its resolved
+    path, :func:`tree_fingerprint` and the check's inputs (``cfg``,
+    ``param_cap``, ``contexts``): a hit returns the recorded result (the
+    :class:`Artifact`, or the same :class:`ArtifactRefused`); any change to
+    the files since (a size, mtime, ctime or inode, a file added or removed)
+    misses, so the entry is re-hashed and re-checked. Thread-safe (parallel
+    jobs share it); only the stat walk runs on a hit."""
+
+    def __init__(self) -> None:
+        import threading
+
+        self._lock = threading.Lock()
+        self._got: dict = {}
+        self.hashed = 0                   # full checks run (tests / logs)
+
+    def _key(self, root: Path, digest: str, cfg, param_cap: int, contexts) -> tuple:
+        return (str(digest), str(Path(root).resolve()), tree_fingerprint(root),
+                hashlib.sha256(repr(cfg).encode()).hexdigest(), int(param_cap),
+                tuple(int(c) for c in contexts))
+
+    def check(self, root: str | Path, cfg, *, param_cap: int, contexts: tuple[int, ...],
+              digest: str = "") -> Artifact:
+        root = Path(root)
+        try:
+            key = self._key(root, digest, cfg, param_cap, contexts)
+        except OSError:
+            key = None                    # unstattable: check_entry says why
+        if key is not None:
+            with self._lock:
+                hit = self._got.get(key)
+            if hit is not None:
+                if isinstance(hit, Artifact):
+                    return hit
+                raise ArtifactRefused(*hit)
+        with self._lock:
+            self.hashed += 1
+        try:
+            art = check_entry(root, cfg, param_cap=param_cap, contexts=contexts)
+        except ArtifactRefused as e:
+            if key is not None:
+                with self._lock:
+                    self._got[key] = (e.code, e.detail)
+            raise
+        if key is not None:
+            with self._lock:
+                self._got[key] = art
+        return art
+
+
 def write_entry_manifest(root: str | Path, *, context: int, weights_dtype: str,
                          fmt: str = "laneb-arch/1", side_inputs=None) -> dict:
     """Miner/test helper: write ``entry.json`` listing every file under

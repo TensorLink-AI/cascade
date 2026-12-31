@@ -116,3 +116,7 @@ tests/unit/test_retro_hardening.py
 # challenger against itself on real parents vs their copies (lane B off/shadow/enforce)
 tests/unit/test_disguise_real_guard.py
 cascade/shared/disguise_real_guard.py
+# Owner 2026-12-31 ("lets add it"): the crown multiplicity correction, the crown LCB at
+# alpha / m (m = min(multiplicity_cap, distinct hotkeys planned at the boundary), plan-time)
+tests/unit/test_laneb_arch_multiplicity.py
+docs/MINER_LANE_B.md
