@@ -112,3 +112,7 @@ tests/unit/test_laneb_fanout.py
 # Owner 2026-12-30 "fix all these issues": disguise retro hardening (rescue budget, lane D
 # measured wall, pull gate, lane B beside lane D)
 tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 (G1 "self-consistency against Timestral"): the real-data guard, the
+# challenger against itself on real parents vs their copies (lane B off/shadow/enforce)
+tests/unit/test_disguise_real_guard.py
+cascade/shared/disguise_real_guard.py

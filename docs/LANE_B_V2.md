@@ -536,10 +536,41 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
 | `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first, at least `disguise_retro_max_attempts` + 1 and never while its pod is inside its own bound (undecided past kings keep their original verdict) |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
+| `disguise_real_guard` | `"off"` | owner 2026-12-31, the real-data guard (below): `off` / `shadow` / `enforce` |
+| `disguise_real_guard_k` | 1000 | raw parents the guard uses (capped at the job's parents) |
+| `disguise_real_guard_tau` | 0.05 | a crown is blocked iff the guard's one-sided LCB exceeds this |
 
 `shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
 indexes in the lane D inputs file (`public_indexes`, as lane D's own public half); the retro
 needs the pinned `[lane_b_arch.reference]` (the genesis bar).
+
+**The real-data guard (owner 2026-12-31, G1 "self-consistency against Timestral").** Refused
+by the config unless `disguise_mode = "enforce"` and `public_source = "lane_d_cut"` (set the
+guard `"off"` BEFORE taking `disguise_mode` off `"enforce"`). On up to `disguise_real_guard_k` of the job's public windows that
+are parents of its copies (first in `sha256("disguise-real-guard/1:<block hash>:<parent>")`
+order) the ENTRY's edge over Timestral on the copies is compared with its edge on the raw
+parent itself: `delta(p)` = mean copy edge - raw edge, in the duel's units (`clip(y_T - y,
++-log 2)`, `y_T = 0`; the entry's own unscorable raw parent counts as its loss, `-log 2`), the
+one-sided LCB (alpha 0.05, the public half's cluster draw on the linear scale; each parent's
+cluster is the raw public window's own `<source>|<family>`) of `mean delta` against
+`disguise_real_guard_tau`. Fewer distinct clusters than the public half's floor
+`min_target_clusters` (or fewer than 2 parents) is `too_few`, never a block. The king never
+decides (a memorising king cannot use it to block, and memorising the raw windows only helps a
+model pass): the sitting king's (the bar's) own numbers are recorded beside the entry's
+(`real_guard.king`, `record_only`, a `laneb_real_guard_king` log line) as calibration for tau
+only, in shadow and enforce alike. **What it cannot catch:** a model that is BOTH tuned to the
+disguises AND has memorised the raw public windows scores well on both sides, so its `delta`
+stays small; only a live check (the live half) can catch that. The entry already forecasts those parents (they are the job's own public
+windows); the judge pod forecasts Timestral on them after the copies (`timestral.idx`; its
+time allowance grows by `TIMESTRAL_PER_WINDOW_S` a window), and the Timestral spot check and
+the eval host override cover them too. `shadow`: recorded only. `enforce`: a pass whose LCB
+exceeds tau becomes `passed = false` with the reason in `guard_reason` (the frozen 890fe6d1
+checker only tests `passed => ...`); never a fail into a pass; for a verdict that passed before
+the guard, an LCB within `NEAR_BAND` of tau re-scores the job on the box with the eval host's
+Timestral. The disguised half's statistic and
+the signed row's fields are unchanged in every mode; the record (`real_guard`: n, delta, LCB,
+tau, mode, would_block, blocked) is in the job's disguise record with a `laneb_real_guard` log
+line; the retro never uses it; `off` asks and records nothing.
 
 **The parents (owner 2026-12-29).** ONLY lane D's public eval, GIFT-Eval pretrain + rmisc,
 never BOOM / TIME (lane B's own public half stays the configured `public_suites`). The box
@@ -1294,6 +1325,18 @@ sit there as a commented block (the template stays unarmed).
    (`python -P -m cascade.laneb_arch.intake_main`, port 8792, loopback behind
    Caddy). It marks reveals and closes entries the arch ledger finished,
    reading the validator's lane B state read-only.
+
+   **Real-data guard keys (owner 2026-12-31): release first, keys after.** `laneb_arch.toml`
+   refuses unknown keys, so EVERY reader of it must run a release with the guard BEFORE any
+   `disguise_real_guard*` key appears in the file, even `disguise_real_guard = "off"`; a reader
+   on an older release refuses the whole file. The readers: the validator
+   (`cascade/laneb_arch/runtime.py`), the intake (`cascade/laneb_arch/intake_main.py`, its own
+   systemd unit), and the `cascade.laneb_arch.lineage` and
+   `cascade.laneb_arch.bench_entry_drive` CLIs. Order: deploy the release to all of them and
+   restart the validator and the intake (outside a scoring window); then add the keys
+   (`"shadow"` first); `"enforce"` only after the shadow numbers, the king's included, were
+   reviewed. The guard needs `disguise_mode = "enforce"` and `public_source = "lane_d_cut"`;
+   set it `"off"` before taking the disguise off enforce.
 4. **Config.** Copy `deploy/laneb_arch.mainnet.toml` next to the validator's
    state db as `laneb_arch.toml`, then set `enabled = true`. To arm the
    pinned reference, fill in `[lane_b_arch.reference]` (commented out in the

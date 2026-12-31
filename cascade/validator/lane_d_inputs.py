@@ -1131,6 +1131,11 @@ class LaneDInputsSource:
         # the spec; the retro's seeds are its own pinned spec (_retro_half)
         dspec = disguise_request(self.cfg.lane_d, contexts=armed, block_hash=block_hash,
                                  seeds=1)
+        if str(getattr(self.cfg.lane_d, "disguise_real_guard", "off") or "off") != "off":
+            # owner 2026-12-31: the real-data guard's raw parents (off: nothing)
+            from .lane_d_real_guard import with_real_guard
+
+            dspec = with_real_guard(dspec, self.cfg.lane_d)
         if aug is None and not augx and dspec is None:
             return idx, {"scores": scores, "dropped": dropped}
         out = {"scores": scores, "dropped": dropped}
@@ -1196,6 +1201,13 @@ class LaneDInputsSource:
         enforce = enforced(self.cfg.lane_d)
         ask = getattr(self._eval_host, "aug_scores", None)
         sent = host_spec(spec)
+        # owner 2026-12-31 (the real-data guard): only the reference scores the
+        # raw parents; every other model's call names its copy groups
+        ref_dg, models_sent = floor_digest(self.cfg.lane_d), sent
+        if sent.get("real_guard_k"):
+            from .lane_d_disguise import groups_of
+
+            models_sent = {**sent, "score_groups": list(groups_of(self.cfg.lane_d, spec))}
         if spec.get("hidden") is None and spec.get("hidden_why") not in (None, "off"):
             log.warning("lane_d_disguise_hidden_off %s", spec.get("hidden_why"))
         replies: dict[str, dict] = {}
@@ -1209,13 +1221,14 @@ class LaneDInputsSource:
             if not callable(ask):
                 errors[dg], codes[dg] = "the eval host cannot score aug windows", "unsupported"
                 continue
+            mine = sent if dg == ref_dg else models_sent
             ckey = self._dis_cache_key(dg, int(ctx[dg]), horizon, draws, block_hash, cap,
-                                       keep, sent)
+                                       keep, mine)
             got = self._dis_cache_load(block_hash, ckey)
             try:
                 if got is None:
                     got = ask(dg, context=int(ctx[dg]), horizon=horizon, draws=draws,
-                              block_hash=block_hash, max_channels=cap, keep=keep, aug=sent)
+                              block_hash=block_hash, max_channels=cap, keep=keep, aug=mine)
                     if isinstance(got, dict) and got.get("ok") \
                             and isinstance(got.get("rows"), list):
                         self._dis_cache_store(block_hash, ckey, got)

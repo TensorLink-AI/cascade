@@ -366,6 +366,21 @@ class ArchConfig:
     # yet decided keep their original verdict (laneb_disguise_retro_stuck
     # cause=wall) and the slot un-holds
     disguise_retro_max_boundaries: int = 4
+    # owner 2026-12-31 (G1 "self-consistency against Timestral",
+    # cascade/shared/disguise.py THE REAL-DATA GUARD): on up to
+    # disguise_real_guard_k real parents of the copies (the job's own lane D cut
+    # public windows, first in the block hash's guard draw) the ENTRY's edge
+    # over Timestral on the copies minus its edge on the raw window; a crown is
+    # blocked iff the one-sided LCB of the mean exceeds disguise_real_guard_tau.
+    # "off" (default): nothing changes, no extra forecast; "shadow": recorded
+    # only; "enforce": only ever turns a pass into a fail. Refused unless
+    # disguise_mode = "enforce" and public_source = "lane_d_cut" (the raw
+    # parents are then windows the entry already forecasts; Timestral is
+    # forecast on them on the judge pod). Never the retro; the sitting king's
+    # numbers are recorded for calibration only and never decide.
+    disguise_real_guard: str = "off"
+    disguise_real_guard_k: int = 1000
+    disguise_real_guard_tau: float = 0.05
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -662,12 +677,21 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         check_mode,
         check_retro_seeds,
     )
+    from ..shared.disguise_real_guard import (
+        check_real_guard_k,
+        check_real_guard_mode,
+        check_real_guard_tau,
+    )
 
     out = []
     for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
                   (check_floor_reference, "disguise_floor_reference"),
                   (check_margin, "disguise_margin"), (check_hidden_k, "disguise_hidden_k"),
-                  (check_retro_seeds, "disguise_retro_seeds")):
+                  (check_retro_seeds, "disguise_retro_seeds"),
+                  # owner 2026-12-31: the real-data guard
+                  (check_real_guard_mode, "disguise_real_guard"),
+                  (check_real_guard_k, "disguise_real_guard_k"),
+                  (check_real_guard_tau, "disguise_real_guard_tau")):
         try:
             fn(getattr(c, k))
         except ValueError as e:
@@ -688,6 +712,13 @@ def disguise_problems(c: ArchConfig) -> list[str]:
                    "(when it is a cap, > 0)")
     if c.disguise_mode != "off" and c.statistic != "base_skill":
         out.append("disguise_mode shadow / enforce needs statistic = \"base_skill\"")
+    if c.disguise_real_guard != "off" and (c.disguise_mode != "enforce"
+                                           or str(c.public_source) != "lane_d_cut"):
+        # audit of #1166: the guard's raw parents are the job's own lane D cut
+        # public windows, and its copies the enforced half's (set the guard
+        # "off" before taking disguise_mode off enforce)
+        out.append("disguise_real_guard shadow / enforce needs disguise_mode = \"enforce\" and "
+                   "public_source = \"lane_d_cut\"")
     if c.disguise_mode != "off" and not c.disguise_floor_reference:
         out.append("disguise_mode shadow / enforce needs disguise_floor_reference (the "
                    "statistic is in its units)")

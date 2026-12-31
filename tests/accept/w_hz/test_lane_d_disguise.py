@@ -179,10 +179,14 @@ def _hidden_spec(seeds: int, k: int = 2) -> dict:
 
 
 def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
-            hidden: dict | None = None, hidden_level: dict | None = None) -> dict:
+            hidden: dict | None = None, hidden_level: dict | None = None,
+            raw_level: dict | None = None) -> dict:
     """The public half (two in-memory sources) at ``level[digest]`` x a
     per-window base and, with ``dis``, every digest's disguised copies (one
-    per parent and family) at ``dis[digest]`` x the parent's base."""
+    per parent and family) at ``dis[digest]`` x the parent's base.
+    ``raw_level`` (owner 2026-12-31, the real-data guard): ``{digest: level}``
+    of the digests (the reference) whose reply also holds every parent's raw
+    window ``aug|<parent>|raw`` at that level x the parent's base."""
     import cascade.validator.lane_d_public as lp
     from cascade.eval.lane_d_public_index import PUBLIC_SOURCES
     from cascade.validator import lane_d_aug as A
@@ -222,6 +226,13 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                         "family": w["family"], "aug_family": lab,
                         "crps": _base(w["window_id"]) * hf, "mase": _base(w["window_id"]) * hf}
                        for d in draws for w in d["windows"]]
+            if dg in (raw_level or {}):
+                rf = raw_level[dg]
+                rr += [{"window_id": LD.copy_id(w["window_id"], "raw"),
+                        "parent": w["window_id"], "source": d["source"],
+                        "family": w["family"], "aug_family": "raw",
+                        "crps": _base(w["window_id"]) * rf, "mase": _base(w["window_id"]) * rf}
+                       for d in draws for w in d["windows"]]
             replies[dg] = {"schema": A.AUG_REPLY_SCHEMA, "ok": True, "windows": len(rr),
                            "rows": rr}
         out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
@@ -243,7 +254,7 @@ DIS_LEVEL = {"house": 2.0, "p1": 1.5, "p0": 1.2, "king": 1.4, "alice": 1.4}
 def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), boundary=BOUNDARY_1,
          block_hash=HASH_A, write_state=True, dis_level=None, drop=(), entries=("alice",),
          held=None, offloaded=False, host_defers=True, hidden=None, hidden_level=None,
-         **over):
+         raw_ref=None, **over):
     from cascade.validator.lane_d import load_pool_for
 
     cfg = band_cfg(**{**PUB, **DIS, **over}, disguise_mode=mode)
@@ -267,7 +278,8 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
     if hidden_level:
         hl = {(h["digest"] if n == "house" else e[n]["digest"]): v
               for n, v in hidden_level.items()}
-    kw = _public(monkeypatch, block_hash, level, dis, cfg, hidden=hidden, hidden_level=hl)
+    kw = _public(monkeypatch, block_hash, level, dis, cfg, hidden=hidden, hidden_level=hl,
+                 raw_level=None if raw_ref is None or dis is None else {_floor(): raw_ref})
     if dis is not None and hidden is None:
         # re-audit 2 (L5): the retro's record through the box's own resumable
         # _retro_half (a fake eval host answering from the same replies)
@@ -758,3 +770,81 @@ def test_o_a_bar_that_is_not_the_rules_holds_the_duels_and_keeps_paying(tmp_path
     got = run_old_checker(tree, rep, old_raw(**{**PUB, "d_margin": 0.01}),
                           fixture_key("signer").ss58_address, tmp_path / "o")
     assert got["burn"] is None and got["transient"] == "", got
+
+
+# ── owner 2026-12-31: the real-data guard (shadow only in lane D) ───────────
+
+
+def _guard_rec(tmp, boundary) -> dict:
+    from cascade.validator import lane_d_disguise as LD
+
+    return json.loads((LD.record_dir(Path(tmp) / "state.json") / f"{boundary}.json")
+                      .read_text())
+
+
+def test_r_the_real_data_guard_in_shadow_signs_what_off_signs(tmp_path, monkeypatch):
+    """``disguise_real_guard = "shadow"`` under the shadow disguise: the signed
+    report and receipt are byte for byte the guard-off ones; the record
+    beside the state holds the guard of the judged model AND KING_D (each
+    against itself, Timestral the yardstick); the old checker is unmoved."""
+    # the fixture's public half holds 6 <source>|<family> clusters (2 x 3):
+    # the guard's cluster floor (10, tests/unit/test_disguise_real_guard.py)
+    # is lowered so the guard computes here
+    from cascade.shared import disguise_real_guard as RG
+
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
+    lv = {"alice": 0.9}
+    off, _st, e = _run(tmp_path / "off", monkeypatch, mode="shadow", dis_level=lv, raw_ref=1.3)
+    sh, _st, _ = _run(tmp_path / "sh", monkeypatch, mode="shadow", dis_level=lv, raw_ref=1.3,
+                      disguise_real_guard="shadow")
+    assert _unsigned(off.report) == _unsigned(sh.report)
+    assert _unsigned(off.receipt) == _unsigned(sh.receipt)
+    assert "real_guard" not in _guard_rec(tmp_path / "off", off.report["boundary"])
+    g = _guard_rec(tmp_path / "sh", sh.report["boundary"])["real_guard"]
+    A, K = e["alice"]["digest"], e["king"]["digest"]
+    assert g["status"] == "judged" and g["mode"] == "shadow" and g["reference"] == _floor()
+    assert set(g["models"]) == {A, K} and g["models"][K]["king"] is True
+    # alice: 1 - 0.9 / 1.3 on the copies, 1 - 1.0 / 1.3 on the real windows
+    a = g["models"][A]
+    assert a["delta"] == pytest.approx(0.1 / 1.3, abs=1e-9) and a["would_block"] is True
+    assert a["n"] == g["parents"] > 0
+    assert g["models"][K]["would_block"] is False      # 1.4 / 1.3 on the copies: no gain
+    g_off, g_sh = _old(tmp_path / "o_off", off.report), _old(tmp_path / "o_sh", sh.report)
+    assert g_sh["burn"] is None and g_off == g_sh
+
+
+def test_s_the_real_data_guard_beside_the_enforced_disguise_keeps_the_signed_half(
+        tmp_path, monkeypatch):
+    """Under the ENFORCED disguise the guard (shadow) adds nothing to the
+    signed report: the copies' rows, the verdict and the crown are the
+    guard-off ones, and the frozen 09f19baa checker re-derives them (no
+    burn); the guard's would-be block of the judged challenger is recorded
+    only."""
+    # the fixture's public half holds 6 <source>|<family> clusters (2 x 3):
+    # the guard's cluster floor (10, tests/unit/test_disguise_real_guard.py)
+    # is lowered so the guard computes here
+    from cascade.shared import disguise_real_guard as RG
+
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
+    reps = {}
+    for name, guard in (("off", "off"), ("sh", "shadow")):
+        lv = {"king": 1.0, "alice": 1.0}
+        _run(tmp_path / name, monkeypatch, dis_level=lv, raw_ref=1.3,
+             disguise_real_guard=guard)
+        s1, _st, e = _run(tmp_path / name, monkeypatch, court=("king",), boundary=B2,
+                          block_hash=HASH_B, write_state=False,
+                          dis_level={"king": 1.0, "alice": 0.9}, raw_ref=1.3,
+                          disguise_real_guard=guard)
+        reps[name] = s1
+    off, sh = reps["off"], reps["sh"]
+    assert _unsigned(off.report) == _unsigned(sh.report)
+    assert _unsigned(off.receipt) == _unsigned(sh.receipt)
+    v = sh.report["verdicts"][0]
+    A, K = e["alice"]["digest"], e["king"]["digest"]
+    assert v["digest"] == A
+    g = _guard_rec(tmp_path / "sh", B2)["real_guard"]
+    assert g["models"][A]["would_block"] is True and g["models"][K]["would_block"] is False
+    assert "real_guard" not in json.dumps(sh.report)
+    got = _old(tmp_path / "o", sh.report)
+    assert got["burn"] is None and got["transient"] == "", got
+    assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
