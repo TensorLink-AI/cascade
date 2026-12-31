@@ -153,3 +153,31 @@ def write_private_wide(root: Path) -> Path:
     (root / "wide.py").write_text(WIDE_PLUGIN)
     os.chmod(root / "wide.py", 0o600)
     return root
+
+
+# Owner 2026-12-31 / 2027-01-01 (the stratified hidden draw): the toy pool's
+# private categories (the manifest's "disguise_category"). Every category
+# holds at least one admitted toy, "memory" and "blend" exactly one; ``flip``
+# and ``toy5`` carry none (an "any" slot only); ``boom`` (failing its entry
+# test) is tagged but never eligible.
+TOY_CATEGORIES = {"scale_noise": "value", "offset": "value", "toy0": "value",
+                  "trend": "temporal", "toy1": "temporal",
+                  "toy2": "regime", "toy3": "regime",
+                  "toy4": "memory", "borrow": "blend", "boom": "memory"}
+
+
+def write_private_strata(root: Path, categories: dict | None = None) -> Path:
+    """:func:`write_private_wide` with each manifest entry's
+    ``"disguise_category"`` from ``categories`` (default
+    :data:`TOY_CATEGORIES`)."""
+    root = write_private_wide(root)
+    cats = TOY_CATEGORIES if categories is None else categories
+    p = root / "manifest.json"
+    os.chmod(p, 0o600)
+    man = json.loads(p.read_text())
+    for n, e in man["transforms"].items():
+        if n in cats:
+            e["disguise_category"] = cats[n]
+    p.write_text(json.dumps(man))
+    os.chmod(p, 0o600)
+    return root

@@ -1019,7 +1019,7 @@ def test_g2_frozen_passes_rows_with_the_real_data_guard(tmp_path):
     assert by["guard_next"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
 
 
-def _groups_rows(tmp_path, monkeypatch, **over):
+def _groups_rows(tmp_path, monkeypatch, writer=None, **over):
     """Rows the REAL job driver signs with the disguise enforced on lane D's
     cut under ``over`` (owner 2026-12-31: one drawn public family + six
     hidden, or all hidden), the hidden draws from an 11-transform toy pool:
@@ -1031,7 +1031,7 @@ def _groups_rows(tmp_path, monkeypatch, **over):
     from tests.unit.test_laneb_arch_public_source import CUT, _cut_ctx
 
     monkeypatch.setenv(R.SALT_ENV, SALT)
-    priv = write_private_wide(tmp_path / "private").resolve()
+    priv = (writer or write_private_wide)(tmp_path / "private").resolve()
     out, groups = {}, {}
     for name, hk, memo in (("pass", "hk_win", False), ("memoriser", "hk_lose", True)):
         cfg = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6,
@@ -1077,6 +1077,61 @@ def test_g2_frozen_passes_rows_with_one_public_family_or_none_and_six_hidden(
     _judge(st, B1, "1" * 64, KD, r["pass"])
     _judge(st, B1, "2" * 64, KD, r["memoriser"])
     recs = [_receipt("groups_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    res = _run_frozen(tmp_path, ov, recs)
+    (x,) = res["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+STRATA = ("value", "temporal", "regime", "memory", "blend", "any")
+
+
+@pytest.mark.parametrize("over, n_pub", [({"disguise_public_k": 1}, 1),
+                                         ({"disguise_families": ()}, 0)])
+def test_g2_frozen_passes_rows_with_the_stratified_hidden_draw(tmp_path, monkeypatch, over,
+                                                               n_pub):
+    """Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw
+    (disguise_hidden_strata = value / temporal / regime / memory / blend /
+    any, on a toy categorised private pool) beside one drawn public family or
+    none: the real job driver's rows keep the frozen shape (opaque groups, no
+    category), PASS the frozen 890fe6d1 check_lane_b and pay exactly the
+    crowned pass (zero burn)."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+    from cascade.shared import aug_registry as R
+    from cascade.shared import disguise_hidden as HD
+    from tests.unit.aug_private_fixture import SALT, TOY_CATEGORIES, write_private_strata
+    from tests.unit.test_laneb_arch_public_source import CUT
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    strat = {**over, "disguise_hidden_strata": STRATA}
+    r, groups = _groups_rows(tmp_path, monkeypatch, writer=write_private_strata, **strat)
+    # the draw the jobs used honours the strata (the box's own plan)
+    jc = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6,
+                 aug_private_dir=str((tmp_path / "private").resolve()), **strat)
+    h, why = HD.plan(jc, block_hash="0x" + "ab" * 32, seeds=1, lane="lane_b",
+                     env={R.SALT_ENV: SALT})
+    assert why == ""
+    names = [t["name"] for t in h["seeds"][0]["transforms"]]
+    assert {TOY_CATEGORIES.get(n, "") for n in names} >= set(STRATA[:5])
+    for g in groups.values():
+        hid = {f"h0.{j}" for j in range(6)}
+        assert hid <= set(g) and len(set(g) - hid) == n_pub, g
+        assert all(n >= 3 for n in g.values()), g
+        assert not set(g) & (set(TOY_CATEGORIES) | {"toy5", "flip"} | set(STRATA))
+    assert r["pass"]["passed"] and not r["memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+        assert not [k for k in x if "famil" in k or "hidden" in k or "disguise" in k
+                    or "strat" in k or "categor" in k]
+        text = json.dumps(x, allow_nan=False)
+        assert "disguise_category" not in text and not [n for n in names if n in text]
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["pass"])
+    _judge(st, B1, "2" * 64, KD, r["memoriser"])
+    recs = [_receipt("strata_crown", st, cfg, B1,
                      fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
                      "r1")]
     res = _run_frozen(tmp_path, ov, recs)

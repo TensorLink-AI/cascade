@@ -58,7 +58,12 @@ its citation, its parameter ranges and its entry test: the OUTSIDE honest
 panel's (:mod:`.aug_honest`) per-window clamped scores on the copies and on
 their parents, per public cut (:func:`entry_passes`). Only a transform whose
 recorded entry test passes the configured rule may enter the held-back or
-main pool (:func:`admitted`).
+main pool (:func:`admitted`). An entry may also carry
+``"disguise_category"`` (owner 2026-12-31 / 2027-01-01, the stratified hidden
+draw): one of :data:`cascade.shared.disguise.HIDDEN_CATEGORIES`
+(:func:`categories`; absent or another value = reachable by an ``"any"`` slot
+only). Like the name, a transform's category never leaves the box and our own
+eval host.
 """
 
 from __future__ import annotations
@@ -81,6 +86,9 @@ from . import aug_transforms as T
 REGISTRY_SCHEMA = "cascade-aug-registry/1"
 MANIFEST_SCHEMA = "cascade-aug-private-manifest/1"
 MANIFEST_NAME = "manifest.json"
+# owner 2026-12-31 / 2027-01-01: a manifest entry's stratum (the stratified
+# hidden draw, :func:`hidden_strata_draws`)
+CATEGORY_KEY = "disguise_category"
 SALT_ENV = "CASCADE_AUG_SALT"
 MIN_SALT_BYTES = 32
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
@@ -410,6 +418,79 @@ def hidden_draws(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str],
     return out
 
 
+def categories(reg: PrivateRegistry) -> dict[str, str]:
+    """Each private transform's manifest category (:data:`CATEGORY_KEY`;
+    ``""`` when absent or not a string). Box and our own eval host only."""
+    man = reg.manifest.get("transforms") or {}
+    out = {}
+    for n in reg.transforms:
+        e = man.get(n)
+        c = e.get(CATEGORY_KEY) if isinstance(e, Mapping) else None
+        out[n] = c if isinstance(c, str) else ""
+    return out
+
+
+def strata_draw(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str],
+                strata: Sequence[str], category_of: Mapping[str, str]
+                ) -> tuple[list[str], dict[str, int]]:
+    """One seed's stratified draw (owner 2026-12-31 / 2027-01-01): one
+    transform per slot of ``strata`` from ``pool`` (sorted first), without
+    replacement across slots, from ``HMAC(salt, tag:block_hash:strata)``. The
+    slot-to-category assignment is first shuffled by the same generator (the
+    mixture's order is not fixed); the named categories' slots then draw in
+    slot order, then the ``"any"`` slots and every slot whose category has no
+    transform left (the fallback), also in slot order. ``(names in slot
+    order, {category: fallback count})``; ``([], {})`` when the pool is too
+    small (the caller refuses that first)."""
+    from .disguise import ANY_CATEGORY
+
+    names = sorted(set(str(n) for n in pool))
+    k = len(strata)
+    if k <= 0 or k > len(names):
+        return [], {}
+    rng = _rng_of_hex(hmac_hex(salt, tag, block_hash, "strata"))
+    slots = [str(strata[int(i)]) for i in rng.permutation(k)]
+    left = list(names)
+    out: list[str] = [""] * k
+    fell: dict[str, int] = {}
+    rest = []
+    for j, c in enumerate(slots):
+        cand = [] if c == ANY_CATEGORY else [n for n in left if category_of.get(n) == c]
+        if not cand:
+            if c != ANY_CATEGORY:
+                fell[c] = fell.get(c, 0) + 1
+            rest.append(j)
+            continue
+        out[j] = cand[int(rng.integers(len(cand)))]
+        left.remove(out[j])
+    for j in rest:
+        out[j] = left[int(rng.integers(len(left)))]
+        left.remove(out[j])
+    return out, fell
+
+
+def hidden_strata_draws(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str],
+                        strata: Sequence[str], category_of: Mapping[str, str], seeds: int
+                        ) -> tuple[list[dict], dict[str, int]]:
+    """:func:`hidden_draws` with the stratified draw (:func:`strata_draw`)
+    per seed in place of the uniform one: the same seeds, the same
+    ``[{"index", "seed", "transforms": [{"name", "seed", "set"}]}]`` shape
+    (``k = len(strata)``), plus the fallback counts summed over the seeds
+    (categories only, never a name). Box only."""
+    out, fell = [], {}
+    for i in range(int(seeds)):
+        t = f"{tag}#{i}"
+        names, f = strata_draw(salt, tag=t, block_hash=block_hash, pool=pool, strata=strata,
+                               category_of=category_of)
+        for c, n in f.items():
+            fell[c] = fell.get(c, 0) + n
+        out.append({"index": i, "seed": settlement_seed(salt, tag=t, block_hash=block_hash),
+                    "transforms": [{"name": n, "set": "main",
+                                    "seed": transform_seed(salt, tag=t, block_hash=block_hash,
+                                                           name=n)} for n in names]})
+    return out, fell
+
+
 def admitted(reg: PrivateRegistry, rule) -> list[str]:
     """The private transforms that may enter the held-back / main pool: in
     the directory AND their manifest entry test passes ``rule``."""
@@ -606,11 +687,10 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     return out
 
 
-__all__ = ["MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC", "REGISTRY_SCHEMA",
-           "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError", "Transform",
-           "admitted", "apply_checked", "build_copies", "copy_rng", "dir_sha256", "leaks_target",
-           "disguise_pool", "draw_transforms", "entry_passes", "hidden_draws", "history_only",
-           "hmac_hex", "load_private",
+__all__ = ["CATEGORY_KEY", "MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC",
+           "REGISTRY_SCHEMA", "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError",
+           "Transform", "admitted", "apply_checked", "build_copies", "categories", "copy_rng",
+           "dir_sha256", "leaks_target", "disguise_pool", "draw_transforms", "entry_passes",
+           "hidden_draws", "hidden_strata_draws", "history_only", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",
-           "scrub_names", "settlement_seed",
-           "transform_seed"]
+           "scrub_names", "settlement_seed", "strata_draw", "transform_seed"]

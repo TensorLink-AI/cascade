@@ -2435,6 +2435,9 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "disguise_margin", "disguise_hidden_k",
                                 # owner 2026-12-31: the public family draw (box side)
                                 "disguise_public_k",
+                                # owner 2026-12-31 / 2027-01-01: the stratified
+                                # hidden draw (box side; the categories are private)
+                                "disguise_hidden_strata",
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
                                 "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
                                 "disguise_retro_step_seconds",
