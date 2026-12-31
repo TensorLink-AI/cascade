@@ -187,6 +187,9 @@ class JobContext:
     # (Dispatcher.fetch_job_windows); ``live`` then holds the planning stubs
     # only. None = ``live`` is already the full list
     fetch_live: Callable[[], Sequence[Mapping]] | None = None
+    # owner 2026-12-31: the boundary's artifact.CheckCache (the plan-time
+    # check, reused when the entry's files are unchanged); None = check_entry
+    artifact_cache: object = None
 
 
 def _box(ctx) -> contextlib.AbstractContextManager:
@@ -1557,6 +1560,17 @@ def _disk_crit(why: str) -> None:
     _log.error("%s CRIT: %s", code, str(why)[:300])
 
 
+def _checked(ctx: JobContext, root: Path, digest: str):
+    """The entry's :func:`.artifact.check_entry`, through the boundary's
+    :class:`.artifact.CheckCache` when there is one: the plan-time result is
+    reused only while the files are unchanged (any change re-hashes)."""
+    cache = getattr(ctx, "artifact_cache", None)
+    if cache is None:
+        return check_entry(root, ctx.cfg, param_cap=ctx.param_cap, contexts=ctx.contexts)
+    return cache.check(root, ctx.cfg, param_cap=ctx.param_cap, contexts=ctx.contexts,
+                       digest=digest)
+
+
 def run_job(ctx: JobContext, key: str) -> str:
     """Drive ``key`` to a ledger outcome; returns the job's final status.
     Never raises for a job-level fault; the pod is always terminated."""
@@ -1579,8 +1593,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         if defence and _ref(ctx.bar):
             raise JobFailed("defence_off", "a pinned reference turns the lane D re-check off")
         try:
-            art = check_entry(_entry_dir(ctx, job), ctx.cfg, param_cap=ctx.param_cap,
-                              contexts=ctx.contexts)
+            art = _checked(ctx, _entry_dir(ctx, job), str(job["entry_digest"]))
         except ArtifactRefused as e:
             if defence:
                 raise JobFailed("arch_king_refused", e.code) from e

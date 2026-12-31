@@ -3668,6 +3668,11 @@ class Dispatcher:
         del reply, arrays
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
+        # owner 2026-12-31: one artifact check per entry per boundary (the
+        # plan-time check is reused by run_job while the files are unchanged)
+        from .artifact import CheckCache
+
+        p = dc_replace(p, extra={**p.extra, "artifact_cache": CheckCache()})
         mult = self._multiplicity_inputs(p, chain, set(by_digest))
         with self.access.lock:
             # a lineage victim hold plans ONLY the candidates (the victim)
@@ -3701,17 +3706,20 @@ class Dispatcher:
         ``digests``, before the lane B lock is taken (it hashes the files)."""
         if int(getattr(self.rt.cfg, "multiplicity_cap", 1) or 1) <= 1:
             return {}
-        from .artifact import ArtifactRefused, check_entry
+        from .artifact import ArtifactRefused, CheckCache
 
         mg = chain._metagraph()
         registered = {str(n.hotkey): str(getattr(n, "coldkey", "") or "") for n in mg.neurons}
         contexts = tuple(int(c) for c in p.lane_d_cfg.contexts)
+        # the boundary's cache: run_job reuses these results (no second hash)
+        cache = (getattr(p, "extra", None) or {}).get("artifact_cache") or CheckCache()
         ok: set[str] = set()
         for e in p.entries:
             if e.entry_digest not in digests:
                 continue
             try:
-                check_entry(e.entry_dir, self.rt.cfg, param_cap=p.param_cap, contexts=contexts)
+                cache.check(e.entry_dir, self.rt.cfg, param_cap=p.param_cap, contexts=contexts,
+                            digest=e.entry_digest)
             except (ArtifactRefused, OSError):
                 continue
             ok.add(e.entry_digest)
@@ -3863,7 +3871,8 @@ class Dispatcher:
                        "tim_check": self._tim_check(int(p.lane_d_cfg.horizon))}
                       if getattr(self.rt.cfg, "disguise_mode", "off") != "off" else {})},
             pool_sha256=str(p.pin["sha256"]),
-            timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock)
+            timing=p.timing, lane_d_params=p.lane_d_params, box_lock=self._box_lock,
+            artifact_cache=p.extra.get("artifact_cache"))
 
     def _tim_check(self, horizon: int) -> Callable:
         """Audit M5: the eval host's pinned Timestral on copies (histories

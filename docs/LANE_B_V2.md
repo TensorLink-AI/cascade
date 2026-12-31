@@ -146,7 +146,11 @@ seccomp, cgroup caps).
   - its entry is refused before judging. The dispatcher runs the same
     artifact check `run_job` runs, before the lane B lock, for the
     candidates only and only when armed. A refused checkpoint is not
-    counted. Lineage refusals and floors waits are never planned, so they
+    counted. The result is kept in the boundary's `artifact.CheckCache`, keyed
+    by the entry digest, its path and every file's size, mtime, ctime and
+    inode. `run_job` reuses it, so no entry is hashed twice. Any change to
+    the files since the plan misses the cache, and the entry is re-hashed
+    and re-checked. Lineage refusals and floors waits are never planned, so they
     are never counted;
   - it had a faulted challenger job (a refused checkpoint, or a charged loss
     with an `entry_fault:` row) in the last 8 boundaries. These are the 8

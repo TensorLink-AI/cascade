@@ -318,6 +318,76 @@ def test_the_dispatcher_reads_the_metagraph_and_checks_artifacts_only_when_armed
     got = Dispatcher._multiplicity_inputs(on, p, Chain(), {"1" * 64, "2" * 64})
     assert got["registered"] == {"h1": "c1", "h2": "c2"} and reads == [1]
     assert [got["entry_ok"](e) for e in ents] == [True, False, False]   # h3: not a candidate
+    # the boundary's cache holds the results for run_job (one hash per entry)
+    from cascade.laneb_arch.artifact import CheckCache
+
+    cache = CheckCache()
+    p.extra = {"artifact_cache": cache}
+    Dispatcher._multiplicity_inputs(on, p, Chain(), {"1" * 64, "2" * 64})
+    assert cache.hashed == 2
+    cache.check(good, ARMED, param_cap=10 ** 6, contexts=(4096,), digest="1" * 64)
+    assert cache.hashed == 2
+
+
+# ── one artifact check per entry per boundary (no second hash) ─────────────
+
+
+def test_the_check_cache_reuses_an_unchanged_entry_and_rechecks_a_changed_one(tmp_path):
+    import os
+
+    from cascade.laneb_arch.artifact import ArtifactRefused, CheckCache, check_entry
+
+    from .test_laneb_arch_service import _entry
+
+    root = _entry(tmp_path / "e")
+    cache = CheckCache()
+    kw = dict(param_cap=10 ** 6, contexts=(4096,), digest="1" * 64)
+    a1 = cache.check(root, CFG, **kw)
+    assert cache.check(root, CFG, **kw) is a1 and cache.hashed == 1      # no second hash
+    assert a1 == check_entry(root, CFG, param_cap=10 ** 6, contexts=(4096,))
+    # another digest, cap or config is another key
+    cache.check(root, CFG, **{**kw, "digest": "2" * 64})
+    cache.check(root, replace(CFG, max_attempts=3), **kw)
+    assert cache.hashed == 3
+    # same size, mtime set back: ctime / content change -> re-hashed, refused
+    w = root / "weights.safetensors"
+    st = w.stat()
+    raw = bytearray(w.read_bytes())
+    raw[-1] ^= 0xFF
+    w.write_bytes(bytes(raw))
+    os.utime(w, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert w.stat().st_size == st.st_size and w.stat().st_mtime_ns == st.st_mtime_ns
+    with pytest.raises(ArtifactRefused) as e:
+        cache.check(root, CFG, **kw)
+    assert e.value.code == "files_mismatch" and cache.hashed == 4
+    with pytest.raises(ArtifactRefused):                   # the refusal is cached too
+        cache.check(root, CFG, **kw)
+    assert cache.hashed == 4
+    # a file added: re-checked
+    root2 = _entry(tmp_path / "f")
+    cache.check(root2, CFG, **kw)
+    (root2 / "model" / "extra.py").write_text("x = 1\n")
+    with pytest.raises(ArtifactRefused) as e:
+        cache.check(root2, CFG, **kw)
+    assert e.value.code == "files_mismatch"
+
+
+def test_run_job_reuses_the_plan_time_check_and_notices_files_changed_since(tmp_path):
+    from cascade.laneb_arch.artifact import CheckCache
+
+    ctx, key, prov = _ctx(tmp_path / "a")
+    ctx.artifact_cache = CheckCache()
+    ctx.artifact_cache.check(ctx.extra["entry_dir"], ctx.cfg, param_cap=ctx.param_cap,
+                             contexts=ctx.contexts, digest="1" * 64)     # the plan's check
+    assert run_job(ctx, key) == "judged" and ctx.artifact_cache.hashed == 1
+    # the files changed after the plan: run_job re-checks and refuses
+    ctx, key, prov = _ctx(tmp_path / "b")
+    ctx.artifact_cache = CheckCache()
+    ctx.artifact_cache.check(ctx.extra["entry_dir"], ctx.cfg, param_cap=ctx.param_cap,
+                             contexts=ctx.contexts, digest="1" * 64)
+    (ctx.extra["entry_dir"] / "config.json").write_text('{"tampered": 1}')
+    assert run_job(ctx, key) == "refused" and ctx.artifact_cache.hashed == 2
+    assert prov.rented == []
 
 
 def _dg(s: str) -> str:
