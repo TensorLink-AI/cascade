@@ -121,6 +121,34 @@ seccomp, cgroup caps).
 
   `public_weight = 0` is the earlier live-only rule. Rows carry `target_lcb`
   (the combined LCB), `live_lcb` and `public_weight`.
+- **Multiple-testing correction for crowns (owner 2026-12-31, "lets add
+  it").** Each challenger is judged in its own duel, so with many challengers
+  in one settlement one of them can clear the bar by luck. (Lane D uses max-T
+  across its cohort; lane B cannot, since every job draws its own windows.)
+  The crown LCB (the combined LCB that must clear the bar, in the disguise
+  duel and the plain path alike) is taken at `alpha_eff = alpha / m`, with
+  `m = min(multiplicity_cap, distinct hotkeys among the challenger jobs
+  planned for that settlement boundary)` and `m >= 1`. The cap limits the
+  effect of one miner registering many hotkeys, and it keeps a big backlog
+  from making crowns impossible. `m` is decided once, at plan time
+  (`service.stamp_multiplicity`), and stored on each job's ledger record as
+  `multiplicity = {m, alpha_eff, cap, hotkeys}`. An infra retry reads it from
+  the record, and a job planned later in the same boundary (a dispatch retry)
+  takes the boundary's `m`, so neither moves it. The defence job is not
+  counted. The guards (public / disguised-public LCB `>= -tau_public`, live
+  LCB `>= -live_guard_tau`) and the augmentation guard keep the signed
+  `alpha`. The disguise retro never reads `m`. The `laneb_disguise` line and
+  the job's disguise record carry `m` / `alpha_eff`. `multiplicity_cap = 1`
+  (default) is off: no record field, byte-identical rows. The owner's armed
+  value is 10; the range is 1..64.
+
+  Satellite-safe: the signed row keeps its frozen single-target shape (no new
+  field). The frozen 890fe6d1 `_lane_b_row_verdict` re-derives nothing from
+  `alpha` for a single-target row. It checks only `passed => target_lcb >=
+  gain_margin` and the guard LCBs. The pay check compares the pay record's
+  `gain_lcb` with the best passing row's `target_lcb`, and both are the same
+  stricter number. A lower LCB only turns passes into fails, so every signed
+  row still passes (G2 covers a corrected crown).
 - **Pinned reference (LIVE since 2026-12-22).** The main validator's
   `laneb_arch.toml` pins the trained **Cascade MoE Base - 69.02M** reference
   (see below). It replaced the lane D king in every role, and the
@@ -1337,6 +1365,17 @@ sit there as a commented block (the template stays unarmed).
    (`"shadow"` first); `"enforce"` only after the shadow numbers, the king's included, were
    reviewed. The guard needs `disguise_mode = "enforce"` and `public_source = "lane_d_cut"`;
    set it `"off"` before taking the disguise off enforce.
+
+   **Crown multiplicity (owner 2026-12-31): release first, key after.** The same rule applies
+   to `multiplicity_cap`. Every `laneb_arch.toml` reader (the validator, the intake
+   `cascade/laneb_arch/intake_main.py`, and the `cascade.laneb_arch.lineage` and
+   `cascade.laneb_arch.bench_entry_drive` CLIs) must run the release before the key appears
+   in the file, even `multiplicity_cap = 1`. Order: deploy the release to all of them, restart
+   the validator and the intake (outside a scoring window), then add
+   `multiplicity_cap = 10`. The knob is read at startup, so the validator needs one more
+   restart (outside a scoring window). It takes effect at the next boundary's plan. Jobs
+   already planned keep the `m` on their records (none = 1). It is main-only: no signed
+   field and no satellite change.
 4. **Config.** Copy `deploy/laneb_arch.mainnet.toml` next to the validator's
    state db as `laneb_arch.toml`, then set `enabled = true`. To arm the
    pinned reference, fill in `[lane_b_arch.reference]` (commented out in the

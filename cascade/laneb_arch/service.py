@@ -72,6 +72,7 @@ from .stats import (
     LazyRows,
     apply_aug_guard,
     aug_guard,
+    crown_alpha,
     defence_verdict,
     entry_fault_verdict,
     entry_forecast_problem,
@@ -303,7 +304,40 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
                                                pool_sha256=pool_sha256)})
         emit("plan", "ok", key, kind=kind)
         out.append(key)
+    stamp_multiplicity(led, settlement=settlement, keys=out, cfg=cfg, terms=terms)
     return out
+
+
+def stamp_multiplicity(led, *, settlement: int, keys: Sequence[str], cfg: ArchConfig,
+                       terms: ConsensusTerms) -> int | None:
+    """Owner 2026-12-31 (the multiple-testing correction for crowns): the
+    boundary's ``m = min(multiplicity_cap, distinct hotkeys among its planned
+    challenger jobs)``, ``m >= 1``, stamped on every challenger job of
+    ``keys`` that carries none (``job["multiplicity"] = {m, alpha_eff, cap,
+    hotkeys}``); returns ``m`` (``None`` when the cap is 1: OFF, nothing is
+    written, the records are byte-identical). Decided ONCE per boundary: when
+    a job of ``settlement`` already carries an ``m`` (an earlier plan of this
+    boundary: a dispatch retry), every new job takes that ``m``, so neither a
+    retry nor a later arrival moves it; an infra retry of a job reads the
+    ``m`` on its own record. A defence job (the king's re-check) is not a
+    challenger and is neither counted nor stamped."""
+    cap = int(getattr(cfg, "multiplicity_cap", 1) or 1)
+    if cap <= 1:
+        return None
+    jobs = [(k, led.get(k)) for k in keys]
+    chal = [(k, j) for k, j in jobs if j is not None and not is_defence(j)]
+    frozen = sorted({int(j["multiplicity"]["m"]) for j in led.jobs.values()
+                     if int(j.get("settlement", 0)) == int(settlement) and not is_defence(j)
+                     and isinstance(j.get("multiplicity"), Mapping)})
+    hotkeys = len({str(j.get("hotkey") or "") for _k, j in chal})
+    m = frozen[-1] if frozen else max(1, min(cap, hotkeys))
+    rec = {"m": int(m), "alpha_eff": float(terms.alpha) / int(m), "cap": cap,
+           "hotkeys": int(hotkeys)}
+    for k, j in chal:
+        if "multiplicity" not in j:
+            j["multiplicity"] = dict(rec)
+            emit("plan", "info", k, reason="multiplicity", m=int(m), cap=cap)
+    return int(m)
 
 
 # ── one job ─────────────────────────────────────────────────────────────────
@@ -1865,7 +1899,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         seed = f"laneb-arch|{key}" + ("" if tag == "bar" else f"|{tag}")
         old = judge(lh, ph, ctx.terms, seed=seed,
                     public_expected=len(pub_w), public_weight=ctx.cfg.public_weight,
-                    live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None))
+                    live_guard_tau=getattr(ctx.cfg, "live_guard_tau", None),
+                    crown_alpha=crown_alpha(ctx.terms, job))
         # owner 2026-12-28 ~23:40: the disguised public half (enforce: the
         # verdict; shadow: recorded only)
         got = dis.verdict(tag, lh, bq, seed, old)
@@ -2077,7 +2112,8 @@ class _Disguise:
                 lh, fams, self.ctx.terms, seed=seed, public_weight=cfg.public_weight,
                 live_guard_tau=getattr(cfg, "live_guard_tau", None),
                 families=groups, min_per_family=int(cfg.disguise_min_per_family),
-                margin=float(cfg.disguise_margin))
+                margin=float(cfg.disguise_margin),
+                crown_alpha=crown_alpha(self.ctx.terms, self.job))
             self.rules[tag], self.stats[tag] = rv, st
             self.rule = rv if self.rule is None else self.rule
         except Exception as e:  # noqa: BLE001 — shadow: recorded, never a job failure

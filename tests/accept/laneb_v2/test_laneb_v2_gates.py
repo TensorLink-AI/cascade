@@ -513,6 +513,77 @@ def test_g2_frozen_passes_the_disguised_verdict_rows(tmp_path):
     assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
 
 
+def test_g2_frozen_passes_crowns_judged_at_the_corrected_alpha(tmp_path):
+    """Owner 2026-12-31 (``multiplicity_cap``): the crown LCB at ``alpha / m``
+    (m = 10) in the disguise duel and the plain path. The frozen 890fe6d1
+    single-target check re-derives nothing from ``alpha`` (``passed =>
+    target_lcb >= gain_margin`` and the guard LCBs only), so the stricter
+    rows keep the frozen shape with no new field, a borderline challenger
+    that the correction fails is a plain failing row, and every receipt
+    PASSes and pays exactly the corrected crown."""
+    import numpy as np
+
+    from cascade.laneb_arch.disguise import judge_disguised
+    from cascade.laneb_arch.stats import HalfScores, frozen_row_problem, judge, verdict_row
+
+    a10 = TERMS.alpha / 10
+
+    def half(rng, m, n, k, pre):
+        return HalfScores(rng.normal(m, 0.1, n), [f"{pre}{i % k}" for i in range(n)], 0, 0,
+                          "base_skill")
+
+    def plain(m, ca):
+        rng = np.random.default_rng(1)
+        lh, ph = half(rng, m, 200, 20, "l"), half(rng, m, 120, 12, "p")
+        return judge(lh, ph, TERMS, seed="g2m", public_expected=120, public_weight=0.8,
+                     live_guard_tau=0.01, crown_alpha=ca)
+
+    def dis(m, ca):
+        rng = np.random.default_rng(1)
+        lh = half(rng, m, 200, 20, "l")
+        half(rng, m, 120, 12, "p")                  # the plain public half's draw
+        fams = {f: half(rng, m, 120, 12, "s|d") for f in ("tsmix", "tirex")}
+        return judge_disguised(lh, fams, TERMS, seed="g2m", public_weight=0.8,
+                               live_guard_tau=0.01, families=("tsmix", "tirex"),
+                               min_per_family=100, margin=0.03, crown_alpha=ca)[0]
+
+    def row(v, hk):
+        base = verdict_row(v, hotkey=hk, uid=UIDS[hk], provenance={})
+        return verdict_row(v, hotkey=hk, uid=UIDS[hk], provenance={
+            k: x for k, x in _row(hk, True, 0.05).items() if k not in base})
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    recs = []
+    for name, fn, border, strong in (("plain", plain, 0.06, 0.10), ("dis", dis, 0.037, 0.10)):
+        assert fn(border, None).passed and not fn(border, a10).passed   # the correction bites
+        r_win, r_lose = row(fn(strong, a10), "hk_win"), row(fn(border, a10), "hk_lose")
+        assert r_win["passed"] and not r_lose["passed"]
+        assert r_lose["target_lcb"] < TERMS.gain_margin
+        for x in (r_win, r_lose):
+            assert frozen_row_problem(x, TERMS) is None
+            assert not [k for k in x if "multiplicity" in k or "alpha" in k]
+            json.dumps(x, allow_nan=False)
+        st = LaneBState()
+        _judge(st, B1, "1" * 64, KD, r_win)
+        _judge(st, B1, "2" * 64, KD, r_lose)
+        rows = fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+        recs.append(_receipt(f"{name}_corrected_crown", st, cfg, B1, rows, "r1"))
+        # the borderline row alone: nothing crowned, the slot stays vacant
+        st = LaneBState()
+        _judge(st, B1, "2" * 64, KD, r_lose)
+        rows = fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS)
+        recs.append(_receipt(f"{name}_corrected_fail", st, cfg, B1, rows, "r1"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {x["name"]: x for x in res["results"]}
+    assert len(by) == 4
+    for name, x in by.items():
+        assert x["status"] == "PASS", (name, x)
+        assert x["pay_why"] is None, (name, x)
+        want = [[UIDS["hk_win"], SLOT, 1.0]] if name.endswith("crown") else []
+        assert x["paid_wins"] == want, (name, x)
+
+
 def test_g2_frozen_passes_a_restore_into_the_vacant_slot_and_the_next_challenger(tmp_path):
     """Owner direction 2026-12-29 ~00:20: the slot is VACANT (the sitting
     king could not run and was vacated); the replay's survivor K1 is

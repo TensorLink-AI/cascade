@@ -54,6 +54,9 @@ AUG_MIN_PUBLIC = 2000
 # the pin until they are).
 BASE_MODEL_REPO = "amazon/chronos-3-large"
 
+# owner 2026-12-31: the crown multiplicity cap's range (1 = off)
+MAX_MULTIPLICITY_CAP = 64
+
 # Owner 2026-12-21: the optional [lane_b_arch.reference] table pins a TRAINED
 # checkpoint (the 69.02M Cascade MoE base, deploy/presets/cascade-moe-v2-7m.toml)
 # that replaces the lane D king as lane B's geometry base, parameter-cap base,
@@ -221,6 +224,16 @@ class ArchConfig:
     bar_fault_strikes: int = 3          # judged jobs with arch-king window faults -> vacate
     max_open_jobs_per_hotkey: int = 1   # rental rate limit
     max_open_jobs_per_coldkey: int = 1
+    # multiple-testing correction for crowns (owner 2026-12-31, "lets add it"):
+    # a challenger's crown LCB (the combined LCB that must clear the bar) is
+    # taken at alpha / m, m = min(multiplicity_cap, the DISTINCT HOTKEYS among
+    # the challenger jobs planned at its settlement boundary), m >= 1, decided
+    # once at plan time and stored on the job (a retry or a later arrival in
+    # the boundary never moves it). The cap is what limits the effect of one
+    # miner registering many hotkeys. The guards (public / live) keep the
+    # signed alpha; the disguise retro never reads it. 1 (default) = OFF: the
+    # rule before 2026-12-31, byte-identical. Main-only (no signed field).
+    multiplicity_cap: int = 1
     # owner decisions NOT built (hooks only; True is refused until built)
     precommit_forecasts: bool = False   # (a) forecast hashes committed before the targets exist
     bond_required: bool = False         # (b) a submission bond
@@ -462,6 +475,11 @@ def config_problems(c: ArchConfig) -> list[str]:
         out.append('lineage_design_match must be "all" or "any"')
     if not isinstance(c.lineage_vacate_king, bool):
         out.append("lineage_vacate_king must be true or false")
+    v = c.multiplicity_cap
+    if isinstance(v, bool) or not isinstance(v, int) \
+            or not 1 <= v <= MAX_MULTIPLICITY_CAP:
+        out.append(f"multiplicity_cap must be an integer in [1, {MAX_MULTIPLICITY_CAP}] "
+                   "(1 = off)")
     if not isinstance(c.laneb_quarantine_on_mismatch, bool):
         out.append("laneb_quarantine_on_mismatch must be true or false")
     v = c.lineage_entry_timeout_seconds
