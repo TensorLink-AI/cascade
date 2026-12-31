@@ -284,13 +284,17 @@ def _fam_replicates(fams: Mapping, *, B: int, seed: str) -> tuple[float, np.ndar
     return t, T, by
 
 
-def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed: str) -> dict:
+def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed: str,
+                   crown_alpha: float | None = None) -> dict:
     """``{"lcb", "point", "pub_lcb", "pub_point", "live_point", "by_family"}``:
     the combined ``(1 - w) live + w disguised`` with ONE joint bootstrap (the
     live half one draw, then the families one joint draw), and the disguised
     half alone (its own seed). ``live``: a :class:`.stats.HalfScores` (the
     job's live rows) or ``("normal", mean, se)`` (the retro replay's signed
-    live half)."""
+    live half). ``crown_alpha`` (owner 2026-12-31, the multiple-testing
+    correction; ``None`` = ``alpha``): the level of the combined (crown)
+    ``lcb`` only, from the same replicates; ``pub_lcb`` (the public guard)
+    keeps ``alpha``. The retro replay never passes it."""
     from .stats import joint_boot, studentised_lcb
 
     names = sorted(f for f, h in fams.items() if h.x.size)
@@ -315,7 +319,8 @@ def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed:
     t = (1.0 - w) * tl + w * tp
     T = (1.0 - w) * np.asarray(Tl, dtype=np.float64) + w * Tp
     pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public")
-    return {"lcb": studentised_lcb(t, T, alpha), "point": float(t),
+    ca = alpha if crown_alpha is None else crown_alpha
+    return {"lcb": studentised_lcb(t, T, ca), "point": float(t),
             "pub_lcb": studentised_lcb(pt, PT, alpha), "pub_point": float(pt),
             "live_point": float(tl), "by_family": by}
 
@@ -328,7 +333,8 @@ def SD_seed(s: str) -> int:
 
 def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: float,
                     live_guard_tau: float | None = None, families: Sequence[str] = (),
-                    min_per_family: int = 1, margin: float | None = None):
+                    min_per_family: int = 1, margin: float | None = None,
+                    crown_alpha: float | None = None):
     """``(verdict, stat)``: the arch verdict under the rule (module
     docstring) as a :class:`.stats.Verdict` in the frozen single-target
     shape, and :func:`disguised_stat`'s numbers (None when the floors are
@@ -338,7 +344,10 @@ def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: flo
     ``no_live_windows`` on ``n = 0`` live windows. ``margin`` (owner
     2026-12-29 ~13:00): the crown bar, ``disguise_margin`` (3%; default the
     signed ``gain_margin``); the frozen 890fe6d1 ``passed => LCB >=
-    gain_margin`` holds since the bar is never below it."""
+    gain_margin`` holds since the bar is never below it. ``crown_alpha``
+    (owner 2026-12-31): the combined (crown) LCB's level, ``alpha / m``
+    (``None`` = the signed ``alpha``); the live and disguised-public guards
+    keep the signed alpha."""
     from .stats import JobFailed, Verdict, half_stat
 
     if live.x.size == 0:
@@ -357,7 +366,7 @@ def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: flo
                        f"floors: {n} windows / {k} sources < {terms.min_target_windows} / "
                        f"{terms.min_target_clusters}", "", faults), None
     st = disguised_stat(live, fams, w=public_weight, alpha=terms.alpha, B=terms.bootstrap_B,
-                        seed=f"{seed}|disguise")
+                        seed=f"{seed}|disguise", crown_alpha=crown_alpha)
     guard_ok = st["pub_lcb"] >= -terms.tau_public
     reason = "" if guard_ok else f"disguised public LCB {st['pub_lcb']:.4f} < -{terms.tau_public}"
     if live_guard_tau is not None and float(live_guard_tau) >= 0.0 \
@@ -426,8 +435,10 @@ def _f(x):
 def job_record(*, mode_: str, key: str, job: Mapping, signed, rule, stat: Mapping | None,
                counts: Mapping, floor: Mapping | None, error: str = "") -> dict:
     """One job's record (plain JSON): the signed verdict, the rule's verdict,
-    the per-family numbers, the copy counts and the floor diagnostic."""
-    return {"schema": SCHEMA, "mode": mode_, "job_key": key,
+    the per-family numbers, the copy counts and the floor diagnostic; with
+    the crown multiplicity (owner 2026-12-31) its plan-time ``m`` and
+    ``alpha_eff`` (``multiplicity``; absent when the job carries none)."""
+    rec = {"schema": SCHEMA, "mode": mode_, "job_key": key,
             "settlement": int(job["settlement"]), "entry_digest": str(job["entry_digest"]),
             "king_digest": str(job["king_digest"]), "signed": _v(signed), "rule": _v(rule),
             "would_change": (None if rule is None or signed is None
@@ -438,6 +449,10 @@ def job_record(*, mode_: str, key: str, job: Mapping, signed, rule, stat: Mappin
                                                for k, v in stat.items()},
             "copies": {str(k): int(v) for k, v in sorted(counts.items())},
             "floor": floor, "error": error}
+    mult = job.get("multiplicity")
+    if isinstance(mult, Mapping):
+        rec["multiplicity"] = dict(mult)
+    return rec
 
 
 def record_dir(state_dir) -> Path:
@@ -478,13 +493,20 @@ def log_job_record(rec: Mapping) -> None:
     s, r = rec.get("signed") or {}, rec.get("rule") or {}
     st = rec.get("stat") or {}
     by = st.get("by_family") or {}
-    log.info("laneb_disguise mode=%s key=%s signed_passed=%s signed_lcb=%s rule_passed=%s "
-             "rule_lcb=%s rule_pub_gain=%s rule_pub_lcb=%s by_family=%s copies=%s "
-             "would_change=%s error=%s", rec.get("mode"), str(rec.get("job_key"))[:40],
-             s.get("passed"), _r(s.get("target_lcb")), r.get("passed"), _r(r.get("target_lcb")),
-             _r(r.get("public_gain")), _r(r.get("public_lcb")),
-             {f: [n, _r(m)] for f, (n, m) in sorted(by.items())}, rec.get("copies"),
-             rec.get("would_change"), rec.get("error") or "")
+    fmt = ("laneb_disguise mode=%s key=%s signed_passed=%s signed_lcb=%s rule_passed=%s "
+           "rule_lcb=%s rule_pub_gain=%s rule_pub_lcb=%s by_family=%s copies=%s "
+           "would_change=%s error=%s")
+    args = [rec.get("mode"), str(rec.get("job_key"))[:40],
+            s.get("passed"), _r(s.get("target_lcb")), r.get("passed"), _r(r.get("target_lcb")),
+            _r(r.get("public_gain")), _r(r.get("public_lcb")),
+            {f: [n, _r(m)] for f, (n, m) in sorted(by.items())}, rec.get("copies"),
+            rec.get("would_change"), rec.get("error") or ""]
+    mult = rec.get("multiplicity")
+    if isinstance(mult, Mapping):
+        # owner 2026-12-31: the crown multiplicity (absent = the line as before)
+        fmt += " m=%s alpha_eff=%s"
+        args += [mult.get("m"), mult.get("alpha_eff")]
+    log.info(fmt, *args)
 
 
 def _r(v):
