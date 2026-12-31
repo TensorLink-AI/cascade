@@ -68,6 +68,31 @@ def _close(a: float | None, b: float | None) -> bool:
     return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
 
 
+def same_rederived(got: object, want: object) -> bool:
+    """A re-derived record (e.g. MarketCast ``vs_holder``) equals the signed
+    one: floats within :func:`_close` (rel 1e-9, abs 1e-12; NaN == NaN),
+    recursively through dicts and lists/tuples; everything else EXACT: ints
+    (``n``), strings (pointers, hotkeys) and bools, including the bools
+    decided from those floats (``beats`` / ``passed``), so a verdict flip
+    still FAILs. A float-summation-order difference between the signer's
+    CPU/BLAS and this one (ULP-level, 2026-12-31 lane C round
+    5781063554291075379: ``lcb`` off by 8e-17) is not a divergence."""
+    if isinstance(got, bool) or isinstance(want, bool):
+        return type(got) is type(want) and got == want
+    if isinstance(got, float) or isinstance(want, float):
+        if not (isinstance(got, (int, float)) and isinstance(want, (int, float))):
+            return False
+        if math.isnan(got) or math.isnan(want):
+            return math.isnan(got) and math.isnan(want)
+        return _close(float(got), float(want))
+    if isinstance(got, dict) and isinstance(want, dict):
+        return got.keys() == want.keys() and all(same_rederived(got[k], want[k]) for k in got)
+    if isinstance(got, (list, tuple)) and isinstance(want, (list, tuple)):
+        return len(got) == len(want) and all(
+            same_rederived(a, b) for a, b in zip(got, want, strict=True))
+    return type(got) is type(want) and got == want
+
+
 def _bootstrap_seed(recorded: str) -> int | str:
     """The seed as ``evaluate_round`` saw it: the live loop passes an int, so a
     digit-string round-trips back to int; anything else stays a string (both
@@ -4908,7 +4933,7 @@ def check_marketcast(receipt: RoundReceipt, cfg: ChainConfig,
                                f"was {hrow.get('trained_pointer')}")
         vs_want = holder_gain(ent, mc, k=int(r.get("k", 1) or 1),
                               seed=f"{m.get('round', '')}|{r.get('hotkey')}|{r.get('target')}")
-        if (vs_want or None) != (m.get("vs_holder") or None):
+        if not same_rederived(vs_want or None, m.get("vs_holder") or None):
             return _fail(name, f"{who}: vs_holder {m.get('vs_holder')} but the rows re-derive "
                                f"{vs_want}")
         if stage == "duplicate":
