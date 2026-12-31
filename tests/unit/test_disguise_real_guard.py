@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 
 from cascade.shared import disguise as D
+from cascade.shared import disguise_real_guard as RG
+from cascade.validator import lane_d_real_guard as LG
 
 HASH = "0x" + "44" * 32
 
@@ -28,15 +30,15 @@ HASH = "0x" + "44" * 32
 def test_the_edge_is_the_duels_timestral_unit_with_timestral_at_zero():
     ref = ([1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0])
     # s = sqrt(crps * mase): 0.9 (10% better), 1.0 (Timestral), 1.5, 30 (clipped)
-    e = D.real_edge([0.81, 1.0, 2.25, 900.0], [1.0, 1.0, 1.0, 1.0], *ref)
+    e = RG.real_edge([0.81, 1.0, 2.25, 900.0], [1.0, 1.0, 1.0, 1.0], *ref)
     assert e == pytest.approx([0.1, 0.0, -0.5, -D.X_CLIP])
     # the same number as the duel's statistic with Timestral as the bar (y_T = 0)
     x = D.timestral_x(ref, ([0.81], [1.0]), ([1.0], [1.0]))
     assert float(x[0]) == pytest.approx(0.1)
     # a challenger's non-finite score: NaN (the window leaves the guard)
-    assert np.isnan(D.real_edge([np.nan], [1.0], [1.0], [1.0])[0])
+    assert np.isnan(RG.real_edge([np.nan], [1.0], [1.0], [1.0])[0])
     # Timestral nailing the window: the unit is floored by the challenger's own score
-    assert D.real_edge([1.0], [1.0], [1e-9], [1e-9])[0] == pytest.approx(-D.X_CLIP)
+    assert RG.real_edge([1.0], [1.0], [1e-9], [1e-9])[0] == pytest.approx(-D.X_CLIP)
 
 
 def test_the_lcb_is_the_public_halfs_cluster_bootstrap_on_the_linear_scale():
@@ -45,7 +47,7 @@ def test_the_lcb_is_the_public_halfs_cluster_bootstrap_on_the_linear_scale():
     rng = np.random.default_rng(0)
     x = rng.normal(0.02, 0.1, 400)
     cl = [f"src{i % 7}|ds{i % 3}" for i in range(400)]
-    got = D.cluster_lcb(x, cl, alpha=0.05, B=500, seed="s")
+    got = RG.cluster_lcb(x, cl, alpha=0.05, B=500, seed="s")
     assert got == pytest.approx(linear_lcb(x, cl, alpha=0.05, B=500, seed="s"), abs=1e-12)
     assert got < float(np.mean(x))
 
@@ -61,17 +63,17 @@ def _edges(n, copy, raw, clusters=12):
 
 def test_the_guard_blocks_only_when_the_copies_edge_beats_the_raw_edge_by_tau():
     ce, re_, cl, order = _edges(200, copy=0.15, raw=0.0)
-    got = D.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
+    got = RG.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
     assert got["status"] == "judged" and got["n"] == 200 and got["k"] == 1000
     assert got["delta"] == pytest.approx(0.15, abs=0.01) and got["lcb"] > 0.05
     assert got["would_block"] is True and got["clusters"] == 12
     # a memoriser of the raw windows only gains on the raw edge: never blocked
     ce, re_, cl, order = _edges(200, copy=0.0, raw=0.4)
-    got = D.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
+    got = RG.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
     assert got["delta"] < 0 and got["would_block"] is False
     # consistent on both: never blocked
     ce, re_, cl, order = _edges(200, copy=0.1, raw=0.1)
-    assert not D.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="enforce", B=300,
+    assert not RG.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="enforce", B=300,
                             seed="a")["would_block"]
 
 
@@ -79,10 +81,10 @@ def test_the_guard_takes_the_first_k_usable_parents_in_order():
     ce, re_, cl, order = _edges(50, copy=0.1, raw=0.0)
     re_[order[0]] = float("nan")              # no raw score: skipped
     ce[order[1]] = [float("nan")]             # no copy score: skipped
-    got = D.real_guard(ce, re_, cl, order, k=10, tau=0.05, mode="shadow", B=100, seed="a",
+    got = RG.real_guard(ce, re_, cl, order, k=10, tau=0.05, mode="shadow", B=100, seed="a",
                        min_clusters=1)
     assert got["n"] == 10
-    few = D.real_guard(ce, re_, cl, order[:3], k=10, tau=0.05, mode="shadow", B=100, seed="a",
+    few = RG.real_guard(ce, re_, cl, order[:3], k=10, tau=0.05, mode="shadow", B=100, seed="a",
                        min_clusters=1)
     assert few["status"] == "too_few" and few["n"] == 1 and few["would_block"] is False
 
@@ -94,31 +96,31 @@ def test_too_few_clusters_is_never_a_block():
     ce = {"a": [0.06], "b": [0.06]}
     re_ = {"a": 0.0, "b": 0.0}
     cl = {"a": "src|ds", "b": "src|ds"}
-    got = D.real_guard(ce, re_, cl, ["a", "b"], k=10, tau=0.05, mode="enforce", B=200,
+    got = RG.real_guard(ce, re_, cl, ["a", "b"], k=10, tau=0.05, mode="enforce", B=200,
                        seed="a")
     assert got["status"] == "too_few" and got["would_block"] is False
     assert got["n"] == 2 and got["clusters"] == 1
-    assert got["min_clusters"] == D.REAL_GUARD_MIN_CLUSTERS == 10
+    assert got["min_clusters"] == RG.REAL_GUARD_MIN_CLUSTERS == 10
     # the floor is the caller's (lane B: its public half's min_target_clusters)
     ce, re_, cl, order = _edges(40, copy=0.15, raw=0.0, clusters=4)
-    assert D.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
+    assert RG.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
                         min_clusters=5)["status"] == "too_few"
-    assert D.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
+    assert RG.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
                         min_clusters=4)["would_block"] is True
 
 
 def test_the_edge_is_nan_where_timestral_has_no_usable_score():
     """Audit of #1166 (LOW): Timestral NaN or <= 0 on a window: no unit, NaN."""
-    e = D.real_edge([1.0] * 5, [1.0] * 5, [np.nan, 0.0, -1.0, 1.0, np.inf],
+    e = RG.real_edge([1.0] * 5, [1.0] * 5, [np.nan, 0.0, -1.0, 1.0, np.inf],
                     [1.0, 1.0, 1.0, 0.0, 1.0])
     assert np.isnan(e).all()
-    assert D.real_edge([0.81], [1.0], [1.0], [1.0])[0] == pytest.approx(0.1)
+    assert RG.real_edge([0.81], [1.0], [1.0], [1.0])[0] == pytest.approx(0.1)
 
 
 @pytest.mark.parametrize("fn, bad", [
-    (D.check_real_guard_mode, "on"), (D.check_real_guard_k, 0), (D.check_real_guard_k, 1.5),
-    (D.check_real_guard_k, True), (D.check_real_guard_tau, -0.1),
-    (D.check_real_guard_tau, float("nan")), (D.check_real_guard_tau, 1.0)])
+    (RG.check_real_guard_mode, "on"), (RG.check_real_guard_k, 0), (RG.check_real_guard_k, 1.5),
+    (RG.check_real_guard_k, True), (RG.check_real_guard_tau, -0.1),
+    (RG.check_real_guard_tau, float("nan")), (RG.check_real_guard_tau, 1.0)])
 def test_bad_guard_values_are_refused(fn, bad):
     with pytest.raises(ValueError):
         fn(bad)
@@ -418,7 +420,7 @@ def test_lane_b_timestral_windows_hold_the_copies_then_the_guard_parents():
     ctx = type("C", (), {"cfg": cfg, "block_hash": HASH})()
     pos = guard_positions(ctx, {}, ordered)
     assert len(pos) == 3 and all(ordered[i][0] == "public" for i in pos)
-    want = sorted((f"p{i}" for i in range(4)), key=lambda p: D.real_guard_rank(HASH, p))[:3]
+    want = sorted((f"p{i}" for i in range(4)), key=lambda p: RG.real_guard_rank(HASH, p))[:3]
     assert [ordered[i][1]["window_id"] for i in pos] == want
     got = tim_windows(ctx, {}, ordered)
     assert [w["window_id"] for w in got] == [w["window_id"] for w in dis] + want
@@ -476,15 +478,15 @@ def test_lane_d_off_sends_the_same_spec_and_the_retro_never_takes_the_guard():
 
     off = _ld()
     spec = LD.disguise_request(off, contexts=[4096], block_hash=HASH)
-    assert LD.with_real_guard(spec, off) is spec
+    assert LG.with_real_guard(spec, off) is spec
     on = _ld(disguise_real_guard="shadow", disguise_real_guard_k=12)
-    got = LD.with_real_guard(LD.disguise_request(on, contexts=[4096], block_hash=HASH), on)
-    assert got == {**spec, LD.REAL_GUARD_KEY: 12}
+    got = LG.with_real_guard(LD.disguise_request(on, contexts=[4096], block_hash=HASH), on)
+    assert got == {**spec, LG.REAL_GUARD_KEY: 12}
     assert LD.check_disguise_request(LD.host_spec(got)) is not None
     with pytest.raises(ValueError):
-        LD.check_disguise_request({**LD.host_spec(got), LD.REAL_GUARD_KEY: 0})
+        LD.check_disguise_request({**LD.host_spec(got), LG.REAL_GUARD_KEY: 0})
     # the retro's spec is disguise_request's own (no guard key)
-    assert LD.REAL_GUARD_KEY not in LD.disguise_request(on, contexts=[4096], block_hash=HASH)
+    assert LG.REAL_GUARD_KEY not in LD.disguise_request(on, contexts=[4096], block_hash=HASH)
 
 
 def test_lane_d_eval_host_adds_the_raw_parents_only_for_whoever_asks_them():
@@ -499,23 +501,23 @@ def test_lane_d_eval_host_adds_the_raw_parents_only_for_whoever_asks_them():
     cfg = _ld(disguise_real_guard="shadow", disguise_real_guard_k=4,
               disguise_windows_per_family=6, disguise_min_per_family=2)
     base = LD.host_spec(LD.disguise_request(cfg, contexts=[4096]))
-    spec = LD.host_spec(LD.with_real_guard(LD.disguise_request(cfg, contexts=[4096]), cfg))
+    spec = LD.host_spec(LG.with_real_guard(LD.disguise_request(cfg, contexts=[4096]), cfg))
     ps = _parents(30)
     fc = honest_forecaster(BUILTIN[TIMESTRAL], device="cpu", forecast=_fake)
     b0 = A.aug_scores_entry(fc, parents_of=lambda: ps, spec=base, block_hash=HASH,
                             key="a" * 64, context=256)
     b1 = A.aug_scores_entry(fc, parents_of=lambda: ps, spec=spec, block_hash=HASH,
                             key="b" * 64, context=256)
-    raw = [r for r in b1["rows"] if r["aug_family"] == D.REAL_GROUP]
+    raw = [r for r in b1["rows"] if r["aug_family"] == RG.REAL_GROUP]
     assert len(raw) == 4 and b1["windows"] == b0["windows"] + 4
     # the same copies, the same rows
-    assert [r for r in b1["rows"] if r["aug_family"] != D.REAL_GROUP] == b0["rows"]
+    assert [r for r in b1["rows"] if r["aug_family"] != RG.REAL_GROUP] == b0["rows"]
     # the first k parents of the copies in parent-rank order, scored AS THEY ARE
     copied = {r["parent"] for r in b0["rows"]}
     want = sorted(copied, key=lambda p: parent_rank(HASH, p))[:4]
     assert sorted(r["parent"] for r in raw) == sorted(want)
-    assert all(r["window_id"] == LD.copy_id(r["parent"], D.REAL_GROUP) for r in raw)
-    wins = LD.real_guard_windows(ps, [{"parent": p} for p in copied], block_hash=HASH, k=4)
+    assert all(r["window_id"] == LD.copy_id(r["parent"], RG.REAL_GROUP) for r in raw)
+    wins = LG.real_guard_windows(ps, [{"parent": p} for p in copied], block_hash=HASH, k=4)
     by = {p["window_id"]: p for p in ps}
     for w in wins:
         assert w["history"] is by[w["parent"]]["history"]
@@ -530,7 +532,7 @@ def test_lane_d_eval_host_adds_the_raw_parents_only_for_whoever_asks_them():
     cache = _Cache()
     A.aug_scores_entry(fc, parents_of=lambda: ps, spec=spec, block_hash=HASH, key="c" * 64,
                        context=256, cut_cache=cache)
-    assert not any(w["aug_family"] == D.REAL_GROUP for w in cache.got["c" * 64][0])
+    assert not any(w["aug_family"] == RG.REAL_GROUP for w in cache.got["c" * 64][0])
 
     def gone():
         raise RuntimeError("aug_no_cut")
@@ -571,16 +573,16 @@ def test_lane_d_box_asks_the_raw_parents_of_the_reference_only():
     for mode in ("off", "shadow"):
         cfg = _ld(disguise_real_guard=mode)
         host = _Host()
-        spec = LD.with_real_guard(LD.disguise_request(cfg, contexts=[4096], block_hash=HASH),
+        spec = LG.with_real_guard(LD.disguise_request(cfg, contexts=[4096], block_hash=HASH),
                                   cfg)
         _src(cfg, host)._disguise_half(spec, ["e", "k"], [], {"e": 4096, "k": 4096},
                                        {ref: 4096}, **kw)
         sent = dict(host.asked)
         if mode == "off":
             assert all(v == LD.host_spec(spec) for v in sent.values())
-            assert not any("score_groups" in v or LD.REAL_GUARD_KEY in v for v in sent.values())
+            assert not any("score_groups" in v or LG.REAL_GUARD_KEY in v for v in sent.values())
         else:
-            assert sent[ref] == LD.host_spec(spec) and LD.REAL_GUARD_KEY in sent[ref]
+            assert sent[ref] == LD.host_spec(spec) and LG.REAL_GUARD_KEY in sent[ref]
             for dg in ("e", "k"):
                 assert sent[dg] == {**LD.host_spec(spec),
                                     "score_groups": list(LD.groups_of(cfg, spec))}
@@ -593,7 +595,7 @@ def test_lane_d_box_asks_the_raw_parents_of_the_reference_only():
 def two_clusters(monkeypatch):
     """The lane D record fixture holds 2 clusters (one source, two families):
     the guard's cluster floor lowered to match (the floor: its own test)."""
-    monkeypatch.setattr(D, "REAL_GUARD_MIN_CLUSTERS", 2)
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
 
 
 def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True, nan_raw=(),
@@ -608,8 +610,8 @@ def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True, nan_r
     ref = LD.floor_digest(cfg)
     if raw:
         dis_in["replies"][ref]["rows"] += [
-            {"window_id": LD.copy_id(w["window_id"], D.REAL_GROUP), "parent": w["window_id"],
-             "source": w["source"], "family": w["family"], "aug_family": D.REAL_GROUP,
+            {"window_id": LD.copy_id(w["window_id"], RG.REAL_GROUP), "parent": w["window_id"],
+             "source": w["source"], "family": w["family"], "aug_family": RG.REAL_GROUP,
              "crps": ref_raw * (1 + 0.01 * i), "mase": ref_raw * (1 + 0.01 * i)}
             for i, w in enumerate(pub["windows"])]
     scores = {dg: {"rmisc": [{"window_id": w["window_id"], "family": w["family"],
@@ -621,7 +623,7 @@ def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True, nan_r
                             bars=["k"])
     judged = {"cohorts": [{"index": 0, "king_digest": "k", "members": ["e"],
                            "window_ids": []}]}
-    return LD.real_guard_records(judged=judged, dpub=dpub, dis_in=dis_in,
+    return LG.real_guard_records(judged=judged, dpub=dpub, dis_in=dis_in,
                                  public_scores={"scores": scores}, cfg=cfg, king_d="k",
                                  block_hash=HASH, boundary=7)
 

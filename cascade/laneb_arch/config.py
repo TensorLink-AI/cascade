@@ -675,10 +675,12 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         check_hidden_k,
         check_margin,
         check_mode,
+        check_retro_seeds,
+    )
+    from ..shared.disguise_real_guard import (
         check_real_guard_k,
         check_real_guard_mode,
         check_real_guard_tau,
-        check_retro_seeds,
     )
 
     out = []

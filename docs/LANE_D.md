@@ -929,6 +929,10 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   are unchanged, and `off` asks and records nothing. The keys stay out of
   the judge request (`_JUDGE_SKIP_FIELDS`). Extra eval-host cost: Timestral
   on up to `k` more windows per settlement (~0.03 s each on the 4090).
+  Code: `cascade/validator/lane_d_real_guard.py` and
+  `cascade/shared/disguise_real_guard.py`, imported only when the guard is
+  on, so `off` compiles and allocates nothing new in the box's settlement
+  step (the W-E2E box heap budget).
 - **The retro.** On `disguise_retro_seeds = 3` seeds, each seed = the public
   copies + that seed's hidden draw; a crown stands only on a majority
   (`>= 2/3`). After the flip, one seed per settlement.

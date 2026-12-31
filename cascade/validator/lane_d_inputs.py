@@ -1124,15 +1124,18 @@ class LaneDInputsSource:
                 if w["window_id"] not in {x["window_id"] for x in dropped.get(d["source"], [])}]
                 for d in draws}
         from .lane_d_aug_adaptive import adaptive_mode
-        from .lane_d_disguise import disguise_request, with_real_guard
+        from .lane_d_disguise import disguise_request
 
         augx = adaptive_mode(self.cfg.lane_d) != "off"
         # owner 2026-12-29 ~13:00: the settlement's hidden draw (ONE seed) rides
-        # the spec; the retro's seeds are its own pinned spec (_retro_half).
-        # Owner 2026-12-31: the real-data guard's raw parents (off: unchanged)
-        dspec = with_real_guard(disguise_request(self.cfg.lane_d, contexts=armed,
-                                                 block_hash=block_hash, seeds=1),
-                                self.cfg.lane_d)
+        # the spec; the retro's seeds are its own pinned spec (_retro_half)
+        dspec = disguise_request(self.cfg.lane_d, contexts=armed, block_hash=block_hash,
+                                 seeds=1)
+        if str(getattr(self.cfg.lane_d, "disguise_real_guard", "off") or "off") != "off":
+            # owner 2026-12-31: the real-data guard's raw parents (off: nothing)
+            from .lane_d_real_guard import with_real_guard
+
+            dspec = with_real_guard(dspec, self.cfg.lane_d)
         if aug is None and not augx and dspec is None:
             return idx, {"scores": scores, "dropped": dropped}
         out = {"scores": scores, "dropped": dropped}
@@ -1193,23 +1196,18 @@ class LaneDInputsSource:
         ``enforce`` any other failure of a JUDGED digest refuses the inputs
         (``public_unavailable``, retried); extra models and shadow only
         record it."""
-        from .lane_d_disguise import (
-            REAL_GUARD_KEY,
-            enforced,
-            floor_digest,
-            groups_of,
-            host_spec,
-        )
+        from .lane_d_disguise import enforced, floor_digest, host_spec
 
         enforce = enforced(self.cfg.lane_d)
         ask = getattr(self._eval_host, "aug_scores", None)
         sent = host_spec(spec)
         # owner 2026-12-31 (the real-data guard): only the reference scores the
-        # raw parents; every other model's call names its copy groups (the same
-        # copies, the same rows as without the guard)
-        ref_dg = floor_digest(self.cfg.lane_d)
-        sent_models = ({**sent, "score_groups": list(groups_of(self.cfg.lane_d, spec))}
-                       if sent.get(REAL_GUARD_KEY) else sent)
+        # raw parents; every other model's call names its copy groups
+        ref_dg, models_sent = floor_digest(self.cfg.lane_d), sent
+        if sent.get("real_guard_k"):
+            from .lane_d_disguise import groups_of
+
+            models_sent = {**sent, "score_groups": list(groups_of(self.cfg.lane_d, spec))}
         if spec.get("hidden") is None and spec.get("hidden_why") not in (None, "off"):
             log.warning("lane_d_disguise_hidden_off %s", spec.get("hidden_why"))
         replies: dict[str, dict] = {}
@@ -1223,7 +1221,7 @@ class LaneDInputsSource:
             if not callable(ask):
                 errors[dg], codes[dg] = "the eval host cannot score aug windows", "unsupported"
                 continue
-            mine = sent if dg == ref_dg else sent_models
+            mine = sent if dg == ref_dg else models_sent
             ckey = self._dis_cache_key(dg, int(ctx[dg]), horizon, draws, block_hash, cap,
                                        keep, mine)
             got = self._dis_cache_load(block_hash, ckey)

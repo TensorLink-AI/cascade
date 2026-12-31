@@ -549,7 +549,7 @@ def timestral_allowance_s(n_windows: int) -> float:
 def real_guard_active(cfg) -> str:
     """Owner 2026-12-31 (:mod:`cascade.shared.disguise` THE REAL-DATA GUARD):
     ``""`` when the guard runs on this config, else why not (``off`` included)."""
-    from ..shared.disguise import real_guard_mode
+    from ..shared.disguise_real_guard import real_guard_mode
 
     if real_guard_mode(cfg) == "off":
         return "off"
@@ -567,7 +567,7 @@ def guard_positions(ctx, job: Mapping, ordered) -> list[int]:
     (:func:`cascade.shared.disguise.real_guard_rank`); ``[]`` when the guard
     does not run (:func:`real_guard_active`) or for a retro / reference job.
     Deterministic in the job's windows: the request and the verdict agree."""
-    from ..shared.disguise import REAL_GUARD_K, real_guard_rank
+    from ..shared.disguise_real_guard import REAL_GUARD_K, real_guard_rank
 
     if job.get("role") or real_guard_active(ctx.cfg):
         return []
@@ -2100,7 +2100,7 @@ class _Disguise:
         nothing recorded."""
         from dataclasses import replace
 
-        from ..shared import disguise as SD
+        from ..shared import disguise_real_guard as SD
 
         cfg = self.ctx.cfg
         gm = SD.real_guard_mode(cfg)
@@ -2153,7 +2153,7 @@ class _Disguise:
         ``ordered``). A raw parent the model did not score finitely (its own
         forecast) is its loss, ``-log 2``; a window without a usable
         Timestral score leaves the guard."""
-        from ..shared import disguise as SD
+        from ..shared import disguise_real_guard as SD
         from .stats import _Scorer
 
         def score(w, h, f):

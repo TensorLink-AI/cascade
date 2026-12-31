@@ -568,17 +568,12 @@ def _disguise(ld: dict) -> dict:
         DISGUISE_MARGIN,
         HIDDEN_K,
         MAX_WINDOWS_PER_FAMILY,
-        REAL_GUARD_K,
-        REAL_GUARD_TAU,
         RETRO_SEEDS,
         check_families,
         check_floor_reference,
         check_hidden_k,
         check_margin,
         check_mode,
-        check_real_guard_k,
-        check_real_guard_mode,
-        check_real_guard_tau,
         check_retro_seeds,
     )
 
@@ -597,9 +592,7 @@ def _disguise(ld: dict) -> dict:
         margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
         hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
         seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
-        guard = check_real_guard_mode(guard, allowed=("off", "shadow"))
-        guard_k = check_real_guard_k(ld.get("disguise_real_guard_k", REAL_GUARD_K))
-        guard_tau = check_real_guard_tau(ld.get("disguise_real_guard_tau", REAL_GUARD_TAU))
+        guard, guard_k, guard_tau = _real_guard(ld, guard)
     except ValueError as e:
         raise ValueError(f"[lane_d] {e}") from e
     if mode != "off" and not ref:
@@ -643,6 +636,26 @@ def _disguise(ld: dict) -> dict:
                                                 hi=10_800),
             "disguise_real_guard": guard, "disguise_real_guard_k": guard_k,
             "disguise_real_guard_tau": guard_tau}
+
+
+def _real_guard(ld: dict, guard) -> tuple:
+    """``(disguise_real_guard, _k, _tau)`` (owner 2026-12-31): the defaults
+    when no key is set (nothing imported), else checked
+    (:mod:`cascade.shared.disguise_real_guard`)."""
+    keys = ("disguise_real_guard", "disguise_real_guard_k", "disguise_real_guard_tau")
+    if not any(k in ld for k in keys):
+        return "off", 1000, 0.05
+    from ..disguise_real_guard import (
+        REAL_GUARD_K,
+        REAL_GUARD_TAU,
+        check_real_guard_k,
+        check_real_guard_mode,
+        check_real_guard_tau,
+    )
+
+    return (check_real_guard_mode(guard, allowed=("off", "shadow")),
+            check_real_guard_k(ld.get("disguise_real_guard_k", REAL_GUARD_K)),
+            check_real_guard_tau(ld.get("disguise_real_guard_tau", REAL_GUARD_TAU)))
 
 
 def _honest_panel(raw) -> tuple:

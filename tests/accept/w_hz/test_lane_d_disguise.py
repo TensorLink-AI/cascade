@@ -790,9 +790,9 @@ def test_r_the_real_data_guard_in_shadow_signs_what_off_signs(tmp_path, monkeypa
     # the fixture's public half holds 6 <source>|<family> clusters (2 x 3):
     # the guard's cluster floor (10, tests/unit/test_disguise_real_guard.py)
     # is lowered so the guard computes here
-    from cascade.shared import disguise as D
+    from cascade.shared import disguise_real_guard as RG
 
-    monkeypatch.setattr(D, "REAL_GUARD_MIN_CLUSTERS", 2)
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
     lv = {"alice": 0.9}
     off, _st, e = _run(tmp_path / "off", monkeypatch, mode="shadow", dis_level=lv, raw_ref=1.3)
     sh, _st, _ = _run(tmp_path / "sh", monkeypatch, mode="shadow", dis_level=lv, raw_ref=1.3,
@@ -823,9 +823,9 @@ def test_s_the_real_data_guard_beside_the_enforced_disguise_keeps_the_signed_hal
     # the fixture's public half holds 6 <source>|<family> clusters (2 x 3):
     # the guard's cluster floor (10, tests/unit/test_disguise_real_guard.py)
     # is lowered so the guard computes here
-    from cascade.shared import disguise as D
+    from cascade.shared import disguise_real_guard as RG
 
-    monkeypatch.setattr(D, "REAL_GUARD_MIN_CLUSTERS", 2)
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
     reps = {}
     for name, guard in (("off", "off"), ("sh", "shadow")):
         lv = {"king": 1.0, "alice": 1.0}
