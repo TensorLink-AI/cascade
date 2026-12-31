@@ -1267,6 +1267,21 @@ def _mark_bad(provider, pod: PodHandle) -> None:
             _log.warning("lane B arch: mark_bad %s failed: %s", pod.pod_id, e)
 
 
+def _inflight(tr) -> str:
+    """A re-attached pod's detached job (:meth:`.pod.Transport.run_state`):
+    ``"running"`` / ``"done"`` when one is live or exited 0, else ``""`` (none,
+    a failed one, an unreachable pod, or a transport without the probe: the
+    job is pushed and launched as before)."""
+    probe = getattr(tr, "run_state", None)
+    if not callable(probe):
+        return ""
+    try:
+        st = probe()
+    except PodInfraError:
+        return ""
+    return "running" if st == "running" else "done" if st == 0 else ""
+
+
 def _scrub(ctx: JobContext, pod: PodHandle, key: str) -> None:
     """Owner 2026-12-26 (a third-party Lium host can copy what it holds):
     delete the entry and any private king files from the judge pod before
@@ -1584,6 +1599,7 @@ def run_job(ctx: JobContext, key: str) -> str:
     if rec.get("pod_id") and not rec.get("terminated"):
         pod = PodHandle.from_record(rec)                         # re-attach
         emit("reattach", "info", key)
+    reattached = pod is not None
     tmp = Path(tempfile.mkdtemp(prefix="laneb_arch_job_", dir=str(ctx.work)))
     defence = is_defence(job)
     disk = None
@@ -1666,9 +1682,14 @@ def run_job(ctx: JobContext, key: str) -> str:
             ctx.persist()
         emit("rent", "ok", key, sku=getattr(pod, "sku", "") or ctx.cfg.pod_sku)
         tr = ctx.transport(pod)
+        # 2026-12-31 (detached runs, .pod): a re-attached pod whose job is still
+        # running (or finished cleanly) is never pushed over: re-pushing the
+        # code / request under a live run could break it mid-flight
+        inflight = _inflight(tr) if reattached else ""
         bundle, head = ctx.code_bundle()
         try:
-            tr.push_code(bundle, head)
+            if not inflight:
+                tr.push_code(bundle, head)
             ident = check_hello(tr.hello(), expected_git_head=ctx.expected_git_head,
                                 expected_package_hash=ctx.expected_package_hash, cfg=ctx.cfg,
                                 expected_sku=getattr(pod, "sku", ""))
@@ -1681,8 +1702,9 @@ def run_job(ctx: JobContext, key: str) -> str:
             raise
         emit("handshake", "ok", key, code=ident["pod_code_hash"][:12])
         led.stage(key, "push")
-        tr.push_dir(tmp / "req", "req")
-        emit("push", "ok", key)
+        if not inflight:
+            tr.push_dir(tmp / "req", "req")
+        emit("push", "ok", key, **({"reattached_run": inflight} if inflight else {}))
         led.stage(key, "run")
         ctx.persist()
         # shadow disguised copies (owner direction 2026-12-29): the pod skips
