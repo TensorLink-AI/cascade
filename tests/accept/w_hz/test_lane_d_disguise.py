@@ -213,12 +213,16 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
 
         replies = {}
         labs = labels(hidden)
+        # the box's own spec (owner 2026-12-31: disguise_public_k of the
+        # families, drawn from the block hash; 0 = every family): the eval
+        # host builds only these families' copies
+        fams = LD.public_families(cfg, block_hash)
         for dg, f in dis.items():
             rr = [{"window_id": LD.copy_id(w["window_id"], fam), "parent": w["window_id"],
                    "source": d["source"], "family": w["family"], "aug_family": fam,
                    "crps": None if f is None else _base(w["window_id"]) * f,
                    "mase": None if f is None else _base(w["window_id"]) * f}
-                  for d in draws for w in d["windows"] for fam in FAMS]
+                  for d in draws for w in d["windows"] for fam in fams]
             for lab in labs:
                 hf = (hidden_level or {}).get(dg, {}).get(lab, f)
                 rr += [{"window_id": LD.copy_id(w["window_id"], lab),
@@ -235,11 +239,13 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                        for d in draws for w in d["windows"]]
             replies[dg] = {"schema": A.AUG_REPLY_SCHEMA, "ok": True, "windows": len(rr),
                            "rows": rr}
-        out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
+        out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "families": list(fams),
+                                    "hidden": hidden},
                            "replies": replies, "errors": {}, "codes": {}}
         # re-audit N3: the retro's own pinned, fully scored copies (here the
         # same copy set, as the box's resumable _retro_half hands it over)
-        out["disguise_retro"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "hidden": hidden},
+        out["disguise_retro"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "families": list(fams),
+                                          "hidden": hidden},
                                  "replies": replies, "errors": {}, "codes": {},
                                  "complete": True, "pending": [], "absent": {},
                                  "pin": {"boundary": 0, "block_hash": block_hash}}
@@ -848,3 +854,94 @@ def test_s_the_real_data_guard_beside_the_enforced_disguise_keeps_the_signed_hal
     got = _old(tmp_path / "o", sh.report)
     assert got["burn"] is None and got["transient"] == "", got
     assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
+
+
+# ── owner 2026-12-31: 1 public family drawn + 6 hidden, and all hidden ─────
+
+# every lane D checker a satellite may run (the frozen 09f19baa first)
+SATELLITE_RELEASES = ("09f19baa", "890fe6d1", "0445a442")
+
+
+def _old_at(tmp, report, release: str) -> dict:
+    _has(release)
+    tmp = Path(tmp)
+    tmp.mkdir(parents=True, exist_ok=True)
+    tree = old_tree(tmp, release)
+    from tests.accept.w_hz.helpers import BAND_RAW, LIVE_ONLY
+
+    raw = old_raw(**PUB) if release == "09f19baa" else {**BAND_RAW, **LIVE_ONLY, **PUB}
+    return run_old_checker(tree, report, raw, fixture_key("signer").ss58_address, tmp)
+
+
+def _groups_run(tmp_path, monkeypatch, k: int = 6, **over):
+    """The flip (3 hidden seeds of ``k``) then the next settlement (1 seed of
+    ``k``) under ``over``; both signed reports."""
+    lv = {"king": 1.0, "alice": 1.0}
+    s0, _st0, _e = _run(tmp_path, monkeypatch, dis_level=lv, disguise_hidden_k=k,
+                        hidden=_hidden_spec(3, k=k), **over)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.9},
+                     disguise_hidden_k=k, hidden=_hidden_spec(1, k=k), **over)
+    return s0.report, s1.report, st, e
+
+
+def _check_signed(tmp_path, monkeypatch, reports, want_pub: tuple, release: str) -> None:
+    """The signed reports' shape, then every released checker: no burn, no
+    transient, and no finding the LIVE arming's reports (tsmix + tirex, 4
+    hidden, every family) do not also get (the flip's public half is the
+    drawn one as is, so its findings are the harness's, the same both ways)."""
+    from cascade.shared.disguise import encoded_rows_problems
+
+    rep0, rep1 = reports
+    base = _groups_run(tmp_path / "live", monkeypatch, k=4)[:2]
+    hid = {f"h0.{j}" for j in range(6)}
+    ext = rep1["extensions"]["disguise"]
+    assert set(ext["families"]) == set(want_pub) | hid
+    assert len(set(ext["families"].values())) == 1               # every group the same count
+    ids = {r["window_id"] for r in rep1["public"]["rows"]}
+    got_pub = {i.rsplit("|", 1)[1] for i in ids} - hid
+    assert got_pub == set(want_pub)
+    assert not any("tx" in i for i in ids)                       # opaque labels only
+    assert encoded_rows_problems(rep1) == []
+    assert rep1["verdicts"] and rep1["verdicts"][0]["halves"]["public"]["gain"] > 0.05
+    assert rep1["extensions"]["disguise_retro"]["applied_at"] == BOUNDARY_1   # once
+    for name, rep, live in (("flip", rep0, base[0]), ("next", rep1, base[1])):
+        got = _old_at(tmp_path / f"o-{release}-{name}", rep, release)
+        ref = _old_at(tmp_path / f"r-{release}-{name}", live, release)
+        assert ref["burn"] is None and ref["transient"] == "", (release, name, ref)
+        assert got["burn"] is None and got["transient"] == "", (release, name, got)
+        codes = {c for c, _ in got["findings"]} | {c for c, _ in got["alerts"]}
+        live_codes = {c for c, _ in ref["findings"]} | {c for c, _ in ref["alerts"]}
+        assert codes <= live_codes | {"ld_embargo"}, (release, name, got, ref)
+        if name == "next" and release == "09f19baa":
+            # the frozen checker: nothing but the fixture's embargo note (the
+            # later releases also alert ld_draw on the live arming's report:
+            # the copies are not the public keep draw; an alert, never a burn)
+            assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, (release, name, got)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_p_one_drawn_public_family_and_six_hidden_rederive_on_every_satellite(
+        tmp_path, monkeypatch, release):
+    """The arming target (owner 2026-12-31): disguise_families tsmix + tirex,
+    disguise_public_k = 1, disguise_hidden_k = 6: each settlement's copies are
+    ONE public family (the block hash's public draw) + six hidden groups, the
+    same count each; every released satellite checker re-derives both signed
+    reports (the flip and the next) with no burn."""
+    from cascade.validator import lane_d_disguise as LD
+
+    over = {"disguise_public_k": 1}
+    reps = _groups_run(tmp_path, monkeypatch, **over)
+    cfg = band_cfg(**{**PUB, **DIS, **over, "disguise_hidden_k": 6}, disguise_mode="enforce")
+    want = LD.public_families(cfg, HASH_B)
+    assert len(want) == 1 and want[0] in FAMS
+    _check_signed(tmp_path, monkeypatch, reps[:2], want, release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_q_all_hidden_rederives_on_every_satellite(tmp_path, monkeypatch, release):
+    """``disguise_families = []`` with disguise_hidden_k = 6 (owner 2026-12-31
+    "all hidden"): only the six hidden groups, signed and re-derived with no
+    burn on every released satellite checker."""
+    reps = _groups_run(tmp_path, monkeypatch, disguise_families=[])
+    _check_signed(tmp_path, monkeypatch, reps[:2], (), release)

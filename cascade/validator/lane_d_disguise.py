@@ -17,6 +17,11 @@ owner 2026-12-29: a whole-window level would let the disguised history carry
 the target). The copies are built once per settlement and reused by every
 model (``lane-d-disguise-request/2``, the eval host's ``aug`` command; a
 pre-/2 host refuses the spec, so it never builds whole-window copies).
+Owner 2026-12-31: with ``disguise_public_k = k >= 1`` the spec's
+``families`` are ``k`` of them drawn from the block hash (:func:`public_families`,
+public, no salt; the copy groups follow the spec, :func:`groups_of`), and
+``disguise_families = []`` (only hidden groups) is allowed when
+``disguise_hidden_k >= 1``.
 
 THE PUBLIC HALF (:func:`disguised_pub`). The box keeps, per family, the
 first ``n`` copies in parent-rank order, ``n`` = the smallest family's count
@@ -177,7 +182,9 @@ def disguise_request(cfg, *, contexts: Sequence[int], block_hash: str | None = N
         cfg, block_hash=str(block_hash), seeds=max(1, int(seeds)), lane="lane_d", env=env)
     return {"schema": REQUEST_SCHEMA, "tag": AUG_TAG,
             "per_family": int(cfg.disguise_windows_per_family),     # 0 = all
-            "families": [str(f) for f in cfg.disguise_families],
+            # owner 2026-12-31: disguise_public_k of the families, drawn from
+            # the block hash (public, no salt); 0 = every family
+            "families": list(public_families(cfg, block_hash)),
             "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history",
             "honest": [m.pin()] if m is not None else [], "hidden": hidden,
             **({} if hidden is not None else {"hidden_why": str(why)})}
@@ -193,10 +200,33 @@ def hidden_seeds(spec: Mapping | None) -> int:
     return HD.seed_count((spec or {}).get("hidden"))
 
 
+def public_families(cfg, block_hash: str | None) -> tuple[str, ...]:
+    """The public families of one settlement (owner 2026-12-31,
+    :func:`cascade.shared.disguise.public_families`): ``disguise_public_k`` of
+    ``disguise_families`` drawn from the block hash, every family when 0."""
+    return D.public_families(tuple(cfg.disguise_families),
+                             int(getattr(cfg, "disguise_public_k", 0) or 0),
+                             block_hash=None if block_hash is None else str(block_hash),
+                             lane="lane_d")
+
+
+def spec_families(cfg, spec: Mapping | None) -> tuple[str, ...]:
+    """The public families a settlement's spec asked the copies of (owner
+    2026-12-31: the drawn ones); a spec without the field (older records,
+    tests): every configured family. Never a family outside
+    ``disguise_families``."""
+    fams = (spec or {}).get("families")
+    if not isinstance(fams, (list, tuple)):
+        return tuple(cfg.disguise_families)
+    conf = set(cfg.disguise_families)
+    return tuple(str(f) for f in fams if str(f) in conf)
+
+
 def groups_of(cfg, spec: Mapping | None) -> tuple[str, ...]:
     """The copy groups a settlement's half pools, each at the same count:
-    the public families, then every hidden transform of every seed."""
-    return tuple(cfg.disguise_families) + tuple(HD.labels((spec or {}).get("hidden")))
+    the spec's public families (:func:`spec_families`; none when
+    ``disguise_families = []``), then every hidden transform of every seed."""
+    return spec_families(cfg, spec) + tuple(HD.labels((spec or {}).get("hidden")))
 
 
 def check_disguise_request(spec) -> dict:
@@ -210,7 +240,10 @@ def check_disguise_request(spec) -> dict:
             raise ValueError(f"disguise spec {k} must be an int >= {lo}")
     if spec.get("levels") not in T.LEVELS:
         raise ValueError(f"disguise spec levels must be one of {list(T.LEVELS)}")
-    D.check_families(spec.get("families"))
+    # owner 2026-12-31: no public family is allowed when hidden draws are asked
+    fams = D.check_families(spec.get("families"), allow_empty=True)
+    if not fams and spec.get("hidden") is None:
+        raise ValueError("disguise spec: no public family and no hidden draw")
     if spec.get("hidden") is not None:
         HD.check_spec(spec["hidden"])
     sg = spec.get("score_groups")
@@ -253,7 +286,7 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
     draws): every seed's private copies too (:func:`cascade.shared.
     disguise_hidden.build`: at most one per parent per seed, history levels,
     a transform not declared history-only refused), id ``aug|<parent>|h<seed>.<j>``."""
-    fams = D.check_families(families)
+    fams = D.check_families(families, allow_empty=hidden is not None)
     groups: dict[tuple, list[Mapping]] = {}
     for w in sorted(parents, key=lambda w: str(w["window_id"])):
         c = T.channels(w)
@@ -353,6 +386,9 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if rt is None:
         return None, f"no disguised scores for the reference {ref}"
     groups = groups_of(cfg, (dis_in or {}).get("spec"))
+    if not groups:
+        return None, "no copy group (no public family, no hidden draw)"
+    pubs = set(spec_families(cfg, (dis_in or {}).get("spec")))
     pos = pub["_pos"]
     wins = pub["windows"]
     ids = set(tabs[0])
@@ -367,7 +403,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
         i = pos.get(par)
         if i is None or cid != copy_id(par, fam) or D.group_of(fam) not in groups:
             continue
-        if not (fam in cfg.disguise_families or D.is_hidden(fam)):
+        if not (fam in pubs or D.is_hidden(fam)):
             continue
         w = wins[i]
         if str(r.get("source")) != w["source"] or str(r.get("family")) != w["family"]:
@@ -2121,10 +2157,10 @@ __all__ = ["APPLIED", "BURN_LABEL", "COPY_PREFIX", "CROWNS_SCHEMA", "EXTENSION",
            "disguise_request", "disguised_pub", "enforced", "evaluate", "extension",
            "extension_record", "floor_digest", "floor_model", "floor_records", "freeze_problem",
            "groups_of", "hidden_seeds", "hold_problem", "host_spec", "n_seeds", "pending",
-           "pseudo_pub", "record", "replay", "retro_cache_key", "retro_cache_load",
-           "retro_cache_store", "retro_pin", "retro_runs", "retro_seeds", "seed_copies",
+           "pseudo_pub", "public_families", "record", "replay", "retro_cache_key",
+           "retro_cache_load", "retro_cache_store", "retro_pin", "retro_runs", "retro_seeds", "seed_copies",
            "select_copies", "settlement_step", "shadow_retro_mark", "shadow_retro_wanted",
-           "shadow_verdicts", "spec_panel", "two_part", "would_court"]
+           "shadow_verdicts", "spec_families", "spec_panel", "two_part", "would_court"]
 
 
 def main(argv: list[str] | None = None) -> int:
