@@ -2328,7 +2328,8 @@ class FundingIntake:
                 super().__init__(*args, **kwargs)
                 self._slots = threading.BoundedSemaphore(max_connections)
                 self._live_lock = threading.Lock()
-                self._live: dict[int, tuple] = {}   # id(sock) → (sock, started)
+                self._live: dict[int, tuple] = {}   # id(sock) → (sock, started, ip)
+                self._reaped: set[int] = set()      # keys the reaper already closed
                 self._reaper_stop = threading.Event()
                 threading.Thread(target=self._reap_over_deadline, daemon=True,
                                  name="intake-conn-reaper").start()
@@ -2345,16 +2346,22 @@ class FundingIntake:
                     with self._live_lock:
                         stuck = [(key, sock) for key, (sock, t0, _ip) in
                                  self._live.items()
-                                 if now - t0 > request_deadline_s]
-                    for key, sock in stuck:
+                                 if now - t0 > request_deadline_s
+                                 and key not in self._reaped]
+                        self._reaped.update(key for key, _ in stuck)
+                    for _key, sock in stuck:
                         log.warning("closing connection past the %.0fs "
                                     "deadline", request_deadline_s)
                         with contextlib.suppress(OSError):
                             sock.shutdown(_socket.SHUT_RDWR)
                         with contextlib.suppress(OSError):
                             sock.close()
-                        with self._live_lock:
-                            self._live.pop(key, None)
+                    # 2026-12-30: the entry stays in _live until the handler's
+                    # _release, which needs its ip to return the per-ip slot.
+                    # Popping it here leaked one slot per reaped connection;
+                    # behind Caddy every client shares 127.0.0.1, so 8 reaps
+                    # (slow chain reads after the 12-30 Finney halt) turned
+                    # every later request into a 429 until a restart.
 
             def server_close(self) -> None:
                 self._reaper_stop.set()
@@ -2392,6 +2399,7 @@ class FundingIntake:
             def _release(self, request) -> None:
                 with self._live_lock:
                     live = self._live.pop(id(request), None)
+                    self._reaped.discard(id(request))
                 self._slots.release()
                 if live is not None:
                     limiter.connection_close(live[2])
