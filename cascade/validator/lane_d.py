@@ -2436,6 +2436,10 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
                                 "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
                                 "disguise_retro_step_seconds",
+                                # owner 2026-12-31: the real-data guard (box side,
+                                # shadow only; the judge never reads it)
+                                "disguise_real_guard", "disguise_real_guard_k",
+                                "disguise_real_guard_tau",
                                 "disguise_retro_max_boundaries"})
 
 

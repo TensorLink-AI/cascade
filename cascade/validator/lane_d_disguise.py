@@ -217,6 +217,11 @@ def check_disguise_request(spec) -> dict:
     if sg is not None and (not isinstance(sg, list) or not sg
                            or not all(isinstance(g, str) for g in sg)):
         raise ValueError("disguise spec score_groups must be a non-empty list of groups")
+    if spec.get("real_guard_k") is not None:
+        # owner 2026-12-31: the real-data guard's raw parents (lane_d_real_guard)
+        from ..shared.disguise_real_guard import check_real_guard_k
+
+        check_real_guard_k(spec["real_guard_k"])
     if not isinstance(spec.get("honest", []), list):
         raise ValueError("disguise spec honest must be a list of pins")
     return spec
@@ -1987,6 +1992,13 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
         rec["floor"] = _plain(floor_records(judged=judged, dpub=dpub, dis_in=dis_in, cfg=cfg,
                                             crown_bar=crown_bar, king_d=king_d,
                                             boundary=boundary))
+        if str(getattr(cfg, "disguise_real_guard", "off") or "off") != "off":
+            # owner 2026-12-31: the real-data guard, shadow only (lane_d_real_guard)
+            from .lane_d_real_guard import record_into
+
+            record_into(rec, judged=judged, dpub=dpub, dis_in=dis_in,
+                        public_scores=public_scores, cfg=cfg, king_d=king_d,
+                        block_hash=block_hash, boundary=boundary)
         if retro_runs(state, cfg, state_path=state_path, boundary=boundary):
             out = run_retro(cfg=cfg, state=state, mode=mode, boundary=boundary,
                             public_scores=public_scores, king_d=king_d,
@@ -2062,6 +2074,10 @@ def log_record(rec: Mapping) -> None:
                  "public_lcb=%s live_gain=%s combined_lcb=%s would_clear_floor=%s", mode, b,
                  dg[:16], v.get("status"), v.get("public_gain"), v.get("public_lcb"),
                  v.get("live_gain"), v.get("combined_lcb"), v.get("would_clear_floor"))
+    if rec.get("real_guard"):
+        from .lane_d_real_guard import log_lines
+
+        log_lines(rec)
     r = rec.get("retro") or {}
     if r:
         for s in r.get("steps") or []:

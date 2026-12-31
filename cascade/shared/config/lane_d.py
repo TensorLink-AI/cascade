@@ -282,6 +282,21 @@ class LaneDConfig:
     # included) per settlement, resumed from the box's reply cache next step
     disguise_retro_chunk_groups: int = 4
     disguise_retro_step_seconds: int = 2400
+    # owner 2026-12-31 (G1 "self-consistency against Timestral",
+    # cascade/shared/disguise.py THE REAL-DATA GUARD): on up to
+    # disguise_real_guard_k real public parents of the verdict's copies (first
+    # in the block hash's parent rank) each judged model's and KING_D's edge
+    # over Timestral on the copies minus its edge on the raw window; would
+    # block iff the one-sided LCB of the mean exceeds disguise_real_guard_tau.
+    # "off" (default): nothing asked, nothing recorded; "shadow": the eval host
+    # also scores Timestral on the raw parents, recorded beside the state and
+    # logged (ld_real_guard), never a verdict change. NO "enforce" in lane D:
+    # the frozen 09f19baa checker re-derives every cleared verdict from signed
+    # data, so a block after a clear would fail it on the other validators.
+    # Main validator only, never signed; never the retro.
+    disguise_real_guard: str = "off"
+    disguise_real_guard_k: int = 1000
+    disguise_real_guard_tau: float = 0.05
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -562,6 +577,14 @@ def _disguise(ld: dict) -> dict:
         check_retro_seeds,
     )
 
+    guard = ld.get("disguise_real_guard", "off")
+    if guard == "enforce":
+        # owner 2026-12-31: shadow only in lane D (the frozen checker)
+        raise ValueError("[lane_d] disguise_real_guard = \"enforce\" is not supported in lane "
+                         "D: the frozen 09f19baa satellite checker re-derives every cleared "
+                         "verdict, gate outcome and crown from signed data, so a block after "
+                         "a clear would fail it on the other validators; use \"shadow\" (or "
+                         "\"off\")")
     try:
         mode = check_mode(ld.get("disguise_mode", "off"))
         fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)))
@@ -569,6 +592,7 @@ def _disguise(ld: dict) -> dict:
         margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
         hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
         seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
+        guard, guard_k, guard_tau = _real_guard(ld, guard)
     except ValueError as e:
         raise ValueError(f"[lane_d] {e}") from e
     if mode != "off" and not ref:
@@ -609,7 +633,29 @@ def _disguise(ld: dict) -> dict:
                                                 "disguise_retro_chunk_groups", lo=1, hi=64),
             "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),
                                                 "disguise_retro_step_seconds", lo=60,
-                                                hi=10_800)}
+                                                hi=10_800),
+            "disguise_real_guard": guard, "disguise_real_guard_k": guard_k,
+            "disguise_real_guard_tau": guard_tau}
+
+
+def _real_guard(ld: dict, guard) -> tuple:
+    """``(disguise_real_guard, _k, _tau)`` (owner 2026-12-31): the defaults
+    when no key is set (nothing imported), else checked
+    (:mod:`cascade.shared.disguise_real_guard`)."""
+    keys = ("disguise_real_guard", "disguise_real_guard_k", "disguise_real_guard_tau")
+    if not any(k in ld for k in keys):
+        return "off", 1000, 0.05
+    from ..disguise_real_guard import (
+        REAL_GUARD_K,
+        REAL_GUARD_TAU,
+        check_real_guard_k,
+        check_real_guard_mode,
+        check_real_guard_tau,
+    )
+
+    return (check_real_guard_mode(guard, allowed=("off", "shadow")),
+            check_real_guard_k(ld.get("disguise_real_guard_k", REAL_GUARD_K)),
+            check_real_guard_tau(ld.get("disguise_real_guard_tau", REAL_GUARD_TAU)))
 
 
 def _honest_panel(raw) -> tuple:

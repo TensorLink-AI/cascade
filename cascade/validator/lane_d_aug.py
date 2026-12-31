@@ -249,6 +249,7 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
 
     t0 = time.monotonic()
     got = cut_cache.load(key) if cut_cache is not None else None
+    parents = None
     if got is not None:
         wins, info = got[0], {**dict((got[1].get("info") or [{}])[0]), "cached": True}
     else:
@@ -280,8 +281,16 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         if cut_cache is not None:
             cut_cache.store(key, wins, {"info": [dict(info)]})
         info = {**info, "cached": False}
-    t1 = time.monotonic()
     groups = spec.get("score_groups")
+    if spec.get("real_guard_k"):
+        # owner 2026-12-31: the real-data guard's raw parents, the parents in
+        # memory reused (cascade/validator/lane_d_real_guard.py)
+        from .lane_d_real_guard import with_raw_parents
+
+        wins = with_raw_parents(wins, spec, groups,
+                                parents_of if parents is None else (lambda: parents),
+                                block_hash)
+    t1 = time.monotonic()
     if groups is not None:
         # re-audit N3 (the resumable retro): one call scores only these copy
         # groups (the copies themselves are built and cached once, ``key``)
