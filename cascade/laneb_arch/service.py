@@ -909,7 +909,9 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
     m = DR.mode(cfg)
     if m == "off" or defence:
         return []
-    fams = tuple(cfg.disguise_families)
+    # owner 2026-12-31: disguise_public_k of the families, drawn from the
+    # settlement's block hash (every job of the settlement the same)
+    fams = DR.job_families(cfg, ctx.block_hash)
     try:
         if lane_d_cut(cfg):
             # owner 2026-12-29 ~07:45: the public half IS lane D's cut, so its
@@ -2267,7 +2269,8 @@ class _Disguise:
             return old
         try:
             cfg = self.ctx.cfg
-            groups = self.DR.groups_of(self.wins, tuple(cfg.disguise_families))
+            groups = self.DR.groups_of(self.wins,
+                                       self.DR.job_families(cfg, self.ctx.block_hash))
             fams = self.DR.family_halves(self.wins, self.idx, bq, self.ent_q, self.ref_q,
                                          cfg=cfg, horizon=self.ctx.horizon, families=groups)
             rv, st = self.DR.judge_disguised(
@@ -2418,7 +2421,8 @@ class _Disguise:
                 mode_=self.mode, key=self.key, job=self.job, signed=v, rule=self.rule,
                 stat=self.stats.get("bar"),
                 counts=self.DR.family_counts(
-                    self.wins, self.DR.groups_of(self.wins, tuple(cfg.disguise_families))),
+                    self.wins, self.DR.groups_of(
+                        self.wins, self.DR.job_families(cfg, self.ctx.block_hash))),
                 floor=floor, error=self.error or ("" if self.wins else "no disguised copies"))
             if self.pod is not None:
                 rec["shadow_launches"] = self.pod

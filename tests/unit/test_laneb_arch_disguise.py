@@ -100,7 +100,7 @@ def test_defaults_are_off_and_cost_nothing():
 @pytest.mark.parametrize("bad", [
     {"disguise_mode": "on"},
     {"disguise_families": ["tsmix", "foo"]},
-    {"disguise_families": []},
+    {"disguise_families": [], "disguise_hidden_k": 0},   # owner 2026-12-31: [] needs hidden
     {"disguise_families": ["tirex", "tirex"]},
     {"disguise_floor_reference": "chronos"},
     {"disguise_windows_per_family": -1},
