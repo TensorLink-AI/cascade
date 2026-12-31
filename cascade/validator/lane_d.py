@@ -2379,6 +2379,8 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "disguise_floor_reference", "disguise_floor_live",
                                 # owner 2026-12-29 ~13:00: the duel rule (box side)
                                 "disguise_margin", "disguise_hidden_k",
+                                # owner 2026-12-31: the public family draw (box side)
+                                "disguise_public_k",
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
                                 "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
                                 "disguise_retro_step_seconds",

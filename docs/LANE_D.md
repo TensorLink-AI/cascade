@@ -868,6 +868,15 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   (`state.disguise_bar_faults`, alert `lane_d_disguise_bar_fault`). A
   vacate is not signed (a released checker would burn a king change without
   a crown).
+- **The public draw (owner 2026-12-31).** `disguise_public_k = k >= 1` draws
+  `k` of `disguise_families` per settlement from the boundary block hash
+  (`cascade/shared/disguise.py` `public_families`: the lowest
+  `sha256("cascade-disguise-public/1:lane_d:<block hash>:<family>")`; public,
+  no salt, so a replayer gets the same family); the spec's `families` carry
+  the draw and the copy groups follow it. 0 (the default) = every family.
+  `disguise_families = []` (hidden groups only) is allowed when
+  `disguise_hidden_k >= 1`; a pre-2026-12-31 eval host refuses an empty
+  `families` spec, so deploy the host before arming `[]`.
 - **Hidden disguises.** Beside `tsmix` and `tirex`, every settlement pools
   several PRIVATE transforms (`disguise_hidden_k`; `cascade/shared/
   disguise_hidden.py`): ONE salted seed per settlement (`CASCADE_AUG_SALT`,

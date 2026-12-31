@@ -109,3 +109,47 @@ def write_private(root: Path, *, failing=("boom",), extra_admitted=()) -> Path:
 
 
 SALT = "ab" * 32
+
+
+# Owner 2026-12-31 (disguise_public_k / hidden_k 6): six more toy
+# history-level maps, so the test pool holds 11 admitted history-only
+# transforms (the live pool's size; the live transforms are private).
+WIDE_PLUGIN = '''
+import numpy as np
+
+
+def _std(x):
+    f = x[np.isfinite(x)]
+    s = float(f.std()) if f.size >= 2 else 0.0
+    return s if s > 0 else 1.0
+
+
+def _toy(k_lo, k_hi, kind):
+    def fn(S, rng, pool=(), hist_len=None):
+        k = float(rng.uniform(k_lo, k_hi))
+        sd = np.array([_std(r) for r in S[:, :hist_len]])[:, None]
+        if kind == "add":
+            return S + k * sd, {"k": k}
+        m = np.array([np.nanmean(r[np.isfinite(r)]) if np.isfinite(r).any() else 0.0
+                      for r in S[:, :hist_len]])[:, None]
+        return m + (S - m) * k, {"k": k}
+    return fn
+
+
+TRANSFORMS = [{"name": f"toy{i}", "fn": _toy(*a), "history_levels": True}
+              for i, a in enumerate([(0.1, 0.3, "add"), (-0.3, -0.1, "add"),
+                                     (0.8, 0.95, "mul"), (1.05, 1.2, "mul"),
+                                     (0.3, 0.5, "add"), (1.2, 1.4, "mul")])]
+'''
+
+WIDE_NAMES = tuple(f"toy{i}" for i in range(6))
+
+
+def write_private_wide(root: Path) -> Path:
+    """:func:`write_private` plus :data:`WIDE_PLUGIN`: 11 admitted
+    history-only transforms (5 + 6; ``boom`` still fails its entry test)."""
+    root = write_private(root, extra_admitted=WIDE_NAMES)
+    os.chmod(root, 0o700)
+    (root / "wide.py").write_text(WIDE_PLUGIN)
+    os.chmod(root / "wide.py", 0o600)
+    return root

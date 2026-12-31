@@ -63,7 +63,9 @@ def test_every_knob_parses_through_the_chain_loader_and_round_trips():
                                  {"disguise_min_per_family": 0},
                                  {"disguise_min_per_family": 400,
                                   "disguise_windows_per_family": 300},
-                                 {"disguise_families": []}, {"disguise_families": ["x"]},
+                                 # owner 2026-12-31: [] only beside a hidden draw
+                                 {"disguise_families": [], "disguise_hidden_k": 0},
+                                 {"disguise_families": ["x"]},
                                  {"disguise_families": ["tsmix", "tsmix"]},
                                  {"disguise_floor_reference": "chronos-3"},
                                  {"disguise_floor_live": "yes"},

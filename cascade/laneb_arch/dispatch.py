@@ -2750,7 +2750,8 @@ class Dispatcher:
             return incomplete("the eval host served no dis_public (sync its code)")
         pool = dis_public_windows(reply, arrays)
         del reply, arrays
-        fams = tuple(cfg.disguise_families)
+        # owner 2026-12-31: disguise_public_k of the families (the boundary's draw)
+        fams = DR.job_families(cfg, p.block_hash)
         # owner 2026-12-29 ~13:00: disguise_retro_seeds salted seeds of private
         # transforms; the registry is FROZEN for the retro (owner review)
         from ..shared import disguise_hidden as HD

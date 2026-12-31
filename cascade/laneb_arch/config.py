@@ -396,6 +396,13 @@ class ArchConfig:
     disguise_margin: float = 0.03
     disguise_hidden_k: int = 4
     disguise_retro_seeds: int = 3
+    # owner 2026-12-31 ("sample 1 public family and increase the number of
+    # hidden ones"; identical to lane D): k >= 1 draws k of disguise_families
+    # per settlement from the block hash (public, no salt; every job of the
+    # settlement the same; cascade.shared.disguise.public_families), 0
+    # (default) = every family. disguise_families = [] (no public family) is
+    # allowed when disguise_hidden_k >= 1.
+    disguise_public_k: int = 0
     # owner review 2026-12-29: incomplete enforce retro attempts before a past
     # king with no forecasts fails its crown (alerted: laneb_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
@@ -715,6 +722,7 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         MAX_WINDOWS_PER_FAMILY,
         check_families,
         check_floor_reference,
+        check_groups,
         check_hidden_k,
         check_margin,
         check_mode,
@@ -727,7 +735,8 @@ def disguise_problems(c: ArchConfig) -> list[str]:
     )
 
     out = []
-    for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
+    for fn, k in ((check_mode, "disguise_mode"),
+                  (lambda v: check_families(v, allow_empty=True), "disguise_families"),
                   (check_floor_reference, "disguise_floor_reference"),
                   (check_margin, "disguise_margin"), (check_hidden_k, "disguise_hidden_k"),
                   (check_retro_seeds, "disguise_retro_seeds"),
@@ -739,6 +748,11 @@ def disguise_problems(c: ArchConfig) -> list[str]:
             fn(getattr(c, k))
         except ValueError as e:
             out.append(str(e))
+    try:
+        # owner 2026-12-31: the public draw and the no-public-family pairing
+        check_groups(c.disguise_families, c.disguise_public_k, c.disguise_hidden_k)
+    except (TypeError, ValueError) as e:
+        out.append(str(e))
     for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_min_per_family", 1, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_retro_shadow_every", 0, 10_000),

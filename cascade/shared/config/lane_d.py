@@ -265,6 +265,12 @@ class LaneDConfig:
     disguise_margin: float = 0.03
     disguise_hidden_k: int = 4
     disguise_retro_seeds: int = 3
+    # owner 2026-12-31 ("sample 1 public family and increase the number of
+    # hidden ones"): k >= 1 draws k of disguise_families per settlement from
+    # the block hash (public, no salt; cascade.shared.disguise.public_families),
+    # 0 (default) = every family. disguise_families = [] (no public family)
+    # is allowed when disguise_hidden_k >= 1.
+    disguise_public_k: int = 0
     # owner review 2026-12-29 (GPU budget): the SHADOW retro runs once (at the
     # first shadow settlement, retried until complete), then every N > 0
     # settlements; the enforce retro runs once regardless
@@ -571,6 +577,7 @@ def _disguise(ld: dict) -> dict:
         RETRO_SEEDS,
         check_families,
         check_floor_reference,
+        check_groups,
         check_hidden_k,
         check_margin,
         check_mode,
@@ -587,10 +594,15 @@ def _disguise(ld: dict) -> dict:
                          "\"off\")")
     try:
         mode = check_mode(ld.get("disguise_mode", "off"))
-        fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)))
+        # owner 2026-12-31: [] (no public family) with disguise_hidden_k >= 1;
+        # disguise_public_k of them drawn per settlement (0 = all)
+        fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)),
+                              allow_empty=True)
         ref = check_floor_reference(ld.get("disguise_floor_reference", "timestral-209m"))
         margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
         hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
+        public_k = ld.get("disguise_public_k", 0)
+        check_groups(fams, public_k, hidden_k)
         seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
         guard, guard_k, guard_tau = _real_guard(ld, guard)
     except ValueError as e:
@@ -619,6 +631,7 @@ def _disguise(ld: dict) -> dict:
             "disguise_min_per_family": lo, "disguise_families": fams,
             "disguise_floor_reference": ref, "disguise_floor_live": live,
             "disguise_margin": margin, "disguise_hidden_k": hidden_k,
+            "disguise_public_k": int(public_k),
             "disguise_retro_seeds": seeds,
             "disguise_retro_shadow_every": _int(ld.get("disguise_retro_shadow_every", 0),
                                                 "disguise_retro_shadow_every", lo=0,

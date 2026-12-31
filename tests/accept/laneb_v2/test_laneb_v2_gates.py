@@ -1017,3 +1017,69 @@ def test_g2_frozen_passes_rows_with_the_real_data_guard(tmp_path):
         assert x["pay_why"] is None, (name, x)
     assert by["guard_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
     assert by["guard_next"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
+
+
+def _groups_rows(tmp_path, monkeypatch, **over):
+    """Rows the REAL job driver signs with the disguise enforced on lane D's
+    cut under ``over`` (owner 2026-12-31: one drawn public family + six
+    hidden, or all hidden), the hidden draws from an 11-transform toy pool:
+    a pass and a memoriser's fail; the job records' copy groups."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.service import run_job
+    from cascade.shared import aug_registry as R
+    from tests.unit.aug_private_fixture import SALT, write_private_wide
+    from tests.unit.test_laneb_arch_public_source import CUT, _cut_ctx
+
+    monkeypatch.setenv(R.SALT_ENV, SALT)
+    priv = write_private_wide(tmp_path / "private").resolve()
+    out, groups = {}, {}
+    for name, hk, memo in (("pass", "hk_win", False), ("memoriser", "hk_lose", True)):
+        cfg = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6,
+                      aug_private_dir=str(priv), disguise_min_per_family=3, **over)
+        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=cfg, memoriser=memo, n_pub=200)
+        assert run_job(ctx, key) == "judged"
+        row = dict(Ledger(ctx.state).get(key)["row"])
+        row.update(hotkey=hk, uid=UIDS[hk])
+        out[name] = row
+        (rec,) = [json.loads(f.read_text())
+                  for f in (tmp_path / name / "dis" / DR.SIDE_DIR).rglob("*.json")]
+        assert rec["error"] == "", rec
+        groups[name] = rec["copies"]
+    return out, groups
+
+
+@pytest.mark.parametrize("over, n_pub", [({"disguise_public_k": 1}, 1),
+                                         ({"disguise_families": ()}, 0)])
+def test_g2_frozen_passes_rows_with_one_public_family_or_none_and_six_hidden(
+        tmp_path, monkeypatch, over, n_pub):
+    """Owner 2026-12-31: disguise_public_k = 1 (tsmix + tirex, one drawn per
+    settlement) or disguise_families = [] (all hidden), disguise_hidden_k = 6:
+    the rows keep the frozen shape, PASS the frozen 890fe6d1 check_lane_b
+    and pay exactly the crowned pass (zero burn)."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r, groups = _groups_rows(tmp_path, monkeypatch, **over)
+    for g in groups.values():
+        hid = {f"h0.{j}" for j in range(6)}
+        assert hid <= set(g) and len(set(g) - hid) == n_pub, g
+        assert all(n >= 3 for n in g.values()), g
+        assert not [k for k in g if k.startswith("toy") or k in ("offset", "flip")]
+    assert r["pass"]["passed"] and not r["memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+        assert {"passed", "target_lcb", "public_lcbs", "guard_reason", "inconclusive",
+                "n_public", "domain", "hotkey", "uid"} <= set(x)
+        assert not [k for k in x if "famil" in k or "hidden" in k or "disguise" in k]
+        json.dumps(x, allow_nan=False)
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["pass"])
+    _judge(st, B1, "2" * 64, KD, r["memoriser"])
+    recs = [_receipt("groups_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    res = _run_frozen(tmp_path, ov, recs)
+    (x,) = res["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]

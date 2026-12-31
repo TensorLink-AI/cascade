@@ -129,6 +129,17 @@ def on(cfg) -> bool:
     return mode(cfg) != "off"
 
 
+def job_families(cfg, block_hash) -> tuple[str, ...]:
+    """The public families of a settlement's jobs (owner 2026-12-31,
+    :func:`cascade.shared.disguise.public_families`): ``disguise_public_k``
+    of ``disguise_families`` drawn from the settlement's block hash (public,
+    no salt; every job of the settlement the same), every family when 0."""
+    return SD.public_families(tuple(cfg.disguise_families),
+                              int(getattr(cfg, "disguise_public_k", 0) or 0),
+                              block_hash=None if block_hash is None else str(block_hash),
+                              lane="lane_b")
+
+
 def family_order(families: Sequence[str]) -> list[str]:
     """The families in serving order: the scarce ``mvmix`` (multivariate
     parents only) first, then the rest as configured."""
@@ -163,7 +174,8 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     from .augment import augment_windows
     from .windows import draw, series_key
 
-    fams = SD.check_families(tuple(families))
+    # owner 2026-12-31: no public family is allowed beside a hidden draw
+    fams = SD.check_families(tuple(families), allow_empty=hidden is not None)
     cands = [w for w in pool if series_key(w) not in taken]
     if not cands or int(per_family) < 0:
         return []
@@ -180,6 +192,8 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     seeds_h = list((hidden or {}).get("seeds") or [])
     n_hid = len(seeds_h[0].get("transforms") or ()) if seeds_h else 0
     shares = len(order) + int(n_hid)
+    if shares <= 0:
+        return []
     dealt: dict[str, list] = {f: [] for f in order}
     hid_parents: list = []
     for i, p in enumerate(parents):
@@ -399,8 +413,13 @@ def floor_record(cfg, *, windows: Sequence[Mapping], idx: Sequence[int], ent_q, 
         out["base_model"] = {"status": "no_base_forecasts"}
         return out
     try:
+        # the public families' copies; with none (owner 2026-12-31, all
+        # hidden) every group of the copies
+        pub = tuple(cfg.disguise_families)
+        if not any(SD.group_of(str(w.get("aug_family"))) in pub for w in windows):
+            pub = groups_of(windows, ())
         fams = family_halves(windows, idx, base_q, ent_q, base_q, cfg=cfg, horizon=horizon,
-                             families=tuple(cfg.disguise_families))
+                             families=pub)
         t, T, by = _fam_replicates(fams, B=terms.bootstrap_B, seed=f"{seed}|floor")
         from .stats import studentised_lcb
 
@@ -714,7 +733,10 @@ def replay(state, *, cfg, terms, genesis: str, windows: Sequence[Mapping],
                         recheck=not bool(genesis))
     R = chain_R(state, crowns, genesis=genesis)
     paths, var_of = chain_var(state, crowns, genesis=genesis)
-    groups = groups_of(windows, tuple(cfg.disguise_families))
+    # owner 2026-12-31 (disguise_public_k): the public families the copies
+    # were built with (the caller's draw; its disguise_short check ran first)
+    have = {str(w.get("aug_family")) for w in windows}
+    groups = groups_of(windows, tuple(f for f in cfg.disguise_families if f in have))
     seeds = list(range(n_seeds(groups)))
     bar = max(float(cfg.disguise_margin), float(terms.gain_margin))
     idx = list(range(len(windows)))
@@ -1360,7 +1382,7 @@ __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RU
            "RUN_ROLE", "SCHEMA", "TESTING", "VACATE", "apply_in_fold", "begin", "build_windows",
            "chain_R", "chain_var", "crown_chain", "decide", "direct_live", "disguised_stat",
            "effective_win", "family_counts", "family_halves", "family_order", "floor_record",
-           "job_record", "judge_disguised", "live_for", "log_job_record", "log_retro", "mode",
+           "job_families", "job_record", "judge_disguised", "live_for", "log_job_record", "log_retro", "mode",
            "note_try", "on", "pending", "reinstate_win", "replay", "retro_forecasts",
            "retro_request", "row_record", "run_checks", "run_record", "shadow_retro_done",
            "shadow_retro_due", "short_families", "shadow_wall_steps", "vacate_events",

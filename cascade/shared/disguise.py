@@ -30,6 +30,15 @@ families with ONE salted seed of private hidden transforms
 the one-time retro replays the chain on :data:`RETRO_SEEDS` seeds, a crown
 standing on a majority (:func:`majority`).
 
+THE PUBLIC DRAW (owner 2026-12-31, "sample 1 public family and increase the
+number of hidden ones"): ``disguise_public_k`` (both lanes; 0 = every
+family, the default) draws that many of ``disguise_families`` per settlement
+from the block hash alone (:func:`public_families`; public, no salt), and
+``disguise_families = []`` (no public family at all) is allowed when
+``disguise_hidden_k >= 1`` (:func:`check_groups`). The drawn families and the
+hidden transforms are the settlement's copy groups, every group at the same
+count, as before.
+
 Modes: ``off`` (nothing runs), ``shadow`` (computed, logged and written
 beside the state every settlement; nothing signed, ordered or paid
 changes), ``enforce`` (the verdicts use the rule, and at the first enforce
@@ -116,6 +125,8 @@ HIDDEN_K = 4
 RETRO_SEEDS = 3
 MAX_HIDDEN_K = 16
 MAX_RETRO_SEEDS = 9
+# owner 2026-12-31: the public draw of disguise_public_k families (no salt)
+PUBLIC_DRAW_TAG = "cascade-disguise-public/1"
 _CRPS_FLOOR, _MASE_FLOOR = 1e-12, 1e-9
 _HIDDEN_RE = re.compile(r"^h(\d{1,2})\.(\d{1,2})$")
 
@@ -319,13 +330,64 @@ def check_mode(mode) -> str:
     return str(mode)
 
 
-def check_families(fams) -> tuple[str, ...]:
+def check_families(fams, *, allow_empty: bool = False) -> tuple[str, ...]:
+    """``disguise_families`` as a tuple. ``allow_empty`` (owner 2026-12-31,
+    "all hidden"): ``[]`` is accepted, for a config whose
+    ``disguise_hidden_k >= 1`` (:func:`check_groups` checks the pair)."""
     fams = tuple(fams) if isinstance(fams, (list, tuple)) else fams
-    if not isinstance(fams, tuple) or not fams or len(set(fams)) != len(fams) \
+    if not isinstance(fams, tuple) or (not fams and not allow_empty) \
+            or len(set(fams)) != len(fams) \
             or any(f not in DISGUISE_FAMILIES for f in fams):
-        raise ValueError(f"disguise_families must be a non-empty subset of "
+        what = "a subset" if allow_empty else "a non-empty subset"
+        raise ValueError(f"disguise_families must be {what} of "
                          f"{list(DISGUISE_FAMILIES)} without repeats; got {fams!r}")
     return tuple(str(f) for f in fams)
+
+
+def check_public_k(v, families: Sequence[str]) -> int:
+    """``disguise_public_k`` (owner 2026-12-31): 0 = every family of
+    ``disguise_families`` (the default, today's half), ``k >= 1`` = ``k`` of
+    them drawn per settlement (:func:`public_families`)."""
+    n = len(tuple(families))
+    if type(v) is not int or not 0 <= v <= n:
+        raise ValueError(f"disguise_public_k must be an int in [0, {n}] (len(disguise_"
+                         f"families)); got {v!r}")
+    return int(v)
+
+
+def check_groups(families: Sequence[str], public_k, hidden_k) -> None:
+    """The family / public draw / hidden pairing (owner 2026-12-31): no
+    public family (``disguise_families = []``) needs ``disguise_hidden_k >=
+    1``, so a settlement always has at least one copy group; ``ValueError``
+    otherwise."""
+    fams = check_families(families, allow_empty=True)
+    check_public_k(public_k, fams)
+    if not fams and int(hidden_k) < 1:
+        raise ValueError("disguise_families = [] (no public family) needs "
+                         "disguise_hidden_k >= 1")
+
+
+def public_families(families: Sequence[str], public_k: int, *, block_hash: str | None,
+                    lane: str) -> tuple[str, ...]:
+    """The public families a settlement's copies use (owner 2026-12-31,
+    "sample 1 public family and increase the number of hidden ones"):
+    ``public_k = 0`` (or ``>= len(families)``) every family; else the
+    ``public_k`` families of lowest ``sha256(PUBLIC_DRAW_TAG:lane:block
+    hash:family)``, in ``families`` order. A PUBLIC draw (no salt): anyone
+    with the block hash re-derives it, and every job of one settlement in one
+    lane gets the same families. ``block_hash`` None: every family."""
+    import hashlib
+
+    fams = tuple(str(f) for f in families)
+    k = int(public_k or 0)
+    if k <= 0 or k >= len(fams) or block_hash is None:
+        return fams
+
+    def rank(f: str) -> bytes:
+        return hashlib.sha256(f"{PUBLIC_DRAW_TAG}:{lane}:{block_hash}:{f}".encode()).digest()
+
+    keep = set(sorted(fams, key=lambda f: (rank(f), f))[:k])
+    return tuple(f for f in fams if f in keep)
 
 
 def check_floor_reference(ref) -> str:
@@ -510,10 +572,11 @@ def walk(crowns: Sequence[Mapping], *, genesis: str,
 __all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DEFAULT_PER_FAMILY",
            "DISGUISE_FAMILIES", "DISGUISE_MARGIN", "DISGUISE_MODES", "FLOOR_REFERENCES",
            "HIDDEN_K", "INCOMPLETE", "JUDGED", "LIVE_CHAINED", "LIVE_EXACT", "MAX_HIDDEN_K",
-           "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
+           "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "PUBLIC_DRAW_TAG", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
            "RETRY", "X_CLIP", "chain_paths", "chained_means", "check_families",
-           "check_floor_reference", "check_hidden_k", "check_margin", "check_mode",
-           "check_retro_seeds", "cluster_var_of_mean", "denominator", "encode",
+           "check_floor_reference", "check_groups", "check_hidden_k", "check_margin",
+           "check_mode", "check_public_k", "check_retro_seeds", "cluster_var_of_mean", "denominator", "encode",
            "encoded_rows_problems", "equal_family_ids", "group_of", "hidden_label", "hidden_seed",
-           "is_hidden", "majority", "models_scale", "pair_scale", "reference_ok", "score_of",
+           "is_hidden", "majority", "models_scale", "pair_scale", "public_families",
+           "reference_ok", "score_of",
            "shift_var", "timestral_x", "units", "walk", "widen_lcb"]
