@@ -88,3 +88,5 @@ cascade/validator/lane_d_real_guard.py
 tests/unit/test_disguise_public_draw.py
 # Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw (disguise_hidden_strata) (lane D)
 tests/unit/test_disguise_hidden_strata.py
+# Review P0 2027-01-01: the end-to-end target-invariance leak test (registry admission) (lane D)
+tests/unit/test_aug_target_invariance.py

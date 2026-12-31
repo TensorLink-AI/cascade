@@ -882,9 +882,17 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   disguise_hidden.py`): ONE salted seed per settlement (`CASCADE_AUG_SALT`,
   box only), drawn from the transforms admitted as fair (the honest panel's
   entry test) AND declared history-only (`"history_levels": True`) AND
-  passing the registry's load-time leak test (the target perturbed, the
-  history must not move). The registry refuses every other transform for a
-  history-level build. Fewer eligible transforms than `disguise_hidden_k`
+  passing the registry's load-time leak test. Since the 2027-01-01 review
+  that test is END TO END (`aug_registry.target_invariance`): it runs the
+  production copy builder (`build_copies` -> `make_copy`, every redraw
+  included) on synthetic parents and partners, then again with every target
+  substituted, and the eligibility, the attempt decisions and count, the
+  generator draws, the partner reads, the record and the kept history must
+  all be identical; only the last attempt may differ, keep against drop (a
+  target-validity check may drop a copy, never cause a redraw). The old
+  single-draw test skipped any trial where a draw failed, so a transform
+  whose failures or generator use depended on the target passed it. The
+  registry refuses every other transform for a history-level build. Fewer eligible transforms than `disguise_hidden_k`
   fails closed (`hidden pool short`), never a smaller draw. In shadow with
   no hidden draw nothing is scored. Accepted risk (owner 2026-12-29): the
   private transform code and the drawn names / seeds live on our own lane D
