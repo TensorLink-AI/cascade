@@ -300,6 +300,40 @@ def test_slowloris_connection_is_closed_not_parked_forever(tmp_path):
         server.server_close()
 
 
+def test_reaped_connection_returns_its_per_ip_slot(tmp_path):
+    # 2026-12-30: the deadline reaper popped the connection's _live entry, so
+    # the handler's _release no longer knew the ip and never returned the
+    # per-ip slot. Behind Caddy every client is 127.0.0.1: after
+    # per_ip_connections reaps, every request was a 429 until a restart.
+    intake, _ = make_intake(tmp_path)
+    server, base = _serve(intake, per_ip_connections=1, request_deadline_s=0.5,
+                          request_timeout_s=30.0)
+    try:
+        with _connect(base) as s:
+            s.settimeout(15)
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nX-Drib")  # …stall
+            try:
+                data = s.recv(4096)                 # the reaper hangs up (~5 s)
+            except OSError:
+                data = b""
+            assert data == b""
+        status = None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                status, _body = _request(f"{base}/health")
+            except OSError:
+                status = None
+            if status == 200:
+                break
+            time.sleep(0.05)
+        assert status == 200                        # not a permanent 429
+        assert server._reaped == set()              # the reaped key was released
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_connection_flood_gets_fast_503_and_the_cap_recovers(tmp_path):
     intake, _ = make_intake(tmp_path)
     server, base = _serve(intake, max_connections=2, request_timeout_s=5.0)
