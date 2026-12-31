@@ -2021,6 +2021,11 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
         why_h = ((dis_in or {}).get("spec") or {}).get("hidden_why")
         if why_h:
             rec["hidden_why"] = str(why_h)
+        hp = HD.pool_of(((dis_in or {}).get("spec") or {}).get("hidden"))
+        if hp is not None:
+            # owner 2027-01-01: the eligibility pool in force (rule + salted
+            # commitment; never a name or a size); unsigned record only
+            rec["hidden_pool"] = hp
         if "verdicts_error" not in rec and judged.get("cohorts") and dpub["scores"]:
             # owner 2026-12-29 ~13:00: the rule's bar is disguise_margin
             rec["verdicts"] = _plain(shadow_verdicts(judged=judged, dpub=dpub, cfg=cfg,
