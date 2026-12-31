@@ -120,6 +120,22 @@ both lanes judge the same way:
 - **What to do.** Build models that generalise rather than memorise public
   benchmark series: a memorised series does not help on a disguised copy.
 
+**Model design (lane B) only: crowns are corrected for the number of
+challengers (owner 2026-12-31).** When many challengers are judged at one
+settlement, one of them can clear the bar by luck. So the crown's lower
+confidence bound is taken at `alpha / m` instead of `alpha` (0.05). `m` is the
+number of distinct hotkeys among the settlement's challengers, counted when
+the settlement's jobs are planned, and capped at `multiplicity_cap` (10 when
+armed; 1 = off). The cap limits the effect of one miner registering many
+hotkeys. Some hotkeys are not counted:
+- the sitting king's hotkey, and any hotkey under the king's coldkey;
+- unregistered hotkeys;
+- entries refused before judging;
+- hotkeys with an entry fault in the last 8 settlements.
+
+`m` is fixed at plan time, so a retried job keeps it. The guards keep the
+plain `alpha`, and the 3% bar is unchanged. Lane D is not affected.
+
 ## How it is scored
 
 Every judged leg is tested on **every** slot, not only the ones you declared.

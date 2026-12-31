@@ -595,11 +595,28 @@ class Verdict:
     public_weight: float = 0.0
 
 
+def crown_alpha(terms: ConsensusTerms, job: Mapping | None) -> float | None:
+    """The crown LCB's level for ``job`` (owner 2026-12-31, the multiple-
+    testing correction): ``alpha / m`` with the ``m`` its plan stamped
+    (``job["multiplicity"]``, :func:`.service.stamp_multiplicity`); ``None``
+    (the signed ``alpha``, byte-identical) when the job carries none or
+    ``m = 1``. Only the crown LCB reads it: the guards keep ``alpha``."""
+    rec = (job or {}).get("multiplicity") if isinstance(job, Mapping) else None
+    if not isinstance(rec, Mapping):
+        return None
+    m = int(rec.get("m") or 1)
+    return None if m <= 1 else float(terms.alpha) / m
+
+
 def judge(live: HalfScores, public: HalfScores, terms: ConsensusTerms, *,
           seed: str, public_expected: int, public_weight: float = 0.0,
-          live_guard_tau: float | None = None) -> Verdict:
+          live_guard_tau: float | None = None,
+          crown_alpha: float | None = None) -> Verdict:
     """The arch verdict (module docstring). Raises :class:`JobFailed` on
-    ``n = 0`` live windows or an empty / partial public suite."""
+    ``n = 0`` live windows or an empty / partial public suite.
+    ``crown_alpha`` (owner 2026-12-31): the level of the CROWN LCB only (the
+    combined LCB that must clear ``gain_margin``; ``alpha / m``); ``None`` =
+    the signed ``alpha``. The live / public guards keep the signed alpha."""
     if live.x.size == 0:
         raise JobFailed("no_live_windows", "n = 0 after scoring")
     n_pub = int(public.x.size) + int(public.dropped)
@@ -628,11 +645,17 @@ def judge(live: HalfScores, public: HalfScores, terms: ConsensusTerms, *,
         live_reason = f"live LCB {lcb:.4f} < -{float(live_guard_tau)}"
         guard_reason = f"{guard_reason}; {live_reason}" if guard_reason else live_reason
     w = float(public_weight)
+    ca = float(terms.alpha) if crown_alpha is None else float(crown_alpha)
     if w > 0.0:
-        clcb, cgain = combined_stat(live, public, w, alpha=terms.alpha, B=terms.bootstrap_B,
+        clcb, cgain = combined_stat(live, public, w, alpha=ca, B=terms.bootstrap_B,
                                     seed=f"{seed}|combined")
-    else:
+    elif crown_alpha is None:
         clcb, cgain = lcb, gain
+    else:
+        # live-only rule: the crown LCB is the live half's at alpha / m (the
+        # same seeded draw); the live guard keeps ``lcb`` at the signed alpha
+        clcb, cgain, _n, _k = half_stat(live, alpha=ca, B=terms.bootstrap_B,
+                                        seed=f"{seed}|live")
     passed = bool(clcb >= terms.gain_margin and cgain > 0.0 and guard_ok)
     return Verdict(passed, float(clcb), float(gain), float(plcb), float(pgain), n, k, pn, "",
                    guard_reason, faults, live_lcb=float(lcb), public_weight=w)
