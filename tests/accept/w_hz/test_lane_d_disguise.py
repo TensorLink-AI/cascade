@@ -945,3 +945,78 @@ def test_q_all_hidden_rederives_on_every_satellite(tmp_path, monkeypatch, releas
     burn on every released satellite checker."""
     reps = _groups_run(tmp_path, monkeypatch, disguise_families=[])
     _check_signed(tmp_path, monkeypatch, reps[:2], (), release)
+
+
+# ── owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw ─────
+
+STRATA = ["value", "temporal", "regime", "memory", "blend", "any"]
+
+
+def _strata_specs(tmp_path, monkeypatch, **over) -> tuple[dict, dict]:
+    """The REAL box draw (cascade.shared.disguise_hidden.plan) with
+    ``disguise_hidden_strata`` set, on the toy categorised private pool: the
+    flip's 3 seeds (HASH_A) and the next settlement's 1 seed (HASH_B)."""
+    from cascade.shared import aug_registry as R
+    from cascade.shared import disguise_hidden as HD
+    from tests.unit.aug_private_fixture import SALT, TOY_CATEGORIES, write_private_strata
+
+    priv = write_private_strata(Path(tmp_path) / "private").resolve()
+    cfg = band_cfg(**{**PUB, **DIS, **over, "disguise_hidden_k": 6,
+                      "disguise_hidden_strata": STRATA, "aug_private_dir": str(priv)},
+                   disguise_mode="enforce")
+    assert cfg.disguise_hidden_strata == tuple(STRATA)
+    env = {R.SALT_ENV: SALT}
+    out = []
+    for h, seeds in ((HASH_A, 3), (HASH_B, 1)):
+        spec, why = HD.plan(cfg, block_hash=h, seeds=seeds, lane="lane_d", env=env)
+        assert why == "" and len(spec["seeds"]) == seeds
+        for s in spec["seeds"]:
+            cats = {TOY_CATEGORIES.get(t["name"], "") for t in s["transforms"]}
+            assert cats >= {"value", "temporal", "regime", "memory", "blend"}, cats
+        out.append(spec)
+    return out[0], out[1]
+
+
+def _strata_run(tmp_path, monkeypatch, **over):
+    """:func:`_groups_run` with the stratified draw: the settlement config
+    carries ``disguise_hidden_strata`` (parsed), the copies the real
+    stratified specs; both signed reports."""
+    h3, h1 = _strata_specs(tmp_path, monkeypatch, **over)
+    lv = {"king": 1.0, "alice": 1.0}
+    kw = {"disguise_hidden_k": 6, "disguise_hidden_strata": STRATA, **over}
+    s0, _st0, _e = _run(tmp_path, monkeypatch, dis_level=lv, hidden=h3, **kw)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.9}, hidden=h1, **kw)
+    names = {t["name"] for h in (h3, h1) for s in h["seeds"] for t in s["transforms"]}
+    for rep in (s0.report, s1.report):
+        text = json.dumps(rep)
+        assert "disguise_category" not in text and "strata" not in text
+        assert not [n for n in names if f'"{n}"' in text or f"|{n}" in text]
+    return s0.report, s1.report, st, e
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_r_the_stratified_hidden_draw_rederives_on_every_satellite(
+        tmp_path, monkeypatch, release):
+    """The stratified hidden draw (owner 2026-12-31 / 2027-01-01) beside the
+    arming target (tsmix + tirex, disguise_public_k = 1, disguise_hidden_k =
+    6, disguise_hidden_strata = value / temporal / regime / memory / blend /
+    any): the signed reports keep the opaque h<seed>.<j> groups at equal
+    counts, and every released satellite checker re-derives the flip and the
+    next settlement with no burn and no finding the live arming lacks."""
+    from cascade.validator import lane_d_disguise as LD
+
+    over = {"disguise_public_k": 1}
+    reps = _strata_run(tmp_path, monkeypatch, **over)
+    cfg = band_cfg(**{**PUB, **DIS, **over, "disguise_hidden_k": 6}, disguise_mode="enforce")
+    want = LD.public_families(cfg, HASH_B)
+    _check_signed(tmp_path, monkeypatch, reps[:2], want, release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_r_the_stratified_all_hidden_draw_rederives_on_every_satellite(
+        tmp_path, monkeypatch, release):
+    """``disguise_families = []`` with the stratified six: only the hidden
+    groups, re-derived with no burn on every released satellite checker."""
+    reps = _strata_run(tmp_path, monkeypatch, disguise_families=[])
+    _check_signed(tmp_path, monkeypatch, reps[:2], (), release)

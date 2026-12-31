@@ -86,3 +86,5 @@ cascade/validator/lane_d_real_guard.py
 # Owner 2026-12-31 ("sample 1 public family and increase the number of hidden ones"):
 # disguise_public_k (the public family draw) and disguise_families = [] beside the hidden draw
 tests/unit/test_disguise_public_draw.py
+# Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw (disguise_hidden_strata) (lane D)
+tests/unit/test_disguise_hidden_strata.py
