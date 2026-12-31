@@ -122,33 +122,86 @@ seccomp, cgroup caps).
   `public_weight = 0` is the earlier live-only rule. Rows carry `target_lcb`
   (the combined LCB), `live_lcb` and `public_weight`.
 - **Multiple-testing correction for crowns (owner 2026-12-31, "lets add
-  it").** Each challenger is judged in its own duel, so with many challengers
-  in one settlement one of them can clear the bar by luck. (Lane D uses max-T
-  across its cohort; lane B cannot, since every job draws its own windows.)
-  The crown LCB (the combined LCB that must clear the bar, in the disguise
-  duel and the plain path alike) is taken at `alpha_eff = alpha / m`, with
-  `m = min(multiplicity_cap, distinct hotkeys among the challenger jobs
-  planned for that settlement boundary)` and `m >= 1`. The cap limits the
-  effect of one miner registering many hotkeys, and it keeps a big backlog
-  from making crowns impossible. `m` is decided once, at plan time
-  (`service.stamp_multiplicity`), and stored on each job's ledger record as
-  `multiplicity = {m, alpha_eff, cap, hotkeys}`. An infra retry reads it from
-  the record, and a job planned later in the same boundary (a dispatch retry)
-  takes the boundary's `m`, so neither moves it. The defence job is not
-  counted. The guards (public / disguised-public LCB `>= -tau_public`, live
-  LCB `>= -live_guard_tau`) and the augmentation guard keep the signed
-  `alpha`. The disguise retro never reads `m`. The `laneb_disguise` line and
-  the job's disguise record carry `m` / `alpha_eff`. `multiplicity_cap = 1`
+  it"; lane B only).** Each challenger is judged in its own duel, so with
+  many challengers in one settlement one of them can clear the bar by luck.
+  (Lane D uses max-T across its cohort; lane B cannot, since every job draws
+  its own windows.) The crown LCB (the combined LCB that must clear the bar,
+  in the disguise duel and the plain path alike, the live-only rule
+  included) is taken at `alpha_eff = alpha / m`, with `m = min(
+  multiplicity_cap, the counted distinct hotkeys among the challenger jobs
+  planned for that settlement boundary)` and `m >= 1`. `multiplicity_cap = 1`
   (default) is off: no record field, byte-identical rows. The owner's armed
-  value is 10; the range is 1..64.
+  value is 10. The range is 1..20, and the config is refused unless the
+  signed `bootstrap_B x alpha / cap >= 10` (enough bootstrap replicates
+  beyond the stricter quantile: 10000 x 0.05 / 20 = 25 today). The validator
+  checks this at startup, and every plan re-checks it against the terms in
+  force.
 
-  Satellite-safe: the signed row keeps its frozen single-target shape (no new
-  field). The frozen 890fe6d1 `_lane_b_row_verdict` re-derives nothing from
-  `alpha` for a single-target row. It checks only `passed => target_lcb >=
-  gain_margin` and the guard LCBs. The pay check compares the pay record's
-  `gain_lcb` with the best passing row's `target_lcb`, and both are the same
-  stricter number. A lower LCB only turns passes into fails, so every signed
-  row still passes (G2 covers a corrected crown).
+  **Who is counted** (`service.multiplicity_count`, audit of #1167; the
+  owner's choice is hotkeys, not coldkeys). A hotkey is not counted when any
+  of these holds:
+  - it is the sitting lane B king's hotkey, or a hotkey under the king's
+    coldkey (the metagraph's coldkey or one the ledger recorded for it);
+  - it is not registered (no UID) in the metagraph read at plan time;
+  - its entry is refused before judging. The dispatcher runs the same
+    artifact check `run_job` runs, before the lane B lock, for the
+    candidates only and only when armed. A refused checkpoint is not
+    counted. Lineage refusals and floors waits are never planned, so they
+    are never counted;
+  - it had a faulted challenger job (a refused checkpoint, or a charged loss
+    with an `entry_fault:` row) in the last 8 boundaries. These are the 8
+    newest settlements the ledger holds before this one
+    (`service.FAULT_LOOKBACK`, a constant, not a knob).
+
+  Excluded jobs are still judged and get the boundary's `m`. The job record
+  lists the excluded counts by reason.
+
+  **Remaining exposure.** Someone who wants `m` high (a sitting king making
+  crowns harder) needs several registered hotkeys, not under the king's
+  coldkey. Each must submit a real entry that passes the artifact check and
+  does not fault, so each costs a registration and a judge pod run. The cap
+  bounds the effect: at most `alpha / 10`.
+
+  **When m is fixed.** `m` is decided once per boundary, at the boundary's
+  first plan (`service.stamp_multiplicity`), and stored on each job's ledger
+  record as `multiplicity = {m, alpha_eff, cap, hotkeys, excluded}`.
+  - An infra retry reads it from the record.
+  - A job planned later in the same boundary (a dispatch retry, a late
+    arrival) reuses the boundary's `m`, even when a recount would now give a
+    smaller or larger number. That is intended: the alpha of a boundary never
+    moves after its first plan.
+  - **Armed mid-boundary:** when a challenger job of the boundary that could
+    be judged (queued, running, failed, judged or folded) already exists
+    without a stamp (it was planned before the cap was armed), the whole
+    boundary is frozen at `m = 1` (`frozen = "armed_mid_boundary"` on the
+    stamp). So arming never mixes `alpha` and `alpha / m` in one boundary.
+  - The defence job is neither counted nor stamped.
+
+  **Mixed alpha in one fold.** The fold ranks passing rows by `target_lcb`,
+  and a row's `target_lcb` was taken at its own job's `alpha_eff`. Two cases
+  can fold rows judged at different levels together:
+  - a backlog, where judged jobs of more than one settlement fold at one
+    boundary, each at its own boundary's `m`;
+  - a disarm mid-boundary (`multiplicity_cap` back to 1), where jobs already
+    stamped keep `alpha / m` and new ones are planned at `alpha`.
+
+  Every passing row still cleared the bar at its own level, so no crown is
+  unsound. Only the ranking compares numbers from different levels.
+  Disarming between boundaries (after the fold) avoids the second case.
+
+  **Guards keep the signed alpha:** the public / disguised-public LCB
+  `>= -tau_public`, the live LCB `>= -live_guard_tau`, the augmentation guard
+  and the real-data guard. The disguise retro never reads `m`. The
+  `laneb_disguise` line and the job's disguise record carry `m` /
+  `alpha_eff`.
+
+  **Satellite-safe.** The signed row keeps its frozen single-target shape,
+  with no new field. The frozen 890fe6d1 `_lane_b_row_verdict` re-derives
+  nothing from `alpha` for a single-target row: it checks only `passed =>
+  target_lcb >= gain_margin` and the guard LCBs. The pay check compares the
+  pay record's `gain_lcb` with the best passing row's `target_lcb`, and both
+  are the same stricter number. A lower LCB only turns passes into fails, so
+  every signed row still passes (G2 covers a corrected crown).
 - **Pinned reference (LIVE since 2026-12-22).** The main validator's
   `laneb_arch.toml` pins the trained **Cascade MoE Base - 69.02M** reference
   (see below). It replaced the lane D king in every role, and the
@@ -1373,9 +1426,10 @@ sit there as a commented block (the template stays unarmed).
    in the file, even `multiplicity_cap = 1`. Order: deploy the release to all of them, restart
    the validator and the intake (outside a scoring window), then add
    `multiplicity_cap = 10`. The knob is read at startup, so the validator needs one more
-   restart (outside a scoring window). It takes effect at the next boundary's plan. Jobs
-   already planned keep the `m` on their records (none = 1). It is main-only: no signed
-   field and no satellite change.
+   restart (outside a scoring window, and best between boundaries). It takes effect at the
+   next boundary's plan. A boundary that already has unstamped challenger jobs (armed
+   mid-boundary) is frozen at `m = 1`, and jobs already planned keep the `m` on their
+   records (none = 1). It is main-only: no signed field and no satellite change.
 4. **Config.** Copy `deploy/laneb_arch.mainnet.toml` next to the validator's
    state db as `laneb_arch.toml`, then set `enabled = true`. To arm the
    pinned reference, fill in `[lane_b_arch.reference]` (commented out in the

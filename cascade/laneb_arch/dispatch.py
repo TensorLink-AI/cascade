@@ -83,7 +83,7 @@ import subprocess
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
@@ -3668,6 +3668,7 @@ class Dispatcher:
         del reply, arrays
         by_digest = {j["entry_digest"]: j["key"] for j in jobs if not j.get("defence")}
         defence = next((j["key"] for j in jobs if j.get("defence")), None)
+        mult = self._multiplicity_inputs(p, chain, set(by_digest))
         with self.access.lock:
             # a lineage victim hold plans ONLY the candidates (the victim)
             ents = ([e for e in p.entries if e.entry_digest in by_digest]
@@ -3680,7 +3681,7 @@ class Dispatcher:
                 timing=p.timing, pool_sha256=str(p.pin["sha256"]), param_cap=p.param_cap,
                 lane_d_params=p.lane_d_params,
                 defence_live=live.get(defence) if defence else None,
-                king_hotkey=p.king_hotkey, king_uid=p.king_uid)
+                king_hotkey=p.king_hotkey, king_uid=p.king_uid, **mult)
             self.v._persist_lane_b()
         entries = {e.entry_digest: e for e in p.entries}
         got = self._run_parallel(p, keys, live, public, entries,
@@ -3689,6 +3690,32 @@ class Dispatcher:
         # after the boundary's jobs (one judge pod at a time)
         self.disguise_retro(boundary, chain, p)
         return got
+
+    def _multiplicity_inputs(self, p: Prepared, chain, digests: Collection[str]) -> dict:
+        """Owner 2026-12-31 (audit of #1167): the crown multiplicity's count
+        inputs for :func:`.service.plan_jobs`, read only when
+        ``multiplicity_cap > 1`` (off: ``{}``, no chain read, no check):
+        ``registered`` = ``{hotkey: coldkey}`` of the metagraph at plan time,
+        ``entry_ok`` = the entry's artifact check (the one ``run_job`` runs;
+        a refused entry is not counted), run HERE for the candidate entries
+        ``digests``, before the lane B lock is taken (it hashes the files)."""
+        if int(getattr(self.rt.cfg, "multiplicity_cap", 1) or 1) <= 1:
+            return {}
+        from .artifact import ArtifactRefused, check_entry
+
+        mg = chain._metagraph()
+        registered = {str(n.hotkey): str(getattr(n, "coldkey", "") or "") for n in mg.neurons}
+        contexts = tuple(int(c) for c in p.lane_d_cfg.contexts)
+        ok: set[str] = set()
+        for e in p.entries:
+            if e.entry_digest not in digests:
+                continue
+            try:
+                check_entry(e.entry_dir, self.rt.cfg, param_cap=p.param_cap, contexts=contexts)
+            except (ArtifactRefused, OSError):
+                continue
+            ok.add(e.entry_digest)
+        return {"registered": registered, "entry_ok": lambda e: e.entry_digest in ok}
 
     def fetch_job_windows(self, p: Prepared, request: Mapping, key: str) -> list[dict]:
         """ONE job's live candidates with its drawn windows in full, from the

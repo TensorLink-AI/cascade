@@ -234,7 +234,9 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
               timing: Timing | None = None, pool_sha256: str = "",
               param_cap: int = 0, lane_d_params: int = 0,
               defence_live: Sequence[Mapping] | None = None,
-              king_hotkey: str = "", king_uid: int = 0) -> list[str]:
+              king_hotkey: str = "", king_uid: int = 0,
+              registered: Mapping[str, str] | None = None,
+              entry_ok: Callable[[ArchEntry], bool] | None = None) -> list[str]:
     """Create this settlement's jobs; returns their keys. ``live_for(entry,
     t_king)`` gives the entry's lane B eligible live candidates;
     ``defence_live`` the candidates eligible at ``max(T_arch, T_laneD) +
@@ -243,10 +245,14 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
     values re-read at THIS settlement (``lane_d_params``: the base
     checkpoint's element count, the pinned reference's when one is set;
     then no defence is planned, whatever ``defence_live`` holds).
-    ``cfg.judging_paused`` (owner 2026-12-28): nothing is planned."""
+    ``cfg.judging_paused`` (owner 2026-12-28): nothing is planned.
+    ``registered`` (``{hotkey: coldkey}`` of the metagraph at plan time) and
+    ``entry_ok`` (the artifact check) feed only the crown multiplicity's count
+    (:func:`stamp_multiplicity`; read only when ``multiplicity_cap > 1``)."""
     if getattr(cfg, "judging_paused", False):
         return []
     led = Ledger(state)
+    before = set(led.jobs)
     tm = _timing(cfg, timing)
     king, kind = sitting_bar(state, bar.lane_d_digest, strikes=cfg.bar_fault_strikes,
                              reference_digest=_ref(bar))
@@ -304,39 +310,160 @@ def plan_jobs(state, entries: Sequence[ArchEntry], *, settlement: int, boundary_
                                                pool_sha256=pool_sha256)})
         emit("plan", "ok", key, kind=kind)
         out.append(key)
-    stamp_multiplicity(led, settlement=settlement, keys=out, cfg=cfg, terms=terms)
+    stamp_multiplicity(led, settlement=settlement, keys=out, cfg=cfg, terms=terms,
+                       before=before, king_hotkey=king_hotkey, registered=registered,
+                       entries={e.entry_digest: e for e in entries}, entry_ok=entry_ok)
     return out
 
 
+# owner 2026-12-31 (audit of #1167): a hotkey with an entry fault (a charged
+# loss) or a refused checkpoint among its challenger jobs of the last
+# FAULT_LOOKBACK boundaries (the ledger's settlements before this one) is not
+# counted in m. A constant, never a knob.
+FAULT_LOOKBACK = 8
+# the judgeable statuses: a job in one of them has (or may get) a verdict row
+_JUDGEABLE = ("queued", "running", "failed", "judged", "folded")
+
+
+def _challenger(j: Mapping) -> bool:
+    return not j.get("role")                     # no defence, lineage or retro record
+
+
+def _faulted(j: Mapping) -> bool:
+    """The entry's own fault: its checkpoint refused (``refused`` without a
+    lineage record) or a charged loss (an ``entry_fault:`` row)."""
+    if j.get("status") == "refused":
+        return not j.get("lineage")
+    row = j.get("row") or {}
+    return j.get("status") in ("judged", "folded") and \
+        str(row.get("guard_reason") or "").startswith("entry_fault:")
+
+
+def recent_fault_hotkeys(led, settlement: int, n: int = FAULT_LOOKBACK) -> set[str]:
+    """Hotkeys with a faulted challenger job (:func:`_faulted`) in the last
+    ``n`` settlements the ledger holds before ``settlement``."""
+    past = sorted({int(j.get("settlement") or 0) for j in led.jobs.values()
+                   if _challenger(j) and 0 < int(j.get("settlement") or 0) < int(settlement)})
+    window = set(past[-int(n):]) if int(n) > 0 else set()
+    return {str(j.get("hotkey") or "") for j in led.jobs.values()
+            if _challenger(j) and int(j.get("settlement") or 0) in window and _faulted(j)}
+
+
+def _entry_ok(fn: Callable[[ArchEntry], bool], e: ArchEntry) -> bool:
+    try:
+        return bool(fn(e))
+    except Exception:  # noqa: BLE001 — not checkable: not counted
+        return False
+
+
+def multiplicity_count(led, chal: Sequence[tuple[str, Mapping]], *, settlement: int,
+                       king_hotkey: str = "", registered: Mapping[str, str] | None = None,
+                       entries: Mapping[str, ArchEntry] | None = None,
+                       entry_ok: Callable[[ArchEntry], bool] | None = None
+                       ) -> tuple[set[str], dict[str, int]]:
+    """Owner 2026-12-31 (audit of #1167, against a king flooding a boundary
+    with junk hotkeys): ``(the counted hotkeys, {reason: jobs excluded})``.
+    A job's hotkey is NOT counted when it is the sitting lane B king's
+    (``king``) or under the king's coldkey (``king_coldkey``: the
+    metagraph's, or a coldkey the ledger recorded for the king's hotkey),
+    not registered at plan time (``unregistered``: not in ``registered``;
+    None = the planned uid stands), its entry is refused before judging
+    (``refused``: ``entry_ok`` false, or no entry to check; lineage
+    refusals and floors waits are never planned, so never counted), or it
+    faulted in the last :data:`FAULT_LOOKBACK` boundaries
+    (``recent_fault``)."""
+    reg = None if registered is None else {str(k): str(v) for k, v in registered.items()}
+    king_ck: set[str] = set()
+    if king_hotkey:
+        if reg is not None and reg.get(king_hotkey):
+            king_ck.add(reg[king_hotkey])
+        king_ck |= {str(j.get("coldkey")) for j in led.jobs.values()
+                    if j.get("hotkey") == king_hotkey and j.get("coldkey")}
+    faulted = recent_fault_hotkeys(led, settlement)
+    counted: set[str] = set()
+    why: dict[str, int] = {}
+    for _k, j in chal:
+        hk = str(j.get("hotkey") or "")
+        cks = {str(j.get("coldkey") or "")}
+        if reg is not None:
+            cks.add(reg.get(hk, ""))
+        unreg = hk not in reg if reg is not None else int(j.get("uid", -1)) < 0
+        e = (entries or {}).get(str(j.get("entry_digest")))
+        if king_hotkey and hk == king_hotkey:
+            r = "king"
+        elif king_ck & (cks - {""}):
+            r = "king_coldkey"
+        elif unreg:
+            r = "unregistered"
+        elif entry_ok is not None and (e is None or not _entry_ok(entry_ok, e)):
+            r = "refused"
+        elif hk in faulted:
+            r = "recent_fault"
+        else:
+            counted.add(hk)
+            continue
+        why[r] = why.get(r, 0) + 1
+    return counted, why
+
+
 def stamp_multiplicity(led, *, settlement: int, keys: Sequence[str], cfg: ArchConfig,
-                       terms: ConsensusTerms) -> int | None:
+                       terms: ConsensusTerms, before: set | None = None,
+                       king_hotkey: str = "", registered: Mapping[str, str] | None = None,
+                       entries: Mapping[str, ArchEntry] | None = None,
+                       entry_ok: Callable[[ArchEntry], bool] | None = None) -> int | None:
     """Owner 2026-12-31 (the multiple-testing correction for crowns): the
-    boundary's ``m = min(multiplicity_cap, distinct hotkeys among its planned
-    challenger jobs)``, ``m >= 1``, stamped on every challenger job of
-    ``keys`` that carries none (``job["multiplicity"] = {m, alpha_eff, cap,
-    hotkeys}``); returns ``m`` (``None`` when the cap is 1: OFF, nothing is
-    written, the records are byte-identical). Decided ONCE per boundary: when
-    a job of ``settlement`` already carries an ``m`` (an earlier plan of this
-    boundary: a dispatch retry), every new job takes that ``m``, so neither a
-    retry nor a later arrival moves it; an infra retry of a job reads the
-    ``m`` on its own record. A defence job (the king's re-check) is not a
-    challenger and is neither counted nor stamped."""
+    boundary's ``m = min(multiplicity_cap, the counted distinct hotkeys among
+    its planned challenger jobs)``, ``m >= 1`` (:func:`multiplicity_count`
+    says who is counted), stamped on every challenger job of ``keys`` that
+    carries none (``job["multiplicity"] = {m, alpha_eff, cap, hotkeys,
+    excluded}``); returns ``m`` (``None`` when the cap is 1: OFF, nothing is
+    written, the records are byte-identical).
+
+    ONE m per boundary, fixed at its first plan: when a job of
+    ``settlement`` already carries an ``m`` (a dispatch retry), every new job
+    takes it, even when a recount now would be smaller or larger; an infra
+    retry reads the ``m`` on its own record. ARMED MID-BOUNDARY (audit of
+    #1167): when a judgeable challenger job of ``settlement`` that existed
+    before this plan (``before``: the ledger's keys when the plan began)
+    carries no stamp, the boundary is frozen at ``m = 1`` (``frozen =
+    "armed_mid_boundary"``), so arming never mixes alpha with alpha / m in
+    one boundary. A defence job is neither counted nor stamped. Raises
+    ``ValueError`` when the signed ``bootstrap_B`` and ``alpha`` cannot carry
+    the cap (:func:`.config.multiplicity_problems`)."""
+    from .config import multiplicity_problems
+
     cap = int(getattr(cfg, "multiplicity_cap", 1) or 1)
     if cap <= 1:
         return None
-    jobs = [(k, led.get(k)) for k in keys]
-    chal = [(k, j) for k, j in jobs if j is not None and not is_defence(j)]
-    frozen = sorted({int(j["multiplicity"]["m"]) for j in led.jobs.values()
-                     if int(j.get("settlement", 0)) == int(settlement) and not is_defence(j)
-                     and isinstance(j.get("multiplicity"), Mapping)})
-    hotkeys = len({str(j.get("hotkey") or "") for _k, j in chal})
-    m = frozen[-1] if frozen else max(1, min(cap, hotkeys))
-    rec = {"m": int(m), "alpha_eff": float(terms.alpha) / int(m), "cap": cap,
-           "hotkeys": int(hotkeys)}
+    bad = multiplicity_problems(cap, alpha=terms.alpha, bootstrap_B=terms.bootstrap_B)
+    if bad:
+        raise ValueError("lane B multiplicity refused: " + "; ".join(bad))
+    chal = [(k, led.get(k)) for k in keys]
+    chal = [(k, j) for k, j in chal if j is not None and _challenger(j)]
+    mine = [(k, j) for k, j in led.jobs.items()
+            if _challenger(j) and int(j.get("settlement") or 0) == int(settlement)]
+    frozen = sorted({int(j["multiplicity"]["m"]) for _k, j in mine
+                     if isinstance(j.get("multiplicity"), Mapping)})
+    old = set(led.jobs) if before is None else set(before)
+    unstamped = [k for k, j in mine if k in old and j.get("status") in _JUDGEABLE
+                 and not isinstance(j.get("multiplicity"), Mapping)]
+    counted, why = multiplicity_count(led, chal, settlement=settlement, king_hotkey=king_hotkey,
+                                      registered=registered, entries=entries,
+                                      entry_ok=entry_ok)
+    rec: dict = {"cap": cap, "hotkeys": len(counted), "excluded": dict(sorted(why.items()))}
+    if unstamped:
+        m = 1
+        rec["frozen"] = "armed_mid_boundary"
+    elif frozen:
+        m = frozen[-1]
+    else:
+        m = max(1, min(cap, len(counted)))
+    rec = {"m": int(m), "alpha_eff": float(terms.alpha) / int(m), **rec}
     for k, j in chal:
         if "multiplicity" not in j:
             j["multiplicity"] = dict(rec)
-            emit("plan", "info", k, reason="multiplicity", m=int(m), cap=cap)
+            emit("plan", "info", k, reason="multiplicity", m=int(m), cap=cap,
+                 counted=len(counted), frozen=rec.get("frozen", ""))
     return int(m)
 
 

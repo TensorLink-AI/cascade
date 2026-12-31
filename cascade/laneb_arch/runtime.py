@@ -12,6 +12,7 @@ from .config import (
     consensus_terms,
     lane_d_param_cap,
     load_arch_config,
+    multiplicity_problems,
     reference_digest,
     timing_in_force,
 )
@@ -73,4 +74,12 @@ def build_runtime(chain_cfg, state_dir: Path, path: str | Path | None = None):
     cfg = load_arch_config(Path(path) if path is not None else Path(state_dir) / "laneb_arch.toml")
     if not cfg.enabled:
         return None
+    lane_b = getattr(chain_cfg, "lane_b", None)
+    if lane_b is not None and int(cfg.multiplicity_cap) > 1:
+        # owner 2026-12-31 (audit of #1167): the cap must fit the signed
+        # bootstrap (plan_jobs re-checks the terms in force every boundary)
+        bad = multiplicity_problems(cfg.multiplicity_cap, alpha=float(lane_b.alpha),
+                                    bootstrap_B=int(lane_b.bootstrap_B))
+        if bad:
+            raise ValueError("laneb_arch.toml refused: " + "; ".join(bad))
     return ArchRuntime(cfg=cfg, state_dir=Path(state_dir))
