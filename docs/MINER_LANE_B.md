@@ -101,6 +101,9 @@ both lanes judge the same way:
   the public windows: the named public families `tsmix` and `tirex` (from the
   Chronos TSMixup and TiRex training augmentations), plus several additional
   transformations that are not disclosed and are drawn fresh each settlement.
+  A configurable share of the public half (`disguise_raw_share`, 0 by default)
+  can instead be judged on the real public windows themselves, drawn from the
+  settlement's block hash.
 - **Exact targets.** Every copy takes its transformation levels from its
   history only, so the target is the exact transformed truth and the history
   carries nothing of it.

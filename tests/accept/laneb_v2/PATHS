@@ -112,3 +112,6 @@ tests/unit/test_laneb_fanout.py
 # Owner 2026-12-30 "fix all these issues": disguise retro hardening (rescue budget, lane D
 # measured wall, pull gate, lane B beside lane D)
 tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 ~00:20 ("we should add some % of real public data"): disguise_raw_share,
+# a share of the disguised half scored on the real parents (both lanes; never the retro)
+tests/unit/test_disguise_raw_share.py

@@ -42,6 +42,12 @@ frozen 890fe6d1 ``passed => target_lcb >= gain_margin and every public LCB
   <job>.json``, :func:`write_job_record`) with one ``laneb_disguise`` log
   line per job.
 
+THE RAW SHARE (owner 2026-12-31 ~00:20, ``disguise_raw_share``, default 0.0):
+``round(share x parents)`` parents, first in the block hash's raw draw, are
+scored on themselves (:func:`raw_window`, ``dis|<parent>|raw``, the same
+Timestral-units statistic as a copy) and their group weighs exactly that
+share of the disguised half (:func:`group_weights`); never the retro.
+
 FLOOR DIAGNOSTIC (record only, never decides): lane B's judge image has no
 Timestral-209M runner, so the floor against it is recorded ``not computed``
 with the reason; the entry's disguised-half edge over the pinned BASE model
@@ -144,9 +150,32 @@ def seed_of(*parts) -> int:
 # ── the copies ──────────────────────────────────────────────────────────────
 
 
+def raw_window(p: Mapping, horizon: int | None) -> dict | None:
+    """Owner 2026-12-31 ~00:20 (``disguise_raw_share``): a parent scored on
+    ITSELF, ``dis|<parent window id>|raw`` (group
+    :data:`~cascade.shared.disguise.RAW_FAMILY`), its history and its first
+    ``h`` target points as a copy is cut (``None`` when malformed)."""
+    from ..shared import aug_transforms as T
+    from .stats import window_h
+
+    pid = str(p["window_id"])
+    h = window_h(p, horizon)
+    got = T.window_series(p, h)
+    if got is None:
+        return None
+    S, L = got
+    hist, tgt = S[:, :L].copy(), S[:, L:].copy()
+    if np.ndim(p["history"]) == 1:
+        hist, tgt = hist[0], tgt[0]
+    keep = {k: v for k, v in p.items() if k not in ("window_id", "history", "target")}
+    return {**keep, "window_id": f"{HALF}|{pid}|{SD.RAW_FAMILY}", "history": hist,
+            "target": tgt, "h": int(h), "parent": pid, "aug_family": SD.RAW_FAMILY}
+
+
 def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash: str,
                   settlement: int, families: Sequence[str], per_family: int,
-                  horizon: int | None = None, hidden: Mapping | None = None) -> list[dict]:
+                  horizon: int | None = None, hidden: Mapping | None = None,
+                  raw_share: float = 0.0) -> list[dict]:
     """One copy per group (family) from the parents drawn from ``pool``,
     each parent under ONE group only (owner review 2026-12-29: one disguise
     per parent per launch; the groups take the parents in turn): the parents
@@ -159,7 +188,12 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     :func:`cascade.shared.disguise_hidden.plan` spec): each seed's private
     copies of the same parents too, at most one per parent per seed, id
     ``dis|<parent>|h<seed>.<j>`` (opaque: the pod and every record see no
-    transform name)."""
+    transform name). ``raw_share`` (owner 2026-12-31 ~00:20,
+    ``disguise_raw_share``; 0 = none): ``round(raw_share * parents)`` parents
+    (capped at ``per_family``), the first of the block hash's raw draw
+    (:func:`cascade.shared.disguise.raw_order`), are scored RAW
+    (:func:`raw_window`) and dealt to no disguise; the rest are dealt as
+    above."""
     from .augment import augment_windows
     from .windows import draw, series_key
 
@@ -170,6 +204,17 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     parents = draw(cands, len(cands), seed=int(seed), per_source_cap=1.0, taken=set(taken))
     cap = None if int(per_family) == SD.ALL_WINDOWS else int(per_family)
     out: list[dict] = []
+    n_raw = SD.raw_count(len(parents), float(raw_share))
+    if n_raw:
+        n_raw = n_raw if cap is None else min(n_raw, cap)
+        picked = set(SD.raw_order([str(p["window_id"]) for p in parents],
+                                  str(block_hash))[:n_raw])
+        for p in parents:
+            if str(p["window_id"]) in picked:
+                rw = raw_window(p, horizon)
+                if rw is not None:
+                    out.append(rw)
+        parents = [p for p in parents if str(p["window_id"]) not in picked]
     # owner review 2026-12-29: ONE disguise per parent per launch (a model must
     # never see a parent under two disguises side by side): every group takes
     # the next parents no earlier group used
@@ -209,11 +254,13 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
 
 def groups_of(windows: Sequence[Mapping], families: Sequence[str]) -> tuple[str, ...]:
     """The copy groups: the public families, then each hidden seed's group
-    present in ``windows`` (owner 2026-12-29 ~13:00)."""
+    present in ``windows`` (owner 2026-12-29 ~13:00), then the raw windows'
+    group when there are any (owner 2026-12-31 ~00:20)."""
     hid = sorted({str(w.get("aug_family")) for w in windows
                   if SD.is_hidden(w.get("aug_family"))},
                  key=lambda g: tuple(int(x) for x in g[1:].split(".")))
-    return tuple(families) + tuple(hid)
+    raw = (SD.RAW_FAMILY,) if any(w.get("aug_family") == SD.RAW_FAMILY for w in windows) else ()
+    return tuple(families) + tuple(hid) + raw
 
 
 def seed_groups(groups: Sequence[str], seed: int) -> tuple[str, ...]:
@@ -268,23 +315,49 @@ def family_halves(windows: Sequence[Mapping], idx: Sequence[int], fc_bar, fc_ent
     return out
 
 
-def _fam_replicates(fams: Mapping, *, B: int, seed: str) -> tuple[float, np.ndarray, dict]:
+def group_weights(names: Sequence[str], raw_share: float = 0.0) -> np.ndarray | None:
+    """The groups' weights in the disguised half's point (owner 2026-12-31
+    ~00:20, ``disguise_raw_share``): the raw windows' group carries
+    ``raw_share``, the disguise groups share the rest equally. ``None`` (no
+    raw group): the plain average over the groups, unchanged."""
+    if SD.RAW_FAMILY not in names:
+        return None
+    r = float(raw_share)
+    if not 0.0 < r < 1.0 or len(names) < 2:
+        raise ValueError(f"raw windows need 0 < disguise_raw_share < 1 and a disguise group "
+                         f"(share {r!r}, groups {list(names)})")
+    k = len(names) - 1
+    return np.asarray([r if n == SD.RAW_FAMILY else (1.0 - r) / k for n in names],
+                      dtype=np.float64)
+
+
+def _avg(res, wts: np.ndarray | None) -> tuple[float, np.ndarray]:
+    if wts is None:
+        return (float(np.mean([m for m, _T in res])),
+                np.mean(np.stack([Tm for _m, Tm in res]), axis=0))
+    return (float(np.dot(wts, np.asarray([m for m, _T in res], dtype=np.float64))),
+            np.tensordot(wts, np.stack([Tm for _m, Tm in res]), axes=1))
+
+
+def _fam_replicates(fams: Mapping, *, B: int, seed: str, raw_share: float = 0.0
+                    ) -> tuple[float, np.ndarray, dict]:
     """The disguised half's point (average over families of the family
-    means), its ``(B,)`` replicates from ONE joint cluster draw over the
-    families' shared dataset clusters, and ``{family: [n, mean]}``."""
+    means; the raw group at ``raw_share``, :func:`group_weights`), its
+    ``(B,)`` replicates from ONE joint cluster draw over the families'
+    shared dataset clusters, and ``{family: [n, mean]}``."""
     from .stats import joint_boot
 
     names = sorted(f for f, h in fams.items() if h.x.size)
     if not names:
         raise ValueError("no disguised copy was scored")
     (res,) = joint_boot([[(fams[f].x, fams[f].clusters) for f in names]], B=B, seed=seed)
-    t = float(np.mean([m for m, _T in res]))
-    T = np.mean(np.stack([Tm for _m, Tm in res]), axis=0)
+    t, T = _avg(res, group_weights(names, raw_share))
     by = {f: [int(fams[f].x.size), float(np.mean(fams[f].x))] for f in names}
     return t, T, by
 
 
-def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed: str) -> dict:
+def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed: str,
+                   raw_share: float = 0.0) -> dict:
     """``{"lcb", "point", "pub_lcb", "pub_point", "live_point", "by_family"}``:
     the combined ``(1 - w) live + w disguised`` with ONE joint bootstrap (the
     live half one draw, then the families one joint draw), and the disguised
@@ -296,6 +369,7 @@ def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed:
     names = sorted(f for f, h in fams.items() if h.x.size)
     if not names:
         raise ValueError("no disguised copy was scored")
+    wts = group_weights(names, raw_share)
     w = float(w)
     if isinstance(live, tuple):
         _k, lm, lse = live
@@ -310,11 +384,10 @@ def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed:
         (tl, Tl), = boot[0]
         res = boot[1]
         tl = float(tl)
-    tp = float(np.mean([m for m, _T in res]))
-    Tp = np.mean(np.stack([Tm for _m, Tm in res]), axis=0)
+    tp, Tp = _avg(res, wts)
     t = (1.0 - w) * tl + w * tp
     T = (1.0 - w) * np.asarray(Tl, dtype=np.float64) + w * Tp
-    pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public")
+    pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public", raw_share=raw_share)
     return {"lcb": studentised_lcb(t, T, alpha), "point": float(t),
             "pub_lcb": studentised_lcb(pt, PT, alpha), "pub_point": float(pt),
             "live_point": float(tl), "by_family": by}
@@ -328,7 +401,8 @@ def SD_seed(s: str) -> int:
 
 def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: float,
                     live_guard_tau: float | None = None, families: Sequence[str] = (),
-                    min_per_family: int = 1, margin: float | None = None):
+                    min_per_family: int = 1, margin: float | None = None,
+                    raw_share: float = 0.0):
     """``(verdict, stat)``: the arch verdict under the rule (module
     docstring) as a :class:`.stats.Verdict` in the frozen single-target
     shape, and :func:`disguised_stat`'s numbers (None when the floors are
@@ -338,13 +412,16 @@ def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: flo
     ``no_live_windows`` on ``n = 0`` live windows. ``margin`` (owner
     2026-12-29 ~13:00): the crown bar, ``disguise_margin`` (3%; default the
     signed ``gain_margin``); the frozen 890fe6d1 ``passed => LCB >=
-    gain_margin`` holds since the bar is never below it."""
+    gain_margin`` holds since the bar is never below it. ``raw_share``
+    (owner 2026-12-31 ~00:20): the raw windows' group weight
+    (:func:`group_weights`); that group is exempt from ``min_per_family``
+    (real windows, not copies)."""
     from .stats import JobFailed, Verdict, half_stat
 
     if live.x.size == 0:
         raise JobFailed("no_live_windows", "n = 0 after scoring")
-    short = [f for f in (families or sorted(fams))
-             if f not in fams or int(fams[f].x.size) < int(min_per_family)]
+    short = [f for f in (families or sorted(fams)) if f != SD.RAW_FAMILY
+             and (f not in fams or int(fams[f].x.size) < int(min_per_family))]
     if short:
         raise JobFailed("disguise_short", f"families {short} below {int(min_per_family)} "
                                           f"scored copies")
@@ -357,7 +434,7 @@ def judge_disguised(live, fams: Mapping, terms, *, seed: str, public_weight: flo
                        f"floors: {n} windows / {k} sources < {terms.min_target_windows} / "
                        f"{terms.min_target_clusters}", "", faults), None
     st = disguised_stat(live, fams, w=public_weight, alpha=terms.alpha, B=terms.bootstrap_B,
-                        seed=f"{seed}|disguise")
+                        seed=f"{seed}|disguise", raw_share=raw_share)
     guard_ok = st["pub_lcb"] >= -terms.tau_public
     reason = "" if guard_ok else f"disguised public LCB {st['pub_lcb']:.4f} < -{terms.tau_public}"
     if live_guard_tau is not None and float(live_guard_tau) >= 0.0 \
@@ -1338,6 +1415,7 @@ __all__ = ["APPLIED", "DECIDED", "HALF", "INFO", "NO_CHAIN", "RETRO_SCHEMA", "RU
            "RUN_ROLE", "SCHEMA", "TESTING", "VACATE", "apply_in_fold", "begin", "build_windows",
            "chain_R", "chain_var", "crown_chain", "decide", "direct_live", "disguised_stat",
            "effective_win", "family_counts", "family_halves", "family_order", "floor_record",
+           "group_weights", "raw_window",
            "job_record", "judge_disguised", "live_for", "log_job_record", "log_retro", "mode",
            "note_try", "on", "pending", "reinstate_win", "replay", "retro_forecasts",
            "retro_request", "row_record", "run_checks", "run_record", "shadow_retro_done",

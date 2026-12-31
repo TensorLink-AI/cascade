@@ -39,6 +39,13 @@ over the copies EXACTLY the per-family average, so:
   and written to ``<state stem>_disguise/<boundary>.json`` (nothing signed,
   ordered, persisted in state or paid changes).
 
+THE RAW SHARE (owner 2026-12-31 ~00:20, ``disguise_raw_share``, default 0.0;
+:func:`select_split`, :func:`_pub_of`): that share of the half's windows are
+kept public windows scored on themselves (the parents first in the block
+hash's raw draw; their copies left out), signed as their REAL rows and never
+dropped, so a released checker pools them with the copies unchanged; listed
+in ``extensions["disguise"]["raw"]``. The retro and the floor never take it.
+
 THE FLOOR DIAGNOSTIC (record only, owner: no floor in the crown rule until
 it is measured on live data). Every judged model and KING_D against
 mistralai/Timestral-209M (``disguise_floor_reference``; the eval host's
@@ -326,27 +333,72 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     """``(copies, why)``: the copies every verdict and the retro of the
     settlement use (``[{window_id, parent, source, family, aug_family,
     group, seed}]``, ``window_id`` order; ``seed`` None for a public
-    family, else the hidden seed), or ``(None, why)``. The candidates are the
+    family, else the hidden seed), or ``(None, why)``. The candidates are
+    :func:`_candidates`; per group (:func:`groups_of`) the first ``n`` by
+    parent rank, ``n`` the smallest group's count. Every parent disguised:
+    :func:`select_split` at a raw share of 0 (the retro never takes one)."""
+    copies, _raw, why = select_split(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub,
+                                     raw_share=0.0)
+    return copies, why
+
+
+def raw_share_of(cfg) -> float:
+    """``disguise_raw_share`` (0.0 when the config predates it)."""
+    return float(getattr(cfg, "disguise_raw_share", 0.0) or 0.0)
+
+
+def select_split(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_hash: str,
+                 pub: Mapping, raw_share: float
+                 ) -> tuple[list[dict] | None, list[str], str]:
+    """``(copies, raw, why)``: the copies (:func:`select_copies`) and, owner
+    2026-12-31 ~00:20 (``disguise_raw_share``,
+    :func:`cascade.shared.disguise.raw_split`), the kept public windows
+    scored RAW instead of on their copies (``window_id`` order): the first
+    parents of the block hash's raw draw, as many as make raw windows
+    ``raw_share`` of the verdict's (seed 0) public windows; their copies
+    leave the candidates. ``raw_share`` 0: ``raw = []`` and the copies are
+    exactly the all-disguised selection."""
+    got = _candidates(dis_in, digests, cfg=cfg, pub=pub)
+    if isinstance(got, str):
+        return None, [], got
+    meta, by_grp, groups = got
+    order = D.raw_order([w["window_id"] for w in pub["windows"]], block_hash) \
+        if float(raw_share) > 0.0 else []
+    split = D.raw_split(order, by_grp, groups, {c: m["parent"] for c, m in meta.items()},
+                        share=float(raw_share),
+                        rank=lambda c: parent_rank(block_hash, meta[c]["parent"]),
+                        min_per_family=int(cfg.disguise_min_per_family),
+                        counted=lambda c: meta[c]["seed"] is None or int(meta[c]["seed"]) == 0)
+    if split is None:
+        counts = {g: len(by_grp.get(g) or ()) for g in groups}
+        return None, [], (f"too few copies per group {counts} (< "
+                          f"{cfg.disguise_min_per_family})")
+    raw, keep = split
+    return (sorted((meta[c] for g in groups for c in keep[g]), key=lambda m: m["window_id"]),
+            sorted(raw), "")
+
+
+def _candidates(dis_in: Mapping | None, digests: Sequence[str], *, cfg, pub: Mapping):
+    """``(meta, ids by group, groups)`` or ``why``: the candidates are the
     copies EVERY digest of ``digests`` AND the reference (Timestral, the
     statistic's unit) was asked and answered for, whose parent is a kept
     public window of the same source and dataset, and whose reference score
     is finite and positive (owner 2026-12-29 ~13:00: a copy without one is
-    dropped); per group (:func:`groups_of`) the first ``n`` by parent rank,
-    ``n`` the smallest group's count."""
+    dropped)."""
     ref = floor_digest(cfg)
     if ref is None:
-        return None, "no reference (disguise_floor_reference)"
+        return "no reference (disguise_floor_reference)"
     tabs = []
     for dg in digests:
         t = reply_table(dis_in, dg)
         if t is None:
-            return None, f"no disguised scores for {dg[:16]}"
+            return f"no disguised scores for {dg[:16]}"
         tabs.append(t)
     if not tabs:
-        return None, "no digest to score"
+        return "no digest to score"
     rt = reply_table(dis_in, ref)
     if rt is None:
-        return None, f"no disguised scores for the reference {ref}"
+        return f"no disguised scores for the reference {ref}"
     groups = groups_of(cfg, (dis_in or {}).get("spec"))
     pos = pub["_pos"]
     wins = pub["windows"]
@@ -376,13 +428,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
                      "family": w["family"], "aug_family": fam, "group": g,
                      "seed": D.hidden_seed(fam) if D.is_hidden(fam) else None}
         by_grp.setdefault(g, []).append(cid)
-    keep = D.equal_family_ids(by_grp, groups,
-                              rank=lambda c: parent_rank(block_hash, meta[c]["parent"]),
-                              min_per_family=int(cfg.disguise_min_per_family))
-    if keep is None:
-        counts = {g: len(by_grp.get(g) or ()) for g in groups}
-        return None, f"too few copies per group {counts} (< {cfg.disguise_min_per_family})"
-    return sorted((meta[c] for g in groups for c in keep[g]), key=lambda m: m["window_id"]), ""
+    return meta, by_grp, groups
 
 
 def seed_copies(copies: Sequence[Mapping], seed: int) -> list[dict]:
@@ -446,27 +492,71 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
     if int(getattr(cfg, "disguise_hidden_k", 0) or 0) > 0 and not hidden_seeds(spec):
         raise LaneDPublicError("public_missing", "disguised public half: no hidden draw ("
                                                  "disguise_hidden_k > 0)")
-    copies, why = select_copies(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub)
+    copies, raw, why = select_split(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub,
+                                    raw_share=raw_share_of(cfg))
     if copies is None:
         raise LaneDPublicError("public_missing", f"disguised public half: {why}")
     out = _pub_of(pub, dis_in, seed_copies(copies, 0), digests, KEEP_DROP, public_record,
-                  ref=floor_digest(cfg), bars=bars)
+                  ref=floor_digest(cfg), bars=bars, raw=raw, raw_share=raw_share_of(cfg))
     out["_all_copies"] = copies
     return out
 
 
+def raw_blame_value(others) -> float:
+    """A bar's raw row on a public window it did not score finitely (owner
+    review 2026-12-29: a bar's own fault is its loss, never a stall):
+    ``crps = mase = 4 * max(1, s)`` over the other models' scores on it, so
+    every other model wins it at the clip (``s_bar / s >= 4 > 2``)."""
+    s = [float(x) for x in others if math.isfinite(float(x))]
+    return 4.0 * max([1.0, *s])
+
+
+def _raw_rows(pub, dg: str, raw: Sequence[str]):
+    """``dg``'s real ``(crps, mase)`` on the raw public windows (NaN where
+    not finite: the model's own); a raw window without a row is the eval
+    host's (``public_mismatch``, as :func:`~.lane_d._public_arrays`)."""
+    from .lane_d import LaneDPublicError
+
+    per = (pub.get("scores") or {}).get(dg) or {}
+    got: dict[str, Mapping] = {}
+    for _src, rows in (per.items() if isinstance(per, Mapping) else ()):
+        for r in rows or []:
+            if isinstance(r, Mapping) and "window_id" in r:
+                got[str(r["window_id"])] = r
+    cs, ms = [], []
+    for wid in raw:
+        r = got.get(wid)
+        if r is None:
+            raise LaneDPublicError("public_mismatch", f"{dg[:16]}: no public score on the raw "
+                                                      f"window {wid}")
+        ok = _finite(r.get("crps"), r.get("mase"))
+        cs.append(float(r["crps"]) if ok else float("nan"))
+        ms.append(float(r["mase"]) if ok else float("nan"))
+    return cs, ms
+
+
 def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
-            bars: Sequence[str] = ()) -> dict:
+            bars: Sequence[str] = (), raw: Sequence[str] = (), raw_share: float = 0.0) -> dict:
+    """``raw`` (owner 2026-12-31 ~00:20, ``disguise_raw_share``): kept public
+    windows scored on themselves, signed as their REAL rows (the released
+    checker's clamped log-ratio of the real CRPS / MASE, lane D's public
+    statistic; the eval host scores the reference on copies only), never
+    dropped; a bar's unscored raw window is signed as its loss
+    (:func:`raw_blame_value`). Empty: the all-disguised half, unchanged."""
+    raw = [str(w) for w in raw]
     wins = {w["window_id"]: w for w in pub["windows"]}
+    entries = [(c["window_id"], c["parent"], c["aug_family"]) for c in copies]
+    if raw:
+        entries = sorted(entries + [(w, w, D.RAW_FAMILY) for w in raw])
     windows = []
-    for c in copies:
-        w = wins[c["parent"]]
-        windows.append({"window_id": c["window_id"], "source": w["source"],
+    for wid, par, _fam in entries:
+        w = wins[par]
+        windows.append({"window_id": wid, "source": w["source"],
                         "family": w["family"], "freq": w["freq"],
                         **({"band": w["band"]} if "band" in w else {})})
     cells = None
     if pub.get("cells") is not None:
-        cells = [pub["cells"][pub["_pos"][c["parent"]]] for c in copies]
+        cells = [pub["cells"][pub["_pos"][par]] for _wid, par, _fam in entries]
     rt = reply_table(dis_in, ref) or {}
     r_c = np.asarray([float(rt[c["window_id"]]["crps"]) for c in copies], dtype=np.float64)
     r_m = np.asarray([float(rt[c["window_id"]]["mase"]) for c in copies], dtype=np.float64)
@@ -487,6 +577,18 @@ def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
     bar_list = [dg for dg in digests if dg in set(bars)]
     scale = D.models_scale([(np.asarray(real[d]["crps"]), np.asarray(real[d]["mase"]))
                             for d in bar_list]) if bar_list else None
+    raw_real = {dg: _raw_rows(pub, dg, raw) for dg in digests} if raw else {}
+    raw_signed = {dg: (list(c), list(m)) for dg, (c, m) in raw_real.items()}
+    raw_blamed: dict[str, list[str]] = {}
+    if raw:
+        others = [dg for dg in digests if dg not in set(bars)]
+        s_oth = [D.score_of(*raw_real[dg]) for dg in others]
+        for dg in bar_list:
+            cs, ms = raw_signed[dg]
+            for i, wid in enumerate(raw):
+                if not (math.isfinite(cs[i]) and math.isfinite(ms[i])):
+                    cs[i] = ms[i] = raw_blame_value([float(s[i]) for s in s_oth])
+                    raw_blamed.setdefault(dg, []).append(wid)
     blamed: dict[str, int] = {}
     for dg in digests:
         cs, ms = real[dg]["crps"], real[dg]["mase"]
@@ -495,6 +597,8 @@ def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
         if blame:
             blamed[dg] = int(sum(1 for c, m in zip(cs, ms, strict=True)
                                  if not (math.isfinite(c) and math.isfinite(m))))
+            if raw:
+                blamed[dg] += len(raw_blamed.get(dg) or ())
         per: dict[str, list] = {}
         rper: dict[str, list] = {}
         for i, c in enumerate(copies):
@@ -504,10 +608,21 @@ def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
             rper.setdefault(c["source"], []).append(
                 {"window_id": c["window_id"], "family": c["family"], "crps": cs[i],
                  "mase": ms[i]})
+        if raw:
+            (rc, rm), (sc_, sm_) = raw_real[dg], raw_signed[dg]
+            for i, wid in enumerate(raw):
+                w = wins[wid]
+                per.setdefault(w["source"], []).append(
+                    {"window_id": wid, "family": w["family"], "crps": sc_[i], "mase": sm_[i]})
+                rper.setdefault(w["source"], []).append(
+                    {"window_id": wid, "family": w["family"], "crps": rc[i], "mase": rm[i]})
         scores[dg] = per
         real_scores[dg] = rper
+    raw_set = set(raw)
     dropped = {src: [dict(x) for x in rows] for src, rows in (pub["dropped"] or {}).items()}
     for w in pub["windows"]:
+        if w["window_id"] in raw_set:
+            continue                      # a raw parent is judged: never dropped
         dropped.setdefault(w["source"], []).append({"window_id": w["window_id"],
                                                     "reason": keep_drop})
     for src in dropped:
@@ -528,21 +643,25 @@ def _pub_of(pub, dis_in, copies, digests, keep_drop, public_record, *, ref: str,
     grp_n: dict[str, int] = {}
     for c in copies:
         grp_n[c["group"]] = grp_n.get(c["group"], 0) + 1
+    pos = {w["window_id"]: i for i, w in enumerate(windows)}
     # every reader that is not the verdict (the aug guards, the adaptive
     # guard) reads REAL scores: the same half with the real CRPS / MASE
     view = {"draws": pub["draws"], "dropped": dropped, "windows": windows,
             "scores": real_scores, "record": None, "balanced": set(), "cells": cells,
-            "keep": pub.get("keep"), "_pos": {w["window_id"]: i for i, w in enumerate(windows)},
-            "_copies": list(copies)}
+            "keep": pub.get("keep"), "_pos": dict(pos), "_copies": list(copies)}
+    summary = {"families": dict(sorted(grp_n.items())),
+               "per_family": min(grp_n.values()) if grp_n else 0,
+               "parents": len({c["parent"] for c in copies})}
+    if float(raw_share) > 0.0:
+        summary["raw"] = len(raw)
     return {"_real_view": view,
             "draws": pub["draws"], "dropped": dropped, "windows": windows, "scores": scores,
             "record": record, "balanced": set(), "cells": cells, "keep": pub.get("keep"),
-            "_pos": {w["window_id"]: i for i, w in enumerate(windows)},
-            "disguise": {"families": dict(sorted(grp_n.items())),
-                         "per_family": min(grp_n.values()) if grp_n else 0,
-                         "parents": len({c["parent"] for c in copies})},
+            "_pos": pos, "disguise": summary,
             "_copies": list(copies), "_real": real, "_blamed": blamed,
-            "_ref": {"digest": ref, "crps": r_c.tolist(), "mase": r_m.tolist()}}
+            "_ref": {"digest": ref, "crps": r_c.tolist(), "mase": r_m.tolist()},
+            "_raw": list(raw), "_raw_share": float(raw_share), "_raw_blamed": raw_blamed,
+            "_labels": [D.group_of(f) for _wid, _par, f in entries]}
 
 
 def extension_record(dpub: Mapping, cfg) -> dict:
@@ -552,6 +671,18 @@ def extension_record(dpub: Mapping, cfg) -> dict:
     ``real.reference`` in ``window_ids`` order; :func:`decode_problems`
     re-encodes them to the signed rows)."""
     ref = dict(dpub.get("_ref") or {})
+    raw = list(dpub.get("_raw") or ())
+    ids = ([str(c["window_id"]) for c in dpub.get("_copies") or []] if raw
+           else [str(w["window_id"]) for w in dpub.get("windows") or []])
+    extra = {}
+    if float(dpub.get("_raw_share") or 0.0) > 0.0:
+        # owner 2026-12-31 ~00:20 (disguise_raw_share): the raw windows are
+        # signed as their real rows; a bar's unscored one as its loss
+        extra["raw"] = {"share": float(dpub["_raw_share"]), "window_ids": raw,
+                        "statistic": "clip(log(s_o / s_c), +-log 2) on the real scores",
+                        "draw": f"sha256(\"{D.RAW_TAG}:<block hash>:<parent id>\") ascending",
+                        "blamed": {dg: list(w) for dg, w in
+                                   sorted((dpub.get("_raw_blamed") or {}).items())}}
     return {"schema": RECORD_SCHEMA, "mode": disguise_mode(cfg),
             "families": list(cfg.disguise_families), **dict(dpub.get("disguise") or {}),
             "id_form": "aug|<parent window id>|<family or h<seed>.<j>>",
@@ -562,7 +693,7 @@ def extension_record(dpub: Mapping, cfg) -> dict:
                      "ref_floor": D.REF_FLOOR,
                      "clip": D.X_CLIP, "margin": float(cfg.disguise_margin)},
             "encoding": ENCODING,
-            "real": {"window_ids": [str(w["window_id"]) for w in dpub.get("windows") or []],
+            "real": {"window_ids": ids,
                      "reference": {"crps": ref.get("crps"), "mase": ref.get("mase")},
                      "models": {dg: {k: [None if not math.isfinite(float(x)) else float(x)
                                          for x in v[k]] for k in ("crps", "mase")}
@@ -571,7 +702,8 @@ def extension_record(dpub: Mapping, cfg) -> dict:
                      # are signed as their loss
                      "bars": sorted(dpub.get("_blamed") or {}),
                      "blamed": sorted(dpub.get("_blamed") or {}),
-                     "bar_faults": dict(sorted((dpub.get("_blamed") or {}).items()))}}
+                     "bar_faults": dict(sorted((dpub.get("_blamed") or {}).items()))},
+            **extra}
 
 
 def decode_problems(report: Mapping) -> list[str]:
@@ -588,9 +720,11 @@ def _x(bar: tuple, mem: tuple, floor: float) -> np.ndarray:
                               np.asarray(mem[1]), floor=floor)
 
 
-def _family_gains(x: np.ndarray, copies: Sequence[Mapping]) -> dict[str, float]:
+def _family_gains(x: np.ndarray, copies: Sequence[Mapping],
+                  labels: Sequence[str] | None = None) -> dict[str, float]:
     out = {}
-    lab = np.asarray([D.group_of(c["aug_family"]) for c in copies], dtype=object)
+    lab = np.asarray(list(labels) if labels is not None
+                     else [D.group_of(c["aug_family"]) for c in copies], dtype=object)
     for f in sorted(set(lab.tolist())):
         out[str(f)] = log_gain(float(np.mean(x[lab == f])))
     return out
@@ -693,7 +827,8 @@ def shadow_verdicts(*, judged: Mapping, dpub: Mapping, cfg, crown_bar: float) ->
                       "lcb": r["lcb"], "gain": r["gain"],
                       "live_gain": r["halves"]["live"]["gain"],
                       "public_gain": r["halves"]["public"]["gain"],
-                      "public_by_family": _family_gains(xp, copies),
+                      "public_by_family": _family_gains(
+                          xp, copies, dpub.get("_labels") if dpub.get("_raw") else None),
                       "signed_public_gain": ((sv.get("halves") or {}).get("public")
                                              or {}).get("gain"),
                       "house_lcb": None if vs_h is None else vs_h[j]["lcb"],
@@ -1938,8 +2073,9 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
                 # (dry run 2026-12-29: no "no judged model; retro" warning)
                 rec["note"] = "no judged model; retro applied"
                 return _finish(rec, state_path, mode)
-            copies, why = select_copies(dis_in, scored, cfg=cfg, block_hash=str(block_hash),
-                                        pub=pub) if scored else (None, "no judged model")
+            copies, raw, why = select_split(
+                dis_in, scored, cfg=cfg, block_hash=str(block_hash), pub=pub,
+                raw_share=raw_share_of(cfg)) if scored else (None, [], "no judged model")
             if copies is None:
                 # no would-be verdicts (nothing judged, e.g. while the retro is
                 # pending): the retro runs on its own pinned copies (run_retro)
@@ -1961,7 +2097,8 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             # the same bar set as enforce (re-audit 2, M5): KING_D only
             bars = {str(king_d)}
             dpub = _pub_of(pub, dis_in, seed_copies(copies, 0), scored, KEEP_DROP,
-                           public_record, ref=str(floor_digest(cfg)), bars=sorted(bars))
+                           public_record, ref=str(floor_digest(cfg)), bars=sorted(bars),
+                           raw=raw, raw_share=raw_share_of(cfg))
             dpub["_all_copies"] = copies
         rec["copies"] = dict(dpub.get("disguise") or {})
         faults = {d: n for d, n in (dpub.get("_blamed") or {}).items() if n}

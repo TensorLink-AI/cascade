@@ -2382,7 +2382,7 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
                                 "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
                                 "disguise_retro_step_seconds",
-                                "disguise_retro_max_boundaries"})
+                                "disguise_retro_max_boundaries", "disguise_raw_share"})
 
 
 def lane_d_config_record(cfg) -> dict:

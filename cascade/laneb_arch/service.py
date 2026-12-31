@@ -735,7 +735,9 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             seed=DR.seed_of(ctx.block_hash, job["settlement"], job["entry_digest"],
                             job["king_digest"], "parents"),
             families=fams, per_family=int(cfg.disguise_windows_per_family),
-            horizon=ctx.horizon, hidden=hidden)
+            horizon=ctx.horizon, hidden=hidden,
+            # owner 2026-12-31 ~00:20: the raw share (0.0: every parent disguised)
+            raw_share=float(getattr(cfg, "disguise_raw_share", 0.0) or 0.0))
         if hidden is not None:
             from ..shared.disguise_hidden import labels
 
@@ -2010,7 +2012,8 @@ class _Disguise:
                 lh, fams, self.ctx.terms, seed=seed, public_weight=cfg.public_weight,
                 live_guard_tau=getattr(cfg, "live_guard_tau", None),
                 families=groups, min_per_family=int(cfg.disguise_min_per_family),
-                margin=float(cfg.disguise_margin))
+                margin=float(cfg.disguise_margin),
+                raw_share=float(getattr(cfg, "disguise_raw_share", 0.0) or 0.0))
             self.rules[tag], self.stats[tag] = rv, st
             self.rule = rv if self.rule is None else self.rule
         except Exception as e:  # noqa: BLE001 — shadow: recorded, never a job failure

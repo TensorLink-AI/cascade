@@ -848,11 +848,13 @@ def test_g1_box_modules_never_import_torch_at_module_level(path):
     assert not any(x.split(".")[0] in ("torch", "safetensors") for x in names), path.name
 
 
-def _lane_d_cut_rows(tmp_path):
+def _lane_d_cut_rows(tmp_path, raw_share: float = 0.0):
     """Rows the REAL job driver signs with the public half on lane D's public
     eval cut (owner 2026-12-29 ~07:45, ``public_source = "lane_d_cut"``):
     the aug guard in shadow and the disguised half in enforce (a pass and
-    a memoriser's fail), and the plain off-disguise row."""
+    a memoriser's fail), and the plain off-disguise row. ``raw_share`` (owner
+    2026-12-31 ~00:20): the enforce jobs' ``disguise_raw_share``."""
+    from cascade.laneb_arch import disguise as DR
     from cascade.laneb_arch.service import run_job
     from tests.unit.test_laneb_arch_public_source import CUT, _cut_ctx
 
@@ -860,12 +862,17 @@ def _lane_d_cut_rows(tmp_path):
     for name, hk, mode, memo in (("cut_pass", "hk_win", "enforce", False),
                                  ("cut_memoriser", "hk_lose", "enforce", True),
                                  ("cut_off", "hk_inc", "off", False)):
-        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=replace(CUT, disguise_mode=mode),
-                               memoriser=memo)
+        cfg = replace(CUT, disguise_mode=mode,
+                      disguise_raw_share=raw_share if mode == "enforce" else 0.0)
+        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=cfg, memoriser=memo)
         assert run_job(ctx, key) == "judged"
         row = dict(Ledger(ctx.state).get(key)["row"])
         row.update(hotkey=hk, uid=UIDS[hk])
         out[name] = row
+        if mode == "enforce":
+            (rec,) = [json.loads(f.read_text()) for f in
+                      (tmp_path / name / "dis" / DR.SIDE_DIR).rglob("*.json")]
+            assert bool(rec["copies"].get("raw")) is (raw_share > 0), rec["copies"]
     return out
 
 
@@ -904,3 +911,30 @@ def test_g2_frozen_passes_rows_judged_on_the_lane_d_cut(tmp_path):
     assert by["cut_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
     want = UIDS["hk_inc"] if r["cut_off"]["passed"] else UIDS["hk_win"]
     assert by["cut_next"]["paid_wins"] == [[want, SLOT, 1.0]]
+
+
+@pytest.mark.parametrize("share", [0.1, 0.2])
+def test_g2_frozen_passes_rows_judged_with_a_raw_share(tmp_path, share):
+    """Owner 2026-12-31 ~00:20 (``disguise_raw_share``): rows whose disguised
+    half carries real parents at that share keep the frozen row shape, PASS
+    the frozen checker and pay exactly the crowned pass."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r = _lane_d_cut_rows(tmp_path, raw_share=share)
+    assert r["cut_pass"]["passed"] and not r["cut_memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+        assert not [k for k in x if k.startswith("raw") or "raw_share" in k]
+        json.dumps(x, allow_nan=False)
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["cut_pass"])
+    _judge(st, B1, "2" * 64, KD, r["cut_memoriser"])
+    recs = [_receipt("raw_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    res = _run_frozen(tmp_path, ov, recs)
+    (x,) = res["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]

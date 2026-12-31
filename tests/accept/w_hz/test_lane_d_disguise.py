@@ -758,3 +758,81 @@ def test_o_a_bar_that_is_not_the_rules_holds_the_duels_and_keeps_paying(tmp_path
     got = run_old_checker(tree, rep, old_raw(**{**PUB, "d_margin": 0.01}),
                           fixture_key("signer").ss58_address, tmp_path / "o")
     assert got["burn"] is None and got["transient"] == "", got
+
+
+# ── owner 2026-12-31 ~00:20: the raw share ("some % of real public data") ────
+
+
+@pytest.mark.parametrize("share, offloaded", [(0.1, False), (0.2, False), (0.1, True)])
+def test_p_raw_windows_ride_the_signed_half_and_the_old_checker_rederives_them(
+        tmp_path, monkeypatch, share, offloaded):
+    """``disguise_raw_share``: that share of the public half's windows are the
+    REAL public windows (drawn from the block hash, signed as their real
+    rows, never dropped), the rest the disguised copies as before; 09f19baa
+    re-derives the verdict from the mixed rows; our own audit decodes the
+    copies and checks the raw rows. ``offloaded``: the eval host judges the
+    mixed half from the JSON judge request (production's path)."""
+    from cascade.audit.lane_d import lane_d_findings
+    from cascade.shared.config.lane_d import parse_lane_d
+    from cascade.shared.disguise import RAW_TAG, encoded_rows_problems
+    from tests.accept.w_hz.helpers import BAND_RAW, ERA, LIVE_ONLY
+
+    lv = {"king": 1.0, "alice": 1.0}
+    _run(tmp_path, monkeypatch, dis_level=lv, disguise_raw_share=share, offloaded=offloaded)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.9},
+                     disguise_raw_share=share, offloaded=offloaded)
+    rep = s1.report
+    pub = rep["public"]
+    kept, drawn = [], []
+    for s in pub["sources"]:
+        gone = {x["window_id"] for x in s["dropped"]}
+        kept += [w["window_id"] for w in s["windows"] if w["window_id"] not in gone]
+        drawn += [w["window_id"] for w in s["windows"] if not w["window_id"].startswith("aug|")]
+    raw = sorted(k for k in kept if not k.startswith("aug|"))
+    copies = [k for k in kept if k.startswith("aug|")]
+    assert raw and copies
+    assert abs(len(raw) / len(kept) - share) <= 3 / len(kept)          # per window, nearest
+    assert not {c.split("|")[1] for c in copies} & set(raw)            # raw OR disguised
+    ext = rep["extensions"]["disguise"]
+    assert ext["raw"]["window_ids"] == raw and ext["raw"]["share"] == share
+    assert RAW_TAG in ext["raw"]["draw"] and ext["raw"]["blamed"] == {}
+    # the raw parents are drawn public windows, chosen by the boundary's hash
+    # (the draw itself: tests/unit/test_disguise_raw_share.py)
+    assert set(raw) <= set(drawn)
+    # the raw rows are the eval host's real scores, the same windows for both
+    A, K = e["alice"]["digest"], e["king"]["digest"]
+    rows = {(r["window_id"], r["digest"]): r for r in pub["rows"]}
+    for wid in raw:
+        assert rows[(wid, A)]["crps"] == pytest.approx(_base(wid) * 1.0)
+        assert rows[(wid, K)]["crps"] == pytest.approx(_base(wid) * 1.0)
+    assert {w for w, _d in rows} == set(kept)
+    v = rep["verdicts"][0]
+    assert v["digest"] == A and v["halves"]["public"]["n"] == len(kept)
+    assert encoded_rows_problems(rep) == []
+    cfg = parse_lane_d({**BAND_RAW, **LIVE_ONLY, **PUB}, era_blocks_at=lambda _b: ERA)
+    f = lane_d_findings(rep, cfg, signer_hotkey=fixture_key("signer").ss58_address)
+    assert f.burn is None and "ld_disguise" not in {c for c, _ in f.findings}, f.findings
+    got = _old(tmp_path / "o", rep)
+    assert got["burn"] is None and got["transient"] == "", got
+    assert {c for c, _ in got["findings"]} <= {"ld_embargo"}, got
+
+
+def test_q_the_retro_never_takes_the_raw_share(tmp_path, monkeypatch):
+    """The one-time retro (already applied in both lanes) is the same run,
+    the same steps, swap and burns with or without a raw share (its pinned
+    copies are every parent disguised); only the settlement's own signed
+    public half takes the share."""
+    s0, st0, e = _run(tmp_path / "s0", monkeypatch)
+    s1, st1, _ = _run(tmp_path / "s1", monkeypatch, disguise_raw_share=0.1)
+    r0 = s0.report["extensions"]["disguise_retro"]
+    r1 = s1.report["extensions"]["disguise_retro"]
+    assert r0 == r1 and r1["swap"] == {"from": e["king"]["digest"], "to": e["p0"]["digest"]}
+    assert st0["disguise_retro"] == st1["disguise_retro"]
+    for k in ("king_before", "king_after", "prior_kings", "crowned", "verdicts", "skipped"):
+        assert s0.report[k] == s1.report[k], k
+    assert _court(s0.report) == _court(s1.report)
+    assert "raw" not in s0.report["extensions"]["disguise"]
+    assert s1.report["extensions"]["disguise"]["raw"]["window_ids"]
+    got = _old(tmp_path / "o1", s1.report)
+    assert got["burn"] is not None and got["burn"][0] == "ld_crown", got   # the swap, as at 0

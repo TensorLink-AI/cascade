@@ -47,10 +47,23 @@ surviving king becomes king; every king with no passing crown is removed
 and its share burned. A king's own crash is a failed step; an
 infrastructure problem leaves the replay incomplete (retried next
 settlement).
+
+THE RAW SHARE (owner 2026-12-31 ~00:20 UTC, "we should add some % of real
+public data"; ``disguise_raw_share`` in both lanes, default 0.0 = the rule
+above unchanged). A fixed share of the disguised half's WEIGHT is carried by
+the real (undisguised) public windows: the raw parents are drawn from the
+settlement's block hash (:func:`raw_rank`, salted apart from every other
+draw), the same for every model, and a raw parent is scored on itself, never
+on a disguised copy. The weight is PER WINDOW: every scored public window, a
+raw parent or a disguised copy, weighs the same, and the number of raw
+parents is the one that makes raw windows ``disguise_raw_share`` of the
+half's windows (nearest achievable; lane D :func:`raw_split`, lane B
+:func:`raw_count`). The one-time retro never uses it.
 """
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -242,6 +255,13 @@ def encoded_rows_problems(report: Mapping) -> list[str]:
     out = []
     seen = 0
     present = {str(r.get("digest")) for r in rows}
+    raw = ext.get("raw") if isinstance(ext.get("raw"), Mapping) else {}
+    raw_ids = {str(w) for w in raw.get("window_ids") or ()}
+    if raw_ids:
+        # owner 2026-12-31 ~00:20 (disguise_raw_share): the raw windows are
+        # real rows; a bar's blamed one must lose at the clip to every row
+        out += _raw_rows_problems(rows, raw_ids, raw.get("blamed") or {})
+        rows = [r for r in rows if str(r.get("window_id")) not in raw_ids]
     for r in rows:
         dg, wid = str(r.get("digest")), str(r.get("window_id"))
         if dg not in enc or wid not in pos:
@@ -261,6 +281,111 @@ def encoded_rows_problems(report: Mapping) -> list[str]:
     if seen != want:
         out.append(f"public rows cover {seen} of {want} encoded scores")
     return out[:8]
+
+
+# ── the raw share (owner 2026-12-31 ~00:20 UTC; the module docstring) ──────
+
+RAW_FAMILY = "raw"                  # the group label of a raw (undisguised) window
+RAW_TAG = "disguise-raw/1"
+
+
+def check_raw_share(v) -> float:
+    """``disguise_raw_share``: a number in [0, 1)."""
+    return check_margin(v, "disguise_raw_share")
+
+
+def raw_rank(block_hash: str, parent_id: str) -> str:
+    """A parent's place in the raw draw (lowest first): ``sha256("disguise-
+    raw/1:<block hash>:<parent id>")``, so the raw parents are the same for
+    every model of a settlement and replayable from the chain."""
+    return hashlib.sha256(f"{RAW_TAG}:{block_hash}:{parent_id}".encode()).hexdigest()
+
+
+def raw_order(parent_ids: Iterable[str], block_hash: str) -> list[str]:
+    """The distinct ``parent_ids`` in raw-draw order (ties by id)."""
+    return sorted({str(p) for p in parent_ids}, key=lambda p: (raw_rank(block_hash, p), p))
+
+
+def raw_count(n_parents: int, share: float) -> int:
+    """Lane B (one window per parent): ``round(share * n)`` raw parents (half
+    up), so raw windows are ``share`` of the half's windows."""
+    if float(share) <= 0.0 or int(n_parents) <= 0:
+        return 0
+    return min(int(n_parents), int(math.floor(float(share) * int(n_parents) + 0.5)))
+
+
+def raw_split(order: Sequence[str], ids_by_family: Mapping[str, Sequence[str]],
+              families: Sequence[str], parent_of: Mapping[str, str], *, share: float,
+              rank: Callable[[str], object], min_per_family: int,
+              counted: Callable[[str], bool] | None = None
+              ) -> tuple[list[str], dict[str, list[str]]] | None:
+    """Lane D (every parent copied once per group): ``(raw parents, keep)``.
+    The first ``k`` parents of ``order`` (:func:`raw_order`) are raw, their
+    copies leave the candidates, and :func:`equal_family_ids` keeps the
+    rest; ``k`` is the one whose raw share ``k / (k + copies)`` is nearest
+    ``share`` (ties: the smaller ``k``; ``copies`` counts the ``counted``
+    ones, the verdict's). ``share`` 0: exactly :func:`equal_family_ids`.
+    ``None`` when no ``k`` leaves ``min_per_family`` copies per group."""
+
+    def at(k: int):
+        raw = set(order[:k])
+        by = {f: [c for c in ids_by_family.get(f) or () if parent_of[c] not in raw]
+              for f in families}
+        keep = equal_family_ids(by, families, rank=rank, min_per_family=min_per_family)
+        if keep is None:
+            return None
+        n = sum(1 for f in families for c in keep[f] if counted is None or counted(c))
+        return (k / (k + n) if k + n else 1.0), keep
+
+    if float(share) <= 0.0:
+        keep = equal_family_ids(ids_by_family, families, rank=rank,
+                                min_per_family=min_per_family)
+        return None if keep is None else ([], keep)
+    lo, hi = 0, len(order)
+    while lo < hi:                       # the smallest k at or past the share
+        mid = (lo + hi) // 2
+        got = at(mid)
+        if got is None or got[0] >= float(share):
+            hi = mid
+        else:
+            lo = mid + 1
+    best = None
+    for k in (lo - 1, lo):
+        got = at(k) if 0 <= k <= len(order) else None
+        if got is None:
+            continue
+        d = abs(got[0] - float(share))
+        if best is None or d < best[0]:
+            best = (d, k, got[1])
+    if best is None:
+        return None
+    return list(order[:best[1]]), best[2]
+
+
+def _raw_rows_problems(rows: Sequence[Mapping], raw_ids: set, blamed: Mapping) -> list[str]:
+    out = []
+    on: dict[str, dict[str, tuple]] = {}
+    for r in rows:
+        wid = str(r.get("window_id"))
+        if wid in raw_ids:
+            on.setdefault(wid, {})[str(r.get("digest"))] = (r.get("crps"), r.get("mase"))
+    if set(on) != raw_ids:
+        out.append(f"public rows cover {len(on)} of {len(raw_ids)} raw windows")
+    for dg, wids in (blamed.items() if isinstance(blamed, Mapping) else ()):
+        for wid in wids or ():
+            got = on.get(str(wid)) or {}
+            mine = got.get(str(dg))
+            try:
+                c, m = float(mine[0]), float(mine[1])
+                others = [float(score_of(*v)) for d, v in got.items() if d != str(dg)]
+            except (TypeError, ValueError, IndexError):
+                out.append(f"blamed raw row ({str(wid)[:24]}, {str(dg)[:12]}) unreadable")
+                continue
+            sb = float(score_of(c, m))
+            if c != m or any(not sb >= 2.0 * o for o in others if math.isfinite(o)):
+                out.append(f"blamed raw row ({str(wid)[:24]}, {str(dg)[:12]}) does not lose "
+                           f"at the clip")
+    return out
 
 
 def majority(wins: Sequence[bool]) -> bool:
@@ -510,10 +635,11 @@ def walk(crowns: Sequence[Mapping], *, genesis: str,
 __all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DEFAULT_PER_FAMILY",
            "DISGUISE_FAMILIES", "DISGUISE_MARGIN", "DISGUISE_MODES", "FLOOR_REFERENCES",
            "HIDDEN_K", "INCOMPLETE", "JUDGED", "LIVE_CHAINED", "LIVE_EXACT", "MAX_HIDDEN_K",
-           "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
-           "RETRY", "X_CLIP", "chain_paths", "chained_means", "check_families",
-           "check_floor_reference", "check_hidden_k", "check_margin", "check_mode",
-           "check_retro_seeds", "cluster_var_of_mean", "denominator", "encode",
-           "encoded_rows_problems", "equal_family_ids", "group_of", "hidden_label", "hidden_seed",
-           "is_hidden", "majority", "models_scale", "pair_scale", "reference_ok", "score_of",
+           "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "RATIO_CAP", "RAW_FAMILY", "RAW_TAG",
+           "REF_FLOOR", "RETRO_SEEDS", "RETRY", "X_CLIP", "chain_paths", "chained_means",
+           "check_families", "check_floor_reference", "check_hidden_k", "check_margin",
+           "check_mode", "check_raw_share", "check_retro_seeds", "cluster_var_of_mean",
+           "denominator", "encode", "encoded_rows_problems", "equal_family_ids", "group_of",
+           "hidden_label", "hidden_seed", "is_hidden", "majority", "models_scale", "pair_scale",
+           "raw_count", "raw_order", "raw_rank", "raw_split", "reference_ok", "score_of",
            "shift_var", "timestral_x", "units", "walk", "widen_lcb"]

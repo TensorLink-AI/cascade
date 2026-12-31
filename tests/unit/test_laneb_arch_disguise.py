@@ -4,6 +4,7 @@ cascade/laneb_arch/disguise.py). Torch-free."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -602,6 +603,48 @@ def test_enforce_signs_the_disguised_half(tmp_path, monkeypatch):
     assert row["target_lcb"] == pytest.approx(rec["rule"]["target_lcb"])
     assert row["public_gain"] == pytest.approx(rec["stat"]["pub_point"])
     assert row["public_lcbs"]["public"] == pytest.approx(rec["stat"]["pub_lcb"])
+    assert row["n_public"] == sum(rec["copies"].values())
+    assert frozen_row_problem(row, STERMS) is None
+    json.dumps(row, allow_nan=False)
+
+
+@pytest.mark.parametrize("share", [0.0, 0.1])
+def test_enforce_scores_the_raw_share_on_the_real_parents(tmp_path, monkeypatch, share):
+    """Owner 2026-12-31 ~00:20 (``disguise_raw_share``): round(share x
+    parents) parents are scored on themselves in the disguised stat, their
+    group at exactly the share; 0.0 is today's job, row for row."""
+    from cascade.laneb_arch.service import run_job
+
+    base, key0, _ = _job_ctx(tmp_path / "base", monkeypatch, mode="enforce")
+    assert run_job(base, key0) == "judged"
+    row0 = Ledger(base.state).get(key0)["row"]
+    ctx, key, _ = _job_ctx(tmp_path / "raw", monkeypatch, mode="enforce")
+    ctx.cfg = replace(ctx.cfg, disguise_raw_share=share)
+    made = {}
+    real = DR.build_windows
+
+    def spy(pool, **kw):
+        out = real(pool, **kw)
+        made.setdefault("calls", []).append((kw.get("raw_share"), out))
+        return out
+
+    monkeypatch.setattr(DR, "build_windows", spy)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    rec = json.loads(next((tmp_path / "raw" / "state" / DR.SIDE_DIR / "9680400")
+                          .glob("*.json")).read_text())
+    ((got_share, wins),) = made["calls"]
+    assert got_share == share
+    raw = [w for w in wins if w["aug_family"] == SD.RAW_FAMILY]
+    if share == 0.0:
+        assert raw == [] and row == row0
+        return
+    assert len(raw) == SD.raw_count(60, share) and rec["copies"]["raw"] == len(raw)
+    assert rec["stat"]["by_family"]["raw"][0] == len(raw)
+    by = rec["stat"]["by_family"]
+    dis = [g for g in by if g != SD.RAW_FAMILY]
+    want = share * by["raw"][1] + (1 - share) * float(np.mean([by[g][1] for g in dis]))
+    assert rec["stat"]["pub_point"] == pytest.approx(want, abs=1e-12)
     assert row["n_public"] == sum(rec["copies"].values())
     assert frozen_row_problem(row, STERMS) is None
     json.dumps(row, allow_nan=False)
@@ -1240,6 +1283,44 @@ def test_the_retro_asks_only_the_parents_and_scrubs_its_pod_before_terminate(tmp
     d.host = SimpleNamespace(windows=lambda req: ({"ok": True}, {}))
     out = d._retro_run(p, v.state, [], REF)
     assert out["state"] == SD.INCOMPLETE and "dis_public" in out["why"] and order == []
+
+
+def test_the_retro_never_takes_the_raw_share(tmp_path, monkeypatch):
+    """The one-time retro (already applied in both lanes) builds every parent
+    disguised whatever ``disguise_raw_share`` says."""
+    v, d, _ = _disp(tmp_path, "enforce")
+    d.rt = SimpleNamespace(cfg=replace(d.rt.cfg, disguise_min_per_family=5,
+                                       disguise_raw_share=0.2), state_dir=d.rt.state_dir)
+    wins = [_pubwin(i, np.random.default_rng(i)) for i in range(20)]
+
+    def windows(req):
+        from cascade.laneb_arch import host_windows as H
+
+        arrays: dict = {}
+        return ({"ok": True, "dis_public": [H.split_record(w, f"d.{i}", arrays)
+                                            for i, w in enumerate(wins)]}, arrays)
+
+    d.host = SimpleNamespace(windows=windows)
+    monkeypatch.setattr(d, "host_request", lambda p, jobs, **kw: {
+        "public": None, "dis_public": {"draws": []}})
+    built = []
+    real = DR.build_windows
+
+    def spy(pool, **kw):
+        out = real(pool, **kw)
+        built.append((kw, out))
+        raise RuntimeError("stop after the build")
+
+    monkeypatch.setattr(DR, "build_windows", spy)
+    DR.begin(v.state, settlement=900, genesis=REF)
+    p = SimpleNamespace(boundary=900, block_hash="0x" + "a" * 64,
+                        lane_d_cfg=SimpleNamespace(horizon=16, contexts=(4096,)),
+                        bar=SimpleNamespace(lane_d_dir=tmp_path))
+    with contextlib.suppress(RuntimeError):
+        d._retro_run(p, v.state, [], REF)
+    ((kw, out),) = built
+    assert float(kw.get("raw_share", 0.0)) == 0.0 and out
+    assert not [w for w in out if w["aug_family"] == SD.RAW_FAMILY]
 
 
 def test_the_retro_fetch_is_the_lane_d_parents_only_small_run():

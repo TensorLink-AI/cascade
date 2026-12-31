@@ -868,6 +868,20 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   (`state.disguise_bar_faults`, alert `lane_d_disguise_bar_fault`). A
   vacate is not signed (a released checker would burn a king change without
   a crown).
+- **Raw share** (owner 2026-12-31 ~00:20, "we should add some % of real
+  public data"; `[lane_d] disguise_raw_share`, default `0.0` = every parent
+  disguised, main-only, never signed). That share of the half's windows are
+  the REAL kept public windows instead of copies: the parents first in
+  `sha256("disguise-raw/1:<block hash>:<parent id>")` order, the same for
+  every model, as many as make raw windows the share of the pooled windows
+  (per window: a raw window weighs what a copy weighs; nearest achievable).
+  A raw parent has no copy, is not dropped and is signed as its REAL rows,
+  so the frozen checker's clamped log-ratio on it is lane D's plain public
+  statistic (the eval host scores Timestral on copies only); a bar's
+  unscored raw window is signed as its loss (`crps = mase = 4 * max(1, s)`
+  of the others). `extensions.disguise.raw` lists them; our own audit
+  (`ld_disguise`) skips them in the decode and checks the blamed rows. The
+  retro never uses it.
 - **Hidden disguises.** Beside `tsmix` and `tirex`, every settlement pools
   several PRIVATE transforms (`disguise_hidden_k`; `cascade/shared/
   disguise_hidden.py`): ONE salted seed per settlement (`CASCADE_AUG_SALT`,

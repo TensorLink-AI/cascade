@@ -366,6 +366,13 @@ class ArchConfig:
     # yet decided keep their original verdict (laneb_disguise_retro_stuck
     # cause=wall) and the slot un-holds
     disguise_retro_max_boundaries: int = 4
+    # owner 2026-12-31 ~00:20 UTC ("we should add some % of real public data",
+    # cascade/shared/disguise.py THE RAW SHARE; same knob as [lane_d]): the
+    # share in [0, 1) of the disguised half carried by real (undisguised)
+    # parents, round(share * parents) of them drawn from the block hash, their
+    # group weighted at exactly this share; 0.0 = every parent disguised
+    # (today's rule). Never the retro.
+    disguise_raw_share: float = 0.0
     # pinned reference (owner 2026-12-21; [lane_b_arch.reference], see
     # reference_problems): {label, repo + revision | key, config_sha256,
     # weights_sha256}. Empty = the CURRENT lane D king plays every reference
@@ -660,6 +667,7 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         check_hidden_k,
         check_margin,
         check_mode,
+        check_raw_share,
         check_retro_seeds,
     )
 
@@ -667,7 +675,8 @@ def disguise_problems(c: ArchConfig) -> list[str]:
     for fn, k in ((check_mode, "disguise_mode"), (check_families, "disguise_families"),
                   (check_floor_reference, "disguise_floor_reference"),
                   (check_margin, "disguise_margin"), (check_hidden_k, "disguise_hidden_k"),
-                  (check_retro_seeds, "disguise_retro_seeds")):
+                  (check_retro_seeds, "disguise_retro_seeds"),
+                  (check_raw_share, "disguise_raw_share")):
         try:
             fn(getattr(c, k))
         except ValueError as e:

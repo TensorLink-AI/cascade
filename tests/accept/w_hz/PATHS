@@ -78,3 +78,6 @@ tests/unit/test_retro_followups.py
 tests/unit/test_retro_half_cap.py
 # Owner 2026-12-30: the lane D retro wall from the measured work; the signed extension keys
 tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 ~00:20 ("we should add some % of real public data"): disguise_raw_share,
+# a share of the disguised half scored on the real public windows (both lanes; never the retro)
+tests/unit/test_disguise_raw_share.py

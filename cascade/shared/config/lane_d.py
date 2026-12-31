@@ -282,6 +282,12 @@ class LaneDConfig:
     # included) per settlement, resumed from the box's reply cache next step
     disguise_retro_chunk_groups: int = 4
     disguise_retro_step_seconds: int = 2400
+    # owner 2026-12-31 ~00:20 UTC ("we should add some % of real public data",
+    # cascade/shared/disguise.py THE RAW SHARE): the share in [0, 1) of the
+    # disguised half's windows that are real (undisguised) public windows,
+    # drawn from the block hash; 0.0 = every public window disguised (today's
+    # rule). Per window: a raw window weighs what a copy weighs. Never the retro.
+    disguise_raw_share: float = 0.0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -559,6 +565,7 @@ def _disguise(ld: dict) -> dict:
         check_hidden_k,
         check_margin,
         check_mode,
+        check_raw_share,
         check_retro_seeds,
     )
 
@@ -569,6 +576,7 @@ def _disguise(ld: dict) -> dict:
         margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
         hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
         seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
+        raw_share = check_raw_share(ld.get("disguise_raw_share", 0.0))
     except ValueError as e:
         raise ValueError(f"[lane_d] {e}") from e
     if mode != "off" and not ref:
@@ -609,7 +617,8 @@ def _disguise(ld: dict) -> dict:
                                                 "disguise_retro_chunk_groups", lo=1, hi=64),
             "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),
                                                 "disguise_retro_step_seconds", lo=60,
-                                                hi=10_800)}
+                                                hi=10_800),
+            "disguise_raw_share": raw_share}
 
 
 def _honest_panel(raw) -> tuple:

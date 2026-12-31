@@ -536,6 +536,7 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
 | `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first, at least `disguise_retro_max_attempts` + 1 and never while its pod is inside its own bound (undecided past kings keep their original verdict) |
 | `disguise_retro_shadow_every` | 0 | shadow retro: one judge pod at the first shadow settlement, then every N settlements when N > 0 (0 = once; judge pods on demand) |
+| `disguise_raw_share` | 0.0 | owner 2026-12-31 ~00:20 ("some % of real public data"): `round(share x parents)` parents, first in the block hash's `disguise-raw/1` draw, are scored on themselves (`dis|<parent>|raw`, Timestral units like a copy) and their group weighs exactly this share of the disguised half (the disguise groups share the rest); exempt from `disguise_min_per_family`; never the retro; 0.0 = every parent disguised |
 
 `shadow` / `enforce` need `statistic = "base_skill"`; the parents need lane D's public
 indexes in the lane D inputs file (`public_indexes`, as lane D's own public half); the retro
