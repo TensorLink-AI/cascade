@@ -271,6 +271,14 @@ class LaneDConfig:
     # 0 (default) = every family. disguise_families = [] (no public family)
     # is allowed when disguise_hidden_k >= 1.
     disguise_public_k: int = 0
+    # owner 2026-12-31 / 2027-01-01 (the stratified hidden draw,
+    # cascade/shared/disguise_hidden.py): one slot category per hidden
+    # transform (value / temporal / regime / memory / blend, or "any"),
+    # exactly disguise_hidden_k of them; each slot draws a transform of its
+    # private manifest category ("disguise_category"), the slots shuffled per
+    # settlement, a category with none left falling back to "any". () (the
+    # default) = the uniform draw, byte-identical. Box side only.
+    disguise_hidden_strata: tuple = ()
     # owner review 2026-12-29 (GPU budget): the SHADOW retro runs once (at the
     # first shadow settlement, retried until complete), then every N > 0
     # settlements; the enforce retro runs once regardless
@@ -579,6 +587,7 @@ def _disguise(ld: dict) -> dict:
         check_floor_reference,
         check_groups,
         check_hidden_k,
+        check_hidden_strata,
         check_margin,
         check_mode,
         check_retro_seeds,
@@ -603,6 +612,8 @@ def _disguise(ld: dict) -> dict:
         hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
         public_k = ld.get("disguise_public_k", 0)
         check_groups(fams, public_k, hidden_k)
+        # owner 2026-12-31 / 2027-01-01: [] = the uniform hidden draw
+        strata = check_hidden_strata(ld.get("disguise_hidden_strata", []), hidden_k)
         seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
         guard, guard_k, guard_tau = _real_guard(ld, guard)
     except ValueError as e:
@@ -631,7 +642,7 @@ def _disguise(ld: dict) -> dict:
             "disguise_min_per_family": lo, "disguise_families": fams,
             "disguise_floor_reference": ref, "disguise_floor_live": live,
             "disguise_margin": margin, "disguise_hidden_k": hidden_k,
-            "disguise_public_k": int(public_k),
+            "disguise_public_k": int(public_k), "disguise_hidden_strata": strata,
             "disguise_retro_seeds": seeds,
             "disguise_retro_shadow_every": _int(ld.get("disguise_retro_shadow_every", 0),
                                                 "disguise_retro_shadow_every", lo=0,

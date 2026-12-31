@@ -894,6 +894,26 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   stay on the box and our own eval host. No private dir, no salt or no
   eligible transform is refused (enforce: retried; shadow: nothing
   computed), never replaced by a public-only half.
+- **The stratified hidden draw (owner 2026-12-31 / 2027-01-01; default off).**
+  `disguise_hidden_strata` lists one slot category per hidden transform,
+  exactly `disguise_hidden_k` of them, from `value` (observation / value),
+  `temporal` (timing, seasonal, trend), `regime` (regime / adaptation),
+  `memory` (memory / response), `blend` (validated blended recipes) and
+  `any` (every eligible transform); unknown categories and a wrong length
+  are refused by the loader. Each transform's category is a private tag in
+  the private manifest (`"disguise_category"` on its entry; absent or
+  another value = reachable by an `any` slot only). Each seed shuffles the
+  slot-to-category assignment and draws one transform per slot from its
+  category, without replacement, from the same `HMAC(salt, block hash)`
+  stream (`cascade/shared/aug_registry.py` `hidden_strata_draws`); a
+  category with no eligible transform left falls back to `any` (logged on
+  the box, counts only). `[]` (the default) is today's uniform draw, byte
+  for byte. Box side only: the spec sent to the eval host, the opaque
+  labels, the seeds, the 3-seed retro and every signed report, record and
+  row keep their shape and never carry a category. Tagging the manifest
+  changes the private directory's sha256: sync the box and the eval host's
+  copies together, and never between the attempts of an enforce retro
+  (`private registry changed mid-retro`).
 - **Counts and GPU.** Every group (each public family and each hidden
   transform) holds the same number of copies, `disguise_windows_per_family`
   (default 1,000, owner 2026-12-29 ~13:40; the parents in the block-hash

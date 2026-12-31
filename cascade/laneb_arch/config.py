@@ -403,6 +403,12 @@ class ArchConfig:
     # (default) = every family. disguise_families = [] (no public family) is
     # allowed when disguise_hidden_k >= 1.
     disguise_public_k: int = 0
+    # owner 2026-12-31 / 2027-01-01 (the stratified hidden draw; identical to
+    # lane D, cascade/shared/disguise_hidden.py): one slot category per hidden
+    # transform (value / temporal / regime / memory / blend, or "any"),
+    # exactly disguise_hidden_k of them; () (default) = the uniform draw,
+    # byte-identical. Main-only (no signed field, no record).
+    disguise_hidden_strata: tuple = ()
     # owner review 2026-12-29: incomplete enforce retro attempts before a past
     # king with no forecasts fails its crown (alerted: laneb_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
@@ -724,6 +730,7 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         check_floor_reference,
         check_groups,
         check_hidden_k,
+        check_hidden_strata,
         check_margin,
         check_mode,
         check_retro_seeds,
@@ -751,6 +758,11 @@ def disguise_problems(c: ArchConfig) -> list[str]:
     try:
         # owner 2026-12-31: the public draw and the no-public-family pairing
         check_groups(c.disguise_families, c.disguise_public_k, c.disguise_hidden_k)
+    except (TypeError, ValueError) as e:
+        out.append(str(e))
+    try:
+        # owner 2026-12-31 / 2027-01-01: the stratified hidden draw ([] = uniform)
+        check_hidden_strata(c.disguise_hidden_strata, c.disguise_hidden_k)
     except (TypeError, ValueError) as e:
         out.append(str(e))
     for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
@@ -1010,6 +1022,9 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "disguise_families" in table and isinstance(table["disguise_families"], list):
         # owner 2026-12-28 ~23:40: the disguised half's families (a TOML array)
         table = {**table, "disguise_families": tuple(table["disguise_families"])}
+    if "disguise_hidden_strata" in table and isinstance(table["disguise_hidden_strata"], list):
+        # owner 2026-12-31 / 2027-01-01: the stratified hidden draw's slots
+        table = {**table, "disguise_hidden_strata": tuple(table["disguise_hidden_strata"])}
     if "aug_honest_panel" in table and isinstance(table["aug_honest_panel"], list):
         # owner 2026-12-28 ~23:10: names / pin tables -> pinned models (hashable)
         from ..shared.aug_panel import resolve

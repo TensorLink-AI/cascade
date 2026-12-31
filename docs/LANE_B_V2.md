@@ -618,6 +618,7 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | `disguise_floor_reference` | `"timestral-209m"` | the statistic's unit (required when on) and the floor diagnostic |
 | `disguise_margin` | 0.03 | the crown bar of the disguised verdict and of the retro (never below `gain_margin`) |
 | `disguise_hidden_k` | (config) | how many private transforms one job's salted seed draws (several; 0 = public families only) |
+| `disguise_hidden_strata` | `[]` | owner 2026-12-31 / 2027-01-01, the stratified hidden draw (identical to lane D, `docs/LANE_D.md`): one slot category per hidden transform, exactly `disguise_hidden_k` of them, from `value` / `temporal` / `regime` / `memory` / `blend` / `any`; each slot draws a transform of its private manifest category (`"disguise_category"`), the slots shuffled per settlement, a category with none left falling back to `any` (logged, counts only). `[]` = the uniform draw, byte for byte. Main-only; no category in a job record, row or receipt |
 | `disguise_retro_seeds` | 3 | retro seeds; a crown stands on >= 2/3 |
 | `disguise_retro_max_attempts` | 8 | incomplete enforce retro attempts before an absent king fails its crown |
 | `disguise_retro_max_boundaries` | 4 | the wall: a retro is decided within this many boundaries of its first, at least `disguise_retro_max_attempts` + 1 and never while its pod is inside its own bound (undecided past kings keep their original verdict) |

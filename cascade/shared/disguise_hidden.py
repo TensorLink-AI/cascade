@@ -20,10 +20,22 @@ this repository):
   (:func:`build`); a copy's family label is opaque (``h<seed>.<j>``,
   :func:`cascade.shared.disguise.hidden_label`): transform names stay on the
   box and our own eval host, never in a report, a record or a log.
+
+THE STRATIFIED DRAW (owner 2026-12-31 / 2027-01-01): with
+``disguise_hidden_strata`` set (one slot category per hidden transform,
+:func:`cascade.shared.disguise.check_hidden_strata`) each seed draws one
+transform per slot from its category (the private manifest's
+``"disguise_category"``), without replacement, the slots shuffled per
+settlement, from the same salted stream
+(:func:`cascade.shared.aug_registry.hidden_strata_draws`); a category with no
+eligible transform left falls back to ``"any"`` (logged, counts only). Empty
+(the default): the uniform draw, byte-identical. The spec, its labels, the
+seeds and the commitment keep their shape; no category is in the spec.
 """
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 
@@ -31,6 +43,7 @@ from . import aug_registry as R
 from . import disguise as D
 
 HIDDEN_TAG = "cascade-disguise-hidden/1"
+_log = logging.getLogger(__name__)
 
 
 def plan(cfg, *, block_hash: str, seeds: int, lane: str,
@@ -58,8 +71,27 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
         # re-audit N5: never a smaller k than configured (fail closed)
         return None, (f"hidden pool short: {len(pool)} eligible < disguise_hidden_k "
                       f"(admitted, history-only, leak-tested)")
-    draws = R.hidden_draws(salt, tag=f"{HIDDEN_TAG}:{lane}", block_hash=str(block_hash),
-                           pool=pool, k=k, seeds=int(seeds))
+    strata = tuple(getattr(cfg, "disguise_hidden_strata", ()) or ())
+    if not strata:
+        draws = R.hidden_draws(salt, tag=f"{HIDDEN_TAG}:{lane}", block_hash=str(block_hash),
+                               pool=pool, k=k, seeds=int(seeds))
+        return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws}, ""
+    try:
+        strata = D.check_hidden_strata(list(strata), k)
+    except ValueError as e:
+        return None, str(e)                      # fail closed (the loaders refuse it first)
+    try:
+        draws, fell = R.hidden_strata_draws(salt, tag=f"{HIDDEN_TAG}:{lane}",
+                                            block_hash=str(block_hash), pool=pool,
+                                            strata=strata, category_of=R.categories(reg),
+                                            seeds=int(seeds))
+    except Exception as e:  # noqa: BLE001 — scrubbed, as above
+        return None, scrub(e)
+    if fell:
+        # counts only: never a transform name or a pool's per-category size
+        _log.warning("disguise hidden strata (%s): %d of %d slot(s) fell back to \"any\" "
+                     "(%s)", lane, sum(fell.values()), len(strata) * int(seeds),
+                     ", ".join(f"{c} {n}" for c, n in sorted(fell.items())))
     return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws}, ""
 
 

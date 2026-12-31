@@ -39,6 +39,19 @@ from the block hash alone (:func:`public_families`; public, no salt), and
 hidden transforms are the settlement's copy groups, every group at the same
 count, as before.
 
+THE STRATIFIED HIDDEN DRAW (owner 2026-12-31 / 2027-01-01):
+``disguise_hidden_strata`` (both lanes; ``[]`` = the uniform draw, the
+default, byte-identical) lists one slot CATEGORY per hidden transform
+(:data:`HIDDEN_CATEGORIES`, or :data:`ANY_CATEGORY` for any eligible
+transform; :func:`check_hidden_strata`: its length is
+``disguise_hidden_k``). The categories are a private per-transform tag in
+the private manifest (``"disguise_category"``); each slot draws one transform
+of its category without replacement from the same salted stream, the
+slot-to-category assignment shuffled per settlement, and a category with no
+eligible transform left falls back to ``"any"``
+(:func:`cascade.shared.aug_registry.hidden_strata_draws`). Labels stay
+opaque; no category enters a signed report, a record or a row.
+
 Modes: ``off`` (nothing runs), ``shadow`` (computed, logged and written
 beside the state every settlement; nothing signed, ordered or paid
 changes), ``enforce`` (the verdicts use the rule, and at the first enforce
@@ -127,6 +140,13 @@ MAX_HIDDEN_K = 16
 MAX_RETRO_SEEDS = 9
 # owner 2026-12-31: the public draw of disguise_public_k families (no salt)
 PUBLIC_DRAW_TAG = "cascade-disguise-public/1"
+# owner 2026-12-31 / 2027-01-01: the stratified hidden draw's slot categories
+# (generic; the per-transform tags live in the private manifest only):
+# observation / value, timing / seasonal / trend, regime / adaptation,
+# memory / response, validated blended recipes; "any" = every eligible one
+HIDDEN_CATEGORIES = ("value", "temporal", "regime", "memory", "blend")
+ANY_CATEGORY = "any"
+STRATA_SLOTS = (*HIDDEN_CATEGORIES, ANY_CATEGORY)
 _CRPS_FLOOR, _MASE_FLOOR = 1e-12, 1e-9
 _HIDDEN_RE = re.compile(r"^h(\d{1,2})\.(\d{1,2})$")
 
@@ -315,6 +335,26 @@ def check_hidden_k(v) -> int:
     if type(v) is not int or not 0 <= v <= MAX_HIDDEN_K:
         raise ValueError(f"disguise_hidden_k must be an int in [0, {MAX_HIDDEN_K}]; got {v!r}")
     return int(v)
+
+
+def check_hidden_strata(v, hidden_k) -> tuple[str, ...]:
+    """``disguise_hidden_strata`` (owner 2026-12-31 / 2027-01-01) as a tuple:
+    ``[]`` (the default) = the uniform hidden draw; else one slot category
+    per hidden transform, each of :data:`STRATA_SLOTS`, exactly
+    ``disguise_hidden_k`` of them (repeats allowed). ``ValueError``
+    otherwise."""
+    s = tuple(v) if isinstance(v, (list, tuple)) else v
+    if not isinstance(s, tuple) or not all(isinstance(c, str) for c in s):
+        raise ValueError(f"disguise_hidden_strata must be a list of slot categories "
+                         f"{list(STRATA_SLOTS)}; got {v!r}")
+    bad = sorted({c for c in s if c not in STRATA_SLOTS})
+    if bad:
+        raise ValueError(f"disguise_hidden_strata: unknown categories {bad} (allowed "
+                         f"{list(STRATA_SLOTS)})")
+    if s and (type(hidden_k) is not int or len(s) != hidden_k):
+        raise ValueError(f"disguise_hidden_strata must hold disguise_hidden_k ({hidden_k!r}) "
+                         f"slots, or be [] (the uniform draw); got {len(s)}")
+    return tuple(str(c) for c in s)
 
 
 def check_retro_seeds(v) -> int:
@@ -571,12 +611,13 @@ def walk(crowns: Sequence[Mapping], *, genesis: str,
 
 __all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DEFAULT_PER_FAMILY",
            "DISGUISE_FAMILIES", "DISGUISE_MARGIN", "DISGUISE_MODES", "FLOOR_REFERENCES",
-           "HIDDEN_K", "INCOMPLETE", "JUDGED", "LIVE_CHAINED", "LIVE_EXACT", "MAX_HIDDEN_K",
-           "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "PUBLIC_DRAW_TAG", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
-           "RETRY", "X_CLIP", "chain_paths", "chained_means", "check_families",
-           "check_floor_reference", "check_groups", "check_hidden_k", "check_margin",
-           "check_mode", "check_public_k", "check_retro_seeds", "cluster_var_of_mean", "denominator", "encode",
-           "encoded_rows_problems", "equal_family_ids", "group_of", "hidden_label", "hidden_seed",
-           "is_hidden", "majority", "models_scale", "pair_scale", "public_families",
-           "reference_ok", "score_of",
+           "ANY_CATEGORY", "HIDDEN_CATEGORIES", "HIDDEN_K", "INCOMPLETE", "JUDGED",
+           "LIVE_CHAINED", "LIVE_EXACT", "MAX_HIDDEN_K", "MAX_RETRO_SEEDS",
+           "MAX_WINDOWS_PER_FAMILY", "PUBLIC_DRAW_TAG", "RATIO_CAP", "REF_FLOOR", "RETRO_SEEDS",
+           "RETRY", "STRATA_SLOTS", "X_CLIP", "chain_paths", "chained_means", "check_families",
+           "check_floor_reference", "check_groups", "check_hidden_k", "check_hidden_strata",
+           "check_margin", "check_mode", "check_public_k", "check_retro_seeds",
+           "cluster_var_of_mean", "denominator", "encode", "encoded_rows_problems",
+           "equal_family_ids", "group_of", "hidden_label", "hidden_seed", "is_hidden", "majority",
+           "models_scale", "pair_scale", "public_families", "reference_ok", "score_of",
            "shift_var", "timestral_x", "units", "walk", "widen_lcb"]
