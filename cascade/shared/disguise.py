@@ -65,7 +65,11 @@ dataset-cluster bootstrap, :func:`cluster_lcb`) of ``mean delta`` exceeds
 ``disguise_real_guard_tau`` (:func:`real_guard`). The raw windows weigh
 nothing in the duel: the disguised half's statistic and signed rows are the
 same in every mode; ``enforce`` only ever turns a pass into a block; the
-retro never uses it.
+retro never uses it. Fewer than :data:`REAL_GUARD_MIN_CLUSTERS` clusters (lane
+B: its public half's ``min_target_clusters``) is ``too_few``, never a block.
+The king's own numbers are recorded (both lanes) as calibration for tau only
+and never decide. LIMIT: a model both tuned to the disguises and memorising
+the raw public windows keeps ``delta`` small; only a live check catches it.
 """
 
 from __future__ import annotations
@@ -291,6 +295,11 @@ REAL_GUARD_TAU = 0.05               # disguise_real_guard_tau: the block thresho
 REAL_GUARD_ALPHA = 0.05             # the one-sided LCB's level
 MAX_REAL_GUARD_K = 100_000
 REAL_GUARD_MIN_N = 2                # fewer parents: not computed (never a block)
+# audit of #1166 (MED): fewer distinct <source>|<family> clusters than this is
+# not computed either (one cluster's bootstrap has no spread: LCB = mean).
+# Lane B passes its public half's own floor (min_target_clusters); lane D has
+# no public cluster floor and takes this one
+REAL_GUARD_MIN_CLUSTERS = 10
 REAL_GROUP = "raw"                  # the group label of a raw parent window on the eval host
 REAL_GUARD_TAG = "disguise-real-guard/1"
 REAL_GUARD_SCHEMA = "disguise-real-guard/1"
@@ -332,13 +341,17 @@ def real_edge(crps, mase, ref_crps, ref_mase) -> np.ndarray:
     ``clip(y_T - y, +-log 2)`` with ``y`` = :func:`units` (the floor's scale
     the challenger's own score, the only model on the window) and ``y_T = 0``
     (Timestral in its own units). NaN where the challenger's score is not
-    finite."""
+    finite, and where Timestral's is not usable (:func:`reference_ok`: not
+    finite, or not > 0): such a window has no unit and leaves the guard."""
     c = np.asarray(crps, dtype=np.float64)
     m = np.asarray(mase, dtype=np.float64)
-    y = units(c, m, ref_crps, ref_mase, score_of(c, m))
+    ok = reference_ok(ref_crps, ref_mase)
+    rc = np.where(ok, np.asarray(ref_crps, dtype=np.float64), 1.0)
+    rm = np.where(ok, np.asarray(ref_mase, dtype=np.float64), 1.0)
     with np.errstate(invalid="ignore"):
+        y = units(c, m, rc, rm, score_of(c, m))
         e = np.clip(-y, -X_CLIP, X_CLIP)
-    return np.where(np.isfinite(c) & np.isfinite(m), e, np.nan)
+    return np.where(np.isfinite(c) & np.isfinite(m) & ok, e, np.nan)
 
 
 def cluster_lcb(x, clusters, *, alpha: float, B: int, seed: str) -> float:
@@ -368,7 +381,8 @@ def cluster_lcb(x, clusters, *, alpha: float, B: int, seed: str) -> float:
 
 def real_guard(copy_edges: Mapping[str, Sequence[float]], raw_edges: Mapping[str, float],
                clusters: Mapping[str, str], order: Sequence[str], *, k: int, tau: float,
-               mode: str, B: int, seed: str, alpha: float = REAL_GUARD_ALPHA) -> dict:
+               mode: str, B: int, seed: str, alpha: float = REAL_GUARD_ALPHA,
+               min_clusters: int | None = None) -> dict:
     """The guard's record for ONE challenger. ``copy_edges[p]``: its
     :func:`real_edge` on each of parent ``p``'s copies; ``raw_edges[p]``: on
     ``p`` itself; ``clusters[p]``: ``p``'s ``<source>|<family>``; ``order``:
@@ -376,7 +390,8 @@ def real_guard(copy_edges: Mapping[str, Sequence[float]], raw_edges: Mapping[str
     finite raw edge and at least one finite copy edge are used. Returns
     ``{schema, mode, status, n, clusters, k, tau, alpha, delta, lcb, copy_edge,
     raw_edge, would_block}``: ``status`` ``judged`` or ``too_few`` (fewer than
-    :data:`REAL_GUARD_MIN_N` parents: never a block)."""
+    :data:`REAL_GUARD_MIN_N` parents or fewer than ``min_clusters`` distinct
+    clusters, default :data:`REAL_GUARD_MIN_CLUSTERS`: never a block)."""
     use, deltas, ce, re_ = [], [], [], []
     for p in order:
         if len(use) >= int(k):
@@ -389,11 +404,12 @@ def real_guard(copy_edges: Mapping[str, Sequence[float]], raw_edges: Mapping[str
         ce.append(float(np.mean(cs)))
         re_.append(float(r))
         deltas.append(ce[-1] - re_[-1])
+    mc = REAL_GUARD_MIN_CLUSTERS if min_clusters is None else max(1, int(min_clusters))
     out = {"schema": REAL_GUARD_SCHEMA, "mode": str(mode), "k": int(k), "tau": float(tau),
            "alpha": float(alpha), "n": len(use), "clusters": len({clusters[p] for p in use}),
-           "delta": None, "lcb": None, "copy_edge": None, "raw_edge": None,
-           "would_block": False}
-    if len(use) < REAL_GUARD_MIN_N:
+           "min_clusters": mc, "delta": None, "lcb": None, "copy_edge": None,
+           "raw_edge": None, "would_block": False}
+    if len(use) < REAL_GUARD_MIN_N or out["clusters"] < mc:
         return {**out, "status": "too_few"}
     lcb = cluster_lcb(deltas, [clusters[p] for p in use], alpha=alpha, B=B, seed=seed)
     return {**out, "status": "judged", "delta": float(np.mean(deltas)), "lcb": lcb,
@@ -659,7 +675,8 @@ __all__ = ["ALL_WINDOWS", "COMPLETE", "CRASH", "DEFAULT_FAMILIES", "DEFAULT_PER_
            "DISGUISE_FAMILIES", "DISGUISE_MARGIN", "DISGUISE_MODES", "FLOOR_REFERENCES",
            "HIDDEN_K", "INCOMPLETE", "JUDGED", "LIVE_CHAINED", "LIVE_EXACT", "MAX_HIDDEN_K",
            "MAX_REAL_GUARD_K", "MAX_RETRO_SEEDS", "MAX_WINDOWS_PER_FAMILY", "RATIO_CAP",
-           "REAL_GROUP", "REAL_GUARD_ALPHA", "REAL_GUARD_K", "REAL_GUARD_MIN_N",
+           "REAL_GROUP", "REAL_GUARD_ALPHA", "REAL_GUARD_K", "REAL_GUARD_MIN_CLUSTERS",
+           "REAL_GUARD_MIN_N",
            "REAL_GUARD_MODES", "REAL_GUARD_SCHEMA", "REAL_GUARD_TAG", "REAL_GUARD_TAU",
            "REF_FLOOR", "RETRO_SEEDS",
            "RETRY", "X_CLIP", "chain_paths", "chained_means", "check_families",

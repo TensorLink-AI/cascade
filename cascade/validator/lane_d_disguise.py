@@ -839,14 +839,17 @@ def floor_records(*, judged: Mapping, dpub: Mapping, dis_in: Mapping | None, cfg
 
 def _public_rows(public_scores: Mapping | None, dg: str) -> dict[str, tuple]:
     """``{window id: (crps, mase)}`` of ``dg``'s REAL public scores (the eval
-    host's public half reply; finite rows only)."""
+    host's public half reply): every row it holds, NaN where the model's own
+    score is not finite (its loss in the guard); a window without a row is
+    absent (the eval host's)."""
     per = (((public_scores or {}).get("scores") or {}).get(dg)) or {}
     out: dict[str, tuple] = {}
     for _src, rows in (per.items() if isinstance(per, Mapping) else ()):
         for r in rows or []:
-            if isinstance(r, Mapping) and "window_id" in r and _finite(r.get("crps"),
-                                                                      r.get("mase")):
-                out[str(r["window_id"])] = (float(r["crps"]), float(r["mase"]))
+            if isinstance(r, Mapping) and "window_id" in r:
+                ok = _finite(r.get("crps"), r.get("mase"))
+                out[str(r["window_id"])] = ((float(r["crps"]), float(r["mase"])) if ok
+                                            else (float("nan"), float("nan")))
     return out
 
 
@@ -859,7 +862,9 @@ def real_guard_records(*, judged: Mapping, dpub: Mapping, dis_in: Mapping | None
     Timestral on (:func:`real_guard_windows`), the first
     ``disguise_real_guard_k`` in parent-rank order, each model against
     ITSELF with Timestral as the yardstick. A model's own score on a raw
-    parent is its real public score. Never changes a verdict."""
+    parent is its real public score (not finite: its loss, ``-log 2``).
+    Never changes a verdict; KING_D's numbers (``king``) are calibration for
+    tau only."""
     mode = D.real_guard_mode(cfg)
     k, tau = int(cfg.disguise_real_guard_k), float(cfg.disguise_real_guard_tau)
     ref = floor_digest(cfg)
@@ -902,8 +907,12 @@ def real_guard_records(*, judged: Mapping, dpub: Mapping, dis_in: Mapping | None
         raw_e = {}
         for p in order:
             if p in mine:
-                raw_e[p] = float(D.real_edge([mine[p][0]], [mine[p][1]], [raw[p][0]],
-                                             [raw[p][1]])[0])
+                # audit of #1166: the model's own non-finite score on a raw
+                # parent is its loss (-log 2); only a missing row (the eval
+                # host) or an unusable reference drops the parent
+                e = float(D.real_edge([mine[p][0]], [mine[p][1]], [raw[p][0]],
+                                      [raw[p][1]])[0])
+                raw_e[p] = e if math.isfinite(e) else -D.X_CLIP
         rec = D.real_guard(copy_e, raw_e, clusters, order, k=k, tau=tau, mode=mode,
                            B=int(cfg.bootstrap_B),
                            seed=f"lane-d-real-guard/1:{int(boundary)}:{dg}")

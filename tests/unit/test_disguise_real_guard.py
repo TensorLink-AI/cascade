@@ -50,7 +50,7 @@ def test_the_lcb_is_the_public_halfs_cluster_bootstrap_on_the_linear_scale():
     assert got < float(np.mean(x))
 
 
-def _edges(n, copy, raw, clusters=5):
+def _edges(n, copy, raw, clusters=12):
     ps = [f"p{i:03d}" for i in range(n)]
     rng = np.random.default_rng(1)
     ce = {p: [copy + rng.normal(0, 0.01), copy + rng.normal(0, 0.01)] for p in ps}
@@ -64,7 +64,7 @@ def test_the_guard_blocks_only_when_the_copies_edge_beats_the_raw_edge_by_tau():
     got = D.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
     assert got["status"] == "judged" and got["n"] == 200 and got["k"] == 1000
     assert got["delta"] == pytest.approx(0.15, abs=0.01) and got["lcb"] > 0.05
-    assert got["would_block"] is True and got["clusters"] == 5
+    assert got["would_block"] is True and got["clusters"] == 12
     # a memoriser of the raw windows only gains on the raw edge: never blocked
     ce, re_, cl, order = _edges(200, copy=0.0, raw=0.4)
     got = D.real_guard(ce, re_, cl, order, k=1000, tau=0.05, mode="shadow", B=300, seed="a")
@@ -79,10 +79,40 @@ def test_the_guard_takes_the_first_k_usable_parents_in_order():
     ce, re_, cl, order = _edges(50, copy=0.1, raw=0.0)
     re_[order[0]] = float("nan")              # no raw score: skipped
     ce[order[1]] = [float("nan")]             # no copy score: skipped
-    got = D.real_guard(ce, re_, cl, order, k=10, tau=0.05, mode="shadow", B=100, seed="a")
+    got = D.real_guard(ce, re_, cl, order, k=10, tau=0.05, mode="shadow", B=100, seed="a",
+                       min_clusters=1)
     assert got["n"] == 10
-    few = D.real_guard(ce, re_, cl, order[:3], k=10, tau=0.05, mode="shadow", B=100, seed="a")
+    few = D.real_guard(ce, re_, cl, order[:3], k=10, tau=0.05, mode="shadow", B=100, seed="a",
+                       min_clusters=1)
     assert few["status"] == "too_few" and few["n"] == 1 and few["would_block"] is False
+
+
+def test_too_few_clusters_is_never_a_block():
+    """Audit of #1166 (MED): one cluster's bootstrap has no spread (LCB =
+    mean), so two parents in one cluster at delta 0.06 would block an honest
+    crown; fewer clusters than the floor is ``too_few``."""
+    ce = {"a": [0.06], "b": [0.06]}
+    re_ = {"a": 0.0, "b": 0.0}
+    cl = {"a": "src|ds", "b": "src|ds"}
+    got = D.real_guard(ce, re_, cl, ["a", "b"], k=10, tau=0.05, mode="enforce", B=200,
+                       seed="a")
+    assert got["status"] == "too_few" and got["would_block"] is False
+    assert got["n"] == 2 and got["clusters"] == 1
+    assert got["min_clusters"] == D.REAL_GUARD_MIN_CLUSTERS == 10
+    # the floor is the caller's (lane B: its public half's min_target_clusters)
+    ce, re_, cl, order = _edges(40, copy=0.15, raw=0.0, clusters=4)
+    assert D.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
+                        min_clusters=5)["status"] == "too_few"
+    assert D.real_guard(ce, re_, cl, order, k=100, tau=0.05, mode="shadow", B=200, seed="a",
+                        min_clusters=4)["would_block"] is True
+
+
+def test_the_edge_is_nan_where_timestral_has_no_usable_score():
+    """Audit of #1166 (LOW): Timestral NaN or <= 0 on a window: no unit, NaN."""
+    e = D.real_edge([1.0] * 5, [1.0] * 5, [np.nan, 0.0, -1.0, 1.0, np.inf],
+                    [1.0, 1.0, 1.0, 0.0, 1.0])
+    assert np.isnan(e).all()
+    assert D.real_edge([0.81], [1.0], [1.0], [1.0])[0] == pytest.approx(0.1)
 
 
 @pytest.mark.parametrize("fn, bad", [
@@ -104,13 +134,15 @@ def test_lane_b_defaults_off_and_the_knobs_parse_and_round_trip(tmp_path):
     assert (c.disguise_real_guard, c.disguise_real_guard_k, c.disguise_real_guard_tau) == (
         "off", 1000, 0.05)
     p = tmp_path / "laneb_arch.toml"
-    p.write_text('[lane_b_arch]\ndisguise_real_guard = "enforce"\n'
+    on = ('[lane_b_arch]\npublic_source = "lane_d_cut"\npublic_suites = []\n'
+          'statistic = "base_skill"\ndisguise_mode = "enforce"\n')
+    p.write_text(on + 'disguise_real_guard = "enforce"\n'
                  'disguise_real_guard_k = 500\ndisguise_real_guard_tau = 0.08\n')
     got = load_arch_config(p)
     assert (got.disguise_real_guard, got.disguise_real_guard_k,
             got.disguise_real_guard_tau) == ("enforce", 500, 0.08)
     assert load_arch_config(p) == got
-    p.write_text('[lane_b_arch]\ndisguise_real_guard = "shadow"\ndisguise_real_guard_tau = 0\n')
+    p.write_text(on + 'disguise_real_guard = "shadow"\ndisguise_real_guard_tau = 0\n')
     assert load_arch_config(p).disguise_real_guard_tau == 0
     # an unknown key is still refused (lane B's loader)
     p.write_text('[lane_b_arch]\ndisguise_real_guard_kk = 5\n')
@@ -127,6 +159,22 @@ def test_lane_b_refuses_bad_guard_knobs(bad):
         ArchConfig(**bad)
 
 
+def test_lane_b_refuses_the_guard_without_the_enforced_disguise_on_the_lane_d_cut():
+    """Audit of #1166 (LOW): the guard's raw parents are the job's own lane D
+    cut windows and its copies the enforced half's; anything else is refused."""
+    from cascade.laneb_arch.config import ArchConfig
+
+    from .test_laneb_arch_public_source import CUT
+
+    for mode in ("shadow", "enforce"):
+        with pytest.raises(ValueError, match="disguise_real_guard shadow / enforce needs"):
+            ArchConfig(disguise_real_guard=mode)
+        with pytest.raises(ValueError, match="disguise_real_guard shadow / enforce needs"):
+            replace(CUT, disguise_mode="shadow", disguise_real_guard=mode)
+        replace(CUT, disguise_mode="enforce", disguise_real_guard=mode)
+    replace(CUT, disguise_mode="shadow", disguise_real_guard="off")
+
+
 # ── lane B: the job ─────────────────────────────────────────────────────────
 
 
@@ -134,10 +182,11 @@ def _hash(a) -> str:
     return hashlib.sha256(np.asarray(a, dtype=np.float64).tobytes()).hexdigest()
 
 
-def _gamer(pod_cls):
-    """The fake pod whose entry is the honest one everywhere EXCEPT on the
-    real public windows, where it forecasts as it does a copy (flat, noisy):
-    better on the disguised copies than on real data (what the guard is for)."""
+def _gamer(pod_cls, slot: str = "entry_q", noise: float = 0.6):
+    """The fake pod whose entry (``slot``) is the honest one everywhere EXCEPT
+    on the real public windows, where it forecasts as it does a copy (flat,
+    noisy): better on the disguised copies than on real data (what the guard
+    is for). ``slot = "bar_q"``: the sitting king games instead."""
     from cascade.laneb_arch.stats import pack, unpack
 
     from .test_laneb_arch_service import LEVELS
@@ -151,14 +200,14 @@ def _gamer(pod_cls):
             hz = self.spec["horizons"]
             shapes = [((hz[i], 9) if np.ndim(h) == 1 else (np.shape(h)[0], hz[i], 9))
                       for i, h in enumerate(self.hists)]
-            ent = unpack(arrays["entry_q"], shapes)
+            ent = unpack(arrays[slot], shapes)
             rng = np.random.default_rng(7)
             for i, h in enumerate(self.hists):
                 if _hash(h) in gamed:
                     flat = np.full(shapes[i][:-1], float(np.nanmean(np.asarray(h)[..., -8:])))
-                    ent[i] = (flat + rng.normal(0, 0.6, flat.shape))[..., None] \
+                    ent[i] = (flat + rng.normal(0, noise, flat.shape))[..., None] \
                         + (LEVELS - .5) * .5
-            arrays["entry_q"] = pack(ent)
+            arrays[slot] = pack(ent)
             np.savez(local / "forecasts.npz", **arrays)
 
     return Gamer
@@ -202,9 +251,11 @@ def _job(tmp_path, *, gamer=False, memoriser=False, scored=False, **cfg):
     from .test_laneb_arch_public_source import CUT, _cut_ctx, _Pod
 
     c = replace(CUT, disguise_mode=cfg.pop("disguise_mode", "enforce"), **cfg)
-    ctx, key, seen = _cut_ctx(tmp_path, cfg=c, memoriser=gamer or memoriser)
+    ctx, key, seen = _cut_ctx(tmp_path, cfg=c, memoriser=bool(gamer) or memoriser)
     if gamer or scored:
-        cls = _gamer(_Pod) if gamer else _Pod
+        cls = _Pod
+        if gamer:
+            cls = _gamer(_Pod, "bar_q", 1.5) if gamer == "bar" else _gamer(_Pod)
         cls = _scoring(cls) if scored else cls
         orig = ctx.transport
 
@@ -299,6 +350,25 @@ def test_lane_b_guard_reads_the_pods_score_table_to_the_same_numbers(tmp_path, c
     assert rec_pod["real_guard"]["would_block"] is True
 
 
+def test_lane_b_records_the_kings_guard_and_it_never_decides(tmp_path):
+    """Audit of #1166 (MED): the sitting king's (the bar's) own guard numbers
+    are recorded beside the entry's, in shadow and enforce, for calibrating
+    tau; even a king the guard would block changes no verdict."""
+    off, _s, _r, _ = _job(tmp_path / "off", gamer="bar")
+    rows = {}
+    for mode in ("shadow", "enforce"):
+        row, _s, rec, _ = _job(tmp_path / mode, gamer="bar", disguise_real_guard=mode)
+        k = rec["real_guard"]["king"]
+        assert k["record_only"] is True and k["status"] == "judged" and k["n"] > 0
+        assert k["kind"] == "lane_d" and k["would_block"] is True
+        # the entry's own guard passes; the king's never reaches the verdict
+        assert rec["real_guard"]["would_block"] is False
+        assert rec["real_guard"]["blocked"] is False
+        rows[mode] = row
+    assert _strip(rows["shadow"]) == _strip(off) == _strip(rows["enforce"])
+    assert off["passed"] is True
+
+
 def test_lane_b_enforce_never_turns_a_fail_into_a_pass(tmp_path):
     memo, _s, rec, _ = _job(tmp_path / "m", memoriser=True, disguise_real_guard="enforce")
     # the memoriser fails the disguised duel; the guard (raw memorised) never lifts it
@@ -314,7 +384,9 @@ def test_lane_b_guard_inactive_without_the_enforced_disguise_or_the_lane_d_cut()
     assert real_guard_active(replace(CUT, disguise_mode="enforce")) == "off"
     on = replace(CUT, disguise_mode="enforce", disguise_real_guard="shadow")
     assert real_guard_active(on) == ""
-    assert "disguise_mode" in real_guard_active(replace(on, disguise_mode="shadow"))
+    assert "disguise_mode" in real_guard_active(
+        SimpleNamespace(disguise_mode="shadow", disguise_real_guard="shadow",
+                        public_source="lane_d_cut"))
     bench = SimpleNamespace(disguise_mode="enforce", disguise_real_guard="shadow")
     assert "lane_d_cut" in real_guard_active(bench)
     from cascade.laneb_arch.disguise import HALF as DIS
@@ -325,8 +397,9 @@ def test_lane_b_guard_inactive_without_the_enforced_disguise_or_the_lane_d_cut()
     ctx = SimpleNamespace(cfg=on, block_hash=HASH)
     assert guard_positions(ctx, {}, ordered) == [0]
     assert guard_positions(ctx, {"role": "disguise_retro_run"}, ordered) == []
-    for cfg in (replace(on, disguise_mode="shadow"), bench,
-                replace(on, disguise_real_guard="off")):
+    shadow = SimpleNamespace(disguise_mode="shadow", disguise_real_guard="shadow",
+                             public_source="lane_d_cut")
+    for cfg in (shadow, bench, replace(on, disguise_real_guard="off")):
         assert guard_positions(SimpleNamespace(cfg=cfg, block_hash=HASH), {}, ordered) == []
 
 
@@ -516,7 +589,15 @@ def test_lane_d_box_asks_the_raw_parents_of_the_reference_only():
 # ── lane D: the record ──────────────────────────────────────────────────────
 
 
-def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True):
+@pytest.fixture
+def two_clusters(monkeypatch):
+    """The lane D record fixture holds 2 clusters (one source, two families):
+    the guard's cluster floor lowered to match (the floor: its own test)."""
+    monkeypatch.setattr(D, "REAL_GUARD_MIN_CLUSTERS", 2)
+
+
+def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True, nan_raw=(),
+             missing_raw=()):
     from cascade.validator import lane_d_disguise as LD
 
     from .test_lane_d_disguise import _dis, _pub
@@ -532,8 +613,9 @@ def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True):
              "crps": ref_raw * (1 + 0.01 * i), "mase": ref_raw * (1 + 0.01 * i)}
             for i, w in enumerate(pub["windows"])]
     scores = {dg: {"rmisc": [{"window_id": w["window_id"], "family": w["family"],
-                              "crps": lv * (1 + 0.01 * i), "mase": lv * (1 + 0.01 * i)}
-                             for i, w in enumerate(pub["windows"])]}
+                              "crps": float("nan") if (dg, i) in nan_raw else lv * (1 + 0.01 * i),
+                              "mase": lv * (1 + 0.01 * i)}
+                             for i, w in enumerate(pub["windows"]) if (dg, i) not in missing_raw]}
               for dg, lv in levels_pub.items()}
     dpub = LD.disguised_pub(pub, dis_in, cfg=cfg, block_hash=HASH, digests=sorted(levels_copy),
                             bars=["k"])
@@ -544,7 +626,7 @@ def _settled(levels_copy, levels_pub, ref_copy=1.0, ref_raw=1.0, raw=True):
                                  block_hash=HASH, boundary=7)
 
 
-def test_lane_d_records_each_judged_model_and_king_d_against_itself():
+def test_lane_d_records_each_judged_model_and_king_d_against_itself(two_clusters):
     # e: 10% better than Timestral on the copies, 10% worse on the real windows;
     # k: 10% better on both (consistent)
     g = _settled({"e": 0.81, "k": 0.81}, {"e": 1.21, "k": 0.81})
@@ -561,6 +643,22 @@ def test_lane_d_records_each_judged_model_and_king_d_against_itself():
     assert g2["models"]["e"]["delta"] == pytest.approx(e["delta"], abs=1e-9)
     assert g2["models"]["e"]["lcb"] == pytest.approx(e["lcb"], abs=1e-9)
     json.dumps(g, allow_nan=False)
+
+
+def test_lane_d_a_models_own_unscored_raw_parent_is_its_loss(two_clusters):
+    """Audit of #1166 (LOW): a model's own non-finite score on a raw parent
+    counts as -log 2 (never a dropped parent); only a missing row (the eval
+    host's) drops it."""
+    base = _settled({"e": 0.81, "k": 0.81}, {"e": 0.81, "k": 0.81})["models"]["e"]
+    lost = _settled({"e": 0.81, "k": 0.81}, {"e": 0.81, "k": 0.81},
+                    nan_raw={("e", 0), ("e", 1)})["models"]["e"]
+    assert lost["n"] == base["n"] == 24
+    want = (22 * 0.19 + 2 * -D.X_CLIP) / 24
+    assert lost["raw_edge"] == pytest.approx(want, abs=1e-9)
+    assert lost["delta"] > base["delta"]
+    gone = _settled({"e": 0.81, "k": 0.81}, {"e": 0.81, "k": 0.81},
+                    missing_raw={("e", 0), ("e", 1)})["models"]["e"]
+    assert gone["n"] == 22 and gone["raw_edge"] == pytest.approx(0.19, abs=1e-9)
 
 
 def test_lane_d_record_without_raw_parents_says_so():

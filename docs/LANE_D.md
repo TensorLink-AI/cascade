@@ -903,9 +903,19 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   `delta(p)` = its mean edge over Timestral on `p`'s copies minus its edge
   over Timestral on `p` itself, the edge being the duel's own unit
   (`clip(y_T - y, +-log 2)`, `y = min(s / max(s_T, 0.1 s), 20) - 1`,
-  `y_T = 0`). It would block iff the one-sided LCB (alpha 0.05; the public
-  half's `<source>|<family>` cluster draw on the linear scale) of
-  `mean delta` exceeds `disguise_real_guard_tau` (0.05). How: the
+  `y_T = 0`; the model's own non-finite score on a raw parent is its loss,
+  `-log 2`; only a missing row or an unusable Timestral score drops a
+  parent). It would block iff the one-sided LCB (alpha 0.05; the public
+  half's cluster draw on the linear scale, each parent in the raw public
+  window's own `<source>|<family>`) of `mean delta` exceeds
+  `disguise_real_guard_tau` (0.05). Fewer than
+  `REAL_GUARD_MIN_CLUSTERS` (10) distinct clusters (lane D has no public
+  cluster floor of its own) or fewer than 2 parents is `too_few`, never a
+  would-block. KING_D's numbers (`king: true`) are record-only calibration
+  for tau and never decide anything; in lane D nothing does (shadow).
+  What it cannot catch: a model BOTH tuned to the disguises AND memorising
+  the raw public windows keeps `delta` small; only a live check (the live
+  half) can catch that. How: the
   settlement's spec carries `real_guard_k` (never the retro's pinned spec);
   the eval host adds those parents AS THEY ARE (`aug|<parent>|raw`, their
   whole history and target, so the score is exactly the public half's; built

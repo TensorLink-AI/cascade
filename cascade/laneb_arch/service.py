@@ -1885,7 +1885,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
     v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
                          bar_q, base_q, v)
     # owner 2026-12-31: the real-data guard (off: v unchanged, nothing read)
-    v = dis.real_guard(v)
+    v = dis.real_guard(v, bar_q=bar_q)
     row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
                       provenance={**prov, **extra, **aug})
     if near_check:
@@ -2087,14 +2087,17 @@ class _Disguise:
             return old
         return rv if self.mode == "enforce" else old
 
-    def real_guard(self, v):
+    def real_guard(self, v, bar_q=None):
         """Owner 2026-12-31 (:mod:`cascade.shared.disguise` THE REAL-DATA
         GUARD): the ENTRY's own edge over Timestral on the copies minus its
-        edge on their raw parents (never the king's; the duel's statistic and
-        the row's fields are untouched). ``shadow``: recorded only.
-        ``enforce``: a pass whose guard LCB exceeds ``disguise_real_guard_tau``
-        becomes a fail; never the other way. Off (or a retro / reference
-        job): ``v`` unchanged and nothing recorded."""
+        edge on their raw parents (the duel's statistic and the row's fields
+        are untouched). ``shadow``: recorded only. ``enforce``: a pass whose
+        guard LCB exceeds ``disguise_real_guard_tau`` becomes a fail; never
+        the other way. ``bar_q`` (audit of #1166): the sitting king's (the
+        bar's) forecasts: its own numbers are recorded beside the entry's
+        (``king``) for calibrating tau, in shadow and enforce alike, and NEVER
+        decide anything. Off (or a retro / reference job): ``v`` unchanged and
+        nothing recorded."""
         from dataclasses import replace
 
         from ..shared import disguise as SD
@@ -2103,6 +2106,7 @@ class _Disguise:
         gm = SD.real_guard_mode(cfg)
         if gm == "off" or self.job.get("role"):
             return v
+        self._pre_passed = bool(v.passed)
         base = {"schema": SD.REAL_GUARD_SCHEMA, "mode": gm,
                 "k": int(getattr(cfg, "disguise_real_guard_k", SD.REAL_GUARD_K)),
                 "tau": float(getattr(cfg, "disguise_real_guard_tau", SD.REAL_GUARD_TAU)),
@@ -2117,9 +2121,25 @@ class _Disguise:
             raise JobFailed("reference_unavailable", "no Timestral forecasts on the "
                                                      "real-data guard's parents")
         else:
-            self.guard = {**base, **self._guard_stat(gm, base["k"], base["tau"])}
+            self.guard = {**base, **self._guard_stat(gm, base["k"], base["tau"], self.ent_q,
+                                                     "entry")}
+            if bar_q:
+                # record only (calibration against the sitting king): never read
+                # by any verdict below
+                try:
+                    self.guard["king"] = {
+                        "digest": str(self.job.get("king_digest")),
+                        "kind": str(self.job.get("king_kind")), "record_only": True,
+                        **self._guard_stat(gm, base["k"], base["tau"], bar_q, "king")}
+                except Exception as e:  # noqa: BLE001 — a record never fails a job
+                    self.guard["king"] = {"status": "error", "record_only": True,
+                                          "error": f"{type(e).__name__}: {e}"[:200]}
         rec = self.guard
         _log.info("laneb_real_guard key=%s %s", str(self.key)[:40], SD.real_guard_line(rec))
+        if isinstance(rec.get("king"), Mapping):
+            _log.info("laneb_real_guard_king key=%s king=%s %s", str(self.key)[:40],
+                      str(rec["king"].get("digest"))[:16],
+                      SD.real_guard_line({"mode": gm, **rec["king"]}))
         if gm == "enforce" and v.passed and rec.get("would_block"):
             rec["blocked"] = True
             why = (f"real-data guard: LCB {float(rec['lcb']):.4f} > tau {rec['tau']} "
@@ -2128,45 +2148,54 @@ class _Disguise:
                            guard_reason=f"{v.guard_reason}; {why}" if v.guard_reason else why)
         return v
 
-    def _guard_stat(self, gm: str, k: int, tau: float) -> dict:
+    def _guard_stat(self, gm: str, k: int, tau: float, q, who: str) -> dict:
+        """One model's guard numbers from its forecasts ``q`` (positions of
+        ``ordered``). A raw parent the model did not score finitely (its own
+        forecast) is its loss, ``-log 2``; a window without a usable
+        Timestral score leaves the guard."""
         from ..shared import disguise as SD
         from .stats import _Scorer
 
-        def score(w, h, q):
+        def score(w, h, f):
             try:
-                c, m = _Scorer(w, h, True)(q)
+                c, m = _Scorer(w, h, True)(f)
             except ValueError:
                 return float("nan"), float("nan")
             return float(c), float(m)
 
-        def edge(w, h, qe, qt) -> float:
+        def edge(w, h, qe, qt, raw: bool = False) -> float:
             ct, mt = score(w, h, qt)
             if not bool(SD.reference_ok([ct], [mt])[0]):
                 return float("nan")       # no reference score: the window leaves
             c, m = score(w, h, qe)
-            return float(SD.real_edge([c], [m], [ct], [mt])[0])
+            e = float(SD.real_edge([c], [m], [ct], [mt])[0])
+            return -SD.X_CLIP if raw and not math.isfinite(e) else e
 
         copy_e: dict[str, list] = {}
         sh = window_shapes(self.wins, self.ctx.horizon)
         for j, w in enumerate(self.wins):
             copy_e.setdefault(str(w.get("parent")), []).append(
-                edge(w, sh[j][-2], self.ent_q[self.idx[j]], self.ref_q[j]))
+                edge(w, sh[j][-2], q[self.idx[j]], self.ref_q[j]))
         raw_e, clusters, order = {}, {}, []
         gsh = window_shapes(self.gwins, self.ctx.horizon)
         for j, w in enumerate(self.gwins):
             pid = str(w["window_id"])
             order.append(pid)
-            raw_e[pid] = edge(w, gsh[j][-2], self.ent_q[self.gpos[j]], self.gref_q[j])
+            raw_e[pid] = edge(w, gsh[j][-2], q[self.gpos[j]], self.gref_q[j], raw=True)
+            # the cluster: the raw public window's own <source>|<family>
             clusters[pid] = f"{w.get('source') or ''}|{w.get('family', '')}"
         return SD.real_guard(copy_e, raw_e, clusters, order, k=k, tau=tau, mode=gm,
                              B=int(self.ctx.terms.bootstrap_B),
-                             seed=f"laneb-real-guard|{self.key}")
+                             seed=f"laneb-real-guard|{self.key}|{who}",
+                             min_clusters=int(self.ctx.terms.min_target_clusters))
 
     def guard_near(self) -> str:
         """Audit M4 for the guard (enforce): its LCB within ``NEAR_BAND`` of
-        tau re-scores the job on the box with the eval host's Timestral."""
+        tau re-scores the job on the box with the eval host's Timestral; only
+        for a verdict that passed before the guard (nothing else it can move)."""
         g = self.guard or {}
-        if g.get("mode") != "enforce" or g.get("status") != "judged":
+        if g.get("mode") != "enforce" or g.get("status") != "judged" \
+                or not getattr(self, "_pre_passed", False):
             return ""
         lcb, tau = float(g["lcb"]), float(g["tau"])
         if math.isfinite(lcb) and abs(lcb - tau) <= PS.NEAR_BAND:

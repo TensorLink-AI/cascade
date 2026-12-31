@@ -373,10 +373,11 @@ class ArchConfig:
     # over Timestral on the copies minus its edge on the raw window; a crown is
     # blocked iff the one-sided LCB of the mean exceeds disguise_real_guard_tau.
     # "off" (default): nothing changes, no extra forecast; "shadow": recorded
-    # only; "enforce": only ever turns a pass into a fail. Runs only with
+    # only; "enforce": only ever turns a pass into a fail. Refused unless
     # disguise_mode = "enforce" and public_source = "lane_d_cut" (the raw
     # parents are then windows the entry already forecasts; Timestral is
-    # forecast on them on the judge pod). Never the retro, never the king.
+    # forecast on them on the judge pod). Never the retro; the sitting king's
+    # numbers are recorded for calibration only and never decide.
     disguise_real_guard: str = "off"
     disguise_real_guard_k: int = 1000
     disguise_real_guard_tau: float = 0.05
@@ -709,6 +710,13 @@ def disguise_problems(c: ArchConfig) -> list[str]:
                    "(when it is a cap, > 0)")
     if c.disguise_mode != "off" and c.statistic != "base_skill":
         out.append("disguise_mode shadow / enforce needs statistic = \"base_skill\"")
+    if c.disguise_real_guard != "off" and (c.disguise_mode != "enforce"
+                                           or str(c.public_source) != "lane_d_cut"):
+        # audit of #1166: the guard's raw parents are the job's own lane D cut
+        # public windows, and its copies the enforced half's (set the guard
+        # "off" before taking disguise_mode off enforce)
+        out.append("disguise_real_guard shadow / enforce needs disguise_mode = \"enforce\" and "
+                   "public_source = \"lane_d_cut\"")
     if c.disguise_mode != "off" and not c.disguise_floor_reference:
         out.append("disguise_mode shadow / enforce needs disguise_floor_reference (the "
                    "statistic is in its units)")
