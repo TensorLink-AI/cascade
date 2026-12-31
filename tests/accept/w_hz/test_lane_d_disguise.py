@@ -26,6 +26,7 @@ satellite checker (release 09f19baa) on every report:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -1019,4 +1020,72 @@ def test_r_the_stratified_all_hidden_draw_rederives_on_every_satellite(
     """``disguise_families = []`` with the stratified six: only the hidden
     groups, re-derived with no burn on every released satellite checker."""
     reps = _strata_run(tmp_path, monkeypatch, disguise_families=[])
+    _check_signed(tmp_path, monkeypatch, reps[:2], (), release)
+
+
+# ── owner 2027-01-01 (review P0): the hidden draw's eligibility pools ──────
+
+
+def _pools_run(tmp_path, monkeypatch, strata=(), **over):
+    """:func:`_strata_run` with the toy pool's ``"disguise_pool"`` tags
+    (challenge + reserve held out): the REAL box draw (main only) for the
+    flip's 3 seeds and the next settlement's 1, both signed reports."""
+    from cascade.shared import aug_registry as R
+    from cascade.shared import disguise_hidden as HD
+    from tests.unit.aug_private_fixture import SALT, TOY_MAIN, TOY_POOLS, write_private_pools
+
+    priv = write_private_pools(Path(tmp_path) / "private").resolve()
+    kw = {"disguise_hidden_k": 6, **({"disguise_hidden_strata": list(strata)} if strata
+                                     else {}), **over}
+    cfg = band_cfg(**{**PUB, **DIS, **kw, "aug_private_dir": str(priv)},
+                   disguise_mode="enforce")
+    env = {R.SALT_ENV: SALT}
+    specs = []
+    for h, seeds in ((HASH_A, 3), (HASH_B, 1)):
+        spec, why = HD.plan(cfg, block_hash=h, seeds=seeds, lane="lane_d", env=env)
+        assert why == "" and len(spec["seeds"]) == seeds and HD.pool_of(spec) is not None
+        for s in spec["seeds"]:
+            names = {t["name"] for t in s["transforms"]}
+            assert names <= set(TOY_MAIN) and not names & set(TOY_POOLS), names
+        specs.append(spec)
+    h3, h1 = specs
+    lv = {"king": 1.0, "alice": 1.0}
+    s0, _st0, _e = _run(tmp_path, monkeypatch, dis_level=lv, hidden=h3, **kw)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.9}, hidden=h1, **kw)
+    names = {t["name"] for h in (h3, h1) for s in h["seeds"] for t in s["transforms"]}
+    for rep in (s0.report, s1.report):
+        text = json.dumps(rep)
+        # a pool name as a value, the tag, the rule or the commitment: none
+        hit = re.findall(r'"(?:challenge|reserve|main-only/1)"|disguise_pool|'
+                         + h3["pool"]["commitment"], text)
+        assert hit == []
+        assert not [n for n in names if f'"{n}"' in text or f"|{n}" in text]
+    return s0.report, s1.report, st, e
+
+
+@pytest.mark.parametrize("strata", [(), tuple(STRATA)])
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_s_the_main_pool_draw_rederives_on_every_satellite(tmp_path, monkeypatch, release,
+                                                           strata):
+    """The eligibility pools (owner 2027-01-01, review P0) beside the arming
+    target (tsmix + tirex, disguise_public_k = 1, disguise_hidden_k = 6,
+    uniform or stratified): the draw is main-only, the signed reports keep
+    the opaque h<seed>.<j> groups at equal counts with no pool name or
+    commitment, and every released satellite checker re-derives the flip and
+    the next settlement with no burn and no finding the live arming lacks."""
+    from cascade.validator import lane_d_disguise as LD
+
+    over = {"disguise_public_k": 1}
+    reps = _pools_run(tmp_path, monkeypatch, strata=strata, **over)
+    cfg = band_cfg(**{**PUB, **DIS, **over, "disguise_hidden_k": 6}, disguise_mode="enforce")
+    _check_signed(tmp_path, monkeypatch, reps[:2], LD.public_families(cfg, HASH_B), release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_s_the_main_pool_all_hidden_draw_rederives_on_every_satellite(tmp_path, monkeypatch,
+                                                                      release):
+    """``disguise_families = []`` with six main-only hidden transforms: no
+    burn on every released satellite checker."""
+    reps = _pools_run(tmp_path, monkeypatch, disguise_families=[])
     _check_signed(tmp_path, monkeypatch, reps[:2], (), release)

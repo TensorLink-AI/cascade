@@ -914,6 +914,29 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   changes the private directory's sha256: sync the box and the eval host's
   copies together, and never between the attempts of an enforce retro
   (`private registry changed mid-retro`).
+- **The eligibility pools (owner 2027-01-01, review P0; no-op until the
+  manifest is tagged).** A private manifest entry may carry
+  `"disguise_pool"`: `"main"`, `"challenge"` or `"reserve"`; absent = `main`.
+  The hidden draw of every ordinary duel (uniform or stratified, the
+  settlement's seed and the 3-seed retro alike) takes ONLY `main`
+  transforms (`cascade/shared/aug_registry.py` `disguise_pool`: admitted,
+  history-only and `main`); `challenge` and `reserve` are never drawn, and a
+  stratum whose only transforms are held out falls back to `any` inside
+  `main`. Any other value puts that transform in no pool (fail closed; the
+  box logs the count, never a name), and a `main` pool smaller than
+  `disguise_hidden_k` refuses the draw (`hidden pool short`), never a
+  smaller k. The shadow lifecycle file (`cascade/shared/aug_lifecycle.py`)
+  does not read the tag. Replay: with any tag present the hidden spec
+  carries `"pool": {"rule": "main-only/1", "commitment"}` (a salted HMAC of
+  the lane, the registry sha256 and the sorted main names), the
+  per-settlement disguise record keeps it as `hidden_pool`, and it folds
+  into the retro's `draw_commitment` (a re-draw under another pool is
+  visible); the eval host refuses (`aug_pool_mismatch`) a spec under that
+  rule that names a transform its own sha-identical manifest does not tag
+  `main`. An untagged manifest: no `pool` key, every spec and commitment
+  byte for byte as before. No pool name, membership or size is in a signed
+  report, row or log. Tagging changes the private directory's sha256: the
+  same synchronized box + eval host swap as the categories, never mid-retro.
 - **Counts and GPU.** Every group (each public family and each hidden
   transform) holds the same number of copies, `disguise_windows_per_family`
   (default 1,000, owner 2026-12-29 ~13:40; the parents in the block-hash

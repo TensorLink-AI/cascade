@@ -948,9 +948,13 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             families=fams, per_family=int(cfg.disguise_windows_per_family),
             horizon=ctx.horizon, hidden=hidden)
         if hidden is not None:
-            from ..shared.disguise_hidden import labels
+            from ..shared.disguise_hidden import labels, pool_of
 
             fams = fams + tuple(labels(hidden))
+            if pool_of(hidden) is not None and isinstance(ctx.extra, dict):
+                # owner 2027-01-01: the eligibility pool in force, for the
+                # job's (unsigned) disguise record
+                ctx.extra["hidden_pool"] = pool_of(hidden)
     except JobFailed:
         raise
     except Exception as e:  # noqa: BLE001 — shadow is log-only
@@ -2428,6 +2432,9 @@ class _Disguise:
                 rec["shadow_launches"] = self.pod
             if self.guard is not None:
                 rec["real_guard"] = self.guard      # owner 2026-12-31: off = no key
+            hp = (self.ctx.extra or {}).get("hidden_pool")
+            if hp is not None:
+                rec["hidden_pool"] = dict(hp)       # owner 2027-01-01: untagged = no key
             self.DR.log_job_record(rec)
             d = (self.ctx.extra or {}).get("disguise_dir")
             if d:

@@ -31,6 +31,20 @@ settlement, from the same salted stream
 eligible transform left falls back to ``"any"`` (logged, counts only). Empty
 (the default): the uniform draw, byte-identical. The spec, its labels, the
 seeds and the commitment keep their shape; no category is in the spec.
+
+THE ELIGIBILITY POOLS (owner 2027-01-01, review P0): an ordinary duel draws
+ONLY from the private manifest's ``"main"`` pool
+(:func:`cascade.shared.aug_registry.disguise_pool`; an untagged entry is
+main), uniform or stratified alike; ``"challenge"`` and ``"reserve"``
+transforms are never drawn. When the manifest carries any
+``"disguise_pool"`` tag the spec also carries ``"pool": {"rule",
+"commitment"}`` (:data:`cascade.shared.aug_registry.POOL_RULE`, a salted
+commitment to the eligible set): it folds into :func:`commitment` (so a
+retro record's draw commitment pins the pool in force), the box's record
+keeps it, and the eval host refuses a spec under that rule naming a
+transform its own (sha-identical) manifest does not tag main. An untagged
+manifest: no ``"pool"`` key, every spec and commitment byte-identical to
+before. No pool name, membership or size is in a spec, record or log.
 """
 
 from __future__ import annotations
@@ -71,11 +85,12 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
         # re-audit N5: never a smaller k than configured (fail closed)
         return None, (f"hidden pool short: {len(pool)} eligible < disguise_hidden_k "
                       f"(admitted, history-only, leak-tested)")
+    extra = _pool_record(reg, salt, lane=lane, pool=pool)
     strata = tuple(getattr(cfg, "disguise_hidden_strata", ()) or ())
     if not strata:
         draws = R.hidden_draws(salt, tag=f"{HIDDEN_TAG}:{lane}", block_hash=str(block_hash),
                                pool=pool, k=k, seeds=int(seeds))
-        return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws}, ""
+        return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws, **extra}, ""
     try:
         strata = D.check_hidden_strata(list(strata), k)
     except ValueError as e:
@@ -92,7 +107,32 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
         _log.warning("disguise hidden strata (%s): %d of %d slot(s) fell back to \"any\" "
                      "(%s)", lane, sum(fell.values()), len(strata) * int(seeds),
                      ", ".join(f"{c} {n}" for c, n in sorted(fell.items())))
-    return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws}, ""
+    return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws, **extra}, ""
+
+
+def _pool_record(reg, salt: bytes, *, lane: str, pool) -> dict:
+    """``{"pool": {"rule", "commitment"}}`` when the manifest tags any pool
+    (module docstring, THE ELIGIBILITY POOLS), else ``{}`` (byte-identical
+    specs). A tag outside the known pools is logged by count only."""
+    if not R.pool_tagged(reg):
+        return {}
+    bad = R.bad_pool_tags(reg)
+    if bad:
+        _log.warning("disguise hidden pools (%s): %d manifest entr%s with an unknown "
+                     "disguise_pool value are in no pool (never drawn)", lane, len(bad),
+                     "y" if len(bad) == 1 else "ies")
+    return {"pool": {"rule": R.POOL_RULE,
+                     "commitment": R.pool_commitment(salt, lane=lane,
+                                                     registry_sha256=reg.sha256, pool=pool)}}
+
+
+def pool_of(h: Mapping | None) -> dict | None:
+    """A hidden spec's pool record (``{"rule", "commitment"}``), or None
+    (an untagged manifest, or no hidden draw). Safe for the box's own
+    records: a rule id and a salted hash, never a name or a size."""
+    p = (h or {}).get("pool")
+    return {"rule": str(p.get("rule")), "commitment": str(p.get("commitment"))} \
+        if isinstance(p, Mapping) else None
 
 
 class HiddenBuildError(RuntimeError):
@@ -105,7 +145,7 @@ def scrub(e: BaseException) -> str:
     """A private-pool error as a generic code: its class only (the registry
     mismatch keeps its two short sha256 prefixes, which name no transform)."""
     msg = str(e)
-    if msg.startswith("aug_registry_mismatch:"):
+    if msg.startswith(("aug_registry_mismatch:", "aug_pool_mismatch")):
         return msg[:80]
     if isinstance(e, R.SaltError):
         return "salt_unavailable"
@@ -124,6 +164,9 @@ def commitment(h: Mapping | None) -> str | None:
     if not h:
         return None
     body = {"registry_sha256": h.get("registry_sha256"), "seeds": h.get("seeds")}
+    if h.get("pool") is not None:
+        # owner 2027-01-01: the pool in force (absent = the pre-pools body)
+        body["pool"] = h.get("pool")
     return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
 
 
@@ -150,6 +193,13 @@ def check_spec(h) -> dict:
                 isinstance(n, str) and R.NAME_RE.match(n) and isinstance(t.get("seed"), str)
                 for n, t in zip(names, ts, strict=True)):
             raise ValueError("hidden spec transforms: {name, seed} each, names unique")
+    p = h.get("pool")
+    if p is not None:
+        c = p.get("commitment") if isinstance(p, dict) else None
+        if not isinstance(p, dict) or p.get("rule") != R.POOL_RULE or not isinstance(c, str) \
+                or len(c) != 64:
+            raise ValueError(f"hidden spec pool must be {{rule: {R.POOL_RULE!r}, "
+                             f"commitment: sha256 hex}}")
     return h
 
 
@@ -193,6 +243,13 @@ def _build(parents, h, *, copy_id, horizon_of, max_history, min_finite_history, 
     if reg.sha256 != h["registry_sha256"]:
         raise RuntimeError(f"aug_registry_mismatch: host {reg.sha256[:12]} != box "
                            f"{str(h['registry_sha256'])[:12]}")
+    if h.get("pool") is not None:
+        # owner 2027-01-01: under the main-only rule every drawn transform is
+        # main in this host's (sha-identical) manifest
+        tags = R.pool_tags(reg)
+        if any(tags.get(str(t["name"])) != R.MAIN_POOL for s in h["seeds"]
+               for t in s["transforms"]):
+            raise RuntimeError("aug_pool_mismatch: a drawn transform is not in the main pool")
     registry_of = R.registry(h["private_dir"])
     out: list[dict] = []
     for s in h["seeds"]:
@@ -216,4 +273,4 @@ def _build(parents, h, *, copy_id, horizon_of, max_history, min_finite_history, 
 
 
 __all__ = ["HIDDEN_TAG", "HiddenBuildError", "build", "check_spec", "commitment", "labels", "plan",
-           "scrub", "seed_count"]
+           "pool_of", "scrub", "seed_count"]
