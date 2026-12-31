@@ -88,3 +88,5 @@ cascade/validator/lane_d_real_guard.py
 tests/unit/test_disguise_public_draw.py
 # Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw (disguise_hidden_strata) (lane D)
 tests/unit/test_disguise_hidden_strata.py
+# Owner 2027-01-01 (review P0): the hidden draw's eligibility pools ("disguise_pool": main only) (lane D)
+tests/unit/test_disguise_pools.py
