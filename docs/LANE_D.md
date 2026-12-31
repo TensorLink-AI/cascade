@@ -892,6 +892,33 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   average over the groups. Disguise replies are cached on the box per
   (digest, context, copies key), so a retried settlement never forecasts a
   model twice and a crash recovery re-builds the same report.
+- **Real-data guard** (owner 2026-12-31, G1 "self-consistency against
+  Timestral"; `[lane_d] disguise_real_guard`, default `"off"`; `"shadow"`
+  only: lane D refuses `"enforce"`, because the frozen 09f19baa checker
+  re-derives every cleared verdict, gate outcome and crown from signed data
+  and a block after a clear would fail it on the other validators). On up
+  to `disguise_real_guard_k` (1000) real public parents of the verdict's
+  seed 0 copies, first in the block hash's parent rank, every judged model
+  AND KING_D is measured against ITSELF with Timestral as the yardstick:
+  `delta(p)` = its mean edge over Timestral on `p`'s copies minus its edge
+  over Timestral on `p` itself, the edge being the duel's own unit
+  (`clip(y_T - y, +-log 2)`, `y = min(s / max(s_T, 0.1 s), 20) - 1`,
+  `y_T = 0`). It would block iff the one-sided LCB (alpha 0.05; the public
+  half's `<source>|<family>` cluster draw on the linear scale) of
+  `mean delta` exceeds `disguise_real_guard_tau` (0.05). How: the
+  settlement's spec carries `real_guard_k` (never the retro's pinned spec);
+  the eval host adds those parents AS THEY ARE (`aug|<parent>|raw`, their
+  whole history and target, so the score is exactly the public half's; built
+  per call from the public half's cut, never cached with the copies, and a
+  failure to build them only leaves them out, never the reply); only
+  Timestral's call scores them (every other model's call names its copy
+  groups in `score_groups`), and a model's own score on a raw parent is its
+  real public score. Recorded in `<state stem>_disguise/<boundary>.json`
+  (`real_guard`) and logged per model (`ld_real_guard ... n= delta= lcb=
+  tau= would_block=`); the signed report, the copies' rows and the verdicts
+  are unchanged, and `off` asks and records nothing. The keys stay out of
+  the judge request (`_JUDGE_SKIP_FIELDS`). Extra eval-host cost: Timestral
+  on up to `k` more windows per settlement (~0.03 s each on the 4090).
 - **The retro.** On `disguise_retro_seeds = 3` seeds, each seed = the public
   copies + that seed's hidden draw; a crown stands only on a majority
   (`>= 2/3`). After the flip, one seed per settlement.

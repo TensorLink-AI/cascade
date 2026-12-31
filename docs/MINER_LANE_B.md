@@ -108,6 +108,13 @@ both lanes judge the same way:
   copy the gap between their scores is measured in units of a fixed reference
   model's score on that copy (Timestral), combined with the live half, and a
   crown needs the lower confidence bound to reach 3% in both lanes.
+- **A real-data consistency check.** A configurable guard
+  (`disguise_real_guard`, off by default) compares the challenger with
+  itself: its edge over Timestral on the disguised copies against its edge
+  over Timestral on the real public windows those copies were made from. A
+  challenger that does clearly better on the copies than on the real windows
+  can be blocked from the crown in lane B (lane D only records it). The king
+  plays no part in it, and the real windows add nothing to the duel's score.
 - **A one-time retro replay.** At the switch-over past crowns are re-judged
   under this rule; kings whose crowns do not stand stop being paid.
 - **What to do.** Build models that generalise rather than memorise public

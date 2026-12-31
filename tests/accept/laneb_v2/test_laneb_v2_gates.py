@@ -904,3 +904,45 @@ def test_g2_frozen_passes_rows_judged_on_the_lane_d_cut(tmp_path):
     assert by["cut_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
     want = UIDS["hk_inc"] if r["cut_off"]["passed"] else UIDS["hk_win"]
     assert by["cut_next"]["paid_wins"] == [[want, SLOT, 1.0]]
+
+
+def test_g2_frozen_passes_rows_with_the_real_data_guard(tmp_path):
+    """Owner 2026-12-31 (``disguise_real_guard``): a crown the guard blocks is
+    ``passed = false`` with the reason (the frozen 890fe6d1 checker only tests
+    ``passed => ...``), a guarded pass and a shadow-guarded row keep the
+    frozen row shape; every receipt PASSes the frozen checker and pays
+    exactly the passes that stand."""
+    from cascade.laneb_arch.stats import frozen_row_problem
+    from tests.unit.test_disguise_real_guard import _job
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    ok, _s, _r, _ = _job(tmp_path / "ok", disguise_real_guard="enforce")
+    blocked, _s, rec_b, _ = _job(tmp_path / "gb", gamer=True, disguise_real_guard="enforce")
+    shadow, _s, rec_s, _ = _job(tmp_path / "gs", gamer=True, disguise_real_guard="shadow")
+    assert ok["passed"] and not blocked["passed"] and shadow["passed"]
+    assert rec_b["real_guard"]["blocked"] and rec_s["real_guard"]["would_block"]
+    rows = {"guard_pass": ("hk_win", ok), "guard_blocked": ("hk_lose", blocked),
+            "guard_shadow": ("hk_inc", shadow)}
+    for _hk, x in rows.values():
+        assert frozen_row_problem(x, TERMS) is None
+        assert not [k for k in x if "real_guard" in k or k.startswith("raw")]
+        json.dumps(x, allow_nan=False)
+    got = {n: {**x, "hotkey": hk, "uid": UIDS[hk]} for n, (hk, x) in rows.items()}
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, got["guard_pass"])
+    _judge(st, B1, "2" * 64, KD, got["guard_blocked"])
+    recs = [_receipt("guard_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    _judge(st, B2, "4" * 64, "1" * 64, got["guard_shadow"], "arch")
+    recs.append(_receipt("guard_next", st, cfg, B2,
+                         fold(st, boundary=B2, round_id="r2", lane_d_king_digest=KD,
+                              terms=TERMS), "r2"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {x["name"]: x for x in res["results"]}
+    for name, x in by.items():
+        assert x["status"] == "PASS", (name, x)
+        assert x["pay_why"] is None, (name, x)
+    assert by["guard_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["guard_next"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]

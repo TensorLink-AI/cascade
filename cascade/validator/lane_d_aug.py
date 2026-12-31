@@ -60,12 +60,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Mapping, Sequence
 
 import numpy as np
 
 from ..shared import aug_transforms as T
+
+log = logging.getLogger("cascade.validator.lane_d_aug")
 
 AUG_TAG = "lane-d-aug/2"
 AUG_MODES = ("off", "shadow", "enforce")
@@ -237,6 +240,31 @@ def _score_rows(windows: Sequence[Mapping], fc: Mapping) -> list[dict]:
     return rows
 
 
+def _with_real_guard(wins: list, spec: Mapping, groups, parents_of, block_hash) -> list:
+    """Owner 2026-12-31 (the real-data guard, ``real_guard_k`` on a disguise
+    spec): the copies plus the first ``k`` of their parents AS THEY ARE
+    (:func:`.lane_d_disguise.real_guard_windows`), for a call that asks the
+    raw group (the reference's: every model's call names its copy groups).
+    Never cached with the copies (a parent's whole history is the public
+    half's cut, already on this host). Shadow only: a failure leaves the raw
+    parents out (logged), never the reply."""
+    from ..shared.disguise import REAL_GROUP
+    from .lane_d_disguise import REQUEST_SCHEMA as DISGUISE_REQUEST_SCHEMA
+
+    rk = spec.get("real_guard_k")
+    if spec.get("schema") != DISGUISE_REQUEST_SCHEMA or not rk \
+            or (groups is not None and REAL_GROUP not in {str(g) for g in groups}):
+        return wins
+    from .lane_d_disguise import real_guard_windows
+
+    try:
+        raw = real_guard_windows(parents_of(), wins, block_hash=str(block_hash), k=int(rk))
+    except Exception as e:  # noqa: BLE001 — shadow: the copies' reply is never lost
+        log.warning("lane_d_real_guard_raw_failed %s: %s", type(e).__name__, str(e)[:200])
+        return wins
+    return sorted([*wins, *raw], key=lambda w: w["window_id"])
+
+
 def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: str,
                      key: str, context: int, cut_cache=None) -> dict:
     """One digest's aug reply body (eval host). ``forecast_entry(cut windows,
@@ -280,8 +308,9 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         if cut_cache is not None:
             cut_cache.store(key, wins, {"info": [dict(info)]})
         info = {**info, "cached": False}
-    t1 = time.monotonic()
     groups = spec.get("score_groups")
+    wins = _with_real_guard(wins, spec, groups, parents_of, block_hash)
+    t1 = time.monotonic()
     if groups is not None:
         # re-audit N3 (the resumable retro): one call scores only these copy
         # groups (the copies themselves are built and cached once, ``key``)

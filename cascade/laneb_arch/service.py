@@ -426,9 +426,13 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             audit = []
         n = len(ordered)
         # owner 2026-12-30: the duel rule's Timestral reference on the copies is
-        # forecast by the judge pod itself (never the shared eval host lock)
-        tim = {**timestral_spec(ctx.cfg), "idx": dis_idx,
-               "timeout_s": timestral_allowance_s(len(dis_idx)) - TIMESTRAL_POD_MARGIN_S}
+        # forecast by the judge pod itself (never the shared eval host lock).
+        # Owner 2026-12-31 (the real-data guard; none when off): Timestral on
+        # the guard's raw parents too, AFTER the copies (the entry already
+        # forecasts them: they are the job's own public windows)
+        t_idx = dis_idx + guard_positions(ctx, job, ordered)
+        tim = {**timestral_spec(ctx.cfg), "idx": t_idx,
+               "timeout_s": timestral_allowance_s(len(t_idx)) - TIMESTRAL_POD_MARGIN_S}
     req.mkdir(parents=True, exist_ok=True)
     # one window's history in memory at a time (owner 2026-12-29: the lane D
     # cut's whole histories are read lazily, never all at once)
@@ -540,6 +544,47 @@ TIMESTRAL_POD_MARGIN_S = 300.0
 
 def timestral_allowance_s(n_windows: int) -> float:
     return TIMESTRAL_BASE_S + TIMESTRAL_PER_WINDOW_S * max(0, int(n_windows))
+
+
+def real_guard_active(cfg) -> str:
+    """Owner 2026-12-31 (:mod:`cascade.shared.disguise` THE REAL-DATA GUARD):
+    ``""`` when the guard runs on this config, else why not (``off`` included)."""
+    from ..shared.disguise import real_guard_mode
+
+    if real_guard_mode(cfg) == "off":
+        return "off"
+    if str(getattr(cfg, "disguise_mode", "off") or "off") != "enforce":
+        return "needs disguise_mode = \"enforce\" (the copies are then the job's windows)"
+    if not lane_d_cut(cfg):
+        return "needs public_source = \"lane_d_cut\" (the raw parents are the job's windows)"
+    return ""
+
+
+def guard_positions(ctx, job: Mapping, ordered) -> list[int]:
+    """The real-data guard's raw parents (owner 2026-12-31): positions in
+    ``ordered`` of the job's PUBLIC windows that are parents of its disguised
+    copies, first ``disguise_real_guard_k`` in the block hash's guard draw
+    (:func:`cascade.shared.disguise.real_guard_rank`); ``[]`` when the guard
+    does not run (:func:`real_guard_active`) or for a retro / reference job.
+    Deterministic in the job's windows: the request and the verdict agree."""
+    from ..shared.disguise import REAL_GUARD_K, real_guard_rank
+
+    if job.get("role") or real_guard_active(ctx.cfg):
+        return []
+    parents = {str(w.get("parent")) for h, w in ordered if h == DIS}
+    pos = {str(w["window_id"]): i for i, (h, w) in enumerate(ordered) if h == "public"}
+    bh = str(ctx.block_hash)
+    have = sorted((p for p in parents if p in pos), key=lambda p: (real_guard_rank(bh, p), p))
+    return [pos[p] for p in have[:int(getattr(ctx.cfg, "disguise_real_guard_k", REAL_GUARD_K))]]
+
+
+def tim_windows(ctx, job: Mapping | None, ordered) -> list:
+    """The enforce job's windows the pod forecasts Timestral on, in its
+    ``tim_q`` order: the copies, then the real-data guard's raw parents."""
+    wins = [w for h, w in ordered if h == DIS]
+    if job is not None:
+        wins += [ordered[i][1] for i in guard_positions(ctx, job, ordered)]
+    return wins
 
 
 def _rerun_pool(ctx, ordered, plain: list, copies: Sequence[Mapping]) -> list:
@@ -1251,7 +1296,8 @@ def _rows_of(npz: Path, horizons) -> list[int]:
     return out
 
 
-def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -> None:
+def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None,
+                    job: Mapping | None = None) -> None:
     """Audit M5: re-forecast a secret sample of the copies on the eval host
     (``ctx.extra["tim_check"]``, the normal lane D lock budget: the pod is
     already released) and compare with the pod's ``tim_q``. A mismatch: the
@@ -1270,7 +1316,8 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
         wins = list(shadow_ws or ())
         f = Path(out) / "shadow_dis.npz"
     else:
-        wins = [w for h, w in ordered if h == DIS]
+        # owner 2026-12-31: the real-data guard's raw parents ride tim_q too
+        wins = tim_windows(ctx, job, ordered)
         f = Path(out) / "forecasts.npz"
     if not wins or not f.is_file():
         return
@@ -1309,7 +1356,7 @@ def _tim_spot_check(ctx, key: str, out: Path, ordered, shadow_ws, *, pod=None) -
                         f"{e}"[:200]) from None
 
 
-def _tim_from_host(ctx, key: str, ordered, shadow_ws) -> None:
+def _tim_from_host(ctx, key: str, ordered, shadow_ws, job: Mapping | None = None) -> None:
     """Audit 1163 MED-A2: the eval host's Timestral for EVERY copy of a
     near-threshold verdict (``ctx.extra["dis_ref_q"][key]``), unless it is
     there already (a mismatch). Unavailable under enforce: ours, retried."""
@@ -1320,7 +1367,7 @@ def _tim_from_host(ctx, key: str, ordered, shadow_ws) -> None:
     if mode == "off" or not callable(check) or \
             key in ((ctx.extra or {}).get("dis_ref_q") or {}):
         return
-    wins = list(shadow_ws or ()) if mode == "shadow" else [w for h, w in ordered if h == DIS]
+    wins = list(shadow_ws or ()) if mode == "shadow" else tim_windows(ctx, job, ordered)
     if not wins:
         return
     try:
@@ -1497,7 +1544,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         # audit M5: a secret sample of the pod's Timestral forecasts re-forecast
         # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
         # quarantines the pod's host (re-audit N2)
-        _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done)
+        _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done, job=job)
         if table is None:
             PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
@@ -1521,7 +1568,7 @@ def run_job(ctx: JobContext, key: str) -> str:
                      "box with the eval host's Timestral", key, near)
         emit("score", "info", key, vs="pod", near=str(near)[:80])
         # final audit LOW: the eval host is asked OUTSIDE lane B's box lock
-        _tim_from_host(ctx, key, ordered, shadow_ws)
+        _tim_from_host(ctx, key, ordered, shadow_ws, job)
         PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
             return _decide(ctx, led, key, job, art, ident, tmp / "out", ordered, live_idx,
@@ -1837,6 +1884,8 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         dis.both()
     v, aug = _aug_decide(ctx, key, job, ordered, live_idx, pub_idx, halves, ent_q, ref_q,
                          bar_q, base_q, v)
+    # owner 2026-12-31: the real-data guard (off: v unchanged, nothing read)
+    v = dis.real_guard(v)
     row = verdict_row(v, hotkey=job["hotkey"], uid=job["uid"],
                       provenance={**prov, **extra, **aug})
     if near_check:
@@ -1845,7 +1894,7 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         # is written, so a re-decide writes them once
         why = PS.near_threshold(row, terms=ctx.terms, cfg=ctx.cfg) or next(
             (w for w in (PS.near_verdict(x, terms=ctx.terms, cfg=ctx.cfg) for x in verdicts)
-             if w), "")
+             if w), "") or dis.guard_near()
         if why:
             raise NearThreshold(why)
     dis.record(v)
@@ -1900,6 +1949,12 @@ class _Disguise:
         self.pod: dict | None = None
         self.bars: dict = {}
         self._shadow_tim = None
+        # owner 2026-12-31 (the real-data guard; [] when it does not run): the
+        # raw parents' positions in ``ordered`` and Timestral's forecasts there
+        self.gpos: list = []
+        self.gwins: list = []
+        self.gref_q = None
+        self.guard: dict | None = None
         if self.mode == "shadow":
             self.wins = list(shadow_ws or ())
             self.idx = list(range(len(self.wins)))
@@ -1910,6 +1965,9 @@ class _Disguise:
             self.idx = [i for i, (h, _w) in enumerate(ordered) if h == DIS]
             self.wins = [ordered[i][1] for i in self.idx]
             self.ent_q, self.base_q = ent_q, base_q
+            if self.wins:
+                self.gpos = guard_positions(ctx, job, ordered)
+                self.gwins = [ordered[i][1] for i in self.gpos]
         # owner 2026-12-29 ~13:00 (the duel rule): the reference's forecasts on
         # the copies (``self.wins`` order); owner 2026-12-30: forecast by the
         # judge pod itself (``tim_q``), never the lane D eval host
@@ -1926,15 +1984,19 @@ class _Disguise:
         # re-audit N1: read, never consumed (a re-decide reads it again);
         # run_job drops it when the job ends
         over = ((self.ctx.extra or {}).get("dis_ref_q") or {}).get(self.key)
+        n, g = len(self.wins), len(self.gwins)
         if over is not None:
-            if len(over) != len(self.wins):
+            if len(over) != n + g:
                 # audit 1163 LOW: never back to the pod's rejected tim_q
-                why = f"eval host override holds {len(over)} of {len(self.wins)} copies"
+                why = f"eval host override holds {len(over)} of {n + g} copies"
                 if self.mode == "enforce":
                     raise JobFailed("reference_unavailable", why)
                 self.error = self.error or f"reference: {why}"
                 return
-            self.ref_q = over                 # audit M5: the eval host's, after a mismatch
+            # audit M5: the eval host's, after a mismatch (owner 2026-12-31: the
+            # real-data guard's raw parents after the copies)
+            self.ref_q = over if not g else list(over[:n])
+            self.gref_q = list(over[n:]) if g else None
             return
         if self.mode == "shadow":
             q = self._shadow_tim
@@ -1943,10 +2005,15 @@ class _Disguise:
         else:
             q, why = None, "no Timestral forecasts (tim_q) in the pod reply"
             if out is not None and (Path(out) / "forecasts.npz").is_file():
-                (q,) = _forecasts(Path(out), window_shapes(self.wins, self.ctx.horizon),
+                (q,) = _forecasts(Path(out),
+                                  window_shapes(self.wins + self.gwins, self.ctx.horizon),
                                   "tim_q", lazy=True)
         if q:
-            self.ref_q = q
+            if g:
+                # owner 2026-12-31: tim_q holds the copies, then the guard's parents
+                self.ref_q, self.gref_q = take(q, range(n)), take(q, range(n, n + g))
+            else:
+                self.ref_q = q
             return
         if self.mode == "enforce":
             raise JobFailed("reference_unavailable", str(why)[:200])
@@ -2020,6 +2087,92 @@ class _Disguise:
             return old
         return rv if self.mode == "enforce" else old
 
+    def real_guard(self, v):
+        """Owner 2026-12-31 (:mod:`cascade.shared.disguise` THE REAL-DATA
+        GUARD): the ENTRY's own edge over Timestral on the copies minus its
+        edge on their raw parents (never the king's; the duel's statistic and
+        the row's fields are untouched). ``shadow``: recorded only.
+        ``enforce``: a pass whose guard LCB exceeds ``disguise_real_guard_tau``
+        becomes a fail; never the other way. Off (or a retro / reference
+        job): ``v`` unchanged and nothing recorded."""
+        from dataclasses import replace
+
+        from ..shared import disguise as SD
+
+        cfg = self.ctx.cfg
+        gm = SD.real_guard_mode(cfg)
+        if gm == "off" or self.job.get("role"):
+            return v
+        base = {"schema": SD.REAL_GUARD_SCHEMA, "mode": gm,
+                "k": int(getattr(cfg, "disguise_real_guard_k", SD.REAL_GUARD_K)),
+                "tau": float(getattr(cfg, "disguise_real_guard_tau", SD.REAL_GUARD_TAU)),
+                "would_block": False, "blocked": False}
+        why = real_guard_active(cfg)
+        if why:
+            self.guard = {**base, "status": "not_computed", "why": why}
+        elif not self.wins or not self.gwins:
+            self.guard = {**base, "status": "not_computed", "why": "no raw parents"}
+        elif self.ent_q is None or self.ref_q is None or self.gref_q is None:
+            # the reference was asked for every enforce job: ours, retried
+            raise JobFailed("reference_unavailable", "no Timestral forecasts on the "
+                                                     "real-data guard's parents")
+        else:
+            self.guard = {**base, **self._guard_stat(gm, base["k"], base["tau"])}
+        rec = self.guard
+        _log.info("laneb_real_guard key=%s %s", str(self.key)[:40], SD.real_guard_line(rec))
+        if gm == "enforce" and v.passed and rec.get("would_block"):
+            rec["blocked"] = True
+            why = (f"real-data guard: LCB {float(rec['lcb']):.4f} > tau {rec['tau']} "
+                   f"(n {rec['n']})")
+            return replace(v, passed=False,
+                           guard_reason=f"{v.guard_reason}; {why}" if v.guard_reason else why)
+        return v
+
+    def _guard_stat(self, gm: str, k: int, tau: float) -> dict:
+        from ..shared import disguise as SD
+        from .stats import _Scorer
+
+        def score(w, h, q):
+            try:
+                c, m = _Scorer(w, h, True)(q)
+            except ValueError:
+                return float("nan"), float("nan")
+            return float(c), float(m)
+
+        def edge(w, h, qe, qt) -> float:
+            ct, mt = score(w, h, qt)
+            if not bool(SD.reference_ok([ct], [mt])[0]):
+                return float("nan")       # no reference score: the window leaves
+            c, m = score(w, h, qe)
+            return float(SD.real_edge([c], [m], [ct], [mt])[0])
+
+        copy_e: dict[str, list] = {}
+        sh = window_shapes(self.wins, self.ctx.horizon)
+        for j, w in enumerate(self.wins):
+            copy_e.setdefault(str(w.get("parent")), []).append(
+                edge(w, sh[j][-2], self.ent_q[self.idx[j]], self.ref_q[j]))
+        raw_e, clusters, order = {}, {}, []
+        gsh = window_shapes(self.gwins, self.ctx.horizon)
+        for j, w in enumerate(self.gwins):
+            pid = str(w["window_id"])
+            order.append(pid)
+            raw_e[pid] = edge(w, gsh[j][-2], self.ent_q[self.gpos[j]], self.gref_q[j])
+            clusters[pid] = f"{w.get('source') or ''}|{w.get('family', '')}"
+        return SD.real_guard(copy_e, raw_e, clusters, order, k=k, tau=tau, mode=gm,
+                             B=int(self.ctx.terms.bootstrap_B),
+                             seed=f"laneb-real-guard|{self.key}")
+
+    def guard_near(self) -> str:
+        """Audit M4 for the guard (enforce): its LCB within ``NEAR_BAND`` of
+        tau re-scores the job on the box with the eval host's Timestral."""
+        g = self.guard or {}
+        if g.get("mode") != "enforce" or g.get("status") != "judged":
+            return ""
+        lcb, tau = float(g["lcb"]), float(g["tau"])
+        if math.isfinite(lcb) and abs(lcb - tau) <= PS.NEAR_BAND:
+            return f"real-data guard LCB {lcb:.4f} near tau {tau}"
+        return ""
+
     def both(self) -> None:
         if "bar" in self.rules and "lane_d" in self.rules:
             self.rule, _ = judge_both(self.rules["bar"], self.rules["lane_d"])
@@ -2042,6 +2195,8 @@ class _Disguise:
                 floor=floor, error=self.error or ("" if self.wins else "no disguised copies"))
             if self.pod is not None:
                 rec["shadow_launches"] = self.pod
+            if self.guard is not None:
+                rec["real_guard"] = self.guard      # owner 2026-12-31: off = no key
             self.DR.log_job_record(rec)
             d = (self.ctx.extra or {}).get("disguise_dir")
             if d:

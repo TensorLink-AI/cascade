@@ -78,3 +78,6 @@ tests/unit/test_retro_followups.py
 tests/unit/test_retro_half_cap.py
 # Owner 2026-12-30: the lane D retro wall from the measured work; the signed extension keys
 tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 (G1 "self-consistency against Timestral"): the real-data guard, the
+# challenger against itself on real parents vs their copies (lane D shadow only)
+tests/unit/test_disguise_real_guard.py
