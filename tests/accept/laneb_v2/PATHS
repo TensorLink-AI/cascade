@@ -116,3 +116,5 @@ tests/unit/test_retro_hardening.py
 # challenger against itself on real parents vs their copies (lane B off/shadow/enforce)
 tests/unit/test_disguise_real_guard.py
 cascade/shared/disguise_real_guard.py
+# 2026-12-31: judge-pod transport hardening (resumable verified pull, detached run, retries)
+tests/unit/test_laneb_arch_pod_transport.py
