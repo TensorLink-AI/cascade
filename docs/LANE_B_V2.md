@@ -1120,6 +1120,54 @@ pods of the retro.
   retro. 28 challengers at N pods: ceil(28 / N) waves of one job each (a job is bounded by
   `job_timeout_seconds` 5,400 s; ~1-1.5 h): ~5 waves at 6 pods, 2 at 14 or 16.
 
+## Judge-pod transport (2026-12-31)
+
+On 2026-12-31 from 03:14 UTC, 5 of 9 lane B job runs failed as infra. Each failure
+terminated the pod and threw away about an hour of finished GPU work. There were three
+failure types:
+
+- **`pull: TimeoutExpired` (twice).** `forecasts.npz` arrived at 0.7-1.4 MB/s from
+  87.203.233.x pods, against a fixed 1800 s `ssh tar | tar -x` bound. Other pods delivered
+  at about 50 MB/s at the same time.
+- **`ssh: TimeoutExpired` (twice).** The run was one blocking ssh with a 5400 s bound
+  (`job_timeout_seconds`). Both failures came exactly 5400 s after the push. A run on a
+  healthy pod took about 42 min.
+- **`ssh rc=255` (once).** The blocking run ssh dropped 14 min into the run.
+
+`cascade/laneb_arch/pod.py` now works as follows:
+
+- **The pull** asks the pod for each allowlisted file's size and sha256 first
+  (`reply.json`, `forecasts.npz`, `shadow_dis.npz`; no other name is ever requested or
+  written). It then fetches each file in 128 MiB byte-range chunks (`tail -c +N | head -c n`)
+  appended to `<name>.part`. A failed chunk resumes from the bytes already on disk, on the
+  same pod. The pull gives up after 4 consecutive failures without progress, or when its
+  bound passes. The bound is `300 s + bytes / 0.5 MB/s`, which is under the day's slowest
+  pod. The finished file must match the pod's size and sha256. A mismatch refetches the file
+  once, then fails. A pod that delivers under 5 MB/s after 2 min is logged with its
+  `host:port` and pod id (`lane B pod slow pull`).
+- **The run is detached.** One launch command, guarded by an atomic `mkdir run/` lock,
+  starts `pod_job run` under `setsid nohup`. Its exit code is written to `run/rc`. The box
+  polls that file every 30 s. A re-sent launch, for example after an ssh that dropped after
+  the job started, attaches to the running job instead of starting a second one. A dropped
+  ssh no longer kills the run. Up to 10 consecutive unreachable polls are tolerated. The
+  bound is unchanged. A run still going at the bound, or exiting non-zero (`run rc=N`), is
+  infra as before, and the run log's tail is logged. A box restart that re-attaches a pod
+  whose job is still running, or exited 0, does not re-push code or the request over it.
+- **Repeats on the same pod.** Idempotent commands are repeated after an ssh rc 255 or an
+  OSError, 3 tries with 30 s and 90 s backoff. These are hello, the code and request pushes,
+  `fetch_file`, the pull manifest, the launch and the polls. The short ones (hello,
+  `fetch_file`, manifest, launch, polls) are also repeated after a timeout. A bulk push that
+  timed out has already spent its 30-60 min bound, so it is not repeated.
+- **Never repeated.** The job itself runs only through the locked launch. The pod's `score`
+  step is not repeated; if it fails, the box scores the job itself, as before. The scrub
+  stays single-shot so it never delays the terminate.
+
+The following are unchanged: verdicts and records, the allowlist and box-side checks, the
+pod termination right after the pull or on the final failure, and `max_attempts`. `scrub`
+now also removes `run/`. Tests: `tests/unit/test_laneb_arch_pod_transport.py`, which uses a
+local `bash`-played pod, and the end-to-end cases at the end of
+`tests/unit/test_laneb_arch_service.py`.
+
 ## Window independence: flips vs coupling (owner 2026-12-29)
 
 The hidden singleton audit (and the fresh launch's decoys) compares a window's

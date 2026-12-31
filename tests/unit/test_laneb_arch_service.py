@@ -732,7 +732,8 @@ def test_the_scrub_command_removes_the_entry_king_and_stages(tmp_path):
     assert argv[0] == "ssh" and argv[-1] == (
         "rm -rf /workspace/laneb_arch/req /workspace/laneb_arch/out "
         "/workspace/laneb_arch/bench /workspace/laneb_arch/score "
-        "/workspace/laneb_arch/score_out /tmp/_laneb_arch_* /tmp/laneb-base-*")
+        "/workspace/laneb_arch/score_out /workspace/laneb_arch/run "
+        "/tmp/_laneb_arch_* /tmp/laneb-base-*")
 
 
 # ── augmentation guard ("edge retention", owner 2026-12-26 + red team) ─────
@@ -1220,3 +1221,128 @@ def test_a_jobs_fetched_arrays_are_dropped_when_it_returns(tmp_path):
     assert run_job(ctx, key) == "judged"
     gc.collect()
     assert refs and all(r() is None for r in refs)
+
+
+# ── judge-pod transport hardening (2026-12-31) ────────────────────────────
+
+class WirePod:
+    """The fake pod, but its reply reaches the box over the REAL
+    :meth:`~cascade.laneb_arch.pod.Transport.pull`: the pod writes into a
+    local pod dir, the box fetches it through ``bash``-played ssh with the
+    injected ``fault`` (``(cmd, kw) -> CompletedProcess | None``)."""
+
+    def __init__(self, inner, root: Path, fault):
+        import subprocess
+
+        from cascade.laneb_arch.pod import Transport
+
+        self.inner, self.root = inner, root
+
+        def run(argv, **kw):
+            if argv[0] == "ssh":
+                r = fault(argv[-1], kw)
+                if r is not None:
+                    return r
+                argv = ["bash", "-c", argv[-1]]
+            kw.pop("input", None)
+            return subprocess.run(argv, **kw)
+
+        self.real = Transport(inner.pod, run=run, remote_root=str(root), sleep=lambda s: None)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+    def run_job(self, *, timeout):
+        self.inner.run_job(timeout=timeout)
+        self.inner.pull(self.root / "out")       # the pod's job writes its reply
+
+    def pull(self, local):
+        self.real.pull(local)
+
+
+def _wired(ctx, tmp_path, fault):
+    base = ctx.transport
+    seen = []
+
+    def make(pod):
+        t = WirePod(base(pod), tmp_path / "podfs" / pod.pod_id, fault)
+        seen.append(t)
+        return t
+
+    ctx.transport = make
+    return seen
+
+
+def test_dropped_pull_chunks_are_retried_on_the_same_pod_and_the_job_judged(tmp_path):
+    import subprocess
+
+    ctx, key, prov = _ctx(tmp_path)
+    drops = {"n": 0}
+
+    def fault(cmd, kw):
+        if cmd.startswith("tail -c +") and "forecasts.npz" in cmd and drops["n"] < 2:
+            drops["n"] += 1
+            return subprocess.CompletedProcess(["ssh"], 255, b"", b"")
+        return None
+
+    _wired(ctx, tmp_path, fault)
+    assert run_job(ctx, key) == "judged"
+    assert drops["n"] == 2 and len(prov.rented) == 1 and prov.terminated == ["pod0"]
+
+
+def test_a_pull_that_never_recovers_still_fails_as_infra_and_terminates(tmp_path):
+    import subprocess
+
+    from cascade.laneb_arch import pod as P
+
+    ctx, key, prov = _ctx(tmp_path)
+    chunks = []
+
+    def fault(cmd, kw):
+        if cmd.startswith("tail -c +") and "forecasts.npz" in cmd:
+            chunks.append(cmd)
+            return subprocess.CompletedProcess(["ssh"], 255, b"", b"")
+        return None
+
+    _wired(ctx, tmp_path, fault)
+    assert run_job(ctx, key) == "failed"
+    job = Ledger(ctx.state).get(key)
+    assert job["error"].startswith("infra: pull: forecasts.npz rc=255")
+    assert int(job["attempts"]) == 1 and len(chunks) == P.PULL_TRIES
+    assert prov.terminated == ["pod0"]
+
+
+def test_a_reattached_pod_with_a_live_run_is_never_pushed_over(tmp_path):
+    ctx, key, prov = _ctx(tmp_path)
+    led = Ledger(ctx.state)
+    assert led.start(key, max_attempts=5)
+    led.stage(key, "run", **PodHandle(pod_id="podA", host="10.0.0.9", port=22).record())
+    led.fail(key, "infra: box restart", max_attempts=5)
+    calls = []
+    base = ctx.transport
+
+    class Live:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+        def run_state(self):
+            return "running"
+
+        def push_code(self, bundle, head):
+            calls.append("push_code")
+
+        def push_dir(self, local, name):
+            calls.append("push_dir")
+            self.inner.push_dir(local, name)
+
+        def run_job(self, *, timeout):
+            calls.append("run_job")
+            # the pod already holds this job's request: the fake reads the box copy
+            self.inner.req = next(Path(ctx.work).glob("laneb_arch_job_*/req"))
+
+    ctx.transport = lambda pod: Live(base(pod))
+    assert run_job(ctx, key) == "judged"
+    assert calls == ["run_job"] and prov.rented == [] and prov.terminated == ["podA"]

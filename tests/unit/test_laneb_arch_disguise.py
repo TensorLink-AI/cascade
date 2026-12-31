@@ -542,29 +542,18 @@ def test_shadow_refuses_a_job_whose_own_flow_ran_past_the_off_timeout(tmp_path):
 
 
 def test_the_pull_brings_the_shadow_arrays_back(tmp_path):
-    """The pull streams ``ssh tar | tar -x`` (2026-12-29: never the whole tar
-    in box memory): the real pipe, with the pod's ssh played by ``cat``."""
-    import io
+    """The pull (2026-12-31: the pod's size + sha256 statement, then
+    resumable range reads straight to disk) brings ``shadow_dis.npz`` back
+    beside the reply; only the allowlisted names are ever fetched. The pod's
+    ssh is played by the local ``bash``."""
     import subprocess
-    import tarfile
 
     from cascade.laneb_arch.pod import PodHandle, PodInfraError, Transport
 
-    def tar_of(names):
-        blob = io.BytesIO()
-        with tarfile.open(fileobj=blob, mode="w") as tf:
-            for name in names:
-                data = b"{}" if name.endswith(".json") else b"x"
-                ti = tarfile.TarInfo(name)
-                ti.size = len(data)
-                tf.addfile(ti, io.BytesIO(data))
-        return blob.getvalue()
-
-    seen = []
-
     def run(argv, **kw):
-        assert argv[:2] == ["bash", "-c"] and kw.get("capture_output")
-        seen.append(argv[2])
+        if argv[0] == "ssh":
+            argv = ["bash", "-c", argv[-1]]
+        kw.pop("input", None)
         return subprocess.run(argv, **kw)
 
     pod = PodHandle(pod_id="p", host="h", port=22, user="root")
@@ -572,23 +561,24 @@ def test_the_pull_brings_the_shadow_arrays_back(tmp_path):
                                      (("reply.json",), True),
                                      (("reply.json", "evil.sh"), True),
                                      (("x.npz",), False))):
-        src = tmp_path / f"t{i}.tar"
-        src.write_bytes(tar_of(names))
-        tr = Transport(pod, run=run)
-        tr._ssh_argv = lambda cmd, src=src: ["cat", str(src)]
+        root = tmp_path / f"pod{i}"
+        (root / "out").mkdir(parents=True)
+        for name in names:
+            (root / "out" / name).write_bytes(b"{}" if name.endswith(".json") else b"x")
+        tr = Transport(pod, run=run, remote_root=str(root), sleep=lambda s: None)
         out = tmp_path / f"o{i}"
         if not ok:
             with pytest.raises(PodInfraError, match="no reply.json"):
                 tr.pull(out)
             continue
         tr.pull(out)
-        want = sorted(n for n in names if n == "reply.json" or n.endswith(".npz"))
-        assert sorted(p.name for p in out.iterdir()) == want      # evil.sh never extracted
-    tr = Transport(pod, run=run)
-    tr._ssh_argv = lambda cmd: ["false"]
+        want = sorted(n for n in names if n in ("reply.json", "forecasts.npz",
+                                                "shadow_dis.npz"))
+        assert sorted(p.name for p in out.iterdir()) == want      # evil.sh never fetched
+    tr = Transport(pod, run=lambda argv, **kw: subprocess.CompletedProcess(argv, 1, b"", b""),
+                   sleep=lambda s: None)
     with pytest.raises(PodInfraError, match="ssh rc=1"):
         tr.pull(tmp_path / "bad")
-    assert all("PIPESTATUS[0]" in c for c in seen)
 
 
 def test_enforce_signs_the_disguised_half(tmp_path, monkeypatch):
