@@ -129,3 +129,5 @@ tests/unit/test_disguise_public_draw.py
 tests/unit/test_disguise_hidden_strata.py
 # Review P0 2027-01-01: the end-to-end target-invariance leak test (registry admission) (lane B)
 tests/unit/test_aug_target_invariance.py
+# Owner 2027-01-01 (review P0): the hidden draw's eligibility pools ("disguise_pool": main only) (lane B)
+tests/unit/test_disguise_pools.py

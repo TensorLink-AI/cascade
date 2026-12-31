@@ -64,6 +64,19 @@ draw): one of :data:`cascade.shared.disguise.HIDDEN_CATEGORIES`
 (:func:`categories`; absent or another value = reachable by an ``"any"`` slot
 only). Like the name, a transform's category never leaves the box and our own
 eval host.
+
+THE ELIGIBILITY POOLS (owner 2027-01-01, review P0): an entry may carry
+``"disguise_pool"`` (:data:`POOL_KEY`), one of :data:`POOLS`: ``"main"`` (the
+ordinary duels draw it), ``"challenge"`` or ``"reserve"`` (NEVER drawn into
+an ordinary duel: held back for a later challenge check, or not yet
+released). Absent = ``"main"``, so an untagged manifest draws exactly what it
+drew before. Any other value is a manifest error and fails closed: that
+transform is in no pool (:func:`pool_tags` ``""``; :func:`bad_pool_tags`
+lists it by public label). :func:`disguise_pool` keeps ``"main"`` only. The
+shadow lifecycle (:mod:`.aug_lifecycle`) is a separate, log-only state file
+and does not read this tag. Like the name and category, a transform's pool
+never leaves the box and our own eval host: a hidden spec carries only a
+salted commitment to the eligible set (:func:`pool_commitment`).
 """
 
 from __future__ import annotations
@@ -89,6 +102,14 @@ MANIFEST_NAME = "manifest.json"
 # owner 2026-12-31 / 2027-01-01: a manifest entry's stratum (the stratified
 # hidden draw, :func:`hidden_strata_draws`)
 CATEGORY_KEY = "disguise_category"
+# owner 2027-01-01 (review P0): a manifest entry's eligibility pool (THE
+# ELIGIBILITY POOLS); absent = MAIN_POOL
+POOL_KEY = "disguise_pool"
+MAIN_POOL, CHALLENGE_POOL, RESERVE_POOL = "main", "challenge", "reserve"
+POOLS = (MAIN_POOL, CHALLENGE_POOL, RESERVE_POOL)
+# what a hidden spec says was in force (the ordinary duels: "main" only)
+POOL_RULE = "main-only/1"
+POOL_TAG = "cascade-disguise-pool/1"
 SALT_ENV = "CASCADE_AUG_SALT"
 MIN_SALT_BYTES = 32
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
@@ -646,12 +667,58 @@ def history_only(transforms: Mapping[str, Transform], names: Sequence[str]) -> N
                                   f"(refused: its levels may read the target)")
 
 
+def pool_tags(reg: PrivateRegistry) -> dict[str, str]:
+    """Each private transform's eligibility pool (module docstring, THE
+    ELIGIBILITY POOLS): its manifest :data:`POOL_KEY`, :data:`MAIN_POOL`
+    when the key is absent (or the transform has no manifest entry), ``""``
+    for any value outside :data:`POOLS` (fail closed: in no pool). Box and
+    our own eval host only."""
+    man = reg.manifest.get("transforms") or {}
+    out = {}
+    for n in reg.transforms:
+        e = man.get(n)
+        if not isinstance(e, Mapping) or POOL_KEY not in e:
+            out[n] = MAIN_POOL
+            continue
+        v = e.get(POOL_KEY)
+        out[n] = v if isinstance(v, str) and v in POOLS else ""
+    return out
+
+
+def pool_tagged(reg: PrivateRegistry) -> bool:
+    """Whether any manifest entry carries :data:`POOL_KEY` (the pools are
+    then in force and a hidden spec records it, :func:`pool_commitment`)."""
+    man = reg.manifest.get("transforms") or {}
+    return any(isinstance(e, Mapping) and POOL_KEY in e for e in man.values())
+
+
+def bad_pool_tags(reg: PrivateRegistry) -> list[str]:
+    """The public labels (never names) of the transforms whose
+    :data:`POOL_KEY` is not one of :data:`POOLS` (in no pool)."""
+    return sorted(public_label(n) for n, p in pool_tags(reg).items() if p == "")
+
+
 def disguise_pool(reg: PrivateRegistry, rule) -> list[str]:
-    """The private transforms the hidden disguises may draw (owner
-    2026-12-29): admitted as FAIR (:func:`admitted`, the honest panel's entry
-    test) AND declared history-only (a transform that leaks, e.g. a
-    whole-window spectrum change, does not declare it and never enters)."""
-    return [n for n in admitted(reg, rule) if reg.transforms[n].history_levels]
+    """The private transforms the hidden disguises of an ORDINARY duel may
+    draw (owner 2026-12-29): admitted as FAIR (:func:`admitted`, the honest
+    panel's entry test) AND declared history-only (a transform that leaks,
+    e.g. a whole-window spectrum change, does not declare it and never
+    enters) AND (owner 2027-01-01, review P0) in the ``"main"`` pool
+    (:func:`pool_tags`; an untagged entry is main): a ``"challenge"`` or
+    ``"reserve"`` transform is never drawn here."""
+    tags = pool_tags(reg)
+    return [n for n in admitted(reg, rule) if reg.transforms[n].history_levels
+            and tags.get(n) == MAIN_POOL]
+
+
+def pool_commitment(salt: bytes, *, lane: str, registry_sha256: str,
+                    pool: Sequence[str]) -> str:
+    """A salted one-way commitment to the eligible set a draw came from
+    (:data:`POOL_RULE`): ``HMAC(salt, POOL_TAG:lane:registry sha:sorted
+    names)``. A replay on the box recomputes it; it reveals neither a name
+    nor the pool's membership."""
+    return hmac_hex(salt, POOL_TAG, lane, registry_sha256,
+                    ",".join(sorted(set(str(n) for n in pool))))
 
 
 def hidden_draws(salt: bytes, *, tag: str, block_hash: str, pool: Sequence[str], k: int,
@@ -965,11 +1032,14 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     return out
 
 
-__all__ = ["CATEGORY_KEY", "MANIFEST_NAME", "MANIFEST_SCHEMA", "MIN_SALT_BYTES", "PUBLIC",
-           "REGISTRY_SCHEMA", "SALT_ENV", "PrivateDirError", "PrivateRegistry", "SaltError",
-           "Transform", "admitted", "apply_checked", "build_copies", "categories", "copy_rng",
-           "dir_sha256", "INVARIANCE_CODES", "LEAK_TEST_MAX_DRAWS", "LEAK_TEST_MIN_FINITE_HISTORY",
-           "leaks_target", "target_invariance", "disguise_pool", "draw_transforms", "entry_passes",
+__all__ = ["CATEGORY_KEY", "CHALLENGE_POOL", "MAIN_POOL", "MANIFEST_NAME", "MANIFEST_SCHEMA",
+           "MIN_SALT_BYTES", "POOLS", "POOL_KEY", "POOL_RULE", "POOL_TAG", "PUBLIC",
+           "REGISTRY_SCHEMA", "RESERVE_POOL", "SALT_ENV", "PrivateDirError", "PrivateRegistry",
+           "SaltError", "Transform", "admitted", "apply_checked", "bad_pool_tags", "build_copies",
+           "categories", "copy_rng", "pool_commitment", "pool_tagged", "pool_tags",
+           "dir_sha256", "INVARIANCE_CODES", "LEAK_TEST_MAX_DRAWS",
+           "LEAK_TEST_MIN_FINITE_HISTORY", "leaks_target", "target_invariance", "disguise_pool",
+           "draw_transforms", "entry_passes",
            "hidden_draws", "hidden_strata_draws", "history_only", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",
            "scrub_names", "settlement_seed", "strata_draw", "transform_seed"]

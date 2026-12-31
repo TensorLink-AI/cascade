@@ -318,3 +318,29 @@ def write_private_invariance(root: Path) -> Path:
     for p in root.iterdir():
         os.chmod(p, 0o600)
     return root
+
+
+# Owner 2027-01-01 (review P0, the eligibility pools): the toy pool's
+# "disguise_pool" tags. "toy4" is the ONLY memory toy and goes to challenge
+# (a memory slot must fall back to a main transform); "toy0" (value)
+# challenge, "toy3" (regime) and "offset" (value) reserve. Main eligible
+# (untagged): scale_noise, flip, trend, borrow, toy1, toy2, toy5 = 7.
+TOY_POOLS = {"toy4": "challenge", "toy0": "challenge", "toy3": "reserve",
+             "offset": "reserve"}
+TOY_MAIN = ("borrow", "flip", "scale_noise", "toy1", "toy2", "toy5", "trend")
+
+
+def write_private_pools(root: Path, pools: dict | None = None,
+                        categories: dict | None = None) -> Path:
+    """:func:`write_private_strata` with each manifest entry's
+    ``"disguise_pool"`` from ``pools`` (default :data:`TOY_POOLS`)."""
+    root = write_private_strata(root, categories)
+    tags = TOY_POOLS if pools is None else pools
+    p = root / "manifest.json"
+    man = json.loads(p.read_text())
+    for n, e in man["transforms"].items():
+        if n in tags:
+            e["disguise_pool"] = tags[n]
+    p.write_text(json.dumps(man))
+    os.chmod(p, 0o600)
+    return root

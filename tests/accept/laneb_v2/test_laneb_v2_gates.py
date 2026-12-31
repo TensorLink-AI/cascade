@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import subprocess
 import sys
 import tarfile
@@ -1132,6 +1133,65 @@ def test_g2_frozen_passes_rows_with_the_stratified_hidden_draw(tmp_path, monkeyp
     _judge(st, B1, "1" * 64, KD, r["pass"])
     _judge(st, B1, "2" * 64, KD, r["memoriser"])
     recs = [_receipt("strata_crown", st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    res = _run_frozen(tmp_path, ov, recs)
+    (x,) = res["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+@pytest.mark.parametrize("over, n_pub", [({"disguise_public_k": 1}, 1),
+                                         ({"disguise_families": ()}, 0),
+                                         ({"disguise_public_k": 1,
+                                           "disguise_hidden_strata": STRATA}, 1)])
+def test_g2_frozen_passes_rows_with_the_main_pool_draw(tmp_path, monkeypatch, over, n_pub):
+    """Owner 2027-01-01 (review P0, the eligibility pools): with challenge +
+    reserve transforms tagged in the toy private manifest, the jobs draw six
+    MAIN transforms only (uniform or stratified, beside one drawn public
+    family or none); the rows keep the frozen shape (no pool name or
+    commitment), PASS the frozen 890fe6d1 check_lane_b and pay exactly the
+    crowned pass (zero burn). The job's UNSIGNED record carries the pool in
+    force (rule + salted commitment)."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.stats import frozen_row_problem
+    from cascade.shared import aug_registry as R
+    from cascade.shared import disguise_hidden as HD
+    from tests.unit.aug_private_fixture import SALT, TOY_MAIN, TOY_POOLS, write_private_pools
+    from tests.unit.test_laneb_arch_public_source import CUT
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r, groups = _groups_rows(tmp_path, monkeypatch, writer=write_private_pools, **over)
+    jc = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6,
+                 aug_private_dir=str((tmp_path / "private").resolve()), **over)
+    h, why = HD.plan(jc, block_hash="0x" + "ab" * 32, seeds=1, lane="lane_b",
+                     env={R.SALT_ENV: SALT})
+    assert why == "" and HD.pool_of(h) is not None
+    names = [t["name"] for t in h["seeds"][0]["transforms"]]
+    assert set(names) <= set(TOY_MAIN) and not set(names) & set(TOY_POOLS)
+    for name in ("pass", "memoriser"):
+        (rec,) = [json.loads(f.read_text())
+                  for f in (tmp_path / name / "dis" / DR.SIDE_DIR).rglob("*.json")]
+        assert rec["hidden_pool"]["rule"] == R.POOL_RULE
+        assert len(rec["hidden_pool"]["commitment"]) == 64
+    for g in groups.values():
+        hid = {f"h0.{j}" for j in range(6)}
+        assert hid <= set(g) and len(set(g) - hid) == n_pub, g
+        assert all(n >= 3 for n in g.values()), g
+    assert r["pass"]["passed"] and not r["memoriser"]["passed"]
+    for x in r.values():
+        assert frozen_row_problem(x, TERMS) is None
+        assert not [k for k in x if "famil" in k or "hidden" in k or "disguise" in k
+                    or k == "hidden_pool"]
+        text = json.dumps(x, allow_nan=False)
+        assert re.findall(r'"(?:challenge|reserve|main-only/1)"|disguise_pool|'
+                          + h["pool"]["commitment"], text) == []
+        assert not [n for n in names if n in text]
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["pass"])
+    _judge(st, B1, "2" * 64, KD, r["memoriser"])
+    recs = [_receipt("pools_crown", st, cfg, B1,
                      fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
                      "r1")]
     res = _run_frozen(tmp_path, ov, recs)
