@@ -127,3 +127,7 @@ cascade/validator/lane_d_report.py
 cascade/shared/config/lane_d.py
 cascade/shared/netconfig_bounds.py
 docs/LANE_D.md
+# Owner 2027-01-01: the balanced storage draw ([lane_d] public_max_series_windows /
+# public_freq_floor / public_floor_min_values, default off; lane B's lane_d_cut reuses
+# it); every satellite checker re-derives the settlement unchanged
+tests/accept/w_hz/test_lane_d_public_balance.py

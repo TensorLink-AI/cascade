@@ -339,6 +339,17 @@ class LaneDConfig:
     # (the rule is logged in extensions["public_draw"]). Lane B's
     # public_source = "lane_d_cut" reuses this draw.
     public_min_values_per_window: int = 0
+    # Owner 2027-01-01: the BALANCED storage draw (lane_d_public.py,
+    # balanced_inclusion), only with public_min_values_per_window > 0; both
+    # keys 0 = off (the storage draw byte for byte). public_freq_floor (share
+    # of a source's drawn windows) with public_floor_min_values (Vf): each
+    # GIFT-Eval frequency class draws at least min(floor * n, its windows at
+    # one per Vf stored values), so a tiny class (monthly, weekly) is never
+    # drawn more densely than that. Box side like the storage rule
+    # (release-only, left out of the judge request; logged in
+    # extensions["public_draw"]); lane B's lane_d_cut reuses it.
+    public_freq_floor: float = 0.0
+    public_floor_min_values: int = 0
     # Owner 2027-01-01 (cascade/validator/lane_d_privacy.py): from this
     # settlement on, the published signed report carries opaque hidden-copy ids
     # (salted per settlement and per copy) and only the public extensions; the
@@ -420,6 +431,29 @@ def _float(raw: object, name: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"[lane_d] {name} must be a number; got {raw!r}")
     return float(raw)
+
+
+def _public_balance(ld: dict) -> dict:
+    """Owner 2027-01-01: ``[lane_d] public_freq_floor`` /
+    ``public_floor_min_values`` (the balanced storage draw; both 0 = off),
+    only with ``public_min_values_per_window > 0``."""
+    floor = _float(ld.get("public_freq_floor", 0.0), "public_freq_floor")
+    vf = _int(ld.get("public_floor_min_values", 0), "public_floor_min_values", lo=0, hi=10**12)
+    # at most 7 frequency classes, so floors never ask for more than the draw
+    if not (math.isfinite(floor) and 0.0 <= floor <= 0.1):
+        raise ValueError(f"[lane_d] public_freq_floor must be in [0, 0.1]; got {floor!r}")
+    v = ld.get("public_min_values_per_window", 0)
+    if floor > 0.0 and not (isinstance(v, int) and v > 0):
+        raise ValueError("[lane_d] public_freq_floor needs public_min_values_per_window > 0 "
+                         "(the storage draw)")
+    if floor > 0.0 and vf < 1:
+        raise ValueError("[lane_d] public_freq_floor needs public_floor_min_values >= 1")
+    if floor > 0.0 and isinstance(v, int) and vf > v:
+        raise ValueError("[lane_d] public_floor_min_values must be <= "
+                         "public_min_values_per_window (a floor only relaxes the storage cap)")
+    if floor <= 0.0 and vf > 0:
+        raise ValueError("[lane_d] public_floor_min_values needs public_freq_floor > 0")
+    return {"public_freq_floor": floor, "public_floor_min_values": vf}
 
 
 def _king_bench_estimate(raw: object) -> float:
@@ -880,6 +914,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         public_min_values_per_window=_int(ld.get("public_min_values_per_window", 0),
                                           "public_min_values_per_window", lo=0,
                                           hi=10**12),
+        **_public_balance(ld),
         report_privacy_from_block=_int(ld.get("report_privacy_from_block", 0),
                                        "report_privacy_from_block", lo=0),
         public_weight=public_weight,

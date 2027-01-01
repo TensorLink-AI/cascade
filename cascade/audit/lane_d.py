@@ -1701,11 +1701,38 @@ PUBLIC_DRAW_SCHEMA = "lane-d-public-draw/1"
 PUBLIC_STORAGE_RULE = "storage_cap/1"
 
 
+# owner 2027-01-01: the BALANCED storage draw, re-stated from the same rule
+# text (lane_d_public.py, balanced_inclusion): with public_freq_floor = f
+# and public_floor_min_values = Vf, each GIFT-Eval frequency class
+# (sub-hourly, hourly, daily, weekly, monthly, quarterly, yearly) under F_c =
+# min(f * n, sum min(w, L * C / Vf)) takes exactly F_c, spread pi = min(g *
+# L * C, w, L * C / Vf); the rest re-split by the storage rule, until no
+# class is under its floor (classes falling under together are floored
+# together).
+PUBLIC_BALANCE_RULE = "storage_balance/1"
+_PUB_BASE_CLASS = {"S": 0, "T": 0, "H": 1, "D": 2, "W": 3, "M": 4, "Q": 5, "A": 6}
+
+
+def _pub_capped_fill(b, u, n: float) -> np.ndarray:
+    """``min(lam * b, u)`` summing to ``n`` (every ``u`` when they cannot)."""
+    if b.size == 0 or n <= 0:
+        return np.zeros(b.size)
+    if float(np.cumsum(u)[-1]) <= float(n):
+        return u.copy()
+    t = u / b
+    order = np.argsort(t, kind="stable")
+    done = np.concatenate([[0.0], np.cumsum(u[order])])[:-1]
+    left = np.cumsum(b[order][::-1])[::-1]
+    lam = (float(n) - done) / left
+    lam0 = float(lam[int(np.argmax(lam <= t[order]))])
+    return np.minimum(lam0 * b, u)
+
+
 def _pub_storage_hits(seed: str, members: list[tuple[dict, int, float]], target: int,
-                      v: int) -> dict[int, int]:
+                      v: int, floor: float = 0.0, vf: int = 0) -> dict[int, int]:
     """``{ordinal: windows}`` of the storage rule over ``members`` =
     ``[(row, w, base)]`` (every drawable series, cells in key order, each
-    cell by ordinal)."""
+    cell by ordinal); ``floor`` / ``vf``: the balanced draw's floors."""
     if not members:
         return {}
     base = np.asarray([b for _r, _w, b in members], dtype=np.float64)
@@ -1713,20 +1740,37 @@ def _pub_storage_hits(seed: str, members: list[tuple[dict, int, float]], target:
     size = np.asarray([int(r["length"]) * max(1, int(r.get("n_channels", 1) or 1))
                        for r, _w, _b in members], dtype=np.float64)
     ceil_ = np.minimum(w.astype(np.float64), size / float(v))
+    most = w.astype(np.float64)
     live = base > 0.0
     pi = np.zeros(len(members))
-    if live.any() and target > 0:
-        b, u = base[live], ceil_[live]
-        if float(np.cumsum(u)[-1]) <= float(target):
-            pi[live] = u
-        else:
-            t = u / b
-            order = np.argsort(t, kind="stable")
-            done = np.concatenate([[0.0], np.cumsum(u[order])])[:-1]
-            left = np.cumsum(b[order][::-1])[::-1]
-            lam = (float(target) - done) / left
-            lam0 = float(lam[int(np.argmax(lam <= t[order]))])
-            pi[live] = np.minimum(lam0 * b, u)
+    if live.any() and target > 0 and floor > 0.0:
+        from ..shared.lane_d_horizons import gift_base_freq
+
+        b, u, sz, top = base[live], ceil_[live], size[live], most[live]
+        kl = np.asarray([_PUB_BASE_CLASS.get(gift_base_freq(r["freq"]) or "", -1)
+                         for (r, _w, _b), ok in zip(members, live, strict=True) if ok],
+                        dtype=np.int64)
+        fmax = np.minimum(top, sz / float(vf))
+        want = {int(c): min(float(floor) * float(target), float(fmax[kl == c].sum()))
+                for c in sorted(set(kl.tolist())) if c >= 0}
+        got = np.zeros(b.size)
+        done: dict[int, float] = {}
+        while True:
+            free = ~np.isin(kl, np.asarray(sorted(done), dtype=np.int64))
+            if free.any():
+                got[free] = _pub_capped_fill(b[free], u[free],
+                                             max(0.0, float(target) - sum(done.values())))
+            under = [c for c, f in want.items()
+                     if c not in done and float(got[kl == c].sum()) < f * (1.0 - 1e-12)]
+            if not under:
+                break
+            for c in under:
+                sel = kl == c
+                got[sel] = _pub_capped_fill(sz[sel], fmax[sel], want[c])
+                done[c] = want[c]
+        pi[live] = got
+    elif live.any() and target > 0:
+        pi[live] = _pub_capped_fill(base[live], ceil_[live], float(target))
     ords = np.asarray([int(r["ordinal"]) for r, _w, _b in members], dtype=np.int64)
     keys = np.asarray([_pub_hint(seed, "order", int(o), 0) >> 192 for o in ords],
                       dtype=np.uint64)
@@ -1743,7 +1787,8 @@ def _pub_storage_hits(seed: str, members: list[tuple[dict, int, float]], target:
 def public_redraw(rows: list[dict], *, source: str, block_hash: str, horizon: int,
                   n_windows: int = PUBLIC_N_WINDOWS, min_history: int = PUBLIC_MIN_HISTORY,
                   multi_window: bool | None = None, bands=None,
-                  max_horizon: int = 2048, min_values_per_window: int = 0) -> dict:
+                  max_horizon: int = 2048, min_values_per_window: int = 0,
+                  freq_floor: float = 0.0, floor_min_values: int = 0) -> dict:
     """The public draw re-derived from index rows: ``{capacity, quota,
     windows}`` (windows ``{window_id, ordinal, family, freq, cut, h,
     length}`` sorted by id). ``bands`` (owner 2026-11-27): each series first
@@ -1785,7 +1830,9 @@ def public_redraw(rows: list[dict], *, source: str, block_hash: str, horizon: in
             for r in sorted(cells[k], key=lambda r: r["ordinal"]):
                 wr = slots_r(r) if multi else 1
                 members.append((r, wr, float(quota.get(k, 0)) * wr / float(max(1, caps[k]))))
-        hits = _pub_storage_hits(seed, members, sum(int(quota.get(k, 0)) for k in cells), v_min)
+        hits = _pub_storage_hits(seed, members, sum(int(quota.get(k, 0)) for k in cells), v_min,
+                                 floor=float(freq_floor or 0.0),
+                                 vf=int(floor_min_values or 0))
         by_o0 = {r["ordinal"]: r for r in rows}
         quota = {k: 0 for k in cells}
         for o, n in sorted(hits.items()):
@@ -1874,7 +1921,7 @@ def _public_draw_rule(report: dict, cfg) -> tuple[int, str | None]:
     if rec is None:
         v = 0
     elif (not isinstance(rec, dict) or rec.get("schema") != PUBLIC_DRAW_SCHEMA
-          or rec.get("rule") != PUBLIC_STORAGE_RULE
+          or rec.get("rule") not in (PUBLIC_STORAGE_RULE, PUBLIC_BALANCE_RULE)
           or type(rec.get("min_values_per_window")) is not int
           or rec["min_values_per_window"] < 1):
         return 0, (f"public draw: extensions.{PUBLIC_DRAW_EXTENSION} is not the "
@@ -1885,6 +1932,32 @@ def _public_draw_rule(report: dict, cfg) -> tuple[int, str | None]:
         return v, (f"public draw: the report's storage rule V={v} is not the config's "
                    f"public_min_values_per_window={want}")
     return v, None
+
+
+def _public_balance_rule(report: dict, cfg) -> tuple[dict, str | None]:
+    """``(knobs, problem)``: the logged balanced draw's ``{freq_floor,
+    floor_min_values}`` (both 0 without it) and a problem when the record is
+    malformed or is not the auditor's config."""
+    rec = (report.get("extensions") or {}).get(PUBLIC_DRAW_EXTENSION)
+    floor = float(getattr(cfg, "public_freq_floor", 0.0) or 0.0)
+    want = {"freq_floor": floor,
+            "floor_min_values": int(getattr(cfg, "public_floor_min_values", 0) or 0)
+            if floor > 0.0 else 0}
+    got = {"freq_floor": 0.0, "floor_min_values": 0}
+    if isinstance(rec, dict) and rec.get("rule") == PUBLIC_BALANCE_RULE:
+        try:
+            got = {"freq_floor": float(rec["freq_floor"]),
+                   "floor_min_values": int(rec["floor_min_values"])}
+        except (KeyError, TypeError, ValueError):
+            return {"freq_floor": 0.0, "floor_min_values": 0}, (
+                f"public draw: extensions.{PUBLIC_DRAW_EXTENSION} is not the "
+                f"{PUBLIC_DRAW_SCHEMA} {PUBLIC_BALANCE_RULE} record")
+        if not (got["freq_floor"] > 0.0 and got["floor_min_values"] >= 1):
+            return got, f"public draw: the {PUBLIC_BALANCE_RULE} record sets no floor"
+    if got != want:
+        return got, (f"public draw: the report's balanced draw {got} is not the config's "
+                     f"{want}")
+    return got, None
 
 
 def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
@@ -1901,6 +1974,10 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
     # (extensions["public_draw"]); the auditor's [lane_d]
     # public_min_values_per_window must be the logged one
     v_rule, why = _public_draw_rule(report, cfg)
+    if why:
+        out.append(why)
+    # owner 2027-01-01: the balanced storage draw's knobs (logged beside V)
+    bal, why = _public_balance_rule(report, cfg)
     if why:
         out.append(why)
     for s in report["public"]["sources"]:
@@ -1928,7 +2005,7 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         got = public_redraw(rows, source=src, block_hash=bh, horizon=int(cfg.horizon),
                             bands=tuple(cfg.horizon_bands) if bands_on(cfg) else None,
                             max_horizon=int(getattr(cfg, "max_horizon", 2048)),
-                            min_values_per_window=v_rule)
+                            min_values_per_window=v_rule, **bal)
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
