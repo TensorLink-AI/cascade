@@ -955,6 +955,10 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
                 # owner 2027-01-01: the eligibility pool in force, for the
                 # job's (unsigned) disguise record
                 ctx.extra["hidden_pool"] = pool_of(hidden)
+            if HD.confirm_seed(hidden) is not None and isinstance(ctx.extra, dict):
+                # owner 2027-01-01 (crown integrity): which confirmation groups
+                # reuse each verdict group's transform (labels only, in memory)
+                ctx.extra["confirm_same"] = _confirm_same(hidden)
     except JobFailed:
         raise
     except Exception as e:  # noqa: BLE001 — shadow is log-only
@@ -967,7 +971,35 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
     if m == "enforce" and short:
         raise JobFailed("disguise_short", f"{DR.family_counts(out, fams)} < "
                                           f"{cfg.disguise_min_per_family} per family")
+    if m == "enforce":
+        # owner 2027-01-01 (crown integrity): an ENFORCED coverage shortfall of
+        # the BUILT copies is certain before any rental (the scored ones are a
+        # subset): ours, never charged, no GPU spent (the entry stays open)
+        from ..shared import crown_integrity as CI
+        from ..shared import disguise_diag as DG
+
+        ic = CI.of(cfg)
+        if ic.mode_at("coverage", int(job["settlement"])) == "enforce":
+            built, _k = DR._group_rows(out, {}, fams, horizon=ctx.horizon)
+            cov = DG.coverage(built, built, fams, equalised=False)
+            probs = CI.coverage_problems(cov, ic)
+            if probs:
+                raise JobFailed("integrity_coverage", "; ".join(probs)[:200])
     return out
+
+
+def _confirm_same(hidden) -> dict[str, list[str]]:
+    """``{verdict label: [confirmation labels c<j> of the same transform]}``
+    (names compared in memory, never stored)."""
+    from ..shared import disguise_hidden as HD
+    from ..shared.crown_integrity import CONFIRM_PREFIX
+
+    names = HD.transform_of_label(hidden)
+    cs = HD.confirm_seed(hidden)
+    conf = {f"{CONFIRM_PREFIX}{lab.split('.', 1)[1]}": n for lab, n in names.items()
+            if cs is not None and lab.startswith(f"h{cs}.")}
+    return {lab: sorted(c for c, m in conf.items() if m == n)
+            for lab, n in names.items() if cs is None or not lab.startswith(f"h{cs}.")}
 
 
 def _augx_windows(ctx: JobContext, job: dict, live: list, public: list,
@@ -2158,6 +2190,11 @@ class _Disguise:
         self.gwins: list = []
         self.gref_q = None
         self.guard: dict | None = None
+        # owner 2027-01-01 (cascade.shared.disguise_diag, record only): the
+        # leave-one-family-out per near verdict and the job's copy coverage
+        self.lofo: dict = {}
+        self.coverage: dict | None = None
+        self.integrity: dict = {}
         if self.mode == "shadow":
             self.wins = list(shadow_ws or ())
             self.idx = list(range(len(self.wins)))
@@ -2283,6 +2320,8 @@ class _Disguise:
                 families=groups, min_per_family=int(cfg.disguise_min_per_family),
                 margin=float(cfg.disguise_margin),
                 crown_alpha=crown_alpha(self.ctx.terms, self.job))
+            self._diagnose(tag, lh, fams, groups, rv)
+            rv = self._integrity(tag, lh, fams, groups, rv, bq, seed)
             self.rules[tag], self.stats[tag] = rv, st
             self.rule = rv if self.rule is None else self.rule
         except Exception as e:  # noqa: BLE001 — shadow: recorded, never a job failure
@@ -2291,6 +2330,86 @@ class _Disguise:
             self.error = f"{tag}: {type(e).__name__}: {e}"[:300]
             return old
         return rv if self.mode == "enforce" else old
+
+    def _integrity(self, tag, lh, fams, groups, rv, bq, seed):
+        """Owner 2027-01-01 (crown integrity, :mod:`cascade.shared.
+        crown_integrity`): assess the rule verdict (every mechanism in its
+        effective mode at this job's settlement) and, under ``disguise_mode
+        = "enforce"``, apply the ENFORCED disposition: a block is a fail, an
+        inconclusive an inconclusive row (the entry stays open; capped per
+        entry), a confirmation the combined statistic on the job's own
+        confirmation copies. An error computing an enforced check is
+        inconclusive (the failure table's ``compute_failure``), never a pass.
+        Off (the default): the verdict unchanged, nothing computed."""
+        from ..shared import crown_integrity as CI
+
+        cfg = self.ctx.cfg
+        ic = CI.of(cfg)
+        if not ic.on():
+            return rv
+        settlement = int(self.job.get("settlement") or 0)
+        try:
+            a = self.DR.integrity_assess(
+                cfg, live=lh, fams=fams, windows=self.wins, idx=self.idx, fc_bar=bq,
+                fc_ent=self.ent_q, fc_ref=self.ref_q, groups=groups, verdict=rv,
+                settlement=settlement, terms=self.ctx.terms, horizon=self.ctx.horizon,
+                seed=f"laneb-arch-integrity|{self.key}|{tag}",
+                crown_alpha_=crown_alpha(self.ctx.terms, self.job),
+                confirm_same=(self.ctx.extra or {}).get("confirm_same"))
+        except Exception as e:  # noqa: BLE001 — the failure table, never a pass
+            enforced = any(ic.mode_at(m, settlement) == "enforce" for m in CI.MECHANISMS)
+            a = {"schema": CI.SCHEMA, "action": CI.INCONCLUSIVE if enforced else CI.PASS,
+                 "would": CI.INCONCLUSIVE, "checks": {}, "implicated": [],
+                 "reasons": [f"compute_failure: {type(e).__name__}"]}
+        rec = {k: v for k, v in a.items() if k != "measures"}
+        rec["measures"] = {k: v for k, v in (a.get("measures") or {}).items()
+                           if k in ("coverage", "exposure", "advantage")}
+        if (a.get("measures") or {}).get("lofo") is not None:
+            rec["measures"]["lofo"] = a["measures"]["lofo"]
+        self.integrity[tag] = rec
+        if self.mode != "enforce" or a["action"] == CI.PASS:
+            return rv
+        prior = 0
+        try:
+            from .jobs import Ledger
+
+            ent = str(self.job.get("entry_digest"))
+            prior = sum(1 for k, j in Ledger(self.ctx.state).jobs.items()
+                        if k != self.key and str(j.get("entry_digest")) == ent
+                        and str((j.get("row") or {}).get("inconclusive") or "").startswith(
+                            "integrity"))
+        except Exception:  # noqa: BLE001 — a count we cannot read is 0 (the cap is a bound)
+            prior = 0
+        out, code = self.DR.apply_integrity(rv, a, prior_inconclusive=prior,
+                                            cap=int(ic.inconclusive_cap))
+        rec["applied"] = code
+        _log.warning("lane B arch: %s integrity %s (%s): %s", self.key, code or "pass", tag,
+                     CI.summary_line(a))
+        return out
+
+    def _diagnose(self, tag, lh, fams, groups, rv) -> None:
+        """Owner 2027-01-01 (record only; never a verdict, a row or a job
+        failure): the copy coverage (once per job) and, for a verdict that
+        passes or sits within one point of ``disguise_margin``, the
+        leave-one-family-out combined LCB at the reduced B."""
+        try:
+            from ..shared import disguise_diag as DG
+
+            cfg = self.ctx.cfg
+            if self.coverage is None:
+                self.coverage = self.DR.job_coverage(self.wins, fams, groups,
+                                                     horizon=self.ctx.horizon)
+            bar = max(float(cfg.disguise_margin), float(self.ctx.terms.gain_margin))
+            if getattr(cfg, "integrity", None) is not None and rv is not None \
+                    and rv.target_lcb is not None \
+                    and DG.near(rv.target_lcb, bar, bool(rv.passed)):
+                self.lofo[tag] = self.DR.lofo_stat(
+                    lh, fams, w=cfg.public_weight, alpha=self.ctx.terms.alpha,
+                    seed=f"laneb-arch-disguise-lofo|{self.key}|{tag}", bar=bar,
+                    crown_alpha=crown_alpha(self.ctx.terms, self.job))
+        except Exception as e:  # noqa: BLE001 — record only
+            _log.warning("lane B arch: %s disguise diagnostics failed (%s)", self.key,
+                         type(e).__name__)
 
     def real_guard(self, v, bar_q=None):
         """Owner 2026-12-31 (:mod:`cascade.shared.disguise` THE REAL-DATA
@@ -2435,6 +2554,29 @@ class _Disguise:
             hp = (self.ctx.extra or {}).get("hidden_pool")
             if hp is not None:
                 rec["hidden_pool"] = dict(hp)       # owner 2027-01-01: untagged = no key
+            from ..shared import disguise_diag as DG
+
+            if self.coverage is not None:
+                # owner 2027-01-01: the job's copy coverage (record only)
+                rec["coverage"] = self.coverage
+                _log.info("lane B arch: disguise coverage job=%s settlement=%s %s",
+                          str(self.key)[:40], self.job.get("settlement"),
+                          DG.coverage_line(self.coverage))
+            if self.integrity:
+                # owner 2027-01-01: crown integrity per verdict tag (unsigned)
+                from ..shared import crown_integrity as CI
+
+                rec["integrity"] = dict(self.integrity)
+                for tag, x in sorted(self.integrity.items()):
+                    _log.info("lane B arch: integrity job=%s settlement=%s tag=%s %s",
+                              str(self.key)[:40], self.job.get("settlement"), tag,
+                              CI.summary_line(x))
+            if self.lofo:
+                rec["lofo"] = dict(self.lofo)
+                for tag, x in sorted(self.lofo.items()):
+                    _log.info("lane B arch: disguise lofo job=%s settlement=%s tag=%s %s",
+                              str(self.key)[:40], self.job.get("settlement"), tag,
+                              DG.lofo_line(x))
             self.DR.log_job_record(rec)
             d = (self.ctx.extra or {}).get("disguise_dir")
             if d:

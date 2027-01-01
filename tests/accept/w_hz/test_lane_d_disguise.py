@@ -224,7 +224,10 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                    "crps": None if f is None else _base(w["window_id"]) * f,
                    "mase": None if f is None else _base(w["window_id"]) * f}
                   for d in draws for w in d["windows"] for fam in fams]
-            for lab in labs:
+            from cascade.shared.disguise_hidden import confirm_labels
+
+            # owner 2027-01-01: the confirmation draw's copies (when asked)
+            for lab in labs + confirm_labels(hidden):
                 hf = (hidden_level or {}).get(dg, {}).get(lab, f)
                 rr += [{"window_id": LD.copy_id(w["window_id"], lab),
                         "parent": w["window_id"], "source": d["source"],
@@ -261,7 +264,7 @@ DIS_LEVEL = {"house": 2.0, "p1": 1.5, "p0": 1.2, "king": 1.4, "alice": 1.4}
 def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), boundary=BOUNDARY_1,
          block_hash=HASH_A, write_state=True, dis_level=None, drop=(), entries=("alice",),
          held=None, offloaded=False, host_defers=True, hidden=None, hidden_level=None,
-         raw_ref=None, **over):
+         raw_ref=None, bench=None, live_level=None, **over):
     from cascade.validator.lane_d import load_pool_for
 
     cfg = band_cfg(**{**PUB, **DIS, **over}, disguise_mode=mode)
@@ -272,7 +275,9 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
     e, h = _ents(), house()
     fleet = minute_fleet(bound=BOUND, sources=4, per_source=6)
     d = write_band_pool(Path(tmp) / f"pool{boundary}", fleet, feeds=feeds_for(fleet))
-    noise = {e["alice"]["digest"]: 0.05, e[court[0]]["digest"]: 0.05}
+    noise = {e["alice"]["digest"]: 0.05 if live_level is None else
+             0.05 * float((live_level or {}).get("alice", 1.0)),
+             e[court[0]]["digest"]: 0.05}
     level = {e["alice"]["digest"]: 1.0, e[court[0]]["digest"]: 1.0, h["digest"]: 2.0}
     fc = _forecasts([load_pool_for(d, cfg)], noise, h["digest"])
     lv = {**DIS_LEVEL, **(dis_level or {})}
@@ -294,6 +299,8 @@ def _run(tmp, monkeypatch, *, mode="enforce", court=("king", "p0", "p1"), bounda
             cfg, state, kw["public_scores"]["disguise"]["replies"], boundary, block_hash)
     uid_of = {e[n]["hotkey"]: u for n, u in UID.items()}
     ents = [e[n] for n in entries]
+    if bench is not None:
+        kw["bench"] = bench
     if offloaded:
         fc, kw["pool_phase"] = _host(cfg, boundary, d, ents, h, fc, uid_of, state, host_defers)
     out = settle(cfg, boundary, d, ents, h, fc, uid_of, state, block_hash, **kw)
@@ -1089,3 +1096,283 @@ def test_s_the_main_pool_all_hidden_draw_rederives_on_every_satellite(tmp_path, 
     burn on every released satellite checker."""
     reps = _pools_run(tmp_path, monkeypatch, disguise_families=[])
     _check_signed(tmp_path, monkeypatch, reps[:2], (), release)
+
+
+# ── owner 2027-01-01 (review P0): crown diagnostics, record only ───────────
+
+
+def _diag_records(tmp_path) -> dict[int, dict]:
+    from cascade.validator import lane_d_disguise as LD
+
+    d = LD.record_dir(Path(tmp_path) / "state.json")
+    return {int(p.stem): json.loads(p.read_text()) for p in d.glob("*.json") if p.stem.isdigit()}
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_t_crown_diagnostics_are_record_only_on_every_satellite(tmp_path, monkeypatch, release):
+    """Leave-one-family-out and settlement coverage (owner 2027-01-01): the
+    unsigned per-settlement record carries ``coverage`` (every group trimmed
+    to the smallest, the discard share) and, for a verdict that passes or is
+    within one point of the bar, ``lofo`` (each group left out, the live
+    half kept, B 2000); the signed reports carry neither, and every released
+    satellite checker re-derives them with no burn and no finding the live
+    arming lacks."""
+    from cascade.shared import disguise_diag as DG
+    from cascade.validator import lane_d_disguise as LD
+
+    over = {"disguise_public_k": 1, "integrity": {}}      # a table: the LOFO record runs
+    reps = _groups_run(tmp_path, monkeypatch, **over)
+    over.pop("integrity")
+    for rep in reps[:2]:
+        text = json.dumps(rep)
+        assert "lofo" not in text and "coverage" not in text and "discard_pct" not in text
+    recs = _diag_records(tmp_path)
+    rec = recs[B2]
+    cov = rec["coverage"]
+    assert cov["schema"] == DG.SCHEMA_COVERAGE and cov["equalised"] is True
+    g = cov["groups"]
+    assert len({x["retained"] for x in g.values()}) == 1                # trimmed to the smallest
+    assert cov["min_retained"] == min(x["retained"] for x in g.values()) > 0
+    assert all(x["valid"] >= x["retained"] and x["parents"] >= 1 and x["clusters"] >= 1
+               for x in g.values())
+    assert cov["usable"] == sum(x["valid"] for x in g.values())
+    assert cov["discard_pct"] == round(100 * (cov["usable"] - cov["retained"]) / cov["usable"], 2)
+    assert set(g) == set(rep_groups := reps[1]["extensions"]["disguise"]["families"])
+    lofo = rec.get("lofo") or {}
+    near = {dg for dg, v in rec["verdicts"].items() if v.get("status") == "judged"
+            and DG.near(v["lcb"], float(rec["rule_margin"]), bool(v["would_clear"]))}
+    assert near and set(lofo) == near
+    for dg, x in lofo.items():
+        assert x["schema"] == DG.SCHEMA_LOFO and x["B"] == DG.DIAG_B
+        assert set(x["by_group"]) == set(rep_groups)                   # seed 0's groups
+        assert all(v is not None for v in x["by_group"].values())
+        assert x["min_lcb"] == min(x["by_group"].values())
+        # the B-2000 base is close to the verdict's own (B 10000) LCB
+        assert abs(x["base_lcb"] - rec["verdicts"][dg]["lcb"]) < 0.02
+        assert x["seconds"] < 30.0
+        print(f"lane D lofo {dg[:8]}: {len(x['by_group'])} groups, {x['seconds']} s")
+    cfg = band_cfg(**{**PUB, **DIS, **over, "disguise_hidden_k": 6}, disguise_mode="enforce")
+    _check_signed(tmp_path, monkeypatch, reps[:2], LD.public_families(cfg, HASH_B), release)
+
+
+
+# ── owner 2027-01-01 (spec change): crown integrity ENFORCED (lane D) ──────
+
+LOWD = {"min_retained": 5, "min_parents": 5, "min_clusters": 1, "confirm_min_per_group": 3,
+        "confirm_min_groups": 1, "confirm_share": 0.25}
+
+
+def _confirm_spec(k: int = 6, kc: int = 3) -> dict:
+    """The next settlement's spec with a confirmation seed (index 1) whose
+    transforms reuse seed 0's first ``kc`` names (so an implicated group's
+    transform is excluded from the confirmation)."""
+    h = _hidden_spec(1, k=k)
+    h["seeds"].append({"index": 1, "seed": "c" * 64,
+                       "transforms": [{"name": f"tx{j}", "seed": f"{j + 50:064x}",
+                                       "set": "main"} for j in range(kc)]})
+    h["confirm_seed"] = 1
+    return h
+
+
+def _integ_run(tmp_path, monkeypatch, table: dict | None, *, confirm: bool = False,
+               hidden_level=None, live_alice: float = 0.2, **extra):
+    """The flip then the next settlement (alice clears the king on the
+    copies) with ``[lane_d.integrity]`` = ``table`` (None: no table)."""
+    import cascade.validator.lane_d as L
+
+    # a bench that passes every clear (the gate then decides on integrity)
+    monkeypatch.setattr(L, "paired_gate", lambda *a, **k: {
+        "outcome": "pass", "session": "s1", "blocked_by": [],
+        "lcb": {r: {"crps": 0.02, "mase": 0.02} for r in ("king_d", "house")}})
+    monkeypatch.setattr(L, "sweep_record_text", lambda rec: json.dumps(rec, sort_keys=True))
+    lv = {"king": 1.0, "alice": 1.0}
+    kw = {"disguise_hidden_k": 6, "disguise_public_k": 1, "bench": _PassBench(),
+          **({} if table is None else {"integrity": {"validation_sha256": "ab" * 32,
+                                                     **table}}), **extra}
+    s0, _st0, _e = _run(tmp_path, monkeypatch, dis_level=lv, hidden=_hidden_spec(3, k=6), **kw)
+    s1, st, e = _run(tmp_path, monkeypatch, court=("king",), boundary=B2, block_hash=HASH_B,
+                     write_state=False, dis_level={"king": 1.0, "alice": 0.8},
+                     live_level={"alice": live_alice},
+                     hidden=_confirm_spec() if confirm else _hidden_spec(1, k=6),
+                     hidden_level=hidden_level, **kw)
+    f = LD_record_dir(tmp_path) / f"integrity-{B2}.json"
+    rec = json.loads(f.read_text()) if f.exists() else None
+    return (s0.report, s1.report), st, e, rec
+
+
+# alice's disguised edge rests on one hidden group (h0.0 = transform tx0):
+# leaving it out drops the LCB (LOFO fires)
+CARRIED = {"alice": {"h0.0": 0.2, **{f"h0.{j}": 0.95 for j in range(1, 6)}}}
+
+
+class _PassBench:
+    session_id = "s1"
+
+    def paired(self, dg, king, house_d, *, suites):
+        return {"r": dg}, {"r": king}, {"r": house_d}
+
+
+def LD_record_dir(tmp_path):
+    from cascade.validator import lane_d_disguise as LD
+
+    return LD.record_dir(Path(tmp_path) / "state.json")
+
+
+def _no_integrity_in(reports) -> None:
+    for rep in reports:
+        text = json.dumps(rep)
+        assert "integrity" not in text and "lofo" not in text and "confirm_seed" not in text
+
+
+def _gate_of(rep, dg):
+    return next(r for r in (rep.get("gate") or {}).get("results") or [] if r["digest"] == dg)
+
+
+def _pub_want():
+    from cascade.validator import lane_d_disguise as LD
+
+    cfg = band_cfg(**{**PUB, **DIS, "disguise_public_k": 1, "disguise_hidden_k": 6},
+                   disguise_mode="enforce")
+    return LD.public_families(cfg, HASH_B)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_integrity_block_is_a_gate_regression_on_every_satellite(tmp_path, monkeypatch,
+                                                                   release):
+    """ADVANTAGE enforced at a 0 share: alice's clear is BLOCKED through the
+    gate (a folded regression, the signed state the frozen checkers accept):
+    no crown, alice lost; every released satellite re-derives it, no burn."""
+    t = {"advantage_mode": "enforce", "max_source_edge_share": 0.0,
+         "max_cluster_edge_share": 0.0, "advantage_action": "block"}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t)
+    dg = e["alice"]["digest"]
+    assert rec["candidates"][dg]["applied"] == "block: gate_regression"
+    g = _gate_of(reps[1], dg)
+    assert g["outcome"] == "gate_regression" and "king_d" in g["blocked_by"]
+    assert reps[1]["crowned"] is None and st["entries"][dg]["status"] == "lost"
+    _no_integrity_in(reps)
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_integrity_inconclusive_is_a_bench_hold_requeue_on_every_satellite(
+        tmp_path, monkeypatch, release):
+    """COVERAGE enforced above the copies' reach: alice's clear is
+    INCONCLUSIVE: a signed bench_hold, the entry re-queued unjudged (judged
+    afresh next settlement), counted; no crown; no burn on any satellite."""
+    t = {**LOWD, "coverage_mode": "enforce", "min_clusters": 10_000}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t)
+    dg = e["alice"]["digest"]
+    assert rec["candidates"][dg]["action"] == "inconclusive"
+    assert _gate_of(reps[1], dg)["outcome"] == "bench_hold" and reps[1]["crowned"] is None
+    ent = st["entries"][dg]
+    assert ent["status"] == "pending" and ent["integrity_holds"] == 1
+    assert "gate_hold" not in ent
+    _no_integrity_in(reps)
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_integrity_confirmation_crowns_on_every_satellite(tmp_path, monkeypatch, release):
+    """LOFO sends the clear to CONFIRMATION (a drop threshold that always
+    fires): the same settlement's confirmation seed (own HMAC draw, reserved
+    parents disjoint from the verdict's, the implicated transforms left out)
+    confirms; alice crowns; no burn on any satellite."""
+    t = {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
+         "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, confirm=True,
+                                  hidden_level=CARRIED)
+    dg = e["alice"]["digest"]
+    c = rec["candidates"][dg]
+    assert c["checks"]["lofo"]["status"] == "fail" and c["confirm"]["status"] == "passed", c
+    assert c["action"] == "pass" and reps[1]["crowned"] is not None
+    # the implicated hidden groups' transforms never enter the confirmation
+    assert "h0.0" in c["implicated"] and "h1.0" in c["confirm"]["excluded"]
+    _no_integrity_in(reps)
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_integrity_failed_confirmation_blocks_on_every_satellite(tmp_path, monkeypatch,
+                                                                   release):
+    """The confirmation copies show alice no better than the king: the
+    confirmation FAILS, its result stands: a block (gate regression), no
+    crown, no burn on any satellite."""
+    t = {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
+         "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    worse = {"alice": {"h0.0": 0.05, **{f"h0.{j}": 0.7 for j in range(1, 6)},
+                       **{f"h1.{j}": 1.6 for j in range(3)}}}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, confirm=True, hidden_level=worse,
+                                  live_alice=0.9)
+    c = rec["candidates"][e["alice"]["digest"]]
+    assert c["confirm"]["status"] == "failed" and c["action"] == "block", c
+    assert _gate_of(reps[1], e["alice"]["digest"])["outcome"] == "gate_regression"
+    assert reps[1]["crowned"] is None
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
+
+
+def test_u_integrity_off_and_shadow_keep_the_report_byte_identical(tmp_path, monkeypatch):
+    """No table / an all-shadow table: the signed reports equal the ones
+    without integrity (shadow only records and logs)."""
+    base, _b, _e, none = _integ_run(tmp_path / "base", monkeypatch, None)
+    assert none is None and base[1]["crowned"] is not None
+    t = {"coverage_mode": "shadow", "exposure_mode": "shadow", "lofo_mode": "shadow",
+         "advantage_mode": "shadow"}
+    reps, _st, e, rec = _integ_run(tmp_path / "sh", monkeypatch, t)
+    assert rec["candidates"][e["alice"]["digest"]]["action"] == "pass"
+    for a, b in zip(base, reps, strict=True):
+        assert json.dumps(_unsigned(a), sort_keys=True) == json.dumps(_unsigned(b),
+                                                                      sort_keys=True)
+
+
+def test_u_integrity_dispositions_replay_identically(tmp_path, monkeypatch):
+    """The same inputs (config, signed rows, block hash, the recorded draw)
+    give the same signed report and the same integrity record on a replay,
+    for a block, an inconclusive and a confirmation."""
+    for name, t, kw in (
+            ("block", {"advantage_mode": "enforce", "max_source_edge_share": 0.0,
+                       "max_cluster_edge_share": 0.0, "advantage_action": "block"}, {}),
+            ("inc", {**LOWD, "coverage_mode": "enforce", "min_clusters": 10_000}, {}),
+            ("conf", {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
+                      "lofo_drop_action": "confirm", "confirm_mode": "enforce",
+                      "confirm_k": 3}, {"confirm": True, "hidden_level": CARRIED})):
+        a = _integ_run(tmp_path / f"{name}-1", monkeypatch, t, **kw)
+        b = _integ_run(tmp_path / f"{name}-2", monkeypatch, t, **kw)
+        for ra, rb in zip(a[0], b[0], strict=True):
+            assert json.dumps(_unsigned(ra), sort_keys=True) == \
+                json.dumps(_unsigned(rb), sort_keys=True), name
+        drop = ("seconds",)
+
+        def clean(o, drop=drop):
+            if isinstance(o, dict):
+                return {k: clean(v) for k, v in o.items() if k not in drop}
+            if isinstance(o, list):
+                return [clean(v) for v in o]
+            return o
+
+        assert clean(a[3]) == clean(b[3]), name
+
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_the_real_data_guard_enforced_in_lane_d_is_a_gate_regression(tmp_path, monkeypatch,
+                                                                      release):
+    """Owner 2027-01-01: the #1166 real-data guard ENFORCED in lane D
+    ([lane_d.integrity] real_guard_mode, disguise_real_guard = "shadow"
+    computes it): alice is better on the copies than on their raw parents
+    (a disguise gamer): the guard's would-be block is a BLOCK through the
+    gate (a signed gate_regression); every released satellite checker
+    re-derives it with no burn."""
+    from cascade.shared import disguise_real_guard as RG
+
+    monkeypatch.setattr(RG, "REAL_GUARD_MIN_CLUSTERS", 2)
+    t = {"real_guard_mode": "enforce"}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, raw_ref=1.3,
+                                  disguise_real_guard="shadow")
+    dg = e["alice"]["digest"]
+    c = rec["candidates"][dg]
+    assert c["checks"]["real_guard"]["status"] == "fail", c
+    assert c["applied"] == "block: gate_regression"
+    assert _gate_of(reps[1], dg)["outcome"] == "gate_regression" and reps[1]["crowned"] is None
+    _no_integrity_in(reps)
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)

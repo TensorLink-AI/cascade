@@ -1205,9 +1205,10 @@ class LaneDInputsSource:
         # raw parents; every other model's call names its copy groups
         ref_dg, models_sent = floor_digest(self.cfg.lane_d), sent
         if sent.get("real_guard_k"):
-            from .lane_d_disguise import groups_of
+            from .lane_d_disguise import all_groups_of
 
-            models_sent = {**sent, "score_groups": list(groups_of(self.cfg.lane_d, spec))}
+            # owner 2027-01-01: the confirmation draw's groups are scored too
+            models_sent = {**sent, "score_groups": list(all_groups_of(self.cfg.lane_d, spec))}
         if spec.get("hidden") is None and spec.get("hidden_why") not in (None, "off"):
             log.warning("lane_d_disguise_hidden_off %s", spec.get("hidden_why"))
         replies: dict[str, dict] = {}

@@ -113,6 +113,17 @@ from .lane_d_aug import (
 
 log = logging.getLogger("cascade.validator.lane_d_disguise")
 
+
+def _integrity_table(cfg) -> bool:
+    return getattr(cfg, "integrity", None) is not None
+
+
+def _LI():
+    """:mod:`.lane_d_integrity` (imported on first use: the box heap budget)."""
+    from . import lane_d_integrity
+
+    return lane_d_integrity
+
 REQUEST_SCHEMA = "lane-d-disguise-request/3"
 RECORD_SCHEMA = "lane-d-disguise/2"
 CROWNS_SCHEMA = "lane-d-disguise-crowns/1"
@@ -227,6 +238,12 @@ def groups_of(cfg, spec: Mapping | None) -> tuple[str, ...]:
     the spec's public families (:func:`spec_families`; none when
     ``disguise_families = []``), then every hidden transform of every seed."""
     return spec_families(cfg, spec) + tuple(HD.labels((spec or {}).get("hidden")))
+
+
+def all_groups_of(cfg, spec: Mapping | None) -> tuple[str, ...]:
+    """:func:`groups_of` plus the confirmation draw's labels (what the eval
+    host must score; owner 2027-01-01)."""
+    return groups_of(cfg, spec) + tuple(HD.confirm_labels((spec or {}).get("hidden")))
 
 
 def check_disguise_request(spec) -> dict:
@@ -368,7 +385,7 @@ def reply_table(dis_in: Mapping | None, dg: str) -> dict[str, dict] | None:
 
 
 def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_hash: str,
-                  pub: Mapping) -> tuple[list[dict] | None, str]:
+                  pub: Mapping, stats: dict | None = None) -> tuple[list[dict] | None, str]:
     """``(copies, why)``: the copies every verdict and the retro of the
     settlement use (``[{window_id, parent, source, family, aug_family,
     group, seed}]``, ``window_id`` order; ``seed`` None for a public
@@ -378,7 +395,10 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     public window of the same source and dataset, and whose reference score
     is finite and positive (owner 2026-12-29 ~13:00: a copy without one is
     dropped); per group (:func:`groups_of`) the first ``n`` by parent rank,
-    ``n`` the smallest group's count."""
+    ``n`` the smallest group's count. ``stats`` (owner 2027-01-01, the
+    coverage diagnostic, record only): filled with ``"coverage"``
+    (:func:`cascade.shared.disguise_diag.coverage`) once the usable copies
+    are known; the selection is unchanged."""
     ref = floor_digest(cfg)
     if ref is None:
         return None, "no reference (disguise_floor_reference)"
@@ -397,22 +417,32 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if not groups:
         return None, "no copy group (no public family, no hidden draw)"
     pubs = set(spec_families(cfg, (dis_in or {}).get("spec")))
+    # owner 2027-01-01 (crown integrity): the confirmation draw's copies are
+    # gathered beside (never in) the verdict's groups, only when asked
+    conf_g = set(HD.confirm_labels(((dis_in or {}).get("spec") or {}).get("hidden")))
     pos = pub["_pos"]
+    # the confirmation's parents: a reserved share of the kept public windows
+    # (block-hash rank), never a verdict copy's parent (disjoint)
+    reserved = _LI().confirm_parents(pub, block_hash, cfg) if conf_g else set()
     wins = pub["windows"]
     ids = set(tabs[0])
     for t in tabs[1:]:
         ids &= set(t)
     ids &= set(rt)
     meta: dict[str, dict] = {}
+    bands: dict[str, object] = {}
     by_grp: dict[str, list[str]] = {}
     for cid in sorted(ids):
         r = tabs[0][cid]
         par, fam = str(r.get("parent")), str(r.get("aug_family"))
         i = pos.get(par)
-        if i is None or cid != copy_id(par, fam) or D.group_of(fam) not in groups:
+        if i is None or cid != copy_id(par, fam) or (D.group_of(fam) not in groups
+                                                     and D.group_of(fam) not in conf_g):
             continue
         if not (fam in pubs or D.is_hidden(fam)):
             continue
+        if conf_g and ((par in reserved) != (D.group_of(fam) in conf_g)):
+            continue                          # a verdict copy on a reserved parent, or v.v.
         w = wins[i]
         if str(r.get("source")) != w["source"] or str(r.get("family")) != w["family"]:
             continue
@@ -424,10 +454,19 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
         meta[cid] = {"window_id": cid, "parent": par, "source": w["source"],
                      "family": w["family"], "aug_family": fam, "group": g,
                      "seed": D.hidden_seed(fam) if D.is_hidden(fam) else None}
+        if stats is not None:
+            bands[cid] = w.get("band")
         by_grp.setdefault(g, []).append(cid)
     keep = D.equal_family_ids(by_grp, groups,
                               rank=lambda c: parent_rank(block_hash, meta[c]["parent"]),
                               min_per_family=int(cfg.disguise_min_per_family))
+    if stats is not None:
+        stats["coverage"] = _LI().coverage_of(meta, bands, by_grp, keep, groups)
+        if conf_g and keep is not None:
+            # parents DISJOINT from the verdict's by construction (reserved)
+            stats["confirm_copies"] = sorted(
+                (meta[c] for g in sorted(conf_g) for c in by_grp.get(g) or ()),
+                key=lambda m: m["window_id"])
     if keep is None:
         counts = {g: len(by_grp.get(g) or ()) for g in groups}
         return None, f"too few copies per group {counts} (< {cfg.disguise_min_per_family})"
@@ -495,12 +534,20 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
     if int(getattr(cfg, "disguise_hidden_k", 0) or 0) > 0 and not hidden_seeds(spec):
         raise LaneDPublicError("public_missing", "disguised public half: no hidden draw ("
                                                  "disguise_hidden_k > 0)")
-    copies, why = select_copies(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub)
+    st: dict = {}
+    copies, why = select_copies(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub,
+                                stats=st if _integrity_table(cfg) else None)
     if copies is None:
         raise LaneDPublicError("public_missing", f"disguised public half: {why}")
     out = _pub_of(pub, dis_in, seed_copies(copies, 0), digests, KEEP_DROP, public_record,
                   ref=floor_digest(cfg), bars=bars)
     out["_all_copies"] = copies
+    out["_coverage"] = st.get("coverage")      # owner 2027-01-01: crown integrity
+    if st.get("confirm_copies"):
+        # owner 2027-01-01 (crown integrity): the confirmation draw's copies in
+        # the verdict's own encoded units (box side only; never signed)
+        out["_confirm"] = _pub_of(pub, dis_in, st["confirm_copies"], digests, KEEP_DROP,
+                                  public_record, ref=floor_digest(cfg), bars=bars)
     return out
 
 
@@ -1987,8 +2034,10 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
                 # (dry run 2026-12-29: no "no judged model; retro" warning)
                 rec["note"] = "no judged model; retro applied"
                 return _finish(rec, state_path, mode)
+            st: dict = {}
             copies, why = select_copies(dis_in, scored, cfg=cfg, block_hash=str(block_hash),
-                                        pub=pub) if scored else (None, "no judged model")
+                                        pub=pub, stats=st if _integrity_table(cfg) else None) \
+                if scored else (None, "no judged model")
             if copies is None:
                 # no would-be verdicts (nothing judged, e.g. while the retro is
                 # pending): the retro runs on its own pinned copies (run_retro)
@@ -2012,7 +2061,10 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             dpub = _pub_of(pub, dis_in, seed_copies(copies, 0), scored, KEEP_DROP,
                            public_record, ref=str(floor_digest(cfg)), bars=sorted(bars))
             dpub["_all_copies"] = copies
+            dpub["_coverage"] = st.get("coverage")
         rec["copies"] = dict(dpub.get("disguise") or {})
+        if dpub.get("_coverage"):
+            _LI().record_coverage(rec, dpub, mode, boundary)   # owner 2027-01-01
         faults = {d: n for d, n in (dpub.get("_blamed") or {}).items() if n}
         if faults:
             # owner review 2026-12-29: a bar's unscored copies count as its
@@ -2038,6 +2090,9 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             # owner 2026-12-29 ~13:00: the rule's bar is disguise_margin
             rec["verdicts"] = _plain(shadow_verdicts(judged=judged, dpub=dpub, cfg=cfg,
                                                      crown_bar=float(cfg.disguise_margin)))
+            if _integrity_table(cfg):
+                # owner 2027-01-01: record-only leave-one-family-out
+                _LI().record_lofo(rec, judged, dpub, cfg, mode, boundary)
         rec["floor"] = _plain(floor_records(judged=judged, dpub=dpub, dis_in=dis_in, cfg=cfg,
                                             crown_bar=crown_bar, king_d=king_d,
                                             boundary=boundary))
