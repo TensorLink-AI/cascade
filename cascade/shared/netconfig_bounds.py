@@ -264,6 +264,11 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     # owner 2026-12-01: lane B's own worker image is a trainer-local pin
     ("lane_b", "pod_image"): "a worker image pin is release-only",
     ("lane_b", "worker_code_fingerprint"): "a worker image pin is release-only",
+    # owner 2027-01-01: the lane D state prune is the main validator's
+    # box-local state layout (cascade/validator/lane_d_prune.py); an overlay
+    # would reach followers whose loaders do not know the key
+    ("lane_d", "state_prune_from_block"): "the lane D state layout is box-local, never an "
+                                          "overlay",
 }
 
 # Eval DATA keys (owner 2026-11-24: what data a lane is judged on is
