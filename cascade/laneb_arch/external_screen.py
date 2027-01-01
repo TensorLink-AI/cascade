@@ -9,6 +9,11 @@ Timestral layers at rel-L2 0.09-0.11, Timestral tensor names and a
 No other entry of 41 matches any of the 22 pinned public checkpoints (the
 smallest non-match distance is 0.975).
 
+The numbers below are the PUBLIC defaults (:class:`Params`); the deployed
+thresholds and any extra registry come from the private params file
+(``external_screen_private``, :func:`load_params`). Miners see only the typed
+code :data:`CODE`.
+
 Three rules, all numpy + stdlib (no torch; miner code is read as text or
 parsed with :mod:`ast`, NEVER imported or executed):
 
@@ -103,7 +108,7 @@ log = logging.getLogger("cascade.laneb_arch.external_screen")
 
 SCHEMA = "laneb-external-screen/1"
 REGISTRY_SCHEMA = "laneb-external-registry/1"
-CODE = "external_pretrained"
+CODE = "external_pretrained_weights"   # the typed, miner-visible refusal code
 REGISTRY_PATH = Path(__file__).resolve().parent / "data" / "external_registry.json"
 SHADOW_LOG = "external_screen.jsonl"   # one line per screened entry (operator record)
 CACHE_DIR = "external_cache"            # under the dispatcher work dir by default
@@ -115,8 +120,15 @@ MAX_REL_L2 = 0.30
 MODEL_SHARE = 0.50
 ENTRY_ELEMS = 1_000_000
 SPECTRAL_TOL = 0.05
-SPECTRAL_MAX_DIM = 2048                 # the smaller side; larger tensors skip the SVD
+SPECTRAL_MAX_DIM = 4096                 # both sides; larger (or non-2-D) tensors skip the SVD
+# the spectrum only SELECTS a permutation check (independent same-shape
+# attention matrices were measured within 0.02 of each other's normalised
+# spectrum); the recovered permutation must bring d <= MAX_REL_L2
 HEAD = 4                                # registry fingerprint: first values of a tensor
+BLOCKS = (2, 3, 4)                      # aligned split / concatenation factors
+PERM_MAX_ELEMS = 2 << 20                # perm_distance evidence only below this
+MEMO_BYTES = 384 << 20                  # decoded registry tensors kept per entry
+FACTOR_MACS = 6_000_000_000             # the low-rank refactor check's work budget
 # rule 2
 BRANCH_MIN_PARAMS = 1_000_000
 # the reference CascadeMoEModel's top-level parameter groups (the 69.02M
@@ -132,7 +144,77 @@ NOTICE_STEMS = ("NOTICE", "LICENSE", "LICENCE", "COPYING", "ATTRIBUTION")
 LICENCE_WORDS = re.compile(r"licen[cs]e|attribution notice|copyright", re.I)
 
 _FLOAT = {"F64": "<f8", "F32": "<f4", "F16": "<f2", "BF16": None}
+# every numeric entry dtype: (numpy dtype, width); integers are screened too
+_ALL = {"F64": ("<f8", 8), "F32": ("<f4", 4), "F16": ("<f2", 2), "BF16": ("<u2", 2),
+        "I64": ("<i8", 8), "I32": ("<i4", 4), "I16": ("<i2", 2), "I8": ("i1", 1),
+        "U8": ("u1", 1)}
 _WIDTH = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2}
+
+
+@dataclass(frozen=True)
+class Params:
+    """The matching parameters. The public defaults are safe; the deployed
+    values (and any extra private registry) come from the PRIVATE params file
+    (``[lane_b_arch] external_screen_private``, :func:`load_params`), never
+    from a miner-visible place."""
+
+    max_rel_l2: float = MAX_REL_L2
+    model_share: float = MODEL_SHARE
+    entry_elems: int = ENTRY_ELEMS
+    spectral_tol: float = SPECTRAL_TOL
+    blocks: tuple = BLOCKS
+    factor_max_pairs: int = 4000
+
+    def problems(self) -> list[str]:
+        out = []
+        if not 0.0 < float(self.max_rel_l2) < 1.0:
+            out.append("max_rel_l2 must be in (0, 1) (independent weights sit at ~1.0-1.4)")
+        if not 0.0 < float(self.model_share) <= 1.0:
+            out.append("model_share must be in (0, 1]")
+        if int(self.entry_elems) < MIN_ELEMS:
+            out.append(f"entry_elems must be >= {MIN_ELEMS}")
+        if not 0.0 < float(self.spectral_tol) < 0.5:
+            out.append("spectral_tol must be in (0, 0.5)")
+        if not set(self.blocks) <= set(BLOCKS):
+            out.append(f"blocks must be a subset of {BLOCKS} (the registry's block norms)")
+        return out
+
+
+def load_params(path: str | Path | None) -> tuple[Params, list[str]]:
+    """``(Params, [extra registry paths])`` from the PRIVATE params file:
+    ``{"params": {...Params fields...}, "registries": [paths]}`` (relative
+    paths resolve next to the file). None / "" = the public defaults."""
+    if not path:
+        return Params(), []
+    p = Path(path)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    raw = dict(doc.get("params") or {})
+    if "blocks" in raw:
+        raw["blocks"] = tuple(int(x) for x in raw["blocks"])
+    unknown = sorted(set(raw) - set(Params.__dataclass_fields__))
+    if unknown:
+        raise ValueError(f"{p}: unknown params {unknown}")
+    prm = Params(**raw)
+    bad = prm.problems()
+    if bad:
+        raise ValueError(f"{p}: " + "; ".join(bad))
+    regs = [str(x if Path(x).is_absolute() else p.parent / x)
+            for x in doc.get("registries") or []]
+    return prm, regs
+
+
+def merge_registries(regs: Sequence[Registry]) -> Registry:
+    """One registry from several (the packaged one + private extras); the
+    sha is over the parts, so a changed part re-screens every entry."""
+    models, tensors, code = [], [], {"packages": {}, "names": []}
+    for r in regs:
+        off = len(models)
+        models.extend(r.models)
+        tensors.extend(RegTensor(**{**t.__dict__, "model": t.model + off}) for t in r.tensors)
+        code["packages"].update((r.code or {}).get("packages") or {})
+        code["names"] = sorted(set(code["names"]) | set((r.code or {}).get("names") or []))
+    sha = hashlib.sha256("|".join(r.sha256 for r in regs).encode()).hexdigest()
+    return Registry(models=models, tensors=tensors, code=code, sha256=sha)
 
 
 class ScreenTimeout(TimeoutError):
@@ -157,9 +239,12 @@ def decode(raw: bytes | memoryview, dtype: str) -> np.ndarray:
 
 
 def _sumsq(x: np.ndarray) -> float:
-    """One core (einsum's loop, never a multi-threaded BLAS dot)."""
-    x = np.ascontiguousarray(x).ravel()
-    return float(np.einsum("i,i->", x, x))
+    """One core (einsum's loop, never a multi-threaded BLAS dot; no copy)."""
+    x = np.asarray(x)
+    if x.ndim == 0:
+        return float(x * x)
+    sub = "abcdefgh"[: x.ndim]
+    return float(np.einsum(f"{sub},{sub}->", x, x))
 
 
 def trivial(a: np.ndarray) -> bool:
@@ -183,6 +268,28 @@ def trivial(a: np.ndarray) -> bool:
 # ── the registry ────────────────────────────────────────────────────────────
 
 
+def as2d(shape: Sequence[int]) -> tuple[int, int]:
+    """The 2-D view every rule 1 comparison uses: ``(prod(leading), last)``
+    (a 1-D tensor is one row)."""
+    shape = tuple(int(x) for x in shape)
+    if len(shape) <= 1:
+        return (1, int(math.prod(shape)))
+    return (int(math.prod(shape[:-1])), shape[-1])
+
+
+def block_norms(m: np.ndarray) -> dict:
+    """Norms of the aligned row / column k-blocks (k in :data:`BLOCKS`) of a
+    2-D view: ``{"r3": [n0, n1, n2], "c2": [...]}`` (only where k divides)."""
+    out = {}
+    r, c = m.shape
+    for k in BLOCKS:
+        if r % k == 0 and r // k >= 2:
+            out[f"r{k}"] = [float(f"{math.sqrt(_sumsq(x)):.8g}") for x in np.split(m, k, 0)]
+        if c % k == 0 and c // k >= 2:
+            out[f"c{k}"] = [float(f"{math.sqrt(_sumsq(x)):.8g}") for x in np.split(m, k, 1)]
+    return out
+
+
 @dataclass(frozen=True)
 class RegTensor:
     model: int                      # index into Registry.models
@@ -194,10 +301,15 @@ class RegTensor:
     norm: float
     sha256: str
     head: tuple
+    blocks: tuple = ()              # ((axis, k, (norms...)), ...) of the 2-D view
 
     @property
     def numel(self) -> int:
         return int(math.prod(self.shape))
+
+    @property
+    def shape2d(self) -> tuple[int, int]:
+        return as2d(self.shape)
 
 
 @dataclass
@@ -207,23 +319,47 @@ class Registry:
     code: dict                      # {"packages": {name: {"ids": [...]}}, "names": [...]}
     sha256: str = ""
 
-    def by_shape(self) -> dict:
-        """``{entry shape: [(RegTensor, transposed)]}`` (a 2-D non-square
-        registry tensor also under its transpose)."""
+    def by_numel(self) -> dict:
+        """``{numel: [RegTensor]}``: the WHOLE-tensor candidates (same
+        shape, transpose, or any reshape with the same element count)."""
+        out: dict[int, list] = {}
+        for t in self.tensors:
+            out.setdefault(t.numel, []).append(t)
+        return out
+
+    def by_shape2d(self) -> dict:
+        """``{2-D shape: [(RegTensor, transposed)]}`` (an entry BLOCK vs a
+        whole registry tensor: a concatenation / stack in the entry)."""
         out: dict[tuple, list] = {}
         for t in self.tensors:
-            out.setdefault(t.shape, []).append((t, False))
-            if len(t.shape) == 2 and t.shape[0] != t.shape[1]:
-                out.setdefault(t.shape[::-1], []).append((t, True))
+            s = t.shape2d
+            out.setdefault(s, []).append((t, False))
+            if s[0] != s[1]:
+                out.setdefault(s[::-1], []).append((t, True))
+        return out
+
+    def block_index(self) -> dict:
+        """``{2-D shape: [(RegTensor, axis, k, j, norm, transposed)]}``:
+        every aligned k-block of every registry tensor (a registry tensor
+        SPLIT into entry tensors: fused QKV / gate-up halves)."""
+        out: dict[tuple, list] = {}
+        for t in self.tensors:
+            r, c = t.shape2d
+            for axis, k, norms in t.blocks:
+                s = (r // k, c) if axis == "r" else (r, c // k)
+                for j, n in enumerate(norms):
+                    out.setdefault(s, []).append((t, axis, k, j, float(n), False))
+                    if s[0] != s[1]:
+                        out.setdefault(s[::-1], []).append((t, axis, k, j, float(n), True))
         return out
 
 
 def registry_row(name: str, dtype: str, shape: Sequence[int], offset: int,
                  raw: bytes) -> list | None:
     """One registry row ``[name, dtype, shape, offset, nbytes, norm, sha256,
-    head]`` of a float tensor's raw bytes at absolute ``offset``, or None (not
-    a float tensor, fewer than :data:`MIN_ELEMS` elements, or :func:`trivial`).
-    The build script and the tests share it."""
+    head, block norms]`` of a float tensor's raw bytes at absolute
+    ``offset``, or None (not a float tensor, fewer than :data:`MIN_ELEMS`
+    elements, or :func:`trivial`). The build script and the tests share it."""
     if dtype not in _FLOAT:
         return None
     shape = [int(x) for x in shape]
@@ -235,7 +371,7 @@ def registry_row(name: str, dtype: str, shape: Sequence[int], offset: int,
     norm = math.sqrt(_sumsq(v))
     head = [float(f"{x:.9g}") for x in v.reshape(-1)[:HEAD]]
     return [str(name), dtype, shape, int(offset), len(raw), float(f"{norm:.12g}"),
-            hashlib.sha256(raw).hexdigest(), head]
+            hashlib.sha256(raw).hexdigest(), head, block_norms(v.reshape(as2d(shape)))]
 
 
 def load_registry(path: str | Path | None = None) -> Registry:
@@ -247,11 +383,13 @@ def load_registry(path: str | Path | None = None) -> Registry:
     tensors = []
     for i, m in enumerate(doc["models"]):
         for r in m["tensors"]:
-            name, dt, shape, off, nb, norm, sha, head = r
+            name, dt, shape, off, nb, norm, sha, head = r[:8]
+            bl = tuple((str(k[0]), int(k[1:]), tuple(float(x) for x in v))
+                       for k, v in sorted((r[8] if len(r) > 8 else {}).items()))
             tensors.append(RegTensor(model=i, name=str(name), dtype=str(dt),
                                      shape=tuple(int(x) for x in shape), offset=int(off),
                                      nbytes=int(nb), norm=float(norm), sha256=str(sha),
-                                     head=tuple(float(x) for x in head)))
+                                     head=tuple(float(x) for x in head), blocks=bl))
     models = [{k: v for k, v in m.items() if k != "tensors"} for m in doc["models"]]
     return Registry(models=models, tensors=tensors, code=dict(doc.get("code") or {}),
                     sha256=hashlib.sha256(raw).hexdigest())
@@ -284,7 +422,7 @@ class TensorStore:
     evicted first); ``offline`` never fetches. ``fetch`` is the range reader
     (tests inject one)."""
 
-    def __init__(self, directory: str | Path, *, max_bytes: int = 512 << 20,
+    def __init__(self, directory: str | Path, *, max_bytes: int = 1536 << 20,
                  offline: bool = False,
                  fetch: Callable[[str, int, int], bytes] | None = None) -> None:
         self.dir = Path(directory)
@@ -307,11 +445,62 @@ class TensorStore:
             used -= p.stat().st_size
             p.unlink(missing_ok=True)
 
+    def prefetch(self, reg: Registry, tensors: Iterable[RegTensor], *,
+                 gap: int = 4 << 20, span_max: int = 64 << 20) -> int:
+        """Fetch every ``tensors`` entry not yet cached with as few range
+        requests as possible (neighbours of one pinned file merged when the
+        gap between them is <= ``gap``, a request <= ``span_max`` bytes).
+        Each tensor is sha256-checked on its own; a failed span leaves its
+        tensors to :meth:`get` (one request each). Returns requests made."""
+        if self.offline:
+            return 0
+        todo: dict[int, list] = {}
+        for t in {t.sha256: t for t in tensors}.values():
+            if not self._path(t).is_file() and t.nbytes <= span_max:
+                todo.setdefault(t.model, []).append(t)
+        made = 0
+        for model, ts in sorted(todo.items()):
+            ts.sort(key=lambda t: t.offset)
+            spans, cur = [], [ts[0]]
+            for t in ts[1:]:
+                end = cur[-1].offset + cur[-1].nbytes
+                if t.offset - end <= gap and t.offset + t.nbytes - cur[0].offset <= span_max:
+                    cur.append(t)
+                else:
+                    spans.append(cur)
+                    cur = [t]
+            spans.append(cur)
+            url = model_url(reg.models[model])
+            for sp in spans:
+                start = sp[0].offset
+                size = max(t.offset + t.nbytes for t in sp) - start
+                try:
+                    raw = self.fetch(url, start, size)
+                except Exception as e:  # noqa: BLE001 — get() retries per tensor
+                    log.info("external screen: span fetch failed (%s)", type(e).__name__)
+                    continue
+                made += 1
+                self.fetched += len(raw)
+                for t in sp:
+                    piece = raw[t.offset - start: t.offset - start + t.nbytes]
+                    if hashlib.sha256(piece).hexdigest() == t.sha256:
+                        self._write(t, piece)
+        return made
+
+    def _write(self, t: RegTensor, raw: bytes) -> None:
+        p = self._path(t)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._evict(len(raw))
+        tmp = p.with_suffix(".tmp")
+        tmp.write_bytes(raw)
+        os.replace(tmp, p)
+
     def get(self, reg: Registry, t: RegTensor) -> np.ndarray:
         p = self._path(t)
         if p.is_file():
             raw = p.read_bytes()
-            if len(raw) == t.nbytes and hashlib.sha256(raw).hexdigest() == t.sha256:
+            # written only after its sha256 check (the box's own cache dir)
+            if len(raw) == t.nbytes:
                 self.hits += 1
                 os.utime(p)
                 return decode(raw, t.dtype).reshape(t.shape)
@@ -328,11 +517,7 @@ class TensorStore:
         if hashlib.sha256(raw).hexdigest() != t.sha256:
             raise StoreError("registry sha256 mismatch")
         self.fetched += len(raw)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._evict(len(raw))
-        tmp = p.with_suffix(".tmp")
-        tmp.write_bytes(raw)
-        os.replace(tmp, p)
+        self._write(t, raw)
         return decode(raw, t.dtype).reshape(t.shape)
 
 
@@ -340,11 +525,19 @@ class TensorStore:
 
 
 def _spectrum(a: np.ndarray) -> np.ndarray | None:
-    """Sorted singular values of a 2-D tensor (None: not 2-D, or a side
-    outside ``[2, SPECTRAL_MAX_DIM]``)."""
-    if a.ndim != 2 or min(a.shape) < 2 or min(a.shape) > SPECTRAL_MAX_DIM:
+    """Sorted singular values of a 2-D tensor, normalised to unit L2 (scale
+    invariant); None outside ``[2, SPECTRAL_MAX_DIM]`` on the smaller side."""
+    if a.ndim != 2 or min(a.shape) < 2 or max(a.shape) > SPECTRAL_MAX_DIM:
         return None
-    return np.sort(np.linalg.svd(a, compute_uv=False))[::-1]
+    sv = np.sort(np.linalg.svd(a, compute_uv=False))[::-1]
+    n = math.sqrt(_sumsq(sv))
+    return sv / n if n > 0.0 else None
+
+
+def _spec_dist(sa: np.ndarray, sb: np.ndarray) -> float:
+    if sa is None or sb is None or sa.shape != sb.shape:
+        return math.inf
+    return math.sqrt(_sumsq(sa - sb))
 
 
 def _match(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -371,9 +564,9 @@ def _match(x: np.ndarray, y: np.ndarray) -> np.ndarray:
 def perm_distance(a: np.ndarray, b: np.ndarray) -> float:
     """``||P a Q - b|| / ||b||`` under the row / column permutation
     recovered from ``a`` and ``b`` (an upper bound on the best one; exact
-    for a permuted copy up to noise)."""
+    for a permuted copy up to noise). Evidence for a spectral match."""
     nb = math.sqrt(_sumsq(b))
-    if nb == 0.0:
+    if nb == 0.0 or a.shape != b.shape:
         return math.inf
     r = _match(np.sort(a, axis=1), np.sort(b, axis=1))
     a1 = np.empty_like(a)
@@ -384,140 +577,476 @@ def perm_distance(a: np.ndarray, b: np.ndarray) -> float:
     return math.sqrt(_sumsq(a2 - b)) / nb
 
 
-def _spec_dist(sa: np.ndarray, sb: np.ndarray) -> float:
-    if sa.shape != sb.shape:
+class Stats:
+    """Cached norms of one 2-D array: total, per row, per column."""
+
+    __slots__ = ("a", "n2", "rows", "cols")
+
+    def __init__(self, a: np.ndarray) -> None:
+        self.a = a
+        self.n2 = _sumsq(a)
+        self.rows = np.sqrt(np.einsum("ij,ij->i", a, a))
+        self.cols = np.sqrt(np.einsum("ij,ij->j", a, a))
+
+    def T(self) -> Stats:
+        t = Stats.__new__(Stats)
+        t.a, t.n2, t.rows, t.cols = self.a.T, self.n2, self.cols, self.rows
+        return t
+
+
+def _unit_dist(dots: np.ndarray, na: np.ndarray, nb: np.ndarray) -> float:
+    """``||unit(a_i) - unit(b_i)|| / ||unit(b_i)||`` over rows ``i`` from the
+    per-row dots and norms (a zero row of ``b`` is left out, of ``a`` counts
+    as distance 1)."""
+    keep = nb > 0.0
+    if not keep.any():
         return math.inf
-    nb = math.sqrt(_sumsq(sb))
-    return math.inf if nb == 0.0 else math.sqrt(_sumsq(sa - sb)) / nb
+    na, nb, dots = na[keep], nb[keep], dots[keep]
+    cos = np.where(na > 0.0, dots / np.where(na > 0.0, na * nb, 1.0), 0.0)
+    sq = np.where(na > 0.0, 2.0 - 2.0 * cos, 1.0)
+    return math.sqrt(max(0.0, float(sq.sum())) / float(keep.sum()))
 
 
-def _head_bound(a: np.ndarray, t: RegTensor, transposed: bool) -> float:
-    """A free, provable lower bound on ``d`` from the registry's head values
-    (a subset of the squared differences)."""
-    if not t.head or t.norm == 0.0:
-        return 0.0
-    b = np.asarray(t.head, dtype=np.float64)
-    if transposed:                                   # B = A.T: B's first row is A's first column
-        x = a[: b.size, 0] if a.shape[0] >= b.size else a.T.reshape(-1)[: b.size]
-    else:
-        x = a.reshape(-1)[: b.size]
-    return math.sqrt(_sumsq(x - b[: x.size])) / t.norm
+def _d(sa: Stats, sb: Stats) -> float:
+    """``||a - b|| / ||b||`` from the cached norms and one dot."""
+    if sb.n2 == 0.0:
+        return math.inf
+    dot = float(np.einsum("ij,ij->", sa.a, sb.a))
+    return math.sqrt(max(0.0, sa.n2 - 2.0 * dot + sb.n2) / sb.n2)
+
+
+def distances(a, b) -> dict:
+    """Every rule 1 distance of two SAME-SHAPE 2-D arrays (``a`` the entry
+    view, ``b`` the registry view; arrays or :class:`Stats`), each relative
+    to ``b``:
+
+    * ``d``: ``||a - b|| / ||b||`` (a fine-tune; a BF16 / F16 copy);
+    * ``scaled``: ``min_alpha ||alpha a - b|| / ||b|| = sqrt(1 - cos^2)``
+      (a globally scaled or negated copy; an int8 copy with one scale);
+    * ``rows`` / ``cols``: ``d`` of the row- / column-normalised arrays (a
+      copy quantised with per-row / per-column scales, or rescaled per unit).
+
+    One elementwise pass (``a * b``), one core.
+    """
+    sa = a if isinstance(a, Stats) else Stats(np.asarray(a))
+    sb = b if isinstance(b, Stats) else Stats(np.asarray(b))
+    if sb.n2 == 0.0:
+        return {}
+    prod = sa.a * sb.a
+    dot = float(prod.sum())
+    out = {"d": math.sqrt(max(0.0, sa.n2 - 2.0 * dot + sb.n2) / sb.n2)}
+    cos = dot / math.sqrt(sa.n2 * sb.n2) if sa.n2 > 0.0 else 0.0
+    out["scaled"] = math.sqrt(max(0.0, 1.0 - cos * cos))
+    if prod.shape[0] > 1 and prod.shape[1] > 1:
+        out["rows"] = _unit_dist(prod.sum(1), sa.rows, sb.rows)
+        out["cols"] = _unit_dist(prod.sum(0), sa.cols, sb.cols)
+    return out
+
+
+def _entry_index(path: str | Path) -> dict[str, tuple]:
+    """``{name: (dtype, shape, absolute offset, numel)}`` of every float AND
+    integer tensor (an int8 quantised copy is screened too), from the
+    validated header."""
+    from .artifact import safetensors_header
+
+    path = Path(path)
+    header, data = safetensors_header(path)
+    base = path.stat().st_size - data
+    out = {}
+    for name, t in header.items():
+        if t["dtype"] not in _ALL:
+            continue
+        shape = tuple(int(x) for x in t["shape"])
+        out[str(name)] = (t["dtype"], shape, base + int(t["data_offsets"][0]),
+                          int(math.prod(shape)))
+    return out
+
+
+def _read(f, dtype: str, off: int, n: int) -> np.ndarray:
+    f.seek(off)
+    raw = f.read(n * _ALL[dtype][1])
+    if len(raw) != n * _ALL[dtype][1]:
+        raise StoreError("short entry tensor read")
+    if dtype in _FLOAT:
+        return decode(raw, dtype)
+    return np.frombuffer(raw, dtype=_ALL[dtype][0]).astype(np.float64)
+
+
+class _Pairs:
+    """The screen's running evidence for one entry."""
+
+    def __init__(self, reg: Registry) -> None:
+        self.reg = reg
+        self.covered: dict[tuple, dict] = {}   # (model, name) -> {block key: elems}
+        self.per_model: dict[int, dict] = {}
+        self.rows: list = []
+        self.nearest: dict[str, float] = {}    # smallest unmatched value per metric
+        self.spectra: dict[str, np.ndarray | None] = {}
+
+    def spectrum(self, t: RegTensor, b: np.ndarray) -> np.ndarray | None:
+        if t.sha256 not in self.spectra:
+            self.spectra[t.sha256] = _spectrum(b)
+        return self.spectra[t.sha256]
+
+    def near(self, metric: str, v: float) -> None:
+        if math.isfinite(v) and v < self.nearest.get(metric, math.inf):
+            self.nearest[metric] = v
+
+    def hit(self, entry_name: str, t: RegTensor, *, kind: str, metric: str, value: float,
+            elems: int, block: str = "all", ext_elems: int | None = None, **ev) -> None:
+        pm = self.per_model.setdefault(t.model, {"entry_elems": 0, "tensors": 0, "kinds": {}})
+        pm["entry_elems"] += int(elems)
+        pm["tensors"] += 1
+        pm["kinds"][kind] = pm["kinds"].get(kind, 0) + 1
+        cov = self.covered.setdefault((t.model, t.name), {})
+        cov[block] = int(ext_elems if ext_elems is not None else elems)
+        self.rows.append({"tensor": entry_name, "ext": t.name,
+                          "model": self.reg.models[t.model]["repo"], "kind": kind,
+                          "metric": metric, "d": round(float(value), 5), "elems": int(elems),
+                          "block": block, **ev})
+
+    def coverage(self, model: int) -> int:
+        tot = 0
+        for (m, name), blocks in self.covered.items():
+            if m != model:
+                continue
+            numel = next(t.numel for t in self.reg.tensors if t.model == m and t.name == name)
+            tot += numel if "all" in blocks else min(numel, sum(blocks.values()))
+        return tot
+
+
+def _best(metrics: Mapping[str, float]) -> tuple[str, float]:
+    if not metrics:
+        return "", math.inf
+    k = min(metrics, key=lambda x: metrics[x])
+    return k, metrics[k]
+
+
+def _blocks(m: np.ndarray, blocks: Sequence[int] = ()):
+    """``(axis, k, j, block)`` of the aligned k-blocks of a 2-D view."""
+    r, c = m.shape
+    for k in blocks or BLOCKS:
+        if r % k == 0 and r // k >= 2:
+            for j, x in enumerate(np.split(m, k, 0)):
+                yield "r", k, j, x
+        if c % k == 0 and c // k >= 2:
+            for j, x in enumerate(np.split(m, k, 1)):
+                yield "c", k, j, x
+
+
+def _reg_block(b2: np.ndarray, axis: str, k: int, j: int) -> np.ndarray:
+    return np.split(b2, k, 0 if axis == "r" else 1)[j]
+
+
+def _factorised(weights, idx, matched: set, shape_ix: Mapping, get, ev, P, thr: float,
+                deadline) -> int:
+    """Entry tensor pairs ``U (R, r)``, ``V (r, C)`` with ``r < min(R, C)``
+    whose product matches a registry tensor of shape ``(R, C)`` (or its
+    transpose) by any :func:`distances` metric. Products run on one core
+    (einsum), at most ``P.factor_max_pairs`` pairs and :data:`FACTOR_MACS`
+    multiply-adds an entry. Returns the entry elements matched."""
+    two = {n: v for n, v in idx.items()
+           if len(v[1]) == 2 and n not in matched and v[3] >= 64 and min(v[1]) >= 2}
+    if len(two) < 2:
+        return 0
+    rows: dict[int, list] = {}
+    cols: dict[int, list] = {}
+    for n, (_dt, sh, _o, _c) in two.items():
+        rows.setdefault(sh[0], []).append(n)
+        cols.setdefault(sh[1], []).append(n)
+    cache: dict[str, np.ndarray] = {}
+    used: set = set()
+    pairs = macs = got = 0
+    with open(weights, "rb") as f:
+
+        def load(n):
+            if n not in cache:
+                dt, sh, off, c = two[n]
+                cache[n] = _read(f, dt, off, c).reshape(sh)
+            return cache[n]
+
+        for (R, C), opts in sorted(shape_ix.items()):
+            if R * C < MIN_ELEMS:
+                continue
+            for u in rows.get(R, []):
+                for v in cols.get(C, []):
+                    if u == v or u in used or v in used:
+                        continue
+                    r = two[u][1][1]
+                    if two[v][1][0] != r or r >= min(R, C):
+                        continue
+                    pairs += 1
+                    macs += R * r * C
+                    if pairs > int(P.factor_max_pairs) or macs > FACTOR_MACS:
+                        return got
+                    _deadline(deadline)
+                    prod = np.einsum("ik,kj->ij", load(u), load(v))
+                    if trivial(prod):
+                        continue
+                    sp = Stats(prod)
+                    for t, tr in opts:
+                        try:
+                            sb = get(t)
+                        except StoreError:
+                            continue
+                        k, val = _best(distances(sp.T() if tr else sp, sb))
+                        if val <= thr:
+                            n_el = two[u][3] + two[v][3]
+                            ev.hit(f"{u} @ {v}", t, kind="factorised", metric=k, value=val,
+                                   elems=n_el, ext_elems=t.numel, rank=int(r))
+                            used.update((u, v))
+                            got += n_el
+                            break
+                        ev.near("factor_" + k, val)
+                    if u in used:
+                        break
+    return got
 
 
 def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
-                   deadline: float | None = None) -> dict:
-    """RULE 1 on one weights file (streamed per tensor; only shape-compatible
-    tensors are read). Returns the evidence dict (``flagged`` and the
-    numbers)."""
-    from .lineage import _chunk, tensor_index
+                   deadline: float | None = None, params: Params | None = None) -> dict:
+    """RULE 1 on one weights file: every float or integer entry tensor with
+    >= :data:`MIN_ELEMS` elements that is not :func:`trivial`, under any
+    name, against the pinned registry:
 
-    idx = tensor_index(weights)
-    shapes = reg.by_shape()
+    1. WHOLE tensors with the same element count (the same shape, the
+       transpose, or any reshape / flatten / stack of the same values):
+       :func:`distances` (a fine-tune, BF16 / F16, scaled, negated, int8 with
+       global / per-row / per-column scales) and, for the same 2-D shape or
+       its transpose, the normalised spectrum (a permuted or ROTATED copy:
+       singular values are invariant under both; ``perm_distance`` is
+       recorded as evidence);
+    2. SPLITS: the entry tensor against every aligned k-block (k in
+       :data:`BLOCKS`, rows or columns, or their transpose) of a registry
+       tensor (fused QKV / gate-up weights stored as separate tensors);
+    3. CONCATENATIONS / STACKS: every aligned k-block of the entry tensor
+       against whole registry tensors.
+
+    Splits and concatenations use the norm prefilter (the registry's block
+    norms; ``| ||A|| - ||B|| | <= MAX_REL_L2 ||B||`` is necessary for
+    ``d <= MAX_REL_L2``) and ``d``; whole tensors are compared with no norm
+    prefilter (a scaled copy has any norm). A match: any distance <=
+    :data:`MAX_REL_L2` or the spectral distance <= :data:`SPECTRAL_TOL`.
+    Whether the tensors are USED by the forward never matters."""
+    P = params or Params()
+    THR, SPEC = float(P.max_rel_l2), float(P.spectral_tol)
+    idx = _entry_index(weights)
+    numel_ix = reg.by_numel()
+    shape_ix = reg.by_shape2d()
+    block_ix = reg.block_index()
     fetched0 = store.fetched
+    ev = _Pairs(reg)
     total = sum(v[3] for v in idx.values())
-    per_model: dict[int, dict] = {}
-    best_ext: dict[tuple, tuple] = {}         # (model, name) -> (d, numel, kind)
-    rows = []
     checked = unchecked = candidates = 0
     matched_elems = 0
-    min_other = math.inf                      # the nearest pair that did NOT match
+
+    stats: dict[str, Stats] = {}
+    held = [0]
+
+    def get(t: RegTensor) -> Stats:
+        """The registry tensor's 2-D :class:`Stats` (never trivial: the
+        registry leaves those out), kept while they fit :data:`MEMO_BYTES`."""
+        nonlocal candidates
+        candidates += 1
+        got = stats.get(t.sha256)
+        if got is None:
+            got = Stats(store.get(reg, t).reshape(t.shape2d))
+            if held[0] + got.a.nbytes > MEMO_BYTES:
+                stats.clear()
+                held[0] = 0
+            stats[t.sha256] = got
+            held[0] += got.a.nbytes
+        return got
+
+    # pre-pass: the registry tensors this entry can need (whole candidates
+    # by element count; split / stack candidates through the norm prefilter),
+    # fetched in merged range requests
+    need: list = []
     with open(weights, "rb") as f:
         for name in sorted(idx):
             dt, shape, off, n = idx[name]
-            if n < MIN_ELEMS or shape not in shapes:
+            if n < MIN_ELEMS:
                 continue
             _deadline(deadline)
-            a, _bits = _chunk(f, dt, off, 0, n)
-            a = a.reshape(shape)
-            if trivial(a):
+            r2 = as2d(shape)
+            need.extend(numel_ix.get(n, []))
+            sp = block_ix.get(r2, [])
+            st_shapes = [x.shape for _a, _k, _j, x in _blocks(np.empty(r2, dtype=np.uint8), P.blocks)
+                         if x.size >= MIN_ELEMS and x.shape in shape_ix]
+            if not (sp or st_shapes):
                 continue
-            na = math.sqrt(_sumsq(a))
-            cands = [(t, tr) for t, tr in shapes[shape]
-                     if t.norm > 0.0 and abs(na - t.norm) <= MAX_REL_L2 * t.norm
-                     and _head_bound(a, t, tr) <= MAX_REL_L2]
-            if not cands:
+            m2 = _read(f, dt, off, n).reshape(r2)
+            na = math.sqrt(_sumsq(m2))
+            need.extend(t for t, _a, _k, _j, bn, _tr in sp
+                        if bn > 0.0 and abs(na - bn) <= THR * bn)
+            for _a, _k, _j, x in _blocks(m2, P.blocks):
+                if x.size >= MIN_ELEMS and x.shape in shape_ix:
+                    nx = math.sqrt(_sumsq(x))
+                    need.extend(t for t, _tr in shape_ix[x.shape]
+                                if t.norm > 0.0 and abs(nx - t.norm) <= THR * t.norm)
+            del m2
+    store.prefetch(reg, need)
+    with open(weights, "rb") as f:
+        for name in sorted(idx):
+            dt, shape, off, n = idx[name]
+            if n < MIN_ELEMS:
                 continue
-            candidates += len(cands)
-            best = (math.inf, None, False)
-            spec_a = None
-            spec_best = (math.inf, None)
-            near: list = []
+            _deadline(deadline)
+            r2 = as2d(shape)
+            whole = numel_ix.get(n, [])
+            splits = block_ix.get(r2, [])
+            stacks = [(axis, k) for k in P.blocks for axis, dim in (("r", 0), ("c", 1))
+                      if r2[dim] % k == 0 and r2[dim] // k >= 2
+                      and (r2[0] * r2[1]) // k >= MIN_ELEMS
+                      and ((r2[0] // k, r2[1]) if axis == "r" else (r2[0], r2[1] // k))
+                      in shape_ix]
+            if not (whole or splits or stacks):
+                continue
+            m2 = _read(f, dt, off, n).reshape(r2)
+            if trivial(m2):
+                continue
             miss = 0
-            for t, tr in cands:
+            se = Stats(m2)
+            sa: list = []                                  # the entry spectrum, lazily
+
+            # 1. whole tensors (no norm prefilter: scaled / quantised copies)
+            best = None
+            for t in whole:
                 _deadline(deadline)
                 try:
-                    b = store.get(reg, t)
+                    sb = get(t)
                 except StoreError as e:
                     log.info("external screen: %s not available (%s)", t.name, e)
                     miss += 1
                     continue
-                if tr:
-                    b = b.T
-                if trivial(b):
-                    continue
-                d = math.sqrt(_sumsq(a - b)) / t.norm
-                if d < best[0]:
-                    best = (d, t, tr)
-                if d > MAX_REL_L2 and abs(na - t.norm) <= SPECTRAL_TOL * t.norm:
-                    near.append((t, b))
-            if best[0] > MAX_REL_L2:
-                # no direct match: the permutation check on the norm-close ones
-                for t, b in near:
-                    _deadline(deadline)
-                    if spec_a is None:
-                        spec_a = _spectrum(a)
-                    sb = _spectrum(b) if spec_a is not None else None
-                    if sb is not None and _spec_dist(spec_a, sb) <= SPECTRAL_TOL:
-                        pd = perm_distance(a, b)        # the proof: a permutation of b
-                        if pd <= MAX_REL_L2 and pd < spec_best[0]:
-                            spec_best = (pd, t)
-            near.clear()
-            kind, hit, dist = "", None, None
-            if best[1] is not None and best[0] <= MAX_REL_L2:
-                kind, hit, dist = "direct", best[1], best[0]
-            elif spec_best[1] is not None:
-                kind, hit, dist = "permuted", spec_best[1], spec_best[0]
-            if hit is None:
-                min_other = min(min_other, best[0])
-                # no match: checked only when every candidate was compared
-                if miss:
-                    unchecked += 1
+                bshape = sb.a.shape
+                if m2.shape == bshape:
+                    views = [("same", se)]
+                    if bshape[0] == bshape[1] and bshape[0] > 1:
+                        views.append(("transposed", se.T()))      # a square transpose
+                elif m2.shape == bshape[::-1]:
+                    views = [("transposed", se.T()), ("reshaped", Stats(m2.reshape(bshape)))]
+                elif len(shape) == len(t.shape) and tuple(shape) == t.shape:
+                    views = [("same", se)]
                 else:
-                    checked += 1
+                    if abs(math.sqrt(se.n2) - t.norm) > THR * t.norm:
+                        continue            # a reshape keeps the norm: provable prefilter
+                    views = [("reshaped", Stats(m2.reshape(bshape)))]
+                for view, x in views:
+                    met = distances(x, sb) if view != "reshaped" else {"d": _d(x, sb)}
+                    k, v = _best(met)
+                    extra = {}
+                    if v > THR and view != "reshaped" and len(shape) == 2:
+                        # a permuted copy: the spectrum selects, the recovered
+                        # permutation proves (independent matrices share spectra)
+                        if not sa:
+                            sa.append(_spectrum(m2))
+                        sd = _spec_dist(sa[0], ev.spectrum(t, sb.a))
+                        if sd <= SPEC and x.a.size <= PERM_MAX_ELEMS:
+                            pd = perm_distance(x.a, sb.a)
+                            if pd <= THR:
+                                k, v, extra = "permuted", pd, {"spectral": round(sd, 5)}
+                            else:
+                                ev.near("permuted", pd)
+                        elif math.isfinite(sd):
+                            ev.near("spectral", sd)
+                    if v > THR:
+                        for x_, y_ in met.items():
+                            ev.near(x_, y_)
+                        continue
+                    if best is None or v < best[2]:
+                        best = (t, k, v, view, extra)
+            if best is not None:
+                t, k, v, view, extra = best
+                ev.hit(name, t, kind=view, metric=k, value=v, elems=n, ext_elems=t.numel,
+                       **extra)
+                matched_elems += n
+                checked += 1
                 continue
-            checked += 1
-            matched_elems += n
-            pm = per_model.setdefault(hit.model, {"entry_elems": 0, "tensors": 0,
-                                                   "direct": 0, "permuted": 0})
-            pm["entry_elems"] += n
-            pm["tensors"] += 1
-            pm[kind] += 1
-            k = (hit.model, hit.name)
-            if dist < best_ext.get(k, (math.inf,))[0]:
-                best_ext[k] = (dist, hit.numel, kind)
-            rows.append({"tensor": name, "ext": hit.name, "model": reg.models[hit.model]["repo"],
-                         "kind": kind, "d": round(float(dist), 5), "elems": int(n),
-                         "transposed": bool(best[2]) if kind == "direct" else False})
+            # 2. the entry tensor is an aligned block of a registry tensor (a split)
+            na = math.sqrt(se.n2)
+            best = None
+            for t, axis, k, j, bn, tr in splits:
+                if bn <= 0.0 or abs(na - bn) > THR * bn:
+                    continue
+                _deadline(deadline)
+                try:
+                    sb = get(t)
+                except StoreError:
+                    miss += 1
+                    continue
+                y = Stats(_reg_block(sb.a, axis, k, j))
+                d = _d(se.T() if tr else se, y)
+                if d <= THR:
+                    if best is None or d < best[1]:
+                        best = (t, d, f"{axis}{k}.{j}", y.a.size, tr)
+                else:
+                    ev.near("split_d", d)
+            if best is not None:
+                t, d, blk, size, tr = best
+                ev.hit(name, t, kind="split", metric="d", value=d, elems=n, block=blk,
+                       ext_elems=size, transposed=bool(tr))
+                matched_elems += n
+                checked += 1
+                continue
+            # 3. aligned blocks of the entry tensor are whole registry tensors
+            hits: dict[tuple, list] = {}
+            for axis, k, j, x in _blocks(m2, P.blocks):
+                if (axis, k) not in stacks:
+                    continue
+                sx = Stats(x)
+                nx = math.sqrt(sx.n2)
+                for t, tr in shape_ix.get(x.shape, []):
+                    if t.norm <= 0.0 or abs(nx - t.norm) > THR * t.norm:
+                        continue
+                    _deadline(deadline)
+                    try:
+                        sb = get(t)
+                    except StoreError:
+                        miss += 1
+                        continue
+                    d = _d(sx.T() if tr else sx, sb)
+                    if d <= THR:
+                        hits.setdefault((axis, k), []).append((j, t, d, x.size, tr))
+                        break
+                    ev.near("stack_d", d)
+            if hits:
+                key = max(hits, key=lambda q: sum(h[3] for h in hits[q]))
+                for j, t, d, size, tr in hits[key]:
+                    ev.hit(name, t, kind="stacked", metric="d", value=d, elems=size,
+                           block=f"{key[0]}{key[1]}.{j}", ext_elems=t.numel,
+                           transposed=bool(tr))
+                    matched_elems += size
+                checked += 1
+                continue
+            if miss:
+                unchecked += 1
+            else:
+                checked += 1
+    # 4. a FACTORISED copy (a low-rank refactor W ~= U @ V stored as two
+    # unmatched 2-D entry tensors, r < min(R, C)), within a work budget
+    matched_elems += _factorised(weights, idx, {r["tensor"] for r in ev.rows}, shape_ix,
+                                 get, ev, P, THR, deadline)
     models = {}
     flagged, why = False, []
-    for i, pm in sorted(per_model.items()):
+    for i, pm in sorted(ev.per_model.items()):
         m = reg.models[i]
-        cov = sum(v[1] for k, v in best_ext.items() if k[0] == i)
+        cov = ev.coverage(i)
         share = cov / max(1, int(m["float_elems"]))
         models[m["repo"]] = {**pm, "ext_covered_elems": int(cov), "ext_share": round(share, 5),
                              "revision": m["revision"]}
-        if share >= MODEL_SHARE:
+        if share >= P.model_share:
             flagged = True
             why.append(f"model_share:{m['repo']}")
-    if matched_elems >= ENTRY_ELEMS:
+    if matched_elems >= P.entry_elems:
         flagged = True
         why.append("entry_elems")
-    rows.sort(key=lambda r: (-r["elems"], r["tensor"]))
+    rows = sorted(ev.rows, key=lambda r: (-r["elems"], r["tensor"]))
     return {"flagged": flagged, "why": why, "entry_float_elems": int(total),
             "matched_entry_elems": int(matched_elems), "models": models,
             "checked_tensors": checked, "unchecked_tensors": unchecked,
             "candidates": candidates, "fetched_bytes": int(store.fetched - fetched0),
-            "min_unmatched_d": None if not math.isfinite(min_other) else round(min_other, 4),
+            "nearest_unmatched": {k: round(v, 4) for k, v in sorted(ev.nearest.items())},
             "matches": rows[:64]}
 
 
@@ -964,6 +1493,68 @@ def _names(found: Iterable, names: Sequence[str]) -> list[str]:
     return sorted({canon.get(m.group(1).lower(), m.group(1)) for m in found}, key=str.lower)
 
 
+PAYLOAD_NUMBERS = 1024                  # a literal list / array of this many numbers
+PAYLOAD_CHARS = 4096                    # a base64 / hex / bytes literal of this length
+_B64 = re.compile(r"[A-Za-z0-9+/=\s]+")
+_DECODERS = frozenset({"b64decode", "b85decode", "a85decode", "fromhex", "frombuffer",
+                       "unhexlify", "decompress", "loads"})
+
+
+def payloads(sources: Mapping[str, str], config_text: str = "") -> dict:
+    """Embedded weight payloads (evidence): numeric literal lists of >=
+    :data:`PAYLOAD_NUMBERS` numbers, base64 / hex / bytes literals of >=
+    :data:`PAYLOAD_CHARS` characters, decoder calls next to them, and the
+    same in ``config.json``. The artifact's size caps (``code_max_bytes``,
+    ``config_max_bytes``) bound such a payload to ~1e5 values, far below
+    rule 1's thresholds, so this is recorded, never refused."""
+    out: dict[str, list] = {}
+
+    def add(where: str, what: str) -> None:
+        out.setdefault(where, []).append(what)
+
+    for path, text in sources.items():
+        if not path.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError):
+            continue
+        dec = set()
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.List, ast.Tuple, ast.Set)) and len(n.elts) >= PAYLOAD_NUMBERS \
+                    and sum(isinstance(e, ast.Constant) and isinstance(e.value, (int, float))
+                            and not isinstance(e.value, bool) for e in n.elts) >= PAYLOAD_NUMBERS:
+                add(path, f"numbers:{len(n.elts)}@{n.lineno}")
+            elif isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)) \
+                    and len(n.value) >= PAYLOAD_CHARS:
+                v = n.value if isinstance(n.value, str) else "bytes"
+                kind = "bytes" if v == "bytes" else "base64" if _B64.fullmatch(v) else "text"
+                if kind != "text":
+                    add(path, f"{kind}:{len(n.value)}@{n.lineno}")
+            elif isinstance(n, ast.Attribute) and n.attr in _DECODERS:
+                dec.add(n.attr)
+        if dec and path in out:
+            add(path, "decoders:" + "+".join(sorted(dec)))
+    if config_text:
+        try:
+            cfg = json.loads(config_text)
+        except ValueError:
+            cfg = None
+        stack = [cfg]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, list):
+                if sum(isinstance(e, (int, float)) and not isinstance(e, bool)
+                       for e in x) >= PAYLOAD_NUMBERS:
+                    add("config.json", f"numbers:{len(x)}")
+                stack.extend(x)
+            elif isinstance(x, dict):
+                stack.extend(x.values())
+            elif isinstance(x, str) and len(x) >= PAYLOAD_CHARS and _B64.fullmatch(x):
+                add("config.json", f"base64:{len(x)}")
+    return out
+
+
 def screen_code(entry_dir: str | Path, reg: Registry,
                 sources: Mapping[str, str] | None = None) -> dict:
     """RULE 3 (evidence only)."""
@@ -998,7 +1589,11 @@ def screen_code(entry_dir: str | Path, reg: Registry,
         if hit:
             pk[name] = {"count": len(hit), "examples": hit[:25]}
     top = max((v["count"] for v in pk.values()), default=0)
-    return {"flagged": bool(notice or licence or top >= CODE_IDS_MIN),
+    cp = Path(entry_dir) / "config.json"
+    pay = payloads(sources, cp.read_text(encoding="utf-8", errors="replace")
+                   if cp.is_file() else "")
+    return {"flagged": bool(notice or licence or top >= CODE_IDS_MIN or pay),
+            "payloads": pay,
             "notice": notice, "licence_text": {k: sorted(v, key=str.lower)
                                                for k, v in licence.items()},
             "package_ids": pk, "max_package_ids": top}
@@ -1046,7 +1641,7 @@ class ScreenVerdict:
                 "rule1": {"flagged": self.flagged, "why": list(w.get("why") or []),
                           "matched_entry_elems": int(w.get("matched_entry_elems") or 0),
                           "models": {k: {x: v[x] for x in ("ext_share", "entry_elems",
-                                                           "direct", "permuted", "revision")}
+                                                           "kinds", "revision")}
                                      for k, v in (w.get("models") or {}).items()},
                           "unchecked_tensors": int(w.get("unchecked_tensors") or 0),
                           "top": list((w.get("matches") or [])[:8])},
@@ -1056,12 +1651,14 @@ class ScreenVerdict:
                 "rule3": {"flagged": bool(self.code.get("flagged")),
                           "notice": dict(self.code.get("notice") or {}),
                           "licence_text": dict(self.code.get("licence_text") or {}),
-                          "max_package_ids": int(self.code.get("max_package_ids") or 0)},
+                          "max_package_ids": int(self.code.get("max_package_ids") or 0),
+                          "payloads": dict(self.code.get("payloads") or {})},
                 "seconds": round(float(self.seconds), 2)}
 
 
 def screen_entry(entry_dir: str | Path, reg: Registry, store: TensorStore, *,
-                 digest: str = "", deadline: float | None = None) -> ScreenVerdict:
+                 digest: str = "", deadline: float | None = None,
+                 params: Params | None = None) -> ScreenVerdict:
     """All three rules on one entry dir (``weights.safetensors``, ``model/``,
     ``config.json``). Past ``deadline`` raises :class:`ScreenTimeout`."""
     from .lineage import tensor_index
@@ -1070,7 +1667,7 @@ def screen_entry(entry_dir: str | Path, reg: Registry, store: TensorStore, *,
     d = Path(entry_dir)
     w = d / "weights.safetensors"
     v = ScreenVerdict(digest=digest or d.name, registry_sha256=reg.sha256)
-    v.weights = screen_weights(w, reg, store, deadline=deadline)
+    v.weights = screen_weights(w, reg, store, deadline=deadline, params=params)
     sources = model_sources(d)
     v.structure = screen_structure(d, tensor_index(w), sources)
     v.code = screen_code(d, reg, sources)
@@ -1100,7 +1697,7 @@ def _summary(v: ScreenVerdict) -> str:
              f"{w.get('unchecked_tensors', 0)}, candidates {w.get('candidates', 0)}"]
     for repo, m in sorted((w.get("models") or {}).items()):
         lines.append(f"  {repo:34} ext_share {m['ext_share']:.3f}  entry_elems "
-                     f"{m['entry_elems']}  direct {m['direct']} permuted {m['permuted']}")
+                     f"{m['entry_elems']}  kinds {m['kinds']}")
     for g in v.structure.get("groups") or []:
         lines.append(f"rule 2 group {g['group']}: params {g['params']} layers {g['layers']} "
                      f"patch_proj {'yes' if g['patch_proj'] else 'no'} head "
@@ -1121,7 +1718,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cache-dir", default=None,
                     help="registry tensor cache (default /root/cascade/laneb_arch_work/"
                          + CACHE_DIR + ")")
-    ap.add_argument("--cache-mb", type=int, default=512)
+    ap.add_argument("--cache-mb", type=int, default=1536)
     ap.add_argument("--offline", action="store_true", help="never fetch (cached tensors only)")
     ap.add_argument("--timeout", type=float, default=600.0, help="per-entry cap in seconds")
     ap.add_argument("--json", action="store_true", help="one JSON line per entry")

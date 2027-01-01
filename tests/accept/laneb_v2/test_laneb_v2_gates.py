@@ -1615,8 +1615,10 @@ def test_g2_frozen_zero_burn_with_the_external_screen_on(tmp_path):
     carrying a public checkpoint's weights is REFUSED by the real dispatcher
     before any pod (uncharged, then charged): a refusal is a non-pass, it has
     no row, is never paid, and the fold's rows / post state are byte-identical
-    to the screen being off. A clear entry's screen record rides on its
-    unsigned ledger record only. Every receipt PASSes the frozen checker."""
+    to the screen being off. A passing verdict the entry already held when
+    the screen was armed is barred (never folded, never crowned). A clear
+    entry's screen record rides on its unsigned ledger record only. Every
+    receipt PASSes the frozen checker."""
     from dataclasses import replace as dc_replace
     from types import SimpleNamespace
 
@@ -1642,14 +1644,18 @@ def test_g2_frozen_zero_burn_with_the_external_screen_on(tmp_path):
     e_bad, e_ok = _entry(world.root, "bad", _side_copy(ext, 0.1)), _entry(world.root, "ok", {})
     e_bad2 = _entry(world.root, "bad2", _side_copy(ext, 0.08, seed=9))
     v, d, ran = _dispatcher(tmp_path / "d", world, [_arch(e_bad, "b"), _arch(e_ok, "a")],
-                            _cfg(external_screen="enforce"))
+                            _cfg(external_screen="enforce"), reveal_blocks={"c" * 64: B2})
     st = v.state
+    kw = {"reference_digest": REF}
+    # the external entry already holds a PASSING verdict, better than the
+    # honest one, waiting for the fold when the screen is armed: it is barred
+    k_bad = _judge(st, B1 - 900, "b" * 64, REF, _row("hk_lose", True, 0.9, **kw), "reference")
     p = dc_replace(d.prepare(B1, None), boundary=B1)
-    assert d.external_screen(p) == [job_key(B1, "b" * 64, REF)]
-    refused = st.arch_jobs[job_key(B1, "b" * 64, REF)]
+    assert d.external_screen(p) == [k_bad]
+    assert st.arch_jobs[k_bad]["row"] is None and st.arch_jobs[k_bad]["barred_row"]["passed"]
+    refused = st.arch_jobs[k_bad]
     assert refused["status"] == "refused" and refused["error"] == X.CODE
     assert not refused["external_screen"]["charged"] and not refused.get("row")
-    kw = {"reference_digest": REF}
     k_ok = _judge(st, B1, "a" * 64, REF, _row("hk_win", True, 0.26, **kw), "reference")
     d._external_attach(st, [k_ok])
     assert st.arch_jobs[k_ok]["external_screen"]["verdict"] == "clear"
@@ -1661,13 +1667,15 @@ def test_g2_frozen_zero_burn_with_the_external_screen_on(tmp_path):
     rows_off = fold(off, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
                     reference_digest=REF)
     assert json.dumps(rows, sort_keys=True) == json.dumps(rows_off, sort_keys=True)
-    assert [r["hotkey"] for r in rows] == ["hk_win"]
+    assert [r["hotkey"] for r in rows] == ["hk_win"]       # the barred pass never folds
     assert "external" not in json.dumps(rows)              # never a row / receipt field
     recs = [_receipt("ext_refused_beside_a_crown", st, cfg, B1, rows, "r1")]
     assert recs[0]["post"] == _receipt("x", off, cfg, B1, rows_off, "r1")["post"]
     # a charged refusal of a challenger to the sitting arch king: the king holds
     v.state = st
-    d.rt.cfg = _cfg(external_screen="enforce", external_screen_charged=True)
+    # charged: the knob is on and "c" was revealed after the activation boundary
+    d.rt.cfg = _cfg(external_screen="enforce", external_screen_charged=True,
+                    external_screen_from=B1)
     p2 = dc_replace(d.prepare(B2, None), boundary=B2, entries=[_arch(e_bad2, "c")],
                     extra={**p.extra, "kind": "arch", "bar_digest": "a" * 64})
     assert d.external_screen(p2) == [job_key(B2, "c" * 64, "a" * 64)]

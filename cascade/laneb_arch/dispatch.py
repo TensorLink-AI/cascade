@@ -1352,6 +1352,13 @@ def _rescue_built(ref: str, build, *args, **kw):
                             "why": f"rescue rebuild: {type(e).__name__}: {e}"[:300]}) from e
 
 
+def _params_sha(params) -> str:
+    """A short digest of the screen's params (a changed private threshold
+    re-screens every entry)."""
+    return hashlib.sha256(json.dumps(params.__dict__, sort_keys=True,
+                                     default=list).encode()).hexdigest()[:16]
+
+
 class LaneBStateAccess:
     """The validator's lane B state under its lock. ``state()`` is re-read
     on every use (a settlement rollback may replace the object)."""
@@ -1754,14 +1761,35 @@ class Dispatcher:
     # ── the external-weights intake screen (2027-01-01 design audit) ────────
 
     def _external_registry(self):
-        from .external_screen import load_registry
+        """The packaged registry, merged with the PRIVATE params file's extra
+        registries (``external_screen_private``); cached."""
+        from .external_screen import load_registry, merge_registries
 
         reg = getattr(self, "_ext_registry", None)
         if reg is None:
-            reg = self._ext_registry = load_registry()
+            _prm, extra = self._external_params()
+            reg = load_registry()
+            if extra:
+                reg = merge_registries([reg, *(load_registry(x) for x in extra)])
+            self._ext_registry = reg
         return reg
 
-    def _external_logged(self, registry_sha256: str) -> dict[str, dict]:
+    def _external_params(self):
+        """``(Params, extra registry paths)`` from the private params file;
+        the public defaults when unset or unreadable (logged)."""
+        from .external_screen import Params, load_params
+
+        path = str(getattr(self.rt.cfg, "external_screen_private", "") or "")
+        if not path:
+            return Params(), []
+        try:
+            return load_params(path)
+        except (OSError, ValueError, TypeError) as e:
+            log.warning("lane B arch: external screen private params unreadable (%s); "
+                        "public defaults", type(e).__name__)
+            return Params(), []
+
+    def _external_logged(self, registry_sha256: str, params=None) -> dict[str, dict]:
         """``{digest: record}`` of the FINAL screen lines (verdict not
         ``incomplete``) written with this registry: the verdict is fixed
         (the entry's files and the registry are content-addressed), so each
@@ -1777,6 +1805,8 @@ class Dispatcher:
                     except ValueError:
                         continue
                     rec = r.get("record") or {}
+                    if params is not None and rec.get("params_sha") != _params_sha(params):
+                        continue
                     if rec.get("registry_sha256") == registry_sha256 and \
                             rec.get("verdict") in ("clear", "external_weights"):
                         out[str(r.get("digest"))] = rec
@@ -1785,6 +1815,8 @@ class Dispatcher:
         return out
 
     def _external_log(self, boundary: int, mode: str, e, rec: dict | None, why: str = "") -> None:
+        if rec:
+            rec = {**rec, "params_sha": _params_sha(self._external_params()[0])}
         """One line per screened entry in ``<work>/external_screen.jsonl``
         (the operator's record; never read by judging)."""
         from .external_screen import SHADOW_LOG
@@ -1817,10 +1849,11 @@ class Dispatcher:
         refused job keys."""
         self._external_records = {}
         cfg = self.rt.cfg
-        if str(getattr(cfg, "external_screen", "off") or "off") == "off" or not p.entries:
+        if str(getattr(cfg, "external_screen", "off") or "off") == "off" or (
+                not p.entries and str(p.extra.get("kind")) != "arch"):
             return []
         from . import external_screen as X
-        from .jobs import Ledger, LedgerError, job_key
+        from .jobs import Ledger, job_key
 
         mode = X.mode_in_force(cfg, p.boundary)
         king, kind = str(p.extra["bar_digest"]), str(p.extra["kind"])
@@ -1831,16 +1864,25 @@ class Dispatcher:
             return []
         with self.access.lock:
             led = Ledger(self.access.state())
+            refused = led.external_refused()
+            # every revealed entry but the sitting king, INCLUDING ones with a
+            # verdict not folded yet (owner 2027-01-01: "we don't want anyone
+            # who has done this to be crowned"); each is screened once per
+            # registry (the log's final line), so this costs nothing after
             todo = [e for e in p.entries
-                    if e.entry_digest != king and not led.entry_done(e.entry_digest, king)]
-        if not todo:
+                    if e.entry_digest != king and e.entry_digest not in refused]
+        king_dir = getattr(p.bar, "arch_dir", None) if kind == "arch" else None
+        if not todo and king_dir is None:
             return []
-        done = self._external_logged(reg.sha256)
+        reveal = self._reveal_blocks()
+        since = int(getattr(cfg, "external_screen_from", 0) or 0)
+        done = self._external_logged(reg.sha256, self._external_params()[0])
         cache = str(getattr(cfg, "external_screen_cache_dir", "") or "") or \
             str(self.cfg.work_dir / X.CACHE_DIR)
         store = X.TensorStore(cache, max_bytes=int(getattr(cfg, "external_screen_cache_mb",
-                                                           512)) << 20)
+                                                           1536)) << 20)
         cap = float(getattr(cfg, "external_screen_entry_timeout_seconds", 300.0))
+        prm, _extra = self._external_params()
         charged = bool(getattr(cfg, "external_screen_charged", False))
         out = []
         for e in todo:
@@ -1849,7 +1891,7 @@ class Dispatcher:
             if rec is None:
                 try:
                     v = X.screen_entry(e.entry_dir, reg, store, digest=e.entry_digest,
-                                       deadline=time.monotonic() + cap)
+                                       deadline=time.monotonic() + cap, params=prm)
                 except X.ScreenTimeout:
                     why = "timeout"
                 except Exception as ex:  # noqa: BLE001 — never blocks judging
@@ -1875,26 +1917,113 @@ class Dispatcher:
                 flagged = r1.get("flagged") or nums["rule2"] or nums["rule3"]
                 emit("external", "shadow" if flagged else "ok", key, mode=mode, **nums)
                 continue
-            rec = {**rec, "code": X.CODE, "refused": True, "charged": charged}
+            # charged only when the knob is on AND the entry was revealed at or
+            # after the activation boundary (an unknown reveal block: uncharged)
+            rb = int(reveal.get(e.entry_digest) or 0)
+            ch = bool(charged and rb and rb >= since)
+            rec = {**rec, "code": X.CODE, "refused": True, "charged": ch, "reveal_block": rb}
             with self.access.lock:
                 led = Ledger(self.access.state())
-                job = led.ensure(key, hotkey=e.hotkey, coldkey=e.coldkey, uid=e.uid,
-                                 reveal_ts=e.reveal_ts, king_kind=kind)
-                if job["status"] not in ("queued", "failed"):
-                    log.warning("lane B arch: %s carries external weights but its job is %s; "
-                                "left as it is", e.entry_digest[:12], job["status"])
-                    continue
-                try:
-                    led.refuse(key, X.CODE, detail=nums["why"])
-                except LedgerError:
-                    continue
-                job["external_screen"] = rec
-                self.v._persist_lane_b()
-            emit("external", "fail", key, code=X.CODE, charged=int(charged), **nums)
+                keys = self._external_bar(led, e, key, kind, rec, X.CODE)
+                if keys:
+                    self.v._persist_lane_b()
+            if not keys:
+                continue
+            emit("external", "fail", key, code=X.CODE, charged=int(ch), barred=len(keys), **nums)
             log.warning("lane B arch: %s REFUSED (%s, %s): %s", e.entry_digest[:12], X.CODE,
-                        "charged" if charged else "uncharged", nums["why"])
-            out.append(key)
+                        "charged" if ch else "uncharged", nums["why"])
+            out.extend(keys)
+        if king_dir is not None:
+            self._external_king(p, X, reg, store, prm, king, king_dir, mode, done, cap)
         return out
+
+    def _external_king(self, p, X, reg, store, prm, king: str, king_dir, mode: str,
+                       done: Mapping, cap: float) -> None:
+        """The SITTING arch king, screened once (record only: a flagged king
+        is a CRIT line for the owner; vacating it is the owner's decision)."""
+        rec = done.get(king)
+        e = SimpleNamespace(entry_digest=king, hotkey=str(getattr(p, "king_hotkey", "") or ""))
+        if rec is None:
+            try:
+                v = X.screen_entry(king_dir, reg, store, digest=king,
+                                   deadline=time.monotonic() + cap, params=prm)
+            except Exception as ex:  # noqa: BLE001 — never blocks judging
+                log.warning("lane B arch: external screen of the king failed (%s)",
+                            type(ex).__name__)
+                return
+            rec = v.record(mode=mode)
+            self._external_log(p.boundary, mode, e, rec, "king")
+        if (rec.get("rule1") or {}).get("flagged"):
+            emit("external", "fail", f"king:{king[:16]}", role="king", code=X.CODE)
+            log.critical("lane B arch: the SITTING king %s carries external pretrained weights "
+                         "(%s); not vacated automatically: owner decision", king[:12], X.CODE)
+
+    @staticmethod
+    def _external_bar(led, e, key: str, kind: str, rec: dict, code: str) -> list:
+        """Close EVERY challenger job of ``e`` (called under the lane B lock):
+        a judged, not yet folded verdict is barred (it never folds, so it is
+        never crowned or paid), a queued / failed job is refused, and when
+        none of its jobs is refused this boundary's job is created refused.
+        A running job is left to finish: its verdict is barred at the fold
+        (:meth:`.jobs.Ledger.to_fold`). Returns the keys closed."""
+        from .jobs import LedgerError
+
+        out = []
+        for k2, j2 in sorted(led.jobs.items()):
+            if j2.get("role") or j2.get("entry_digest") != e.entry_digest:
+                continue
+            try:
+                if j2["status"] == "judged":
+                    led.bar_external(k2, code)
+                elif j2["status"] in ("queued", "failed"):
+                    led.refuse(k2, code)            # the typed code only, no numbers
+                else:
+                    continue
+            except LedgerError:
+                continue
+            j2["external_screen"] = dict(rec)
+            out.append(k2)
+        if not any(j.get("status") == "refused" and (j.get("external_screen") or {})
+                   .get("refused") for j in led.jobs.values()
+                   if j.get("entry_digest") == e.entry_digest and not j.get("role")):
+            job = led.ensure(key, hotkey=e.hotkey, coldkey=e.coldkey, uid=e.uid,
+                             reveal_ts=e.reveal_ts, king_kind=kind)
+            if job["status"] in ("queued", "failed"):
+                led.refuse(key, code)
+                job["external_screen"] = dict(rec)
+                out.append(key)
+            else:
+                log.warning("lane B arch: %s carries external weights; its job %s is %s "
+                            "(barred at the fold)", e.entry_digest[:12], key[:24], job["status"])
+        return out
+
+    def _reveal_blocks(self) -> dict[str, int]:
+        """``{digest: reveal block}`` from the intake queue ({} unreadable)."""
+        from .intake import QUEUE_FILENAME
+
+        try:
+            doc = json.loads((self.cfg.intake_state_dir / QUEUE_FILENAME).read_text(
+                encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return {str(r.get("digest")): int(r.get("reveal_block") or 0)
+                for r in doc.get("entries") or [] if r.get("digest")}
+
+    def external_while_paused(self, boundary: int) -> list[str]:
+        """``judging_paused`` does not hold the screen (owner 2027-01-01: the
+        screen is the precondition for unpausing): the boundary's entries are
+        prepared (vault fetches only: no pod, no eval-host call) and screened,
+        so a refusal is in the ledger BEFORE the first unpaused planning. Any
+        fault is logged; the pause path never fails on it."""
+        if str(getattr(self.rt.cfg, "external_screen", "off") or "off") == "off":
+            return []
+        try:
+            p = self.prepare(boundary, self.chain_factory())
+            return self.external_screen(p) if p is not None else []
+        except Exception as ex:  # noqa: BLE001 — the pause path never fails
+            log.warning("lane B arch: external screen while paused skipped (%s: %s)",
+                        type(ex).__name__, ex)
+            return []
 
     def _external_attach(self, st, keys: Sequence[str]) -> None:
         """The screen's record on each planned challenger job (its unsigned
@@ -3831,6 +3960,8 @@ class Dispatcher:
 
         if self.paused:
             out = self.pause_boundary(boundary)
+            # 2027-01-01: the external-weights screen runs while paused
+            self.external_while_paused(boundary)
             # owner 2026-12-28 ~23:40 / 2026-12-29 00:20: the disguise retro is
             # not a challenger job, so the pause does not hold it (the flip is
             # what restores the surviving king; the queue waits for unpause)

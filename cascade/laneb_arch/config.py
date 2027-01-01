@@ -201,14 +201,20 @@ class ArchConfig:
     external_screen: str = "off"
     external_screen_from: int = 0
     # a refusal counts as the entry's own fault (recent_fault_hotkeys) only
-    # when true; default uncharged (like a lineage refusal)
+    # when true AND the entry was revealed at or after external_screen_from;
+    # an entry revealed before the activation boundary is always uncharged
     external_screen_charged: bool = False
     # the lazily fetched registry tensors ("" = <work_dir>/external_cache),
-    # capped at external_screen_cache_mb (oldest out first)
+    # capped at external_screen_cache_mb (oldest out first; the 38 audit
+    # entries need ~1.1 GB, fetched once)
     external_screen_cache_dir: str = ""
-    external_screen_cache_mb: int = 512
+    external_screen_cache_mb: int = 1536
     # one entry's screen; past it the entry is logged and judged as normal
     external_screen_entry_timeout_seconds: float = 300.0
+    # the PRIVATE params file (matching thresholds + extra private registries,
+    # external_screen.load_params); "" = the public defaults. Never a
+    # miner-visible path or value.
+    external_screen_private: str = ""
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -560,6 +566,15 @@ def config_problems(c: ArchConfig) -> list[str]:
     v = c.external_screen_cache_mb
     if isinstance(v, bool) or not isinstance(v, int) or not 16 <= v <= 4096:
         out.append("external_screen_cache_mb must be an integer in [16, 4096]")
+    if not isinstance(c.external_screen_private, str):
+        out.append("external_screen_private must be a path string")
+    elif c.external_screen_private and Path(c.external_screen_private).is_file():
+        from .external_screen import load_params
+
+        try:
+            load_params(c.external_screen_private)
+        except (OSError, ValueError, TypeError) as e:
+            out.append(f"external_screen_private: {e}")
     v = c.external_screen_entry_timeout_seconds
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
             or not 0.0 < float(v) <= 3600.0:
