@@ -28,3 +28,6 @@ tests/accept/w_mktoff/test_w_mktoff_fast.py
 # a judge call lives while it comes (bounded); a batch size that did not fit is remembered.
 tests/unit/test_mkt_judge_progress.py
 tests/unit/test_marketcast_review2.py
+# 2026-11-29 (owner: "eval straight away after our update"): a restart queues the saved rounds
+# without a report on the first poll; the run starts at once, not at the next settlement.
+tests/unit/test_mkt_resume_at_start.py

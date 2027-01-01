@@ -812,7 +812,8 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
                        base_fc, load_ft: Callable, base_cache: dict, round_id: str = "",
                        batch: int = 64, ft_cache: dict | None = None,
                        draw: dict | None = None,
-                       progress: Callable | None = None
+                       progress: Callable | None = None,
+                       cov_baseline: bool = True
                        ) -> tuple[MktEntryRows, bytes | None]:
     """Forecast the base and the fine-tune on EVERY eligible window of the
     entry and return ``(rows, quantile sidecar bytes)``. ``load_ft(pointer)
@@ -833,7 +834,10 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
     the rows (None = the plain forward-only cut after ``after``: tests).
     ``progress(windows=, forecasts=)`` is told once, before the first
     forecast, how many window forecasts the call will make (the pod worker's
-    progress lines: log-only, never a result)."""
+    progress lines: log-only, never a result). ``cov_baseline=False`` skips
+    the review-M13 pass (the base given the fine-tune's covariates): it is
+    reported, never gating — half of a covariate entry's slow forecasts — and
+    its rows then carry ``bc`` = NaN, as for a fine-tune that takes none."""
     from ..eval.marketcast import COVERAGE_GATE_SUITES
     from ..eval.timestral_adapter import batched_forecasts
     from ..pool.marketcast import target_windows
@@ -868,7 +872,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
         fresh = sum((snap.digest, w.wid) not in base_cache for w in windows)
         with contextlib.suppress(Exception):   # log-only: never fails a judge
             progress(windows=len(windows),
-                     forecasts=fresh + len(windows) * (2 if covs else 1))
+                     forecasts=fresh + len(windows) * (2 if covs and cov_baseline else 1))
     qb: list = [None] * len(windows)
     qf: list = [None] * len(windows)
     # review M13: a SECOND, reported (never gating) baseline — the base given
@@ -898,7 +902,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
                                    fault=f"fine-tune forecast failed: {e}"[:300]), None
                 for i, x in zip(chunk, q, strict=True):
                     qf[i] = np.asarray(x, dtype=np.float32)
-                if covs and bc_err is None:
+                if covs and cov_baseline and bc_err is None:
                     pp = [past[i] for i in chunk]
                     kk = [known[i] for i in chunk]
                     try:
@@ -923,7 +927,7 @@ def compute_entry_rows(entry: LaneCEntry, *, phase: str, after: float, snap, mc,
         for w, x in zip(windows, qf, strict=True):
             ft_cache[(entry.trained_pointer, snap.digest, w.wid)] = x
     bc = [float("nan")] * len(windows)
-    if covs:
+    if covs and cov_baseline:
         if bc_err is not None:
             raise bc_err
         for _steps, idx in groups:
@@ -1961,6 +1965,67 @@ class MarketCastMixin:
         except Exception as e:  # noqa: BLE001 — never reaches the weight loop
             log.warning("marketcast: in-window retry tick failed: %s", e)
         return False
+
+    def _mkt_resume_at_start(self, head_block: int) -> int:
+        """Once per process, on the first validator poll (owner 2026-11-29):
+        queue the saved backlog's rounds that still lack a report as a DUE
+        in-window retry, so an offloaded publish run a restart interrupted
+        starts again at once — not at the next settlement, up to one epoch
+        later (the in-window retry records live in memory only). Main
+        validator with a MarketCast pod only; reads the saved lane-C state
+        and the report store, writes neither. A record a settlement queued
+        first is kept. Returns the rounds queued. Never raises."""
+        if self.__dict__.get("_mkt_resume_done"):
+            return 0
+        self.__dict__["_mkt_resume_done"] = True
+        try:
+            if getattr(self, "mkt_eval_hosts", None) is None or not self._mkt_is_main():
+                return 0
+            import copy
+
+            from ..shared.config import effective_epoch_blocks
+            from ..shared.config.lane_c import mc_for
+            from ..shared.lane_c import LaneCState
+
+            st = self._lane_c()
+            b = int(head_block)
+            # The adopted overlay's view, as a settlement judges under it: the
+            # base file's [marketcast] (48 windows/cell) gave a draw the fold
+            # refused when overlay #17 set 4 (2026-12-17 12:31 resume).
+            cfg = self.cfg_at(b) if hasattr(self, "cfg_at") else self.cfg
+            eb = int(effective_epoch_blocks(cfg.round, b))
+            until = b // eb * eb + eb
+            retry = self.__dict__.setdefault("_mkt_pub_retry", {})
+            lane_c = getattr(cfg, "lane_c", None)
+            queued = 0
+            for kind in [MKT_KIND, *sorted(dict(getattr(st, "comp", {}) or {}))]:
+                mc = mc_for(cfg, kind)
+                if kind in retry or mc is None or not mc.active(b):
+                    continue
+                comp = lane_c.competition(kind) if lane_c is not None else None
+                if comp is not None and competition_past_end(comp, b):
+                    continue
+                ctx = MktCtx(kind, mc)
+                todo = [copy.deepcopy(i) for i in ctx.backlog(st) if not i.get("arbiter")]
+                if todo:
+                    with mkt_context(ctx):
+                        todo = self._mkt_unpublished(todo)
+                if not todo:
+                    continue
+                work = LaneCState(slots=dict(st.slots),
+                                  mkt_seen={k: dict(v) for k, v in ctx.seen(st).items()})
+                retry[kind] = {"todo": todo, "holders": _slot_holders(work, ctx), "ctx": ctx,
+                               "attempt": 0, "retry_at": 0.0, "until": int(until)}
+                queued += len(todo)
+                log.warning("marketcast: %d saved round(s) without a report (%s) — the "
+                            "offloaded publish run starts now, not at the next settlement "
+                            "(restart resume; in-window until block %d): %s", len(todo), kind,
+                            int(until), ", ".join(str(i["round_id"]) for i in todo))
+            return queued
+        except Exception as e:  # noqa: BLE001 — never reaches the weight loop
+            log.warning("marketcast: resume at start failed (%s) — the next settlement "
+                        "publishes, as before", e)
+            return 0
 
     def _mkt_publish_remote(self, todo: list, holders: dict) -> int:
         """Lease the MarketCast pod, publish every round of ``todo`` still
