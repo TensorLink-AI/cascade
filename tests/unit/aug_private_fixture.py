@@ -183,6 +183,143 @@ def write_private_strata(root: Path, categories: dict | None = None) -> Path:
     return root
 
 
+# Review P0 (2027-01-01, the end-to-end target-invariance check): toy
+# history-level maps that PASS the 12-29 single-draw leak test but whose
+# BUILT copy moves with the target through the production redraw loop, plus
+# honest single maps and composed recipes. Toys only: no real private
+# transform is in this repo.
+INVARIANCE_PLUGIN = '''
+import numpy as np
+
+
+def _hist(S, hist_len):
+    return S[:, :int(hist_len)]
+
+
+def inv_scale(S, rng, pool=(), hist_len=None):
+    a = float(rng.uniform(0.6, 1.6))
+    m = np.nanmean(_hist(S, hist_len), axis=1, keepdims=True)
+    return m + (S - m) * a, {"a": a}
+
+
+def inv_borrow(S, rng, pool=(), hist_len=None):
+    j = int(rng.integers(0, len(pool)))
+    h = S.shape[1] - int(hist_len)
+    P = np.asarray(pool.series(j, h), dtype=np.float64)
+    n = min(S.shape[1], P.shape[1])
+    w = float(rng.uniform(0.05, 0.3))
+    seg = np.full(S.shape, np.nan)
+    seg[:, S.shape[1] - n:] = P[:, P.shape[1] - n:]
+    return np.where(np.isfinite(seg), (1 - w) * S + w * seg, S), {"w": w, "j": j}
+
+
+# a composed recipe: steps, then a realism fix-up decided from the HISTORY
+# (a fixed number of internal draws, refuse when none is realistic)
+def _step_warp(S, rng, L):
+    a = float(rng.uniform(0.5, 2.0))
+    m = np.nanmean(S[:, :L], axis=1, keepdims=True)
+    return m + (S - m) * a
+
+
+def _step_noise(S, rng, L):
+    sd = np.nanstd(S[:, :L], axis=1, keepdims=True)
+    return S + rng.normal(0.0, 1.0, S.shape) * 0.05 * np.where(sd > 0, sd, 1.0)
+
+
+def _realistic(X, S, L):
+    lo, hi = np.nanmin(S[:, :L]), np.nanmax(S[:, :L])
+    span = hi - lo if hi > lo else 1.0
+    return np.nanmax(X[:, :L]) < hi + span and np.nanmin(X[:, :L]) > lo - span
+
+
+def inv_recipe(S, rng, pool=(), hist_len=None):
+    L = int(hist_len)
+    for _ in range(3):
+        X = _step_noise(_step_warp(S, rng, L), rng, L)
+        if _realistic(X, S, L):
+            return X, {"recipe": "warp+noise"}
+    raise ValueError("unrealistic")
+
+
+# ── the blind spot: each passes the 12-29 single-draw test ──
+def leak_raise(S, rng, pool=(), hist_len=None):
+    a = float(rng.uniform(0.5, 2.0))
+    H, Y = _hist(S, hist_len), S[:, int(hist_len):]
+    if a * np.nanmax(Y) > 1.3 * np.nanmax(H):       # reads the TARGET, then refuses
+        raise ValueError("unrealistic")
+    return S * a, {"a": a}
+
+
+def leak_inf(S, rng, pool=(), hist_len=None):
+    L = int(hist_len)
+    H = S[:, :L]
+    lo, hi = np.nanmin(H), np.nanmax(H)
+    c = float(rng.uniform(lo - 0.5 * (hi - lo), lo))
+    X = S.copy()
+    X[:, :L] = np.maximum(X[:, :L], c + 1e-9)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.log(np.where(X > c, X - c, 0.0)), {"c": c}   # -inf only in the target
+
+
+def leak_rng(S, rng, pool=(), hist_len=None):
+    a = float(rng.uniform(0.5, 2.0))
+    X = S if rng.random() < 0.5 else S * a           # identity = a history redraw
+    if np.nanmean(S[:, int(hist_len):]) > np.nanmean(_hist(S, hist_len)):
+        rng.random()                                 # target-keyed generator use
+    return X, {"a": a}
+
+
+def leak_partner(S, rng, pool=(), hist_len=None):
+    X, rec = inv_borrow(S, rng, pool, hist_len)
+    if np.nanmean(S[:, int(hist_len):]) > np.nanmean(_hist(S, hist_len)):
+        pool[0]                                      # a target-keyed partner read
+    return X, rec
+
+
+def leak_recipe(S, rng, pool=(), hist_len=None):
+    L = int(hist_len)
+    X = _step_noise(_step_warp(S, rng, L), rng, L)
+    # the realism fix-up reads the WHOLE output, target included: the
+    # framework then redraws the whole recipe
+    lo, hi = np.nanmin(S[:, :L]), np.nanmax(S[:, :L])
+    span = hi - lo if hi > lo else 1.0
+    if not (np.nanmax(X) < hi + 0.5 * span and np.nanmin(X) > lo - 0.5 * span):
+        raise ValueError("unrealistic")
+    return X, {"recipe": "warp+noise"}
+
+
+TRANSFORMS = [
+    {"name": "inv_scale", "fn": inv_scale, "history_levels": True},
+    {"name": "inv_borrow", "fn": inv_borrow, "needs_pool": True, "history_levels": True},
+    {"name": "inv_recipe", "fn": inv_recipe, "history_levels": True},
+    {"name": "leak_raise", "fn": leak_raise, "history_levels": True},
+    {"name": "leak_inf", "fn": leak_inf, "history_levels": True},
+    {"name": "leak_rng", "fn": leak_rng, "history_levels": True},
+    {"name": "leak_partner", "fn": leak_partner, "needs_pool": True, "history_levels": True},
+    {"name": "leak_recipe", "fn": leak_recipe, "history_levels": True},
+]
+'''
+
+INVARIANT_NAMES = ("inv_borrow", "inv_recipe", "inv_scale")
+LEAKY_NAMES = ("leak_inf", "leak_partner", "leak_raise", "leak_recipe", "leak_rng")
+
+
+def write_private_invariance(root: Path) -> Path:
+    """A private dir holding only :data:`INVARIANCE_PLUGIN`, every entry
+    test passing (so only the load-time invariance check decides)."""
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    (root / "inv.py").write_text(INVARIANCE_PLUGIN)
+    man = {"schema": "cascade-aug-private-manifest/1",
+           "transforms": {n: {"citation": "test", "params": {}, "entry_test": _test(True)}
+                          for n in (*INVARIANT_NAMES, *LEAKY_NAMES)}}
+    (root / "manifest.json").write_text(json.dumps(man))
+    for p in root.iterdir():
+        os.chmod(p, 0o600)
+    return root
+
+
 # Owner 2027-01-01 (review P0, the eligibility pools): the toy pool's
 # "disguise_pool" tags. "toy4" is the ONLY memory toy and goes to challenge
 # (a memory slot must fall back to a main transform); "toy0" (value)
