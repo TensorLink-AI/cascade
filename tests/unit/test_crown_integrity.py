@@ -256,6 +256,11 @@ def test_summary_line_has_no_names():
 # ── the lanes' disposition plumbing ────────────────────────────────────────
 
 
+def _failed(mech, why, action, **extra):
+    return {mech: {"mode": "enforce", "status": "fail", "why": list(why), "action": action,
+                   **extra}}
+
+
 def test_lane_b_apply_integrity_and_the_inconclusive_cap():
     from cascade.laneb_arch.disguise import apply_integrity
     from cascade.laneb_arch.stats import Verdict
@@ -264,17 +269,69 @@ def test_lane_b_apply_integrity_and_the_inconclusive_cap():
                 public_weight=0.5)
     keep, code = apply_integrity(v, {"action": "pass"}, prior_inconclusive=0, cap=3)
     assert keep is v and code == ""
-    blk, code = apply_integrity(v, {"action": "block", "reasons": ["lofo: x"]},
+    lofo = _failed("lofo", ["point_reversal: ['h3.1']"], "block",
+                   kinds={"point_reversal": ["h3.1"], "confidence": [], "drop": []})
+    blk, code = apply_integrity(v, {"action": "block", "checks": lofo,
+                                    "reasons": ["lofo: point_reversal: ['h3.1']"]},
                                 prior_inconclusive=0, cap=3)
     assert not blk.passed and blk.target_lcb == 0.05 and code == "integrity_block"
-    assert blk.guard_reason == "integrity: lofo: x" and blk.inconclusive == ""
-    inc, code = apply_integrity(v, {"action": "inconclusive", "reasons": ["coverage: y"]},
-                                prior_inconclusive=2, cap=3)
+    assert blk.guard_reason == "integrity: lofo_point" and blk.inconclusive == ""
+    cov = _failed("coverage", ["group h2.1: retained 12 < 30"], "inconclusive")
+    a = {"action": "inconclusive", "checks": cov,
+         "reasons": ["coverage: group h2.1: retained 12 < 30"]}
+    inc, code = apply_integrity(v, a, prior_inconclusive=2, cap=3)
     assert not inc.passed and inc.target_lcb is None and code == "integrity_inconclusive"
-    assert inc.inconclusive == "integrity: coverage: y" and inc.n_live == 900
-    cap, code = apply_integrity(v, {"action": "inconclusive", "reasons": ["coverage: y"]},
-                                prior_inconclusive=3, cap=3)
-    assert code == "integrity_block" and "inconclusive cap 3 reached" in cap.guard_reason
+    assert inc.inconclusive == "integrity: coverage" and inc.n_live == 900
+    cap, code = apply_integrity(v, a, prior_inconclusive=3, cap=3)
+    assert code == "integrity_block" and cap.guard_reason == "integrity: inconclusive_cap,coverage"
+    for x in (blk, inc, cap):
+        assert not CI.HIDDEN_LABEL_RE.search(x.guard_reason + x.inconclusive)
+
+
+def test_public_reason_is_typed_codes_only():
+    """Owner 2027-01-01 (leak fix): the signed / miner-visible integrity text
+    is a closed vocabulary of typed codes: no hidden group label, family name
+    or per-group count, whatever the (unsigned) reasons hold."""
+    c = _p({**ENF, "lofo_point_action": "block", "advantage_action": "block",
+            "min_retained": 30, "max_cluster_edge_share": 0.1})
+    cov = _cov(groups=("tsmix", "h2.1", "h0.0"))
+    cov["groups"]["h2.1"]["retained"] = 12
+    a = CI.assess(c, settlement=10, bar=0.03, passed=True, coverage=cov, exposure_=_exp(),
+                  lofo={"base_lcb": 0.05, "by_group": {"h3.1": 0.01, "tsmix": 0.04},
+                        "by_group_point": {"h3.1": -0.01, "tsmix": 0.05}},
+                  advantage={"source": {"max": 0.2}, "cluster": {"max": 0.9}})
+    assert any("h2.1" in r for r in a["reasons"]) and any("h3.1" in r for r in a["reasons"])
+    assert CI.reason_codes(a) == ["coverage", "lofo_point", "advantage"]
+    text = CI.public_reason(a)
+    assert text == "integrity: coverage,lofo_point,advantage"
+    assert not CI.HIDDEN_LABEL_RE.search(text) and "tsmix" not in text and "12" not in text
+    # not computed / the assessment failed / an unresolved or failed confirmation
+    nc = CI.assess(c, settlement=10, bar=0.03, passed=True, coverage=None, exposure_=_exp(),
+                   lofo={"error": "x"}, advantage=None)
+    assert CI.reason_codes(nc) == ["inconclusive:coverage", "inconclusive:lofo",
+                                   "inconclusive:advantage"]
+    assert CI.reason_codes({"error": "boom h1.2"}) == ["inconclusive:compute"]
+    assert CI.reason_codes({"action": "inconclusive", "checks": {},
+                            "reasons": ["compute_failure: KeyError"]}) == \
+        ["inconclusive:compute"]
+    assert CI.reason_codes({"action": "confirm", "checks": {}}) == ["inconclusive:confirm"]
+    drop = {"action": "block", "checks": _failed(
+        "lofo", ["drop: ['h0.0']"], "confirm",
+        kinds={"point_reversal": [], "confidence": [], "drop": ["h0.0"]}),
+        "confirm": {"status": "failed", "action": "block", "excluded": ["h1.0"]}}
+    assert CI.public_reason(drop) == "integrity: lofo_drop,confirm"
+    un = {**drop, "action": "inconclusive",
+          "confirm": {"status": "unavailable", "action": "inconclusive", "why": "1 < 2 h9.9"}}
+    assert CI.public_reason(un) == "integrity: lofo_drop,inconclusive:confirm"
+    rg = {"action": "block", "checks": _failed("real_guard", ["real-data guard LCB"], "block")}
+    assert CI.public_reason(rg) == "integrity: real_guard"
+    # a shadow check's failure never names the enforced disposition
+    sh = {"action": "block", "checks": {
+        **_failed("advantage", ["one cluster"], "block"),
+        "coverage": {"mode": "shadow", "status": "fail", "why": ["group h2.1"],
+                     "action": "inconclusive"}}}
+    assert CI.public_reason(sh) == "integrity: advantage"
+    assert set(CI.reason_codes(a)) <= CI.REASON_CODES
 
 
 def test_lane_d_folds_hold_requeue_cap_and_the_unsigned_block(monkeypatch, tmp_path):
