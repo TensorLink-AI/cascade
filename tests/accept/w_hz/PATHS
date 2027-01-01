@@ -116,3 +116,14 @@ cascade/shared/config/lane_d.py
 cascade/shared/netconfig_bounds.py
 docs/LANE_D.md
 tests/accept/w5k/README.md
+# Owner 2027-01-01: lane D report privacy ([lane_d] report_privacy_from_block,
+# default off): opaque hidden-copy ids, public-extensions allowlist, the signed
+# private-sidecar commitment; every satellite checker pays the reports unchanged
+tests/accept/w_hz/test_lane_d_report_privacy.py
+tests/unit/test_lane_d_privacy.py
+cascade/validator/lane_d_privacy.py
+cascade/validator/lane_d.py
+cascade/validator/lane_d_report.py
+cascade/shared/config/lane_d.py
+cascade/shared/netconfig_bounds.py
+docs/LANE_D.md
