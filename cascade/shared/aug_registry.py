@@ -735,6 +735,60 @@ def target_invariance_set(ts: Sequence[Transform], *, trials: int = 32, seed: in
     return sorted(found)
 
 
+def _sub_target(w: Mapping, kind: int, rng: np.random.Generator, zero: bool) -> dict:
+    hist = np.asarray(w["history"], dtype=np.float64)
+    tgt = np.asarray(w["target"], dtype=np.float64)
+    flat = tgt.ndim == 1
+    H, Y = (hist.reshape(1, -1), tgt.reshape(1, -1)) if flat else (hist, tgt)
+    Y2 = np.zeros_like(Y) if zero else _substitute(Y, H, kind, rng)
+    return {**w, "target": Y2[0] if flat else Y2}
+
+
+def builder_invariance(build: Callable[[list], Sequence[Mapping]],
+                       make_parents: Callable[[np.random.Generator], list], *,
+                       trials: int = 8, seed: int = 20270101, stop_first: bool = False
+                       ) -> list[str]:
+    """:func:`target_invariance_set`'s rule on ANY copy builder (review P0
+    follow-up, 2027-01-01: the public-family paths, lane D disguise families,
+    lane D aug guard, lane B augment): ``build(windows)`` returns copies with
+    ``"parent"``, ``"aug_family"`` and ``"history"``; ``make_parents(rng)``
+    the parents. Each trial builds once on the parents and once per target
+    substitution of EVERY parent (the three :func:`_substitute` kinds, and
+    all-zero targets on a random subset, which target checks drop). A
+    substituted build may only LOSE copies: every (parent, family) copy it
+    makes must be one the original build made (``"assignment"``) with the
+    same history (``"history"``). ``"no_copy"`` when no trial built any."""
+    rng = np.random.default_rng(seed)
+    found: set[str] = set()
+    ran = 0
+    for _k in range(int(trials)):
+        ws = make_parents(rng)
+        base = {(str(w["parent"]), str(w["aug_family"])): w for w in build(list(ws))}
+        ran += bool(base)
+        subs = [[_sub_target(w, kind, rng, False) for w in ws] for kind in range(3)]
+        zero = rng.random(len(ws)) < 0.5
+        subs.append([_sub_target(w, 0, rng, bool(z)) if z else dict(w)
+                     for w, z in zip(ws, zero, strict=True)])
+        for sub in subs:
+            why = None
+            for c in build(sub):
+                v = base.get((str(c["parent"]), str(c["aug_family"])))
+                if v is None:
+                    why = "assignment"
+                    break
+                if not np.array_equal(np.asarray(v["history"]), np.asarray(c["history"]),
+                                      equal_nan=True):
+                    why = "history"
+                    break
+            if why is not None:
+                found.add(why)
+                if stop_first:
+                    return [why]
+    if ran == 0:
+        found.add("no_copy")
+    return sorted(found)
+
+
 def history_only(transforms: Mapping[str, Transform], names: Sequence[str]) -> None:
     """Owner 2026-12-29 (the hidden disguises): refuse any transform that does
     not DECLARE history-only levels (``"history_levels": True``: every
@@ -1136,7 +1190,7 @@ __all__ = ["CATEGORY_KEY", "CHALLENGE_POOL", "MAIN_POOL", "MANIFEST_NAME", "MANI
            "categories", "copy_rng", "pool_commitment", "pool_tagged", "pool_tags",
            "dir_sha256", "INVARIANCE_CODES", "LEAK_TEST_MAX_DRAWS",
            "LEAK_TEST_MIN_FINITE_HISTORY", "leaks_target", "target_invariance",
-           "target_invariance_set", "disguise_pool",
+           "target_invariance_set", "builder_invariance", "disguise_pool",
            "draw_transforms", "entry_passes",
            "hidden_draws", "hidden_strata_draws", "history_only", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",

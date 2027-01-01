@@ -164,7 +164,10 @@ def build_aug_windows(parents: Sequence[Mapping], *, block_hash: str, n: int,
                       levels: str = "history") -> list[dict]:
     """Up to ``n`` aug windows (``window_id`` order), one per parent: the
     parents (the kept public windows) in :func:`parent_rank` order until
-    ``n`` are built (a parent no family can copy is skipped). The ``tsmix``
+    ``n`` are built (a parent no family can copy is skipped; a draw dropped
+    on its TARGET ends that parent's copy and counts toward ``n``, never
+    moving on to the next family or parent: review P0 follow-up,
+    2027-01-01). The ``tsmix``
     partners are the other parents of the same dataset and channel count
     (whole windows, history cut to ``max_history``). Deterministic in
     (parents, block hash, n, families, max_history, levels); ``levels``:
@@ -179,8 +182,9 @@ def build_aug_windows(parents: Sequence[Mapping], *, block_hash: str, n: int,
         if c is not None:
             groups.setdefault((*dataset_key(w), c), []).append(w)
     out = []
+    used = 0                  # copies made + target-check drops (the slots used)
     for p in sorted(parents, key=lambda w: parent_rank(block_hash, str(w["window_id"]))):
-        if len(out) >= int(n):
+        if used >= int(n):
             break
         pid = str(p["window_id"])
         h = int(np.shape(p["target"])[-1])
@@ -193,11 +197,19 @@ def build_aug_windows(parents: Sequence[Mapping], *, block_hash: str, n: int,
                              if _series_id(q) != sid], max_history)
         for fam in T.family_order(families, np.random.default_rng(_seed(block_hash, pid,
                                                                           "order"))):
+            ev: list = []
             made = T.make_copy(fam, S, L, np.random.default_rng(_seed(block_hash, pid, fam)),
                                pool, min_finite_history=MIN_FINITE_HISTORY,
-                               max_draws=MAX_DRAWS, levels=levels)
+                               max_draws=MAX_DRAWS, levels=levels, trace=ev)
             if made is None:
+                if T.dropped(ev):
+                    # review P0 follow-up (2027-01-01): a target-check drop
+                    # ends this parent's copy (never the next family) and
+                    # uses up its slot
+                    used += 1
+                    break
                 continue
+            used += 1
             hist, tgt, _rec = made
             if np.ndim(p["history"]) == 1:
                 hist, tgt = hist[0], tgt[0]
