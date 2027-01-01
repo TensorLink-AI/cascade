@@ -202,6 +202,12 @@ def inv_scale(S, rng, pool=(), hist_len=None):
     return m + (S - m) * a, {"a": a}
 
 
+def inv_mul(S, rng, pool=(), hist_len=None):
+    # honest; an all-zero target stays zero, so the target check DROPS it
+    a = float(rng.uniform(0.5, 2.0))
+    return S * a, {"a": a}
+
+
 def inv_borrow(S, rng, pool=(), hist_len=None):
     j = int(rng.integers(0, len(pool)))
     h = S.shape[1] - int(hist_len)
@@ -290,6 +296,7 @@ def leak_recipe(S, rng, pool=(), hist_len=None):
 
 TRANSFORMS = [
     {"name": "inv_scale", "fn": inv_scale, "history_levels": True},
+    {"name": "inv_mul", "fn": inv_mul, "history_levels": True},
     {"name": "inv_borrow", "fn": inv_borrow, "needs_pool": True, "history_levels": True},
     {"name": "inv_recipe", "fn": inv_recipe, "history_levels": True},
     {"name": "leak_raise", "fn": leak_raise, "history_levels": True},
@@ -300,7 +307,7 @@ TRANSFORMS = [
 ]
 '''
 
-INVARIANT_NAMES = ("inv_borrow", "inv_recipe", "inv_scale")
+INVARIANT_NAMES = ("inv_borrow", "inv_mul", "inv_recipe", "inv_scale")
 LEAKY_NAMES = ("leak_inf", "leak_partner", "leak_raise", "leak_recipe", "leak_rng")
 
 

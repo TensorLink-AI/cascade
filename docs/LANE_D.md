@@ -892,7 +892,15 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   target-validity check may drop a copy, never cause a redraw). The old
   single-draw test skipped any trial where a draw failed, so a transform
   whose failures or generator use depended on the target passed it. The
-  registry refuses every other transform for a history-level build. Fewer eligible transforms than `disguise_hidden_k`
+  registry refuses every other transform for a history-level build. The
+  builder keeps the same rule across transforms (2027-01-01, both lanes):
+  a draw dropped on its target ENDS that parent's copy for the seed and
+  uses that transform's slot; it never moves the parent on to the next
+  transform (it used to), so neither which transform disguises a parent
+  nor any later parent's assignment depends on a target. Only a
+  history-determined miss (the transform does not apply, or its draws run
+  out) moves on. `aug_registry.target_invariance_set` checks a
+  multi-transform build end to end. Fewer eligible transforms than `disguise_hidden_k`
   fails closed (`hidden pool short`), never a smaller draw. In shadow with
   no hidden draw nothing is scored. Accepted risk (owner 2026-12-29): the
   private transform code and the drawn names / seeds live on our own lane D

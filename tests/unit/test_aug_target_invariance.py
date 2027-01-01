@@ -265,3 +265,185 @@ def test_the_check_covers_both_lanes_copy_rules():
 
     assert {LD.MIN_FINITE_HISTORY, LB.MIN_FINITE_HISTORY} <= set(R.LEAK_TEST_MIN_FINITE_HISTORY)
     assert LD.MAX_DRAWS == LB.MAX_DRAWS == R.LEAK_TEST_MAX_DRAWS
+
+
+# ── multi-transform builds (review P0 follow-up, 2027-01-01) ─────────────────
+#
+# build_copies used to move a parent whose draw was DROPPED on its target to
+# the next transform, so which transform disguised a parent depended on the
+# parent's target. A target-check drop now ends that parent's copy for the
+# seed and uses the transform's slot.
+
+
+def _mul(S, rng, pool=(), hist_len=None):
+    a = float(rng.uniform(0.5, 2.0))
+    return S * a, {"a": a}
+
+
+def _add(S, rng, pool=(), hist_len=None):
+    sd = np.nanstd(S[:, :int(hist_len)])
+    return S + sd * float(rng.uniform(0.2, 0.5)), {}
+
+
+def _pair():
+    a = R.Transform(name="toy_a", origin="private", fn=_mul, history_levels=True)
+    b = R.Transform(name="toy_b", origin="private", fn=_add, history_levels=True)
+    return {"toy_a": a, "toy_b": b}
+
+
+def _multi(reg, parents, *, n_per, trace=None):
+    return R.build_copies(parents, transforms=[{"name": "toy_a", "seed": "a" * 64},
+                                               {"name": "toy_b", "seed": "b" * 64}],
+                          registry_of=reg, seed="c" * 64, n_per=n_per,
+                          horizon_of=lambda w: int(np.shape(w["target"])[-1]),
+                          max_history=None, min_finite_history=32, max_draws=16,
+                          dataset_key=lambda w: ("d",), series_id=lambda w: w["series_id"],
+                          label="t", levels="history", trace=trace)
+
+
+def test_a_target_drop_ends_the_parents_copy_never_the_next_transform():
+    reg = _pair()
+    L, h = 300, 24
+    Y = 50 + np.random.default_rng(0).normal(0, 1, (1, L + h))
+    Y0 = Y.copy()
+    Y0[:, L:] = 0.0
+    assert [w["aug_family"] for w in _multi(reg, [_window(0, Y, L)], n_per=1)] == ["toy_a"]
+    tr: list = []
+    assert _multi(reg, [_window(0, Y0, L)], n_per=1, trace=tr) == []   # was ["toy_b"]
+    assert [(n, ev[-1][0]) for _p, n, ev in tr] == [("toy_a", "drop")]
+
+
+def test_a_drop_uses_its_slot_so_later_parents_keep_their_transform():
+    reg = _pair()
+    L, h = 300, 24
+    rng = np.random.default_rng(1)
+    ys = [50 + rng.normal(0, 1, (1, L + h)) for _ in range(8)]
+    base = _multi(reg, [_window(i, y, L) for i, y in enumerate(ys)], n_per=4)
+    fam = {w["parent"]: w["aug_family"] for w in base}
+    zs = [y.copy() for y in ys]
+    for i in (0, 3, 5):
+        zs[i][:, L:] = 0.0
+    sub = _multi(reg, [_window(i, y, L) for i, y in enumerate(zs)], n_per=4)
+    got = {w["parent"]: w["aug_family"] for w in sub}
+    assert set(got) <= set(fam)
+    assert all(got[p] == fam[p] for p in got)                  # never a different transform
+    assert any(fam[f"d:{i}"] == "toy_a" and f"d:{i}" not in got for i in (0, 3, 5))
+    for w, v in zip(sorted(sub, key=lambda w: w["parent"]),
+                    sorted([w for w in base if w["parent"] in got], key=lambda w: w["parent"]),
+                    strict=True):
+        assert np.array_equal(w["history"], v["history"], equal_nan=True)
+
+
+def test_a_history_determined_miss_still_moves_on():
+    reg = _pair()
+    reg["toy_a"] = R.Transform(name="toy_a", origin="private", fn=_mul, history_levels=True,
+                               min_length=10_000)                  # never applies
+    L, h = 300, 24
+    Y = 50 + np.random.default_rng(2).normal(0, 1, (1, L + h))
+    assert [w["aug_family"] for w in _multi(reg, [_window(0, Y, L)], n_per=1)] == ["toy_b"]
+
+
+def test_the_multi_transform_check_catches_the_old_fallthrough(monkeypatch):
+    # the pre-fix builder (a drop moved on to the next transform) fails the
+    # multi-transform check on an honest pair; the fixed one passes
+    ts = list(_pair().values())
+    assert R.target_invariance_set(ts, trials=16) == []
+    fixed = R.build_copies
+
+    def old(parents, **kw):
+        out = []
+        for p in parents:
+            for d in kw["transforms"]:
+                got = fixed([p], **{**kw, "transforms": [d], "n_per": 1})
+                if got:
+                    out += got
+                    break
+        return out
+
+    monkeypatch.setattr(R, "build_copies", old)
+    assert "assignment" in R.target_invariance_set(ts, trials=16)
+
+
+def test_multi_transform_builds_of_honest_toys_and_recipes_are_invariant():
+    ts = [_raw(n) for n in INVARIANT_NAMES]
+    assert R.target_invariance_set(ts) == []
+    assert R.target_invariance_set([R.PUBLIC["tsmix"], R.PUBLIC["tirex"], _raw("inv_mul")],
+                                   trials=16) == []
+
+
+def test_a_leaky_member_fails_the_multi_transform_check():
+    assert R.target_invariance_set([_raw("inv_scale"), _raw("leak_raise")], trials=16)
+
+
+def _copies_by_parent(wins):
+    out = {}
+    for w in wins:
+        assert w["parent"] not in out                  # one copy per parent per seed
+        out[w["parent"]] = w
+    return out
+
+
+def _zeroed(ws, every=2):
+    out = []
+    for i, w in enumerate(ws):
+        w = dict(w)
+        if i % every == 1:
+            w["target"] = np.zeros_like(np.asarray(w["target"], dtype=np.float64))
+        out.append(w)
+    return out
+
+
+def _check_lane(base, sub):
+    a, b = _copies_by_parent(base), _copies_by_parent(sub)
+    assert set(b) <= set(a)
+    for p, w in b.items():
+        assert w["aug_family"] == a[p]["aug_family"] and w["window_id"] == a[p]["window_id"]
+        assert np.array_equal(np.asarray(w["history"]), np.asarray(a[p]["history"]),
+                              equal_nan=True)
+    assert set(a) - set(b)                             # some zeroed parents were dropped
+
+
+def test_lane_d_hidden_copies_never_move_to_another_transform(tmp_path):
+    from cascade.shared.config.lane_d import parse_lane_d
+    from cascade.validator import lane_d_disguise as LD
+
+    from .aug_private_fixture import SALT
+    from .test_disguise_public_draw import _parents
+
+    d = write_private_invariance(tmp_path / "p").resolve()
+    cfg = parse_lane_d({"public_weight": 0.5, "disguise_mode": "enforce",
+                        "disguise_families": ["tsmix", "tirex"], "disguise_hidden_k": 4,
+                        "aug_private_dir": str(d)})
+    from cascade.shared import disguise_hidden as HD
+
+    h, why = HD.plan(cfg, block_hash="0x" + "1" * 64, seeds=1, lane="lane_d",
+                     env={R.SALT_ENV: SALT})
+    assert why == ""
+    ps = _parents()
+    kw = {"block_hash": "0x" + "1" * 64, "per_family": 0, "families": (),
+          "max_history": 4096, "hidden": h}
+    _check_lane(LD.build_disguised_windows(ps, **kw),
+                LD.build_disguised_windows(_zeroed(ps), **kw))
+
+
+def test_lane_b_hidden_copies_never_move_to_another_transform(tmp_path):
+    from dataclasses import replace
+
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.config import ArchConfig
+    from cascade.shared import disguise as D
+    from cascade.shared import disguise_hidden as HD
+
+    from .aug_private_fixture import SALT
+    from .test_disguise_public_draw import _pubwin
+
+    d = write_private_invariance(tmp_path / "p").resolve()
+    cfg = replace(ArchConfig(), aug_private_dir=str(d), disguise_hidden_k=4)
+    h, why = HD.plan(cfg, block_hash="0x" + "2" * 64, seeds=1, lane="lane_b",
+                     env={R.SALT_ENV: SALT})
+    assert why == ""
+    rng = np.random.default_rng(4)
+    pool = [_pubwin(i, rng) for i in range(80)]
+    kw = {"taken": set(), "seed": 7, "block_hash": "0x" + "2" * 64, "settlement": 900,
+          "families": (), "per_family": D.ALL_WINDOWS, "horizon": 16, "hidden": h}
+    _check_lane(DR.build_windows(pool, **kw), DR.build_windows(_zeroed(pool), **kw))
