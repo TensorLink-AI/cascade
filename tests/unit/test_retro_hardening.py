@@ -182,7 +182,8 @@ def test_the_proof_fetches_the_kings_afresh_and_closes_its_chain(tmp_path, monke
     real_build = d._retro_build
 
     def build(pp, cc, rr):
-        seen.append(sorted(x.name for x in (work / "retro_entries").iterdir()))
+        seen.append(sorted(x.name for x in (work / "retro_entries").iterdir()
+                           if not x.name.startswith(".")))   # 2027-01-01: the .intact sidecar
         return real_build(pp, cc, rr)
 
     d._retro_build = build

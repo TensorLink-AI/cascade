@@ -1164,8 +1164,10 @@ def test_n3_the_boundary_sweeps_job_dirs_and_bounds_the_entries_cache(tmp_path, 
     (ent / names["2"] / "weights.safetensors").write_bytes(b"\0" * 1000)
     os.utime(ent / names["2"], (900, 900))
     D._touch_used(ent / names["2"])
+    assert not (ent / names["2"] / D.ENTRY_USED).exists()   # 2027-01-01: beside, never in
     d._disk_hygiene()
-    assert sorted(x.name[0] for x in ent.iterdir()) == ["1", "2", "c", "d"]
+    assert sorted(x.name[0] for x in ent.iterdir() if not x.name.startswith(".")) \
+        == ["1", "2", "c", "d"]
 
 
 def test_n4_a_reservation_shrinks_as_its_bytes_land(tmp_path, monkeypatch):
