@@ -27,19 +27,29 @@ from cascade.shared.lane_b import LaneBState
 REF = "f" * 64
 # a small "public checkpoint": 5 layers + embedding, ~0.25M elements
 EXT_SHAPES = {f"transformer.layers.{i}.w{j}": s for i in range(5)
-              for j, s in enumerate(((192, 96), (96, 160)))}
+              for j, s in enumerate(((192, 96), (96, 160), (288, 96)))}   # w2 = fused QKV
 EXT_SHAPES |= {"embed.weight": (256, 64), "norm.scale": (4096,), "rope.mask": (64, 64)}
 
 
 # ── synthetic checkpoints ───────────────────────────────────────────────────
 
 
+def _raw(a, dtype: str) -> bytes:
+    a = np.asarray(a)
+    if dtype == "BF16":
+        return (a.astype("<f4").view(np.uint32) >> 16).astype("<u2").tobytes()
+    return a.astype({"F32": "<f4", "F16": "<f2", "I8": "i1", "F64": "<f8"}[dtype]).tobytes()
+
+
 def _write_st(path: Path, tensors: dict) -> list[tuple]:
-    """Write F32 safetensors; returns ``[(name, shape, abs offset, raw)]``."""
+    """Write safetensors (a value may be ``(array, dtype)``; default F32);
+    returns ``[(name, shape, abs offset, raw)]``."""
     header, blobs, off, spans = {}, [], 0, []
     for name in sorted(tensors):
-        raw = np.asarray(tensors[name], dtype="<f4").tobytes()
-        header[name] = {"dtype": "F32", "shape": list(np.shape(tensors[name])),
+        v = tensors[name]
+        arr, dt = v if isinstance(v, tuple) else (v, "F32")
+        raw = _raw(arr, dt)
+        header[name] = {"dtype": dt, "shape": list(np.shape(arr)),
                         "data_offsets": [off, off + len(raw)]}
         blobs.append(raw)
         spans.append((name, off, raw))
@@ -146,18 +156,35 @@ def _side_copy(ext: dict, d: float, seed: int = 7) -> dict:
 
 # ── rule 1 ──────────────────────────────────────────────────────────────────
 
+LAYERS = [k for k in EXT_SHAPES if "layers" in k] + ["embed.weight"]
+
+
+def _kinds(v) -> set:
+    return {(r["kind"], r["metric"]) for r in v.weights["matches"]}
+
 
 def test_a_fine_tune_at_d_0_1_is_caught(world):
     e = _entry(world.root, "e1", _side_copy(world.ext, 0.1))
     v = X.screen_entry(e, world.reg, world.store)
     assert v.flagged and v.verdict == "external_weights"
     m = v.weights["models"]["pub/Tiny-5M"]
-    assert m["ext_share"] >= X.MODEL_SHARE and m["direct"] == 11
+    assert m["ext_share"] >= X.MODEL_SHARE and m["kinds"] == {"same": len(LAYERS)}
     assert "model_share:pub/Tiny-5M" in v.weights["why"]
     assert all(abs(r["d"] - 0.1) < 1e-3 for r in v.weights["matches"])
     rec = v.record(mode="shadow")
     assert rec["verdict"] == "external_weights" and not rec["refused"] and rec["code"] == ""
     json.dumps(rec, allow_nan=False)
+
+
+def test_a_perturbed_copy_at_d_0_25_and_a_resubmission_under_a_new_digest(world):
+    side = _side_copy(world.ext, 0.25, seed=21)
+    a = X.screen_entry(_entry(world.root, "n1", side), world.reg, world.store)
+    # the same weights again, renamed, in a new entry (a new digest)
+    b = X.screen_entry(_entry(world.root, "n2", {f"renamed_{i}": side[k]
+                                                  for i, k in enumerate(LAYERS)}),
+                       world.reg, world.store)
+    assert a.flagged and b.flagged
+    assert all(r["d"] <= 0.2501 for r in a.weights["matches"])
 
 
 def test_an_independent_model_at_d_about_1_is_not_flagged(world):
@@ -170,8 +197,9 @@ def test_an_independent_model_at_d_about_1_is_not_flagged(world):
     v = X.screen_entry(_entry(world.root, "e2", side), world.reg, world.store)
     assert not v.flagged and v.verdict == "clear"
     assert v.weights["matched_entry_elems"] == 0
-    assert v.weights["candidates"] > 0                   # same shapes and norms: compared
-    assert v.weights["min_unmatched_d"] > 1.0            # ~sqrt(2): independent
+    assert v.weights["candidates"] > 0                   # same shapes: compared
+    near = v.weights["nearest_unmatched"]
+    assert near["d"] > 0.9 and near["scaled"] > 0.9 and near["rows"] > 0.9
 
 
 def test_constant_and_initialised_tensors_are_ignored(world):
@@ -190,47 +218,142 @@ def test_constant_and_initialised_tensors_are_ignored(world):
 
 def test_a_transposed_copy_is_caught(world):
     rng = np.random.default_rng(3)
-    side = {k + ".T": _rel(v.T.copy(), 0.1, rng) for k, v in world.ext.items()
-            if "layers" in k or k == "embed.weight"}
+    side = {k + ".T": _rel(world.ext[k].T.copy(), 0.1, rng) for k in LAYERS}
     v = X.screen_entry(_entry(world.root, "e4", side), world.reg, world.store)
-    assert v.flagged
-    assert all(r["transposed"] and r["kind"] == "direct" for r in v.weights["matches"])
+    assert v.flagged and {k for k, _m in _kinds(v)} == {"transposed"}
+    # a SQUARE matrix transposed keeps its shape: the transposed view is tried too
+    files = _Files()
+    sq = {f"s{i}": _trained(rng, (128, 128), 0.05) for i in range(3)}
+    reg = _registry(world.root / "sq", {"pub/Sq": sq}, files)
+    side = {k: _rel(a.T.copy(), 0.05, rng) for k, a in sq.items()}
+    v = X.screen_entry(_entry(world.root, "sqT", side), reg,
+                       X.TensorStore(world.root / "sqc", fetch=files))
+    assert v.flagged and {k for k, _m in _kinds(v)} == {"transposed"}
 
 
-def test_a_permuted_copy_is_caught_by_the_spectrum(world):
+def test_a_permuted_copy_is_caught_by_the_spectrum_and_the_recovered_permutation(world):
     rng = np.random.default_rng(4)
     side = {}
-    for k, a in world.ext.items():
-        if "layers" in k or k == "embed.weight":
-            p = a[rng.permutation(a.shape[0])][:, rng.permutation(a.shape[1])]
-            side[k] = _rel(p, 0.01, rng)
+    for k in LAYERS:
+        a = world.ext[k]
+        p = a[rng.permutation(a.shape[0])][:, rng.permutation(a.shape[1])]
+        side[k] = _rel(p, 0.01, rng)
     v = X.screen_entry(_entry(world.root, "e5", side), world.reg, world.store)
-    assert v.flagged
-    kinds = {r["kind"] for r in v.weights["matches"]}
-    assert kinds == {"permuted"}
-    assert all(r["d"] < 0.05 for r in v.weights["matches"])  # d under the recovered permutation
+    assert v.flagged and _kinds(v) == {("same", "permuted")}
+    assert all(r["d"] < 0.05 and r["spectral"] <= X.SPECTRAL_TOL for r in v.weights["matches"])
 
 
 def test_an_independent_matrix_with_the_same_spectrum_is_not_a_permutation(world):
     """The spectrum only selects: U' diag(s) V'^T has EXACTLY the spectrum of
-    the public matrix and is not a copy of it."""
+    the public matrix and no permutation brings it close (what the real
+    honest entries showed: unrelated attention matrices within 0.02)."""
     rng = np.random.default_rng(12)
     side = {}
-    for k, a in world.ext.items():
-        if a.ndim != 2 or k == "rope.mask":
-            continue
-        u, sv, vt = np.linalg.svd(a.astype(np.float64), full_matrices=False)
+    for k in LAYERS:
+        a = world.ext[k]
+        _u, sv, _vt = np.linalg.svd(a.astype(np.float64), full_matrices=False)
         q1, _ = np.linalg.qr(rng.standard_normal((a.shape[0], sv.size)))
         q2, _ = np.linalg.qr(rng.standard_normal((a.shape[1], sv.size)))
         side[k] = ((q1 * sv) @ q2.T).astype(np.float32)
     v = X.screen_entry(_entry(world.root, "e5b", side), world.reg, world.store)
     assert not v.flagged and v.weights["matched_entry_elems"] == 0
-    assert X.perm_distance(side["embed.weight"].astype(np.float64),
-                           world.ext["embed.weight"].astype(np.float64)) > 0.5
+    assert v.weights["nearest_unmatched"]["permuted"] > 0.5
+
+
+@pytest.mark.parametrize("dtype", ["BF16", "F16", "F64"])
+def test_a_reduced_or_widened_precision_copy_is_caught(world, dtype):
+    side = {k: (world.ext[k], dtype) for k in LAYERS}
+    v = X.screen_entry(_entry(world.root, f"p{dtype}", side), world.reg, world.store)
+    assert v.flagged and all(r["d"] < 0.01 for r in v.weights["matches"])
+
+
+def test_an_int8_copy_quantised_per_row_is_caught(world):
+    side, scales = {}, {}
+    for k in LAYERS:
+        a = world.ext[k]
+        s_ = np.abs(a).max(1, keepdims=True) / 127.0
+        side[k] = (np.round(a / s_), "I8")
+        scales[k + ".scale"] = s_.astype(np.float32)          # tiny: below MIN_ELEMS
+    v = X.screen_entry(_entry(world.root, "q8", side | scales), world.reg, world.store)
+    assert v.flagged and {m for _k, m in _kinds(v)} <= {"rows", "scaled"}
+
+
+def test_a_scaled_and_a_negated_copy_are_caught(world):
+    side = {k + ".x3": (3.0 * world.ext[k]).astype(np.float32) for k in LAYERS[:8]}
+    side |= {k + ".neg": (-world.ext[k]).astype(np.float32) for k in LAYERS[8:]}
+    v = X.screen_entry(_entry(world.root, "sc", side), world.reg, world.store)
+    assert v.flagged and {m for _k, m in _kinds(v)} <= {"scaled", "rows", "cols"}
+
+
+def test_reshaped_and_flattened_copies_are_caught(world):
+    side = {}
+    for i, k in enumerate(LAYERS):
+        a = _rel(world.ext[k], 0.05, np.random.default_rng(i))
+        side[k] = a.reshape(-1) if i % 2 else a.reshape(a.shape[0] // 2, a.shape[1] * 2)
+    v = X.screen_entry(_entry(world.root, "rs", side), world.reg, world.store)
+    assert v.flagged and {k for k, _m in _kinds(v)} == {"reshaped"}
+
+
+def test_a_fused_weight_split_across_differently_named_tensors_is_caught(world):
+    rng = np.random.default_rng(8)
+    side = {}
+    for i in range(5):
+        qkv = _rel(world.ext[f"transformer.layers.{i}.w2"], 0.1, rng)
+        for j, part in enumerate(np.split(qkv, 3, 0)):        # q, k, v (96 x 96 each)
+            side[f"attn{i}.{'qkv'[j]}_proj"] = part
+        w0 = _rel(world.ext[f"transformer.layers.{i}.w0"], 0.1, rng)
+        side[f"mlp{i}.a"], side[f"mlp{i}.b"] = np.split(w0, 2, 1)   # column halves
+        side[f"w1_{i}"] = _rel(world.ext[f"transformer.layers.{i}.w1"], 0.1, rng)
+    v = X.screen_entry(_entry(world.root, "sp", side), world.reg, world.store)
+    assert v.flagged
+    kinds = {k for k, _m in _kinds(v)}
+    assert "split" in kinds
+    splits = [r for r in v.weights["matches"] if r["kind"] == "split"]
+    assert {r["block"][:2] for r in splits} == {"r3", "c2"}
+
+
+def test_layers_stacked_into_one_tensor_are_caught(world):
+    rng = np.random.default_rng(9)
+    side = {"bank_w0": np.stack([_rel(world.ext[f"transformer.layers.{i}.w0"], 0.1, rng)
+                                 for i in range(4)]),           # (4, 192, 96)
+            "bank_w1": np.concatenate([_rel(world.ext[f"transformer.layers.{i}.w1"], 0.1, rng)
+                                       for i in range(4)], 1),  # (96, 640)
+            "bank_w2": np.concatenate([_rel(world.ext[f"transformer.layers.{i}.w2"], 0.1, rng)
+                                       for i in range(4)], 0)}  # (1152, 96)
+    v = X.screen_entry(_entry(world.root, "st", side), world.reg, world.store)
+    assert v.flagged and {k for k, _m in _kinds(v)} == {"stacked"}
+    assert v.weights["models"]["pub/Tiny-5M"]["ext_share"] >= 0.5
+
+
+def test_a_whole_model_shipped_but_unused_is_refused_all_the_same(world):
+    """Usage never matters: the weights alone decide (the code never
+    references ``unused.*``)."""
+    side = {f"unused.{k}": v for k, v in world.ext.items()}
+    e = _entry(world.root, "un", {}, extra=side)
+    assert "unused" not in (e / "model" / "__init__.py").read_text()
+    v = X.screen_entry(e, world.reg, world.store)
+    assert v.flagged and v.weights["models"]["pub/Tiny-5M"]["ext_share"] > 0.9
+
+
+def test_a_low_rank_refactor_u_at_v_is_caught(tmp_path):
+    files = _Files()
+    rng = np.random.default_rng(31)
+    low = {f"l{i}": ((rng.standard_normal((256, 24)) @ rng.standard_normal((24, 192)))
+                     * 0.01).astype(np.float32) for i in range(4)}
+    reg = _registry(tmp_path, {"pub/Low": low}, files)
+    side = {}
+    for i, w in enumerate(low.values()):
+        u, sv, vt = np.linalg.svd(w.astype(np.float64), full_matrices=False)
+        side[f"f{i}.down"] = (u[:, :32] * sv[:32]).astype(np.float32)     # (256, 32)
+        side[f"f{i}.up"] = vt[:32].astype(np.float32)                     # (32, 192)
+    v = X.screen_entry(_entry(tmp_path, "lr", side), reg,
+                       X.TensorStore(tmp_path / "c", fetch=files))
+    assert v.flagged and {k for k, _m in _kinds(v)} == {"factorised"}
+    assert all(r["rank"] == 32 for r in v.weights["matches"])
 
 
 def test_a_small_copied_auxiliary_head_is_not_flagged(world):
-    # one 96x160 matrix of the public model (15k of its ~250k elements) copied
+    # one 96x160 matrix of the public model (15k of its ~390k elements) copied
     side = {"aux.w": world.ext["transformer.layers.0.w1"]}
     v = X.screen_entry(_entry(world.root, "e6", side), world.reg, world.store)
     assert v.weights["matched_entry_elems"] == 96 * 160
@@ -250,10 +373,17 @@ def test_one_million_matched_entry_elements_flag_a_large_model(tmp_path):
     assert v.weights["models"]["pub/Big"]["ext_share"] < X.MODEL_SHARE
 
 
-def test_the_norm_prefilter_never_fetches_a_far_tensor(world):
-    side = {k: (10.0 * v).astype(np.float32) for k, v in world.ext.items() if "layers" in k}
-    v = X.screen_entry(_entry(world.root, "e8", side), world.reg, world.store)
-    assert not v.flagged and v.weights["candidates"] == 0 and world.files.calls == 0
+def test_distances_are_exact():
+    rng = np.random.default_rng(0)
+    b = rng.standard_normal((40, 30))
+    a = b + 0.1 * rng.standard_normal((40, 30))
+    got = X.distances(a, b)
+    assert abs(got["d"] - np.linalg.norm(a - b) / np.linalg.norm(b)) < 1e-12
+    assert got["scaled"] < got["d"] + 1e-12
+    ua = a / np.linalg.norm(a, axis=1, keepdims=True)
+    ub = b / np.linalg.norm(b, axis=1, keepdims=True)
+    assert abs(got["rows"] - np.linalg.norm(ua - ub) / np.linalg.norm(ub)) < 1e-12
+    assert X.distances(7.0 * b, b)["scaled"] < 1e-6 and X.distances(-b, b)["scaled"] < 1e-6
 
 
 def test_the_store_caches_by_sha_and_refuses_a_wrong_tensor(world):
@@ -269,6 +399,14 @@ def test_the_store_caches_by_sha_and_refuses_a_wrong_tensor(world):
     assert v.weights["unchecked_tensors"] > 0
     off = X.TensorStore(world.root / "none", offline=True)
     assert X.screen_entry(e, world.reg, off).verdict == "incomplete"
+
+
+def test_prefetch_merges_neighbouring_tensors_into_few_requests(world):
+    store = X.TensorStore(world.root / "pf", fetch=world.files)
+    tiny = [t for t in world.reg.tensors if t.model == 0]
+    assert store.prefetch(world.reg, tiny) == 1          # one span for the whole model
+    assert world.files.calls == 1
+    assert all((world.root / "pf" / f"{t.sha256}.bin").is_file() for t in tiny)
 
 
 def test_the_cache_cap_evicts_oldest_first(world, tmp_path):
@@ -439,6 +577,46 @@ def test_rules_2_and_3_never_change_the_verdict(world):
     assert v.code["flagged"] and v.verdict == "clear" and not v.flagged
 
 
+def test_rule3_records_embedded_weight_payloads(world):
+    nums = ", ".join(f"{(i % 97) / 97:.4f}" for i in range(2000))
+    code = ("import base64\nW = [" + nums + "]\nB = '" + "QUJD" * 1200 + "'\n"
+            "def build_model(config, pyramid):\n    base64.b64decode(B)\n"
+            "    return pyramid.CascadeMoEModel(None)\n")
+    c = X.screen_code(_entry(world.root, "pl", {}, code=code), world.reg)
+    pay = c["payloads"]["__init__.py"]
+    assert c["flagged"] and any(x.startswith("numbers:2000") for x in pay)
+    assert any(x.startswith("base64:") for x in pay) and "decoders:b64decode" in pay
+    assert X.payloads({"a.py": "x = [1, 2, 3]\n"}) == {}
+
+
+# ── the private params file ─────────────────────────────────────────────────
+
+
+def test_the_private_params_file_overrides_the_public_defaults(tmp_path, world):
+    e = _entry(world.root, "pp", _side_copy(world.ext, 0.4, seed=5))
+    assert not X.screen_entry(e, world.reg, world.store).flagged           # public 0.3
+    pf = tmp_path / "private" / "params.json"
+    pf.parent.mkdir()
+    pf.write_text(json.dumps({"params": {"max_rel_l2": 0.5}, "registries": [],
+                              "notes": "private"}))
+    prm, extra = X.load_params(pf)
+    assert prm.max_rel_l2 == 0.5 and extra == []
+    assert X.screen_entry(e, world.reg, world.store, params=prm).flagged
+    for bad in ({"max_rel_l2": 1.2}, {"blocks": [5]}, {"nope": 1}):
+        pf.write_text(json.dumps({"params": bad}))
+        with pytest.raises(ValueError):
+            X.load_params(pf)
+    pf.write_text(json.dumps({"params": {"max_rel_l2": 1.5}}))
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text(f'[lane_b_arch]\nexternal_screen_private = "{pf}"\n')
+    with pytest.raises(ValueError):
+        load_arch_config(p)                                  # a bad private file is refused
+    pf.write_text(json.dumps({"params": {"max_rel_l2": 0.5}}))
+    assert load_arch_config(p).external_screen_private == str(pf)
+    merged = X.merge_registries([world.reg, world.reg])
+    assert len(merged.models) == 2 * len(world.reg.models) and merged.sha256 != world.reg.sha256
+
+
 # ── the packaged registry ───────────────────────────────────────────────────
 
 
@@ -473,7 +651,7 @@ def test_the_knobs_default_off_and_round_trip_through_the_loader(tmp_path):
     c = ArchConfig()
     assert (c.external_screen, c.external_screen_from, c.external_screen_charged) == \
         ("off", 0, False)
-    assert c.external_screen_cache_dir == "" and c.external_screen_cache_mb == 512
+    assert c.external_screen_cache_dir == "" and c.external_screen_cache_mb == 1536
     assert c.external_screen_entry_timeout_seconds == 300.0
     assert X.mode_in_force(c, 10 ** 9) == "off"
     p = tmp_path / "laneb_arch.toml"
@@ -532,13 +710,15 @@ class _NoHost:
         raise AssertionError("a refused entry must never reach the eval host")
 
 
-def _dispatcher(tmp_path, world, entries, cfg):
+def _dispatcher(tmp_path, world, entries, cfg, *, reveal_blocks: dict | None = None):
     from cascade.laneb_arch.intake import QUEUE_FILENAME
 
     work = tmp_path / "work"
     intake = tmp_path / "intake"
     intake.mkdir(parents=True, exist_ok=True)
-    (intake / QUEUE_FILENAME).write_text(json.dumps({"entries": []}))
+    queue = [{"digest": dg, "reveal_block": int(b), "reveal_ts": 1, "state": "revealed"}
+             for dg, b in (reveal_blocks or {}).items()]
+    (intake / QUEUE_FILENAME).write_text(json.dumps({"entries": queue}))
     key = tmp_path / "id.pub"
     key.write_text("ssh-ed25519 AAAA test")
     dcfg = D.DispatchConfig(eval_hosts=tmp_path / "h.toml", eval_host_name="",
@@ -601,14 +781,115 @@ def test_enforce_refuses_before_any_host_call_or_pod_uncharged(tmp_path, world):
     assert d.run_boundary(1800) == [] and not ran
 
 
-def test_a_charged_refusal_is_the_entrys_fault(tmp_path, world):
+def test_a_charged_refusal_is_the_entrys_fault_only_when_revealed_after_activation(
+        tmp_path, world):
     e = _entry(world.root, "bad2", _side_copy(world.ext, 0.1))
-    v, d, _ran = _dispatcher(tmp_path, world, [_arch(e, "c")],
-                             _cfg(external_screen="enforce", external_screen_charged=True))
-    assert d.external_screen(d.prepare(900, None)) == [job_key(900, "c" * 64, REF)]
-    job = v.state.arch_jobs[job_key(900, "c" * 64, REF)]
-    assert job["external_screen"]["charged"] and _faulted(job)
-    assert recent_fault_hotkeys(Ledger(v.state), 1800) == {"hkc"}
+    cfg = _cfg(external_screen="enforce", external_screen_charged=True,
+               external_screen_from=900)
+    for ch, block, fault in (("c", 900, True), ("a", 899, False), ("b", 0, False)):
+        v, d, _ran = _dispatcher(tmp_path / ch, world, [_arch(e, ch)], cfg,
+                                 reveal_blocks={ch * 64: block})
+        assert d.external_screen(d.prepare(900, None)) == [job_key(900, ch * 64, REF)]
+        job = v.state.arch_jobs[job_key(900, ch * 64, REF)]
+        assert job["external_screen"]["charged"] is fault and _faulted(job) is fault
+        assert job["external_screen"]["reveal_block"] == block
+        assert recent_fault_hotkeys(Ledger(v.state), 1800) == ({"hk" + ch} if fault else set())
+
+
+def test_a_judged_not_yet_folded_verdict_is_barred_and_never_crowned(tmp_path, world):
+    """Arming with a flagged entry's verdict waiting for the fold: it never
+    folds (no crown, no pay) and the entry is closed."""
+    from cascade.laneb_arch.crown import fold
+
+    e = _entry(world.root, "bad6", _side_copy(world.ext, 0.1))
+    v, d, _ran = _dispatcher(tmp_path, world, [_arch(e, "b")], _cfg(external_screen="enforce"))
+    led = Ledger(v.state)
+    k0 = job_key(450, "b" * 64, REF)
+    led.ensure(k0, hotkey="hkb", uid=7, reveal_ts=1, king_kind="reference")
+    led.start(k0, max_attempts=3)
+    led.judged(k0, {"domain": "arch", "stage": "verdict", "hotkey": "hkb", "uid": 7,
+                    "passed": True, "target_lcb": 0.5, "guard_lcbs": {}, "public_lcbs": {},
+                    "guard_reason": "", "inconclusive": ""})
+    assert led.to_fold(900) and led.entry_done("b" * 64, REF)   # done: the old filter skipped it
+    keys = d.external_screen(d.prepare(900, None))
+    assert keys == [k0]                                        # the barred verdict
+    j0 = v.state.arch_jobs[k0]
+    assert j0["status"] == "refused" and j0["row"] is None and j0["barred_row"]["passed"]
+    assert j0["external_screen"]["refused"]
+    assert Ledger(v.state).to_fold(10 ** 9) == []
+    assert fold(v.state, boundary=900, round_id="r", lane_d_king_digest="",
+                terms=_terms(), reference_digest=REF) == []
+    assert v.state.wins == {}                                  # never crowned
+
+
+def test_a_running_verdict_of_a_refused_entry_never_folds(tmp_path, world):
+    e = _entry(world.root, "bad7", _side_copy(world.ext, 0.1))
+    v, d, _ran = _dispatcher(tmp_path, world, [_arch(e, "b")], _cfg(external_screen="enforce"))
+    led = Ledger(v.state)
+    k0 = job_key(450, "b" * 64, REF)
+    led.ensure(k0, hotkey="hkb", uid=7, reveal_ts=1, king_kind="reference")
+    led.start(k0, max_attempts=3)                              # on a pod at arming time
+    assert d.external_screen(d.prepare(900, None)) == [job_key(900, "b" * 64, REF)]
+    led = Ledger(v.state)
+    led.judged(k0, {"passed": True, "hotkey": "hkb"})          # the pod finishes later
+    assert led.to_fold(10 ** 9) == []                          # barred at the fold
+
+
+def test_the_screen_runs_while_judging_is_paused(tmp_path, world):
+    """The precondition for unpausing: a refusal is in the ledger before the
+    first unpaused planning, with no pod and no eval-host call."""
+    e = _entry(world.root, "bad8", _side_copy(world.ext, 0.1))
+    cfg = _cfg(external_screen="enforce", judging_paused=True)
+    v, d, ran = _dispatcher(tmp_path, world, [_arch(e, "b")], cfg)
+    d.pause_boundary = lambda boundary: []
+    d.retro_while_paused = lambda boundary: None
+    assert d.paused
+    assert d.run_boundary(900) == []
+    job = v.state.arch_jobs[job_key(900, "b" * 64, REF)]
+    assert job["status"] == "refused" and job["error"] == X.CODE
+    assert not ran and not d.host.requests
+
+
+def test_an_entry_logged_in_shadow_is_refused_at_the_first_enforce_planning(tmp_path, world):
+    """61e2e963's path: screened (and logged) in shadow, then armed."""
+    e = _entry(world.root, "bad9", _side_copy(world.ext, 0.1))
+    v, d, _ran = _dispatcher(tmp_path, world, [_arch(e, "b")], _cfg(external_screen="shadow"))
+    assert d.external_screen(d.prepare(900, None)) == [] and v.state.arch_jobs == {}
+    d.rt.cfg = _cfg(external_screen="enforce", external_screen_from=1800)
+    assert d.external_screen(d.prepare(900, None)) == []      # before its boundary: shadow
+    p = d.prepare(900, None)
+    from dataclasses import replace as dc_replace
+
+    calls = []
+    orig = X.screen_entry
+    X.screen_entry = lambda *a, **k: calls.append(1) or orig(*a, **k)
+    try:
+        assert d.external_screen(dc_replace(p, boundary=1800)) == \
+            [job_key(1800, "b" * 64, REF)]
+    finally:
+        X.screen_entry = orig
+    assert calls == []                                          # the logged verdict is reused
+
+
+def test_a_flagged_sitting_king_is_recorded_never_vacated_here(tmp_path, world, caplog):
+    from dataclasses import replace as dc_replace
+
+    k_dir = _entry(world.root, "king", _side_copy(world.ext, 0.1))
+    v, d, _ran = _dispatcher(tmp_path, world, [], _cfg(external_screen="enforce"))
+    p = d.prepare(900, None)
+    p = dc_replace(p, bar=SimpleNamespace(**{**vars(p.bar), "arch_dir": k_dir}),
+                   extra={**p.extra, "kind": "arch", "bar_digest": "a" * 64})
+    assert d.external_screen(p) == [] and v.state.arch_jobs == {}
+    assert "SITTING king" in caplog.text
+    line = json.loads((tmp_path / "work" / X.SHADOW_LOG).read_text().splitlines()[-1])
+    assert line["reason"] == "king" and line["record"]["rule1"]["flagged"]
+
+
+def _terms():
+    from cascade.laneb_arch.config import ConsensusTerms
+
+    return ConsensusTerms(gain_margin=0.03, alpha=0.05, tau_domain=0.01, tau_public=0.01,
+                          min_target_windows=100, min_target_clusters=5, bootstrap_B=1000)
 
 
 def test_shadow_and_enforce_before_its_boundary_only_record(tmp_path, world):

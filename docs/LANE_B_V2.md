@@ -289,160 +289,105 @@ seccomp, cgroup caps).
   table with `nice -n 19 python -P -m cascade.laneb_arch.lineage --digest
   <d>` (read only).
 
-## External pretrained weights: the intake screen (2027-01-01, default OFF)
+## External pretrained weights: the intake screen (2027-01-01; owner: ENFORCE)
 
-Why: the 2027-01-01 design audit found that entry 61e2e963 embeds
-Timestral-5M (Mistral AI) as `side.*`. All 8 Timestral layers are present at
-rel-L2 0.09-0.11, under Timestral's tensor names, with a `model/NOTICE.py`,
-and their forecast is pooled with the trunk's. No other entry of 41 matches
-any of the 22 public checkpoints (the smallest non-match d is 0.975). The
-owner decides the policy. `cascade/laneb_arch/external_screen.py` makes it
-ready, numpy + stdlib only. Miner code is parsed with `ast` and never
-imported or run.
+**Eligibility rule (miner-facing).** Entry weights must not include, or be
+derived from, any external pretrained model: Timestral, Chronos, Toto,
+TimesFM, Moirai, TiRex, MOMENT, Lag-Llama or any other published checkpoint.
+This covers every form:
+- copied, fine-tuned or perturbed;
+- renamed, reshaped, transposed, permuted, split or stacked;
+- quantised or stored in another dtype;
+- shipped whether or not the forward uses it.
 
-**Rule 1 (weights; the only rule that can refuse).**
-- Which entry tensors: every float tensor with at least 4096 elements that is
-  not constant and not an init pattern (at most 2 distinct values, or every
-  row identical).
-- Which public tensors: every registry tensor with the same shape, or the
-  transpose of a 2-D one.
-- Norm prefilter: `| ||A|| - ||B|| | <= 0.3 ||B||`. It is a provable
-  necessary condition for `d <= 0.3` (reverse triangle inequality), so it
-  never drops a match.
-- Distance: the exact `d = ||A - B|| / ||B||`, the lineage rule's metric.
-- Permutations: when there is no direct match, each public tensor within 5%
-  in norm is checked for a permuted copy. First its sorted singular values
-  must agree within 5% rel-L2. This is invariant under row/column
-  permutations and the transpose, and
-  `||s_A - s_B|| <= ||A - B||_F` (Mirsky). The spectrum only selects
-  candidates, because independent matrices can share a spectrum. The match
-  is claimed only when the permutation recovered from the pair brings `d`
-  to 0.3 or below (`kind = "permuted"`). The rows are recovered from their
-  sorted values, then the columns, by one-to-one nearest matching.
-- Flag: at least 50% of any one registry model's float elements matched
-  (each registry tensor counted once, at its best partner), OR at least 1M
-  entry elements matched over all models.
+The permitted initialisations are:
+- random initialisation;
+- the pinned Cascade MoE Base 69.02M reference;
+- this competition's published lane B kings.
 
-**Design choice: exact d, no full downloads.**
-- The registry `cascade/laneb_arch/data/external_registry.json` (590 kB, no
-  weights) pins the 22 checkpoints of the audit by repo + 40-hex revision +
-  file sha256.
-- For every float tensor with at least 4096 elements it stores the shape,
-  the absolute byte range, the sha256, the norm and the first 4 values.
-- The screen fetches only the shape-compatible registry tensors that pass the
-  norm prefilter. Each is fetched lazily by an HTTP range read of the pinned
-  revision's `model.safetensors`, checked against the registry sha256 and
-  cached content-addressed as `<sha256>.bin`.
-- Cache location: `external_screen_cache_dir`. The default `""` means
-  `<work_dir>/external_cache`, i.e. `/root/cascade/laneb_arch_work/external_cache`
-  on the box.
-- Cache cap: `external_screen_cache_mb`, default 512. The oldest files are
-  evicted first.
-- Measured on the 38 audit entries that are on the box: 52.5 MB fetched in
-  total (the whole-file alternative would be ~1.2 GB for the 6 shape-sharing
-  checkpoints).
-- Why not a fingerprint alone: head + norm gives only a weak lower bound on
-  `d` (it is still used, because it is free and provable). A random
-  projection bound is probabilistic, not provable.
-- If the store cannot provide a tensor (network, cap, sha mismatch), that
-  tensor is `unchecked` and is never flagged on. The entry's verdict is then
-  `incomplete` and it is screened again at the next boundary.
-- To rebuild the registry (streams the checkpoints once, ~6.5 GB over the
-  network, nothing stored; ~70 s on the box):
-  `nice -n 19 python -P scripts/build_laneb_external_registry.py`.
-- To add a model: add its repo + revision to `MODELS` in that script.
+Small heads and adapters you train yourself are fine. The trusted side-input
+encoders belong to the harness and are not part of your weights. Such an
+entry is refused at intake with the typed code `external_pretrained_weights`:
+it is never judged, counted or paid. Disclose every third-party component
+(code or data) in a `model/NOTICE.py`. Disclosure does not make external
+weights eligible.
 
-**Rule 2 (structure; recorded only).** A parameter group is flagged when all
-of the following hold:
-- it is outside the trunk: a top-level weight prefix that is not the
-  reference `CascadeMoEModel`'s, where a group that wraps the trunk as
-  `base.*` counts as trunk;
-- it has at least 1M parameters;
-- it has its own raw-patch input projection (in-dim 1-4 × the patch size);
-- it has at least 2 layers;
-- it has its own quantile head (out-dim a multiple of the quantile count);
-- a taint pass over `forward` finds it called on values derived from the raw
-  input without passing through the trunk;
-- its output is mixed with the trunk forecast: a convex mix, a CDF pool or a
-  gate.
+Why: the 2027-01-01 design audit found an entry (61e2e963) that embeds a
+public forecaster's weights and pools its forecast with the trunk's. The
+owner's decision (2027-01-01): "we don't want anyone who has done this to be
+crowned". The screen is a hard precondition for unpausing lane B and is armed
+in `enforce`. The code default stays `off` (main-only config).
 
-The repo `MoEFFN` and the harness side encoders (the `side=` channel) are
-exempt.
+**What the screen does (operators).** `cascade/laneb_arch/external_screen.py`
+(numpy + stdlib; miner code is parsed with `ast`, never imported or run):
+- Rule 1 (weights; the only rule that refuses) compares every float and
+  integer entry tensor with the pinned registry of public checkpoints
+  (`cascade/laneb_arch/data/external_registry.json`, no weights). It
+  compares by content, never by name. Each fetched registry tensor is
+  sha256-checked against the pinned revision.
+- Rule 2 (structure) and rule 3 (code lineage, NOTICE / licence text,
+  embedded payloads) are recorded only.
 
-**Rule 3 (code lineage; recorded only).** Flagged when either holds:
-- a NOTICE / LICENSE / COPYING file, or licence text (within 2 lines of
-  "licence", "attribution notice" or "copyright"), names a third-party model
-  or publisher;
-- at least 10 identifiers are specific to ONE public TSFM package. The
-  vocabulary comes from the pinned package sources and counts compound
-  identifiers only (`snake_case` with an inner underscore, or `CamelCase`).
-  An identifier is dropped when any cascade source or any other package
-  uses it.
+The deployed thresholds and any extra registry live in the PRIVATE params
+file (`external_screen_private`). The public defaults are safe.
 
-**Disposition and knobs** (`[lane_b_arch]`, main-only; no signed field):
+**Knobs** (`[lane_b_arch]`, main-only; no signed field):
 
 ```toml
 external_screen = "off"              # "off" (default) | "shadow" | "enforce"
 external_screen_from = 0             # enforce acts at settlements >= this (shadow before)
-external_screen_charged = false      # true: a refusal is the entry's fault (recent_fault_hotkeys)
-external_screen_cache_dir = ""       # "" = <work_dir>/external_cache
-external_screen_cache_mb = 512
+external_screen_charged = false      # true: refusals of entries revealed >= external_screen_from are charged
+external_screen_private = ""         # the PRIVATE params file (thresholds, extra registries)
+external_screen_cache_dir = ""       # "" = <work_dir>/external_cache (registry tensors)
+external_screen_cache_mb = 1536
 external_screen_entry_timeout_seconds = 300.0
 ```
 
-- `enforce`, at settlements >= `external_screen_from`: a rule 1 flag is
-  refused at intake, in the dispatcher right after the lineage rule. This is
-  before any eval-host call or pod rental.
-  - The ledger job becomes `refused` with code `external_pretrained`, and the
-    record is stored under `job["external_screen"]`. The intake closes the
-    entry.
-  - The refusal is UNCHARGED by default. It is never counted as the entry's
-    fault unless `external_screen_charged = true`.
-  - Rules 2-3 stay record-only.
-- `shadow`, and `enforce` before its boundary: the verdict is only recorded
-  on the entry's planned job, in its unsigned ledger record. It is never a
-  row field, a receipt or anything a satellite reads.
-- `external_screen_from` makes replay well defined: the verdict depends only
-  on the entry's files and the pinned registry.
-- A refused job has no verdict row. It never reaches a fold, a receipt or
-  the frozen 890fe6d1 checker (zero burn:
-  `tests/accept/laneb_v2/test_laneb_v2_gates.py::test_g2_frozen_zero_burn_with_the_external_screen_on`).
-- Each entry is screened once per registry sha. The final line in
-  `laneb_arch_work/external_screen.jsonl` is reused, and the per-entry cap
-  applies.
-- A timeout or fault is logged and the entry is judged as normal (fail-open).
-- Events: `laneb_arch_event stage=external` with `status=fail` (refused),
-  `shadow` (flagged, recorded) or `ok`.
+**Disposition under `enforce`** (at settlements >= `external_screen_from`):
+- **When:** the screen runs in the dispatcher's intake pass, before any
+  eval-host call or pod. It also runs while `judging_paused`.
+- **Scope:** every revealed entry except the sitting king is screened,
+  including entries already revealed, pending, or holding a verdict not yet
+  folded.
+- **Closing the entry's jobs:**
+  - a judged, not yet folded verdict is barred (`barred_row`; it never folds,
+    crowns or pays);
+  - queued or failed jobs are refused;
+  - `Ledger.to_fold` never folds a job of a refused entry.
+- **Afterwards:** the entry is `entry_done`, so it is never planned, never
+  counted in the multiplicity and never crowned. The intake closes it. A
+  re-upload under a new digest is screened again.
+- **Charging:** refusals are UNCHARGED by default. With
+  `external_screen_charged = true`, only entries revealed at or after
+  `external_screen_from` are charged.
+- **What miners see:** only the typed code `external_pretrained_weights`.
+  The evidence stays in the unsigned ledger record and the operator log
+  `laneb_arch_work/external_screen.jsonl`.
+- **Satellites:** a refusal has no row, so the frozen 890fe6d1 checker sees
+  zero burn
+  (`tests/accept/laneb_v2/test_laneb_v2_gates.py::test_g2_frozen_zero_burn_with_the_external_screen_on`).
+- **Shadow:** `shadow`, and `enforce` before its boundary, only record the
+  verdict in the unsigned job record.
+- **Faults:** a timeout or fault is logged and the entry is screened again
+  at the next boundary.
+- **Events:** `laneb_arch_event stage=external`.
 
-**Arming** (owner decision; testnet first):
+**Arming.** Use a settlement block at or before the first boundary the new
+config will see:
 
 ```toml
-external_screen = "shadow"                       # record only
-# then, to refuse from a chosen settlement on:
+[lane_b_arch]
 external_screen = "enforce"
-external_screen_from = <settlement block>
+external_screen_from = <the next lane B settlement block>
+external_screen_private = "<the private params file>"
 ```
 
-**Measured cost (the box, nice 19, OPENBLAS_NUM_THREADS=1, no torch).**
-
-| entry | weights | cold cache: wall / CPU / peak RSS / fetched | warm cache: wall / CPU |
-|---|---|---|---|
-| 61e2e963 | 303 MB | 7.2 s / 1.7 s / 62 MB / 30.2 MB | 0.9 s / 0.9 s |
-| 489d7b0f | 303 MB | 5.3 s / 1.5 s / 53 MB / 14.7 MB | 0.9 s / 0.9 s |
-| 1243358e | 138 MB | 2.7 s / 0.8 s / 52 MB / 8.9 MB | 0.6 s / 0.6 s |
-
-**Result on the audit's entries.** 38 of the 41 entries are on the box; the
-other 3 were vault-fetched for the audit and deleted. Rule 1, rule 2 and
-rule 3 each flag 61e2e963 and nothing else:
-- rule 1: Timestral-5M 99.9% covered, 52 direct matches;
-- rule 2: group `side`, 6.67M parameters, 11 layers, pooled/gated;
-- rule 3: NOTICE.py names Timestral / Mistral AI, and 12 timestral-specific
-  identifiers.
-
-Among the other 37, the nearest norm-compatible unmatched pair has d 1.21.
-
-Operators (read only; it fills the cache dir):
-`nice -n 19 python -P -m cascade.laneb_arch.external_screen --entry <dir> [--cache-dir D] [--offline] [--json]`.
+Registry tensors are fetched once into the cache, ~1.1 GB for the current
+entries. Rebuild the registry with
+`nice -n 19 python -P scripts/build_laneb_external_registry.py`. Check an
+entry read-only with
+`nice -n 19 python -P -m cascade.laneb_arch.external_screen --entry <dir>`
+(exit 1 on a rule 1 flag).
 
 ## Live windows (owner 2026-12-28)
 

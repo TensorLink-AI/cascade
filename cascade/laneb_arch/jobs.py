@@ -373,10 +373,30 @@ class Ledger:
 
     def to_fold(self, boundary: int) -> list[tuple[str, dict]]:
         """Judged, unfolded jobs whose settlement is at or before
-        ``boundary``, in key order (deterministic)."""
+        ``boundary``, in key order (deterministic). A job of an entry the
+        external-weights screen refused (:meth:`external_refused`) never
+        folds: it is never crowned or paid (2027-01-01)."""
+        barred = self.external_refused()
         return [(k, j) for k, j in sorted(self.jobs.items())
                 if j["status"] == "judged" and int(j["settlement"]) <= int(boundary)
-                and not is_defence(j)]
+                and not is_defence(j) and str(j.get("entry_digest")) not in barred]
+
+    def external_refused(self) -> set[str]:
+        """Entry digests the external-weights screen refused (a ``refused``
+        challenger job carrying ``external_screen.refused``)."""
+        return {str(j.get("entry_digest")) for j in self.jobs.values()
+                if not j.get("role") and j.get("status") == "refused"
+                and (j.get("external_screen") or {}).get("refused")}
+
+    def bar_external(self, key: str, code: str) -> None:
+        """A JUDGED (not yet folded) verdict of an entry the external screen
+        refuses: ``judged`` -> ``refused``; the row is kept aside as
+        ``barred_row`` (evidence), so nothing folds, crowns or pays it."""
+        job = self._job(key)
+        if job["status"] != "judged":
+            raise LedgerError(f"{key}: bar on a {job['status']} job")
+        job.update(status="refused", error=str(code), stage="", barred_row=job.get("row"),
+                   row=None)
 
     def defences_to_close(self, boundary: int) -> list[str]:
         """Judged defence jobs at or before ``boundary`` (closed by the fold
