@@ -55,7 +55,8 @@ def test_the_pod_worker_runs_the_validators_shipped_release_code(tmp_path):
         sess.close()
 
 
-def test_the_judge_runs_on_the_pod_with_byte_identical_reports(tmp_path, monkeypatch):
+def test_the_judge_runs_on_the_pod_with_byte_identical_reports(tmp_path, monkeypatch,
+                                                               pod_cov_baseline):
     """The 14:01 shape: the pod's IMAGE worker has no judge ops. The shipped
     release worker judges there; the box cuts no window and the report and
     sidecars are the in-process path's bytes."""
