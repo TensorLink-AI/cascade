@@ -65,10 +65,13 @@ DEFAULTS = {"bar": 0.03, "alpha": 0.05, "B": 10_000, "public_weight": 0.5,
 
 
 def _meta(wid: str) -> tuple[str, str, str]:
-    m = _WID.match(str(wid).split("|")[0])
-    if not m:
-        return "?", "?", "-"
-    return m["src"], f"{m['src']}|{m['ds']}", f"h{m['h']}"
+    """``(source, source|dataset, h<H>)`` of a window id, or of the raw window
+    nested in a copy id (``aug|<window id>|<group>``)."""
+    for part in str(wid).split("|"):
+        m = _WID.match(part)
+        if m:
+            return m["src"], f"{m['src']}|{m['ds']}", f"h{m['h']}"
+    return "?", "?", "-"
 
 
 def load_scores(root: Path) -> dict[str, dict[str, dict]]:
@@ -89,7 +92,8 @@ def load_scores(root: Path) -> dict[str, dict[str, dict]]:
                "seconds": float(sum(float(v) for v in (d.get("seconds") or {}).values()
                                     if isinstance(v, (int, float))))}
         for r in d.get("parents") or ():
-            rec["parents"][str(r.get("parent") or r["window_id"])] = (r.get("crps"), r.get("mase"))
+            # a copy's parent names the parent ROW by its window id
+            rec["parents"][str(r["window_id"])] = (r.get("crps"), r.get("mase"))
         for r in d.get("live") or ():
             rec["live"][str(r["window_id"])] = (r.get("crps"), r.get("mase"))
         for k, rows in d.items():
@@ -296,13 +300,21 @@ def run(args) -> dict:
         raise SystemExit("the held-out run needs a lock written before it")
     cfg = lk["config"]
     ic = CI.with_(_ic(cfg), **{f"{m}_from": 0 for m in CI.MECHANISMS})
-    groups = json.loads(Path(args.groups).read_text())["groups"]
+    gdoc = json.loads(Path(args.groups).read_text())
+    groups = gdoc["groups"]
+    alias = {str(k): str(v) for k, v in (gdoc.get("alias") or {}).items()}
     by_set: dict[str, list[str]] = defaultdict(list)
     for lab, g in sorted(groups.items()):
         by_set[str(g["set"])].append(lab)
     tf = {lab: str(g.get("transform")) for lab, g in groups.items()}
     subjects = json.loads(Path(args.subjects).read_text())
     scores = load_scores(Path(args.scores))
+    for subs in scores.values():
+        for sub in subs.values():
+            # a group scored once under another label (the groups' "alias")
+            for lab, src in alias.items():
+                if lab not in sub["copies"] and src in sub["copies"]:
+                    sub["copies"][lab] = sub["copies"][src]
     plan = cfg.get("plan") or {}
     existing, proposed = plan.get("existing", []), plan.get("proposed", [])
     confirm_of = plan.get("confirm_of", {})
