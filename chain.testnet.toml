@@ -979,6 +979,10 @@ eval_host          = ""                               # set on the deployment (t
 queue_max_inflight = 1                                # forecast jobs in flight on the eval host
 queue_max_pending  = 64                               # intake backpressure (advisory)
 queue_poll_seconds = 60                               # ready-queue poll interval
+# Owner 2026-12-26: lane B / lane D uploads are sealed to this X25519 PUBLIC key
+# (cascade/shared/entry_crypt.py); "" = none: the intakes take no new upload.
+entry_pubkey            = ""                          # TESTNET: its own key, set on the deployment
+allow_plaintext_uploads = false                       # main-only emergency knob
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
 # from_block = 0: never active, no digest/receipt/weight moves (invariant 1).

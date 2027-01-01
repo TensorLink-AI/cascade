@@ -1,0 +1,143 @@
+# Lane B v2, Track A ("arch", owner 2026-12-07 / 2026-12-08): miner code plug-ins on the
+# cascade_pyramid MoE backbone, one ["arch"] slot, pure KOTH, judged on lane B's own fresh
+# live windows on an on-demand Lium judge pod (sandboxed), folded into lane B's existing state.
+cascade/laneb_arch/
+# The arch job ledger lives in lane B's existing state file (not in the settlement digest).
+cascade/shared/lane_b.py
+# The validator folds judged arch jobs on the direct path; v1 expert judging is skipped on
+# the one-slot layout.
+cascade/validator/lane_b.py
+# The go-live overlay draft (full snapshot of seq 13) and the live seq 13 snapshot it is diffed against.
+deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml
+deploy/overlays/live-seq13.mainnet.toml
+# CI: the G1 / G2 / overlay-verifier job.
+.github/workflows/ci.yml
+tests/accept/laneb_v2/
+tests/unit/test_laneb_arch_artifact.py
+tests/unit/test_laneb_arch_config_overlay.py
+tests/unit/test_laneb_arch_judging.py
+tests/unit/test_laneb_arch_sandbox_pure.py
+tests/unit/test_laneb_arch_service.py
+# Owner decisions 2026-12-09: private intake, moe_rule embedding fix, side-information channel
+# (laneb-arch/2, pinned encoders), window independence, re-check vs both kings, lane D timing.
+tests/unit/test_laneb_arch_intake.py
+tests/unit/test_laneb_arch_side.py
+tests/unit/test_laneb_arch_v2_rules.py
+# pod-only (torch; skipped unless CASCADE_LANEB_POD=1)
+tests/unit/test_laneb_arch_pod_v2.py
+# Production judge (2026-12-12): judge + base runtime images (published by CI, pinned by
+# digest), pinned public model files fetched on the pod's trusted parent, the combined
+# live + public verdict (public_weight 0.75).
+deploy/laneb_judge/Dockerfile
+deploy/laneb_base/Dockerfile
+.github/workflows/publish-laneb.yml
+tests/unit/test_laneb_arch_fetch.py
+tests/unit/test_laneb_arch_base_runner.py
+tests/unit/test_laneb_arch_live_panels.py
+deploy/laneb_arch.mainnet.toml
+docs/LANE_B_V2.md
+docs/README.md
+# Judge dispatcher (2026-12-13): per-settlement planner + Lium judge pods on demand, windows cut
+# on the lane D eval host, the private intake service, the validator loop tick.
+cascade/validator/loop.py
+cascade/validator/main.py
+tests/unit/test_laneb_arch_dispatch.py
+deploy/cascade-laneb-arch-intake.service
+# Pinned reference (owner 2026-12-21): [lane_b_arch.reference] replaces the lane D king as lane B's
+# geometry / param-cap / wall base and vacant-slot bar; no re-check vs the lane D king.
+tests/unit/test_laneb_arch_reference.py
+cascade/website/llms-model-design.txt
+# Benchmark-suite public half (owner 2026-12-23): [lane_b_arch] public_suites draws the public
+# half from GIFT-Eval / BOOM / TIME / fev on the lane D eval host (cascade/laneb_arch/bench_public.py).
+tests/unit/test_laneb_arch_bench_public.py
+# Augmentation guard ("edge retention", owner 2026-12-26): aug windows (cascade/laneb_arch/augment.py)
+# and stats.aug_guard; off / shadow / enforce in [lane_b_arch].
+tests/unit/test_laneb_arch_augment.py
+# Owner 2026-12-28: the copies are the 2026-12-26 memorisation test v2 transforms
+# (tsmix / tirex / mvmix, one family per copy), shared with lane D.
+cascade/shared/aug_transforms.py
+tests/unit/test_aug_transforms.py
+tests/fixtures/aug_1226_memtest.json.gz
+# Lane B live windows (owner 2026-12-28): lane B's own short band (32 points sub-daily), its own
+# over-lag limit and its own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build).
+tests/unit/test_laneb_arch_live_windows.py
+# Per-job live window fetch (2026-12-28, box memory bounded by one job's windows).
+scripts/laneb_window_memory.py
+tests/unit/test_laneb_arch_window_memory.py
+docs/EVAL_POOL.md
+# Owner 2026-12-28: the shadow ADAPTIVE augmentation guard (cascade/laneb_arch/aug_adaptive.py);
+# its copies ride the fresh launch and add no row field.
+cascade/shared/aug_registry.py
+cascade/shared/aug_lifecycle.py
+# Owner 2026-12-28 21:40 ("Ok to all"): the outside honest panel and its clamped
+# statistics, and the panel's Timestral-209M pin.
+cascade/shared/aug_honest.py
+cascade/shared/aug_panel.py
+cascade/shared/retest_reference.py
+tests/unit/test_laneb_arch_aug_adaptive.py
+tests/unit/aug_private_fixture.py
+# Owner 2026-12-28 ~23:40 ("get rid of the overfitting kings"): the disguised public half
+# (tsmix / tirex / mvmix copies, averaged per family; shadow / enforce in [lane_b_arch]) and the
+# one-time retro chain replay at the enforce flip (one judge pod; vacate + reinstate the survivor).
+cascade/shared/disguise.py
+cascade/laneb_arch/disguise.py
+tests/unit/test_laneb_arch_disguise.py
+# Owner 2026-12-29 pre-enforce fixes: the disguise parents are lane D's public eval cut
+# (GIFT-Eval pretrain + rmisc) served by the eval host (host_windows dis_public); the retro
+# fetches only them, streamed and read lazily (box memory measured by this script).
+scripts/laneb_disguise_memory.py
+# Owner 2026-12-29 ~07:45 ("move lane B's whole public scoring to GIFT/rmisc"; "lane B and lane D
+# should be the same for augmentations"): [lane_b_arch] public_source = "lane_d_cut" (the public
+# half = lane D's kept public cut, read lazily; lane D's aug rules); box memory measured by this script.
+scripts/laneb_public_cut_memory.py
+tests/unit/test_laneb_arch_public_source.py
+# Owner 2026-12-29 ~13:00 (the duel rule): Timestral units on the eval host,
+# 3%, hidden disguises, the 3-seed majority retro and the review fixes
+cascade/shared/disguise_hidden.py
+cascade/laneb_arch/host_reference.py
+cascade/laneb_arch/stats.py
+cascade/laneb_arch/service.py
+cascade/laneb_arch/dispatch.py
+cascade/laneb_arch/aug_adaptive.py
+tests/unit/test_disguise_duel_rule.py
+tests/unit/test_disguise_reaudit.py
+tests/unit/test_disguise_wall.py
+tests/unit/test_retro_followups.py
+# 2026-12-30 07:43 box OOM scoring an 11.3 GB retro reply: per-window lazy reads +
+# the rescue of a pulled reply
+tests/unit/test_laneb_retro_memory.py
+# Owner 2026-12-30: the retro fans out (one king per pod), Timestral on the judge pod,
+# the pod scores its windows and the box verifies a secret sample (pod_scores.py)
+tests/unit/test_laneb_fanout.py
+# Owner 2026-12-30 "fix all these issues": disguise retro hardening (rescue budget, lane D
+# measured wall, pull gate, lane B beside lane D)
+tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 (G1 "self-consistency against Timestral"): the real-data guard, the
+# challenger against itself on real parents vs their copies (lane B off/shadow/enforce)
+tests/unit/test_disguise_real_guard.py
+cascade/shared/disguise_real_guard.py
+# 2026-12-31: judge-pod transport hardening (resumable verified pull, detached run, retries)
+tests/unit/test_laneb_arch_pod_transport.py
+# Owner 2026-12-31 ("lets add it"): the crown multiplicity correction, the crown LCB at
+# alpha / m (m = min(multiplicity_cap, distinct hotkeys planned at the boundary), plan-time)
+tests/unit/test_laneb_arch_multiplicity.py
+docs/MINER_LANE_B.md
+# Owner 2026-12-31 ("sample 1 public family and increase the number of hidden ones"):
+# disguise_public_k (the public family draw) and disguise_families = [] beside the hidden draw
+tests/unit/test_disguise_public_draw.py
+# Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw (disguise_hidden_strata) (lane B)
+tests/unit/test_disguise_hidden_strata.py
+# Review P0 2027-01-01: the end-to-end target-invariance leak test (registry admission) (lane B)
+tests/unit/test_aug_target_invariance.py
+# Owner 2027-01-01 (review P0): the hidden draw's eligibility pools ("disguise_pool": main only) (lane B)
+tests/unit/test_disguise_pools.py
+# Incident 2027-01-01 (#1163's in-dir LRU marker refused 15 entries files_mismatch): markers beside
+# the entry dirs, check_entry ignores a legacy one, the wrong refusals reopened as ours (lane B)
+tests/unit/test_laneb_arch_marker_incident.py
+# Owner 2027-01-01 (review P0): crown diagnostics (leave-one-family-out, coverage), record only (lane B)
+cascade/shared/disguise_diag.py
+tests/unit/test_disguise_diagnostics.py
+# Owner 2027-01-01 (spec change): crown integrity enforced (lane B)
+cascade/shared/crown_integrity.py
+cascade/laneb_arch/config.py
+tests/unit/test_crown_integrity.py

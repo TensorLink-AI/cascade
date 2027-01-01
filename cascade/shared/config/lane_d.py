@@ -24,6 +24,8 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from ..aug_panel import DEFAULT_PANEL, resolve
+
 LANE_D_TAKES_FROM = ("lane_a", "lane_b", "lane_c")
 LANE_D_REMAINDERS = ("burn",)
 # D2 (rev6.6): the context variants an entry may DECLARE, all of them from
@@ -108,6 +110,14 @@ class LaneDConfig:
     max_horizon: int = LANE_D_MAX_BAND_HORIZON
     band_slots: int = 1
     min_cell_windows: int = 50
+    # Owner 2026-12-12 ("live pool should have multivariate too"): the
+    # channels of a multichannel pool_d panel (stored per channel, one
+    # ``pool_series_id``) are judged as ONE (C, L) window
+    # (cascade/shared/lane_d_panels.py); False = one univariate window per
+    # channel (the rule before). Read by the loader on the box AND the eval
+    # host (it travels in the judge request's [lane_d] record); not a signed
+    # report parameter, not an overlay key.
+    live_multichannel: bool = False
     dtypes: tuple[str, ...] = LANE_D_DTYPES
     # Forward-only judging (§1.3, D5). rev6.14 (a): two clocks per entry, T =
     # wall(max(T_E, T_K)): the eligibility / fresh boundary b = T +
@@ -157,6 +167,157 @@ class LaneDConfig:
     guard_windows: int = 0
     guard_pool_max_block: int = 9_587_260
     guard_per_feed: int = 12
+    # Owner 2026-12-26 ("add the augment test to lane D as well";
+    # cascade/validator/lane_d_aug.py, lane_d_aug_guard.py): the augmentation
+    # (anti-memorisation) guard. "off" (the default) asks nothing; "shadow"
+    # scores aug_windows seeded, unmemorisable copies of the public half on
+    # the eval host for every public-scored model and LOGS what the guard
+    # would have held (never a verdict, never a signed number); "enforce"
+    # folds a failing guard into the gate's KING_D LCBs (as the eval pool
+    # guard). Public credit = min(mean x_public, mean x_aug / aug_credit_div).
+    # Thresholds are PROVISIONAL. Main validator only: not signed
+    # parameters, not overlay keys, left out of the judge request.
+    # aug_families (owner 2026-12-28, the 2026-12-26 memorisation test v2):
+    # tsmix / tirex / mvmix, ONE family per copy (cascade/shared/aug_transforms.py).
+    aug_guard_mode: str = "off"
+    aug_windows: int = 1000
+    aug_families: tuple[str, ...] = ("tsmix", "tirex", "mvmix")
+    aug_credit_div: float = 0.85
+    aug_min_windows: int = 300
+    # Owner 2026-12-28 ("Build this": the adaptive augmentation guard;
+    # cascade/shared/aug_registry.py, aug_lifecycle.py,
+    # cascade/validator/lane_d_aug_adaptive.py). SHADOW ONLY: it never
+    # changes a verdict, a gate, a weight or a signed number. "off" (the
+    # default) changes nothing; "shadow" (needs aug_private_dir, the PRIVATE
+    # transform directory, the same path on the box and the eval host, and
+    # the salt in env CASCADE_AUG_SALT) asks the eval host for copies under
+    # aug_adaptive_draw transforms drawn from the main pool with HMAC(salt,
+    # block hash) settings (aug_adaptive_windows copies in all), plus the
+    # held-back set once per new king (surprise check), and runs the
+    # adaptation monitor. aug_heldback_size: the held-back set's size;
+    # aug_reserve_size: the reserve that refills it (owner 2026-12-28 21:40,
+    # "Ok to all": the first sync gives main >= aug_adaptive_draw, then the
+    # held-back set, then the reserve, the rest to main). The entry test
+    # (cascade/shared/aug_honest.py; the OUTSIDE honest panel Chronos-3 +
+    # Timestral-209M only, per-window clamped edges, never mean CRPS):
+    # aug_entry_edge_move = max |pair edge move| per cut, aug_entry_stability =
+    # max spread of a panel model's robust move across cuts,
+    # aug_entry_min_cuts / aug_entry_min_full_cuts = cuts with a panel model /
+    # with both. aug_broken_retention / aug_broken_settlements: BROKEN when an
+    # outside honest model keeps less than that share of its edge over the
+    # house for that many observations in a row. aug_honest_panel (owner
+    # ~23:10): the panel, a list of built-in pin names or full pin tables
+    # (cascade/shared/aug_panel.py); default Chronos-3 + Timestral-209M.
+    # aug_learned_rise /
+    # aug_gaming_alert: the monitor's PROVISIONAL thresholds. Main validator
+    # only: not signed parameters, not overlay keys, left out of the judge
+    # request.
+    aug_adaptive_mode: str = "off"
+    aug_private_dir: str = ""
+    aug_adaptive_draw: int = 4
+    aug_adaptive_windows: int = 600
+    aug_heldback_size: int = 3
+    aug_reserve_size: int = 6
+    aug_entry_edge_move: float = 0.05
+    aug_entry_stability: float = 0.10
+    aug_entry_min_cuts: int = 2
+    aug_entry_min_full_cuts: int = 1
+    aug_learned_rise: float = 0.25
+    aug_broken_retention: float = 0.25
+    aug_broken_settlements: int = 3
+    aug_gaming_alert: float = 0.05
+    aug_honest_panel: tuple = DEFAULT_PANEL
+    # Owner 2026-12-28 ~23:40 ("we need to get rid of the overfitting kings";
+    # cascade/validator/lane_d_disguise.py, cascade/shared/disguise.py): the
+    # DISGUISED public half. "off" (default) changes nothing; "shadow" scores
+    # every judged model and every past king of the crown chain on seeded
+    # copies of EVERY kept public window, one per family (disguise_families;
+    # owner 2026-12-29: tsmix + tirex, mvmix dropped; "all scored public
+    # windows": disguise_windows_per_family = 0, a cap when > 0; every level
+    # of a copy from its history only), logs and writes the would-be verdicts, the
+    # Timestral floor diagnostic (disguise_floor_reference, record only) and
+    # the retro chain replay beside the state, nothing signed or paid moves;
+    # "enforce" makes the verdicts' public half the equal-count disguised
+    # copies (signed as the public rows, so a released checker re-derives the
+    # same LCB) and runs the retro replay ONCE at the first enforce
+    # settlement. A family with fewer than disguise_min_per_family copies
+    # leaves the half unbuilt (shadow: recorded; enforce: the settlement is
+    # retried, infrastructure). disguise_floor_live: Timestral is also
+    # forecast on the cohorts' live windows (eval host). Main validator only,
+    # never signed.
+    disguise_mode: str = "off"
+    # owner 2026-12-29 ~13:40: 1,000 per group by default (0 = every kept window)
+    disguise_windows_per_family: int = 1000
+    disguise_min_per_family: int = 100
+    disguise_families: tuple[str, ...] = ("tsmix", "tirex")
+    disguise_floor_reference: str = "timestral-209m"
+    disguise_floor_live: bool = True
+    # Owner 2026-12-29 ~13:00 UTC (the duel rule, cascade/shared/disguise.py):
+    # the disguised half's per-window statistic is in Timestral units
+    # (disguise_floor_reference must name the reference when the disguise is
+    # on), the crown bar is disguise_margin (3%, both lanes; enforce needs the
+    # EFFECTIVE crown bar = disguise_margin and window_ratio_floor = 0.5 so the
+    # frozen satellite checker re-derives every verdict), the half
+    # pools disguise_hidden_k private transforms per settlement (one salted
+    # seed; 0 = public families only; > 0 needs aug_private_dir) and the
+    # one-time retro replays the chain on disguise_retro_seeds seeds, a crown
+    # standing on >= 2/3 of them.
+    disguise_margin: float = 0.03
+    disguise_hidden_k: int = 4
+    disguise_retro_seeds: int = 3
+    # owner 2026-12-31 ("sample 1 public family and increase the number of
+    # hidden ones"): k >= 1 draws k of disguise_families per settlement from
+    # the block hash (public, no salt; cascade.shared.disguise.public_families),
+    # 0 (default) = every family. disguise_families = [] (no public family)
+    # is allowed when disguise_hidden_k >= 1.
+    disguise_public_k: int = 0
+    # owner 2026-12-31 / 2027-01-01 (the stratified hidden draw,
+    # cascade/shared/disguise_hidden.py): one slot category per hidden
+    # transform (value / temporal / regime / memory / blend, or "any"),
+    # exactly disguise_hidden_k of them; each slot draws a transform of its
+    # private manifest category ("disguise_category"), the slots shuffled per
+    # settlement, a category with none left falling back to "any". () (the
+    # default) = the uniform draw, byte-identical. Box side only.
+    disguise_hidden_strata: tuple = ()
+    # owner 2027-01-01 (crown integrity, cascade/shared/crown_integrity.py):
+    # [lane_d.integrity] coverage / exposure / LOFO / advantage / confirmation,
+    # each off | shadow | enforce with its own *_from activation settlement.
+    # Main validator only (never a signed field; _JUDGE_SKIP_FIELDS). Lane D
+    # enforces through the gate (block = gate_regression, hold / inconclusive
+    # = bench_hold with the entry re-queued): states the frozen checkers accept.
+    integrity: object = None
+    # owner review 2026-12-29 (GPU budget): the SHADOW retro runs once (at the
+    # first shadow settlement, retried until complete), then every N > 0
+    # settlements; the enforce retro runs once regardless
+    disguise_retro_shadow_every: int = 0
+    # owner review 2026-12-29: incomplete enforce retro attempts before a chain
+    # king with no scores fails its crown (alerted: lane_d_disguise_retro_stuck)
+    disguise_retro_max_attempts: int = 8
+    # re-audit 4 (2026-12-29, the global backstop): a retro is decided within
+    # this many settlements of its first one; at the wall whatever is
+    # undecided keeps its original verdict (lane_d_disguise_retro_stuck
+    # cause=wall) and the lane un-holds
+    disguise_retro_max_boundaries: int = 4
+    # re-audit N3: the retro is scored in chunks of copy groups per eval-host
+    # call, at most disguise_retro_step_seconds of eval-host time (lock waits
+    # included) per settlement, resumed from the box's reply cache next step
+    disguise_retro_chunk_groups: int = 4
+    disguise_retro_step_seconds: int = 2400
+    # owner 2026-12-31 (G1 "self-consistency against Timestral",
+    # cascade/shared/disguise.py THE REAL-DATA GUARD): on up to
+    # disguise_real_guard_k real public parents of the verdict's copies (first
+    # in the block hash's parent rank) each judged model's and KING_D's edge
+    # over Timestral on the copies minus its edge on the raw window; would
+    # block iff the one-sided LCB of the mean exceeds disguise_real_guard_tau.
+    # "off" (default): nothing asked, nothing recorded; "shadow": the eval host
+    # also scores Timestral on the raw parents, recorded beside the state and
+    # logged (ld_real_guard), never a verdict change. NO "enforce" in lane D:
+    # the frozen 09f19baa checker re-derives every cleared verdict from signed
+    # data, so a block after a clear would fail it on the other validators.
+    # Main validator only, never signed; never the retro.
+    disguise_real_guard: str = "off"
+    disguise_real_guard_k: int = 1000
+    disguise_real_guard_tau: float = 0.05
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -341,6 +502,220 @@ def _court_weights(raw: object, reward_prior_kings: int) -> tuple[float, ...]:
     return tuple(out)
 
 
+LANE_D_AUG_MODES = ("off", "shadow", "enforce")
+LANE_D_AUG_FAMILIES = ("tsmix", "tirex", "mvmix")   # = cascade.shared.aug_transforms.FAMILIES
+
+
+def _aug_guard(ld: dict) -> dict:
+    """The augmentation guard's ``aug_*`` keys (owner 2026-12-26), parsed
+    and range-checked; absent keys take the field defaults."""
+    mode = ld.get("aug_guard_mode", "off")
+    if mode not in LANE_D_AUG_MODES:
+        raise ValueError(f"[lane_d] aug_guard_mode must be one of {LANE_D_AUG_MODES}; "
+                         f"got {mode!r}")
+    fams = ld.get("aug_families", list(LANE_D_AUG_FAMILIES))
+    if not isinstance(fams, (list, tuple)) or not fams \
+            or any(not isinstance(f, str) for f in fams):
+        raise ValueError(f"[lane_d] aug_families must be a non-empty list of names; got "
+                         f"{fams!r}")
+    bad = sorted(set(fams) - set(LANE_D_AUG_FAMILIES))
+    if bad or len(set(fams)) != len(fams):
+        raise ValueError(f"[lane_d] aug_families: unknown or repeated {bad or list(fams)} "
+                         f"(known {list(LANE_D_AUG_FAMILIES)})")
+    div = _float(ld.get("aug_credit_div", 0.85), "aug_credit_div")
+    if not 0.0 < div <= 1.0:
+        raise ValueError(f"[lane_d] aug_credit_div must be in (0, 1]; got {div!r}")
+    n = _int(ld.get("aug_windows", 1000), "aug_windows", lo=1, hi=5000)
+    floor = _int(ld.get("aug_min_windows", 300), "aug_min_windows", lo=1)
+    if floor > n:
+        raise ValueError(f"[lane_d] aug_min_windows={floor} must be <= aug_windows={n}")
+    return {"aug_guard_mode": str(mode), "aug_windows": n,
+            "aug_families": tuple(str(f) for f in fams), "aug_credit_div": div,
+            "aug_min_windows": floor}
+
+
+LANE_D_AUG_ADAPTIVE_MODES = ("off", "shadow")
+
+
+def _aug_adaptive(ld: dict) -> dict:
+    """The adaptive augmentation guard's keys (owner 2026-12-28), parsed and
+    range-checked; absent keys take the field defaults. ``shadow`` without
+    ``aug_private_dir`` is accepted and runs nothing (logged at request time):
+    a config typo never stops the validator."""
+    mode = ld.get("aug_adaptive_mode", "off")
+    if mode not in LANE_D_AUG_ADAPTIVE_MODES:
+        raise ValueError(f"[lane_d] aug_adaptive_mode must be one of "
+                         f"{LANE_D_AUG_ADAPTIVE_MODES}; got {mode!r}")
+    d = ld.get("aug_private_dir", "")
+    if not isinstance(d, str) or (d and not d.startswith("/")):
+        raise ValueError(f"[lane_d] aug_private_dir must be an absolute path or \"\"; got {d!r}")
+
+    def unit(name: str, default: float, hi: float) -> float:
+        v = _float(ld.get(name, default), name)
+        if not 0.0 < v <= hi:
+            raise ValueError(f"[lane_d] {name} must be in (0, {hi}]; got {v!r}")
+        return v
+
+    return {"aug_adaptive_mode": str(mode), "aug_private_dir": d,
+            "aug_adaptive_draw": _int(ld.get("aug_adaptive_draw", 4), "aug_adaptive_draw",
+                                      lo=1, hi=10),
+            "aug_adaptive_windows": _int(ld.get("aug_adaptive_windows", 600),
+                                         "aug_adaptive_windows", lo=1, hi=5000),
+            "aug_heldback_size": _int(ld.get("aug_heldback_size", 3), "aug_heldback_size",
+                                      lo=0, hi=20),
+            "aug_reserve_size": _int(ld.get("aug_reserve_size", 6), "aug_reserve_size",
+                                     lo=0, hi=200),
+            "aug_entry_edge_move": unit("aug_entry_edge_move", 0.05, 1.0),
+            "aug_entry_stability": unit("aug_entry_stability", 0.10, 1.0),
+            "aug_entry_min_cuts": _int(ld.get("aug_entry_min_cuts", 2), "aug_entry_min_cuts",
+                                       lo=1, hi=20),
+            "aug_entry_min_full_cuts": _int(ld.get("aug_entry_min_full_cuts", 1),
+                                            "aug_entry_min_full_cuts", lo=1, hi=20),
+            "aug_learned_rise": unit("aug_learned_rise", 0.25, 10.0),
+            "aug_broken_retention": unit("aug_broken_retention", 0.25, 1.0),
+            "aug_broken_settlements": _int(ld.get("aug_broken_settlements", 3),
+                                           "aug_broken_settlements", lo=1, hi=100),
+            "aug_gaming_alert": unit("aug_gaming_alert", 0.05, 1.0),
+            "aug_honest_panel": _honest_panel(ld.get("aug_honest_panel"))}
+
+
+def _integrity(ld: dict):
+    """``[lane_d.integrity]`` (owner 2027-01-01, crown integrity; absent = every
+    mechanism off)."""
+    from ..crown_integrity import parse_integrity
+
+    if ld.get("integrity") is None:
+        return None                              # absent: the pre-integrity config, byte for byte
+    ic = parse_integrity(ld.get("integrity"), "lane_d")
+    if ic.real_guard_mode != "off" and ld.get("disguise_real_guard", "off") == "off":
+        raise ValueError("[lane_d.integrity] real_guard_mode needs disguise_real_guard = "
+                         "\"shadow\" (the guard is computed there)")
+    return ic
+
+
+def _disguise(ld: dict) -> dict:
+    """The disguised public half's keys (owner 2026-12-28 ~23:40; the duel
+    rule 2026-12-29 ~13:00), parsed and guarded (:mod:`cascade.shared.disguise`)."""
+    from ..disguise import (
+        ALL_WINDOWS,
+        DEFAULT_FAMILIES,
+        DEFAULT_PER_FAMILY,
+        DISGUISE_MARGIN,
+        HIDDEN_K,
+        MAX_WINDOWS_PER_FAMILY,
+        RETRO_SEEDS,
+        check_families,
+        check_floor_reference,
+        check_groups,
+        check_hidden_k,
+        check_hidden_strata,
+        check_margin,
+        check_mode,
+        check_retro_seeds,
+    )
+
+    guard = ld.get("disguise_real_guard", "off")
+    if guard == "enforce":
+        # owner 2026-12-31: shadow only in lane D (the frozen checker)
+        raise ValueError("[lane_d] disguise_real_guard = \"enforce\" is not the lane D "
+                         "switch: keep disguise_real_guard = \"shadow\" (it computes the "
+                         "guard) and set [lane_d.integrity] real_guard_mode = \"enforce\" "
+                         "(owner 2027-01-01: a block joins the gate as a folded regression, "
+                         "a signed state the frozen satellite checkers accept)")
+    try:
+        mode = check_mode(ld.get("disguise_mode", "off"))
+        # owner 2026-12-31: [] (no public family) with disguise_hidden_k >= 1;
+        # disguise_public_k of them drawn per settlement (0 = all)
+        fams = check_families(ld.get("disguise_families", list(DEFAULT_FAMILIES)),
+                              allow_empty=True)
+        ref = check_floor_reference(ld.get("disguise_floor_reference", "timestral-209m"))
+        margin = check_margin(ld.get("disguise_margin", DISGUISE_MARGIN))
+        hidden_k = check_hidden_k(ld.get("disguise_hidden_k", HIDDEN_K))
+        public_k = ld.get("disguise_public_k", 0)
+        check_groups(fams, public_k, hidden_k)
+        # owner 2026-12-31 / 2027-01-01: [] = the uniform hidden draw
+        strata = check_hidden_strata(ld.get("disguise_hidden_strata", []), hidden_k)
+        seeds = check_retro_seeds(ld.get("disguise_retro_seeds", RETRO_SEEDS))
+        guard, guard_k, guard_tau = _real_guard(ld, guard)
+    except ValueError as e:
+        raise ValueError(f"[lane_d] {e}") from e
+    if mode != "off" and not ref:
+        raise ValueError("[lane_d] disguise_mode shadow / enforce needs "
+                         "disguise_floor_reference (the statistic is in its units)")
+    # disguise_hidden_k > 0 without a usable private dir / salt is refused at
+    # RUNTIME (fail closed, retried; never a public-only stand-in)
+    # The enforce bar / clip agreement with the satellites (d_margin_start =
+    # d_margin = disguise_margin, window_ratio_floor = 0.5) is checked on the
+    # EFFECTIVE config at each settlement (lane_d_disguise.bar_problem): the
+    # base file's d_margin is overlaid (live-seq overlays set 0.03).
+    # owner 2026-12-29: 0 = every kept public window (the default), > 0 a cap
+    n = _int(ld.get("disguise_windows_per_family", DEFAULT_PER_FAMILY),
+             "disguise_windows_per_family",
+             lo=0, hi=MAX_WINDOWS_PER_FAMILY)
+    lo = _int(ld.get("disguise_min_per_family", 100), "disguise_min_per_family", lo=1)
+    if n != ALL_WINDOWS and lo > n:
+        raise ValueError(f"[lane_d] disguise_min_per_family={lo} must be <= "
+                         f"disguise_windows_per_family={n}")
+    live = ld.get("disguise_floor_live", True)
+    if not isinstance(live, bool):
+        raise ValueError(f"[lane_d] disguise_floor_live must be a bool; got {live!r}")
+    return {"disguise_mode": mode, "disguise_windows_per_family": n,
+            "disguise_min_per_family": lo, "disguise_families": fams,
+            "disguise_floor_reference": ref, "disguise_floor_live": live,
+            "disguise_margin": margin, "disguise_hidden_k": hidden_k,
+            "disguise_public_k": int(public_k), "disguise_hidden_strata": strata,
+            "disguise_retro_seeds": seeds,
+            "disguise_retro_shadow_every": _int(ld.get("disguise_retro_shadow_every", 0),
+                                                "disguise_retro_shadow_every", lo=0,
+                                                hi=10_000),
+            "disguise_retro_max_attempts": _int(ld.get("disguise_retro_max_attempts", 8),
+                                                "disguise_retro_max_attempts", lo=1,
+                                                hi=1_000),
+            "disguise_retro_max_boundaries": _int(ld.get("disguise_retro_max_boundaries", 4),
+                                                  "disguise_retro_max_boundaries", lo=1,
+                                                  hi=1_000),
+            "disguise_retro_chunk_groups": _int(ld.get("disguise_retro_chunk_groups", 4),
+                                                "disguise_retro_chunk_groups", lo=1, hi=64),
+            "disguise_retro_step_seconds": _int(ld.get("disguise_retro_step_seconds", 2400),
+                                                "disguise_retro_step_seconds", lo=60,
+                                                hi=10_800),
+            "disguise_real_guard": guard, "disguise_real_guard_k": guard_k,
+            "disguise_real_guard_tau": guard_tau}
+
+
+def _real_guard(ld: dict, guard) -> tuple:
+    """``(disguise_real_guard, _k, _tau)`` (owner 2026-12-31): the defaults
+    when no key is set (nothing imported), else checked
+    (:mod:`cascade.shared.disguise_real_guard`)."""
+    keys = ("disguise_real_guard", "disguise_real_guard_k", "disguise_real_guard_tau")
+    if not any(k in ld for k in keys):
+        return "off", 1000, 0.05
+    from ..disguise_real_guard import (
+        REAL_GUARD_K,
+        REAL_GUARD_TAU,
+        check_real_guard_k,
+        check_real_guard_mode,
+        check_real_guard_tau,
+    )
+
+    return (check_real_guard_mode(guard, allowed=("off", "shadow")),
+            check_real_guard_k(ld.get("disguise_real_guard_k", REAL_GUARD_K)),
+            check_real_guard_tau(ld.get("disguise_real_guard_tau", REAL_GUARD_TAU)))
+
+
+def _honest_panel(raw) -> tuple:
+    """``aug_honest_panel``: absent = the default panel; else a list of
+    built-in pin names / pin tables (:func:`cascade.shared.aug_panel.resolve`)."""
+    if raw is None:
+        return DEFAULT_PANEL
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"[lane_d] aug_honest_panel must be a list; got {raw!r}")
+    try:
+        return resolve(raw)
+    except ValueError as e:
+        raise ValueError(f"[lane_d] {e}") from e
+
+
 def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = None
                  ) -> LaneDConfig:
     """Parse + guard ``[lane_d]`` (absent table ⇒ the defaults, never active).
@@ -387,6 +762,9 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         raise ValueError(f"[lane_d] max_horizon={max_h} must be >= horizon={horizon}")
     slots = _int(ld.get("band_slots", 1), "band_slots", lo=1, hi=64)
     min_cell = _int(ld.get("min_cell_windows", 50), "min_cell_windows", lo=1)
+    live_mc = ld.get("live_multichannel", False)
+    if not isinstance(live_mc, bool):
+        raise ValueError(f"[lane_d] live_multichannel must be a bool; got {live_mc!r}")
     fwd = _float(ld.get("forward_margin_hours", 0.0), "forward_margin_hours")
     if fwd < 0.0:
         raise ValueError(f"[lane_d] forward_margin_hours must be >= 0; got {fwd!r}")
@@ -449,6 +827,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         from_block=fb, until_block=ub, share=share, takes_from=takes, remainder=rem,
         contexts=contexts, horizon=horizon, dtypes=dtypes,
         horizon_bands=bands, max_horizon=max_h, band_slots=slots, min_cell_windows=min_cell,
+        live_multichannel=live_mc,
         forward_margin_hours=fwd, eval_delay_hours=delay,
         min_windows=min_windows,
         min_clusters=_int(ld.get("min_clusters", 20), "min_clusters", lo=1),
@@ -463,6 +842,10 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         guard_pool_max_block=_int(ld.get("guard_pool_max_block", 9_587_260),
                                   "guard_pool_max_block", lo=0),
         guard_per_feed=_int(ld.get("guard_per_feed", 12), "guard_per_feed", lo=1),
+        **_aug_guard(ld),
+        **_aug_adaptive(ld),
+        **_disguise(ld),
+        integrity=_integrity(ld),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

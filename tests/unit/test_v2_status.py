@@ -454,3 +454,20 @@ def test_seed_epoch_is_absent_without_an_era_seed_or_a_training_section():
     sch.state.current.base_seed = 5                           # no training section
     assert publish_trainer_v2_status(sch, 100, clock=lambda: 0.0)
     assert "seed" not in store.writes[-1][1]
+
+
+def test_index_fields_carry_the_arch_row_halves():
+    # owner 2026-12-24 "is the miner cli clear why ppl fail": the arch row's
+    # live / benchmark halves and guard reach the index (display only)
+    row = {"hotkey": "h", "domain": "arch", "stage": "verdict", "passed": False, "track": "arch",
+           "target_lcb": -0.0695, "guard_lcbs": {}, "public_lcbs": {"public": -0.021},
+           "guard_reason": "public LCB -0.0210 < -0.01", "inconclusive": "",
+           "live_gain": -0.003, "public_gain": 0.012, "n_live": 153, "n_public": 600}
+    v = v2_index_fields(SimpleNamespace(lane_b=(row,), lane_b_pay=None))["lane_b_verdicts"][0]
+    assert v["track"] == "arch" and v["live_gain"] == -0.003 and v["public_gain"] == 0.012
+    assert v["public_lcb"] == -0.021 and v["guard_reason"].startswith("public LCB")
+    assert v["inconclusive"] is None and v["n_public"] == 600 and v["target_lcb"] == -0.0695
+    # a domain row gains no arch columns
+    dom = dict(row, track=None, domain="energy")
+    assert "live_gain" not in v2_index_fields(
+        SimpleNamespace(lane_b=(dom,), lane_b_pay=None))["lane_b_verdicts"][0]

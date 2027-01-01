@@ -357,6 +357,7 @@ class _FundedLegMixin:
             contract_runs_lane_b_image,
             image_retry_exhausted,
             leg_key,
+            mkt_own_image_leg,
         )
 
         key = leg_key(gen.hotkey, role, getattr(seeds, "base_seed", ""))
@@ -376,7 +377,9 @@ class _FundedLegMixin:
                                         error_class="no_capacity", burn=False)
             raise ImageRetryCapped(msg)
 
-        if contract_runs_after(self.cfg, contract):
+        # a MarketCast leg rents [marketcast] pod_image (leg_round), gated by
+        # its own qualification there — never by the [v2] *_after release
+        if contract_runs_after(self.cfg, contract) and not mkt_own_image_leg(self):
             why = after_image_refusal(self.cfg)
             if why:
                 self._record_funded_failure(
@@ -935,7 +938,9 @@ def _pre_corpus_money_gates(runner, gen, gpu_choice=None, *, round_id: str = "")
                         and runner._operator_rent_allowed(gen.hotkey))
         except Exception:  # noqa: BLE001 — unknown: the rent path decides
             operator = False
-    why, cls = would_rent_refusal(runner, gen, operator=operator)
+    why, cls = would_rent_refusal(
+        runner, gen, operator=operator,
+        gpu_choice=gpu_choice if gpu_choice is not None else getattr(e, "gpu_choice", None))
     if why:
         log.warning("funded leg %s: %s — no corpus generated", gen.hotkey[:12], why)
         runner._record_funded_failure(gen.hotkey, why, miner_fault=False, error_class=cls,

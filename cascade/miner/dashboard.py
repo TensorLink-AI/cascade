@@ -267,7 +267,65 @@ def lane_b_domain_lines(tags: object) -> list[str]:
     return out
 
 
-def lane_lines(entry: dict | None) -> list[str]:
+def _signed_pct(x: float) -> str:
+    return f"{x * 100:+.2f}%"
+
+
+def lane_b_arch_why(row: dict, *, bar: float | None = None,
+                    tau_public: float | None = None) -> str:
+    """Plain words for why one lane B (architecture) entry passed or failed,
+    from its index row (owner 2026-12-24: miners must see why they fail)."""
+    if row.get("passed"):
+        return "passed"
+    if row.get("inconclusive"):
+        return f"not scored ({row['inconclusive']})"
+    plcb = _as_float(row.get("public_lcb"))
+    if row.get("guard_reason") and plcb is not None:
+        limit = f", limit {_signed_pct(-tau_public)}" if tau_public is not None else ""
+        return f"benchmark guard: worse than the bar on the benchmark (low end {_signed_pct(plcb)}{limit})"
+    if row.get("guard_reason"):
+        return f"benchmark guard: {row['guard_reason']}"
+    why = []
+    score = _as_float(row.get("target_lcb"))
+    if score is not None and bar is not None and score < bar:
+        why.append("score below the bar")
+    live, pub = _as_float(row.get("live_gain")), _as_float(row.get("public_gain"))
+    if live is not None and live <= 0:
+        why.append("no gain on live data")
+    if pub is not None and pub <= 0:
+        why.append("no gain on the benchmark")
+    return ", ".join(why) or "did not pass"
+
+
+def lane_b_arch_lines(rows: object, *, bar: float | None = None,
+                      tau_public: float | None = None) -> list[str]:
+    """``  lane B entry    5Fabc…xyz  failed  score -6.95% (bar +3.00%) · live -0.30% ·
+    benchmark +1.20% (600 windows) · why: score below the bar`` — one line per
+    judged architecture entry. Rows without ``track == "arch"`` render nothing."""
+    arch = [r for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, dict) and r.get("track") == "arch"]
+    out = []
+    for r in arch[:SUBMISSIONS_SHOWN]:
+        parts = []
+        score = _as_float(r.get("target_lcb"))
+        if score is not None:
+            parts.append(f"score {_signed_pct(score)}"
+                         + (f" (bar {_signed_pct(bar)})" if bar is not None else ""))
+        live, pub = _as_float(r.get("live_gain")), _as_float(r.get("public_gain"))
+        if live is not None:
+            parts.append(f"live {_signed_pct(live)}")
+        if pub is not None:
+            n = _as_int(r.get("n_public"))
+            parts.append(f"benchmark {_signed_pct(pub)}" + (f" ({n} windows)" if n else ""))
+        parts.append("why: " + lane_b_arch_why(r, bar=bar, tau_public=tau_public))
+        out.append(f"  lane B entry    {_short_hotkey(str(r.get('hotkey') or '')):<11} "
+                   f"{'PASSED' if r.get('passed') else 'failed'}  " + " · ".join(parts))
+    if len(arch) > SUBMISSIONS_SHOWN:
+        out.append(f"  lane B entry    … {len(arch) - SUBMISSIONS_SHOWN} more")
+    return out
+
+
+def lane_lines(entry: dict | None, chain_cfg: ChainConfig | None = None) -> list[str]:
     """The lane rows of one settled index entry: the lane-A king ladder share
     (DEC-CA-0055 ``ladder``: share, last step, former-king court, key slash)
     and last king check, the lane-B and lane-C verdict counts and paid slots,
@@ -322,6 +380,9 @@ def lane_lines(entry: dict | None) -> list[str]:
                    f"paid: {_paid(wins, target_key)}")
         if lane == "B":
             out.extend(lane_b_domain_lines(entry.get("lane_b_domains")))
+            lb = getattr(chain_cfg, "lane_b", None)
+            out.extend(lane_b_arch_lines(rows, bar=_as_float(getattr(lb, "gain_margin", None)),
+                                         tau_public=_as_float(getattr(lb, "tau_public", None))))
         comps = (pay or {}).get("competitions") if lane == "C" and isinstance(pay, dict) else None
         if comps:
             # concurrent competitions (owner 2026-10-20): weight share + state + dates
@@ -1258,7 +1319,7 @@ def compose_frame(
     bar_line = (dethrone_bar_line(feed.index_doc, chain_cfg, block=st.epoch_start)
                 if entry is None else None)
     # lanes B / C and the lane-A ladder of the settlement on show
-    lanes = lane_lines(entry if entry is not None else prior)
+    lanes = lane_lines(entry if entry is not None else prior, chain_cfg)
     return render(st, network, drift_seconds=drift_seconds, settled=settled,
                   submissions=submissions, last_outcome=last_outcome,
                   bar_line=bar_line, lanes=lanes or None)

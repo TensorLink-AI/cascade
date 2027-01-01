@@ -6,16 +6,18 @@ on your compute account. Local training experiments need suitable compute too.
 
 | Lane | You submit | You compete for | Instructions |
 |---|---|---|---|
-| A | A deterministic Python generator of synthetic time series | **Closed to new challengers from block 9586800**; the king (uid 164) is frozen as the reference for lanes B and D | [Steps 1–7](#1-install) |
-| B | A generator and up to the allowed number of targets | Improve selected experts, then pass merge acceptance when enabled | [Lane B](#13-cascade-v2-and-domain-experts-lane-b) |
-| C | An eligible MarketCast fine-tuning recipe, optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
-| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat both the lane D king and the lane A king on up to 5000 private live windows (all unseen data) and 5000 public windows; crowned at the first verdict. Until the first crown, D's 50% stays with the lane A king | [Lane D](LANE_D.md) |
+| A (finished) | A deterministic Python generator of synthetic time series | **Finished: closed to new challengers at block 9586800**; its final king (Cascade I) became the house entry in lane D | [Steps 1–7](#1-install) (record) |
+| B (Model design) | Your own model code built from `cascade_pyramid` MoE blocks plus weights (slot `arch`), through the signed intake | Beat the sitting design king (or the pinned Cascade MoE Base - 69.02M reference while the slot is vacant; live since 2026-12-22; pull it with `cascade lane-b pull-reference`) on CRPS gain over the pinned base; the one slot holds lane B's 35%. Every crowned king (code + weights) is public on the Hippius Hub: `cascade lane-b kings` lists them with links, `cascade lane-b pull-king [--digest D]` downloads one, verified against the signed `champions/lane_b/index.json` ([LANE_B_V2.md](LANE_B_V2.md#published-kings)). The expert-generator flow below is retired (not judged) | [LANE_B_V2.md](LANE_B_V2.md), [retired experts](#13-cascade-v2-and-domain-experts-lane-b) |
+| C | An eligible MarketCast fine-tuning recipe (target `mkt:market`), optionally with a generator | Beat the pinned application base on future data, then confirm and take a slot | [Lane C](#what-you-submit) |
+| D | A trained cascade_pyramid checkpoint (BF16 weights you trained anywhere) | Beat the lane D king by the crown bar (fixed at 3% live; read `crown_bar` / `params.d_margin` in the signed report) on up to 5000 private live windows (all unseen data) and 5000 public windows; crowned at the first verdict. Before the first miner crown the house (the final lane A king) holds the throne | [Lane D](LANE_D.md) |
 
 **One competition brief per lane** (intent, scoring and pay numbers with a
 worked example, strategies, costs, refusals, FAQ):
-[lane A](MINER_LANE_A.md) · [lane B](MINER_LANE_B.md) ·
+[lane A (finished)](MINER_LANE_A.md) · [lane B Model design](LANE_B_V2.md)
+([retired experts](MINER_LANE_B.md)) ·
 [lane C, MarketCast](MINER_LANE_C_MARKETCAST.md) · [lane D](MINER_LANE_D.md).
-`cascade rules a|b|c|d` prints each lane's live values from `chain.toml`.
+`cascade rules a|b|c|d` prints each lane's values from the checked-in
+`chain.toml`; signed overlays override them on mainnet (`cascade status --json`).
 
 The submission contract (what the code must be) is [INTERFACE.md](INTERFACE.md).
 This guide is the end-to-end walkthrough.
@@ -872,6 +874,36 @@ per-step loss, throughput and `data_wait_frac`, plus a `host` record for the
 pod. High `data_wait_frac` means training waited on your generator; a low
 `host_bench_tokens_per_s` means the pod was slow.
 
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A real-data consistency check.** A configurable guard
+  (`disguise_real_guard`, off by default) compares the challenger with
+  itself: its edge over Timestral on the disguised copies against its edge
+  over Timestral on the real public windows those copies were made from. A
+  challenger that does clearly better on the copies than on the real windows
+  can be blocked from the crown in lane B (lane D only records it). The king
+  plays no part in it, and the real windows add nothing to the duel's score.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
+
 ## 7. How the verdict works
 
 Both metrics below are forecast errors: lower is better. CRPS evaluates the
@@ -1031,8 +1063,10 @@ unstarted or ended competitions do not donate their allocation to active ones.
 **B/C reward progression.** B has no tiers and no decay (plan rev6.22,
 owner 2026-11-24): a B slot holder is paid 100% of its slot every settlement
 until it is replaced. MarketCast C records a full-pay duration from the
-confirmed gain (DEC-CA-0073): 5 days at the 0.01 gain margin, rising linearly
-to 20 days at a gain LCB of 0.05 or more, rounded up to whole eras. Current C
+confirmed gain (DEC-CA-0073). Live, signed overlay seq 12 (block 9669600)
+sets `full_pay_min_days` = `full_pay_max_days` = 30, so every confirmed win
+pays a flat 30 days, rounded up to whole eras. (The shipped defaults are 5
+days at the 0.01 gain margin rising to 20 days at a gain LCB of 0.05.) Current C
 full-pay periods are:
 
 <!-- cascade:rewards:slot-tiers:start -->
@@ -1418,13 +1452,22 @@ you, point it at [AGENTS.md](../AGENTS.md).
 
 ## 13. cascade v2 and domain experts (lane B)
 
+> **Retired.** The expert-generator flow in this section is not judged while
+> lane B's only slot is `arch` (Model design, live since block 9723600 via
+> signed overlay seq 14). Do not fund an expert leg. Model design entries go
+> through the signed intake
+> (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`);
+> see [LANE_B_V2.md](LANE_B_V2.md) and
+> [llms-model-design.txt](../cascade/website/llms-model-design.txt). The rest
+> of this section describes the retired lane.
+
 V2 starts a fresh Cascade MoE lineage under `[v2.training]`. A's generators
 train the full model. B's generators train selected experts inside that model.
 B opens separately from A: an activation block alone does not bypass its
 measured-lineage and routing checks. Use fresh `cascade status --json`.
 
-On mainnet, lanes B, C and D open together at block 9586800 under the
-launch overlay's split A 0 / B 35 / C 15 / D 50. The
+On mainnet, lanes B, C and D opened at block 9586800 (lane D armed from
+9590400) under the launch overlay's split A 0 / B 35 / C 15 / D 50. The
 [reward schedule](#rewards-allocation-burn-and-progression) explains the
 template tables, slot pay and burns.
 
@@ -1589,6 +1632,30 @@ the latest receipt), and the `lane B domains` rows of `cascade round`. In the
 human output, `*` marks an undeclared slot. The tags are records only. They are
 not signed and are left out of every digest. They never affect weights,
 verdicts, merge acceptance or pay. Older feeds do not carry them.
+
+### Why a lane B architecture entry passed or failed
+
+`cascade round` prints one `lane B entry` row for each judged architecture
+entry of the settlement on show:
+
+```
+  lane B entry    5G741o…4x2a failed  score -6.95% (bar +3.00%) · live -0.30% · benchmark +1.20% (2722 windows) · why: score below the bar, no gain on live data
+```
+
+- **score** is the combined lower bound (live data plus the benchmark half). It
+  must reach the **bar** (`[lane_b] gain_margin`), and the average gain must be
+  above zero.
+- **live** and **benchmark** are the entry's average gains over the bar on each
+  half. The benchmark half is one drawn suite, judged whole.
+- **why** names the failed rule in plain words: `score below the bar`,
+  `no gain on live data`, `no gain on the benchmark`, `benchmark guard` (its
+  benchmark low end is more than `[lane_b] tau_public` worse than the bar), or
+  `not scored (...)` (too few live windows or sources).
+
+The same fields are in the `lane_b_verdicts` column of `receipts/index.json`
+(`live_gain`, `public_gain`, `public_lcb`, `guard_reason`, `inconclusive`,
+`n_live`, `n_public`). They are copied from the signed verdict row for display
+only. Older feeds do not carry them.
 
 ### Lane B track settings
 
@@ -1936,9 +2003,9 @@ market. The shipped suites are `ohlcv` (the next bars' high / low / close
 price and volume), `returns`, `vol` (Garman–Klass), `high` / `low` (the
 bar's up / down excursion from its open), `range` and `liquidity` (log
 volume); `funding` and `alpha` exist but are off. `mkt:market` is one lane-C
-slot. A confirmed win pays it in full for 5 days (at `[marketcast]
-gain_margin`) up to 20 days (at `[lane_c] full_pay_max_gain` or more), then
-the slot ends (DEC-CA-0073).
+slot. A confirmed win pays it in full for 30 days (flat, signed overlay
+seq 12; the shipped defaults scale 5 to 20 days with the gain), then the slot
+ends (DEC-CA-0073).
 
 Licence: the pinned weights use a
 [Modified MIT licence](https://huggingface.co/mistralai/Timestral-28M/blob/180698bbf5a50dda3516aa6419798437fb03a430/LICENSE).
@@ -1972,8 +2039,19 @@ an OPTIONAL generator:
 ```
 
 - Every key is required (except `quantile_weights`, `coverage_penalty`,
-  `ema_decay`, `leg_hours`, `init` and `synthetic_channels`). Unknown keys are refused at every level, and every bound
+  `ema_decay`, `accum_steps`, `decay_to`, `leg_hours`, `init` and `synthetic_channels`). Unknown keys are refused at every level, and every bound
   comes from `[marketcast]`.
+- `optimizer.accum_steps` (1 to 16, default 1): each optimizer step draws
+  that many batches, each with its own suite and horizon, and steps once on
+  their mean gradient. `steps`, the schedule, `on_step` and EMA count
+  optimizer steps, so a leg sees `steps × batch × accum_steps` samples and
+  takes about `accum_steps` times as long.
+- `optimizer.decay_to` (`"zero"` default, or `"base"`): AdamW's decoupled
+  weight decay pulls each trained weight toward its value at the start of the
+  leg (the pinned base, or your `init`) instead of toward 0, at the same
+  `lr × weight_decay` rate. LoRA adapters have no start value and still decay
+  to 0. With `"base"` a `train.py` `optimizer` hook is refused; use
+  `info["base_params"]` there instead.
 - `horizon_mix` keys are the target's horizons, written `<bar>x<steps>`: a
   forecast of `steps` bars of `<bar>` ahead. Every suite is scored on every
   timeframe (owner 2026-11-18): `1mx60` (the next hour of minutes), `5mx36`
@@ -2059,6 +2137,88 @@ an OPTIONAL generator:
   checkpoint (sha256, base architecture, finite weights). Either way you are
   scored against the pinned base AND, to take the slot, the holder.
 
+#### Optional `train.py`: your own training code (DEC-CA-0069)
+
+A recipe tree may ship `train.py` at its root. The file itself is the opt-in,
+with no `marketcast.json` key. The operator enables train hooks on the
+trainer (`CASCADE_MKT_TRAIN_HOOK=1`); the mainnet trainer has them on since
+2026-12-12. Where it is off, a tree that
+ships `train.py` is refused before a pod is rented; it is never trained with
+the file ignored. Every hook is optional, and a missing one keeps the built-in
+behaviour:
+
+```python
+def param_groups(model, info) -> list[dict]       # torch param groups ("params" + opt kwargs)
+def optimizer(groups, info) -> torch.optim.Optimizer      # default: AdamW(lr, weight_decay)
+def mask(context, target, rng, info) -> (context, target)  # numpy, same shapes; NaN = missing
+def forward(fwd, context, steps, past, known, info) -> torch.Tensor  # wraps the forward; default: fwd(...)
+def loss(pred, target, context, info) -> torch.Tensor     # 0-dim; default: the built-in loss
+def on_step(step, model, optimizer, info) -> None  # after each step; defining it = you own the lr schedule
+def on_end(model, info) -> None                    # before export, e.g. weight averaging
+```
+
+- `model` is the pinned Timestral-28M module after your `trainable` scope.
+- `pred` is `(B, steps, K)` on the GPU (`K` = `info["levels"]`, the quantile
+  knots). `target` is `(B, steps)` and `context` is `(B, T)`, both numpy
+  with NaN where missing.
+- `info` holds `recipe` (your `marketcast.json`), `total_steps`, `step`,
+  `levels`, `suite`, `horizon`, `freq_minutes`, per-sample `samples`
+  (`synthetic`, `cls`, `asset`) and `metrics` (the built-in
+  `quantile_loss`, the eval's `seasonal_naive_scale`).
+- `info["eval_forward"]`, called as `ev(context, steps, past=None,
+  known=None)`, is the verdict's own forecast, differentiable: the `+context` pass and the
+  mirrored `-context` pass averaged, then clamped at 0 for series whose
+  context is non-negative. It costs two forward passes (and their
+  activations).
+- `info["base_params"]` is a read-only `{name: tensor}` view of the weights
+  at leg start (the pinned base or your `init`), held once on the GPU. Use it
+  for anchor regularisers (for example an L2 pull toward the start in
+  `loss`) or an export blend in `on_end`. Names are the export's tensor
+  names; under the `lora` scope the base weights stay frozen, so blend by
+  scaling the adapters instead.
+- `forward` receives the leg's training forward `fwd(context, steps, past,
+  known)` and must return a `(rows, steps, K)` tensor that depends on the
+  weights. For example, returning `ev(context, steps, past, known)` with
+  `ev = info["eval_forward"]` trains on exactly what is scored.
+- Without `on_step`, the recipe's schedule scales each group's starting
+  `lr`.
+- The trainer keeps the step loop, `steps` / `batch` / `accum_steps` /
+  `leg_hours`, gradient clipping, the recipe's EMA and the export.
+- Your exported weights must keep the base's exact tensor names, shapes and
+  dtypes. Merge or remove anything you add in `on_end`.
+
+The whole loop runs in a **sealed GPU child**:
+
+- it has the GPU, but no network, no credentials and no host files;
+- it can read only the base weights, your recipe tree and the clipped
+  training data, and can write only its output directory;
+- it runs as an unprivileged user, with CPU / process / file limits and
+  your leg's wall clock;
+- only the weights come back, and the trainer verifies them and writes the
+  checkpoint;
+- every batch your hooks see ends before the embargo cutoff.
+
+A hook leg does not resume mid-run.
+
+Refused as your fault, by `cascade lane-c check` and again by the trainer
+before any rental:
+
+- a `train.py` that is not a regular file, is over 256 KiB, is not UTF-8,
+  does not parse, or defines none of the hooks;
+- a `train.py` that imports a blocked module (`[static_guard] blocked`, plus
+  `socket`, `subprocess`, `ctypes` and similar), and any other `.py` that
+  imports a `[static_guard]` one;
+- a tree that contains a symlink.
+
+The trainer also refuses any tree with `train.py` while train hooks are
+disabled; `check` cannot see the trainer's setting.
+
+During the leg, the following fail it as your fault, with the failing stage
+named: an import error, an exception in a hook, a non-finite loss or
+gradient, a timeout, or exported weights that differ from the base's
+structure or are not finite. `cascade lane-c test` does not run train hooks
+and refuses a tree with `train.py`.
+
 Local recipe/quality tests are covered in the
 [agent walkthrough](AGENT_MINING.md#lane-c-test-a-marketcast-recipe).
 Once MarketCast is open, check, upload, commit and fund with the human's
@@ -2101,10 +2261,11 @@ Every lane-C entry (DEC-CA-0056 review 2026-10-19):
 
 - The **main validator** forecasts the untouched base and your fine-tune on
   its GPU (DEC-CA-0074, owner 2026-11-24: a verdict within 13 hours). The
-  windows are DRAWN from the embargo — the `embargo_eval_days` (28) before
+  windows are DRAWN from the embargo — the `embargo_eval_days` (14 live, by
+  signed overlay seq 8; 28 shipped) before
   the time the trainer dispatched your leg (`train_time`, signed by the
   trainer), days no leg ever reads (`data.end` ≤ your commit's UTC date −
-  30 days) — `backtest_windows_per_cell` (48) per asset, series and
+  30 days) — `backtest_windows_per_cell` (1 live, seq 8; 48 shipped) per asset, series and
   timeframe, ranked by the hash of the settlement block that registers your
   entry (it does not exist while you train). Under `backtest_pick =
   "newest"` (owner 2026-11-29; off unless the network config in force says
@@ -2237,11 +2398,12 @@ Lane D needs no compute keys: you train on your own hardware, on any data
 and with any recipe, and the operator pays for evaluation. Nothing is rented
 on your provider account. Use a dedicated hotkey: a lane D commit replaces
 that hotkey's lane A pointer. Lane D's template ships unarmed
-(`[lane_d] from_block = 0`). On mainnet the signed launch overlay armed it at
-block 9586800 (with lane B, and lane C's template block), live-only at
-first. A later signed overlay set `public_weight = 0.5`, so lane D now
-scores a live half and a public half 50/50. Every live window is unseen by
-the entry, and the embargo is 48 h. Check `cascade status --json` before you
+(`[lane_d] from_block = 0`). On mainnet the signed overlays arm it from
+block 9590400 (the launch was block 9586800), live-only at first; the crown
+bar is fixed at 3% live (read `crown_bar` / `params.d_margin` in the signed
+report). Signed overlays now set `public_weight = 0.8` (seq 18, from block 9777600),
+so lane D scores a live half (20%) and a public half (80%). Every live window is unseen by the
+entry; the embargo is 0 h and judging waits 24 h (seq 13). Check `cascade status --json` before you
 submit. The [lane D brief](MINER_LANE_D.md) covers scoring, pay and tips.
 
 - `cascade lane-d export ./trained --out ./entry` writes the entry directory

@@ -246,6 +246,16 @@ def lane_b_own_image_leg(runner) -> bool:
     return bool(getattr(_local(runner), "lane_b_leg", False) and lane_b_image(runner.cfg))
 
 
+def mkt_own_image_leg(runner) -> bool:
+    """Whether the leg on this thread is a MarketCast leg (:func:`mkt_leg_scope`)
+    AND ``[marketcast] pod_image`` is set: it rents its own release, checked by
+    :func:`require_mkt_qualified` only — never refused for the ``[v2]`` *_after
+    release, which lane C legs never run (2026-12-14: the [v2] override expiry
+    refused a lane C leg it does not concern)."""
+    mc = getattr(runner.cfg, "marketcast", None)
+    return bool(getattr(_local(runner), "mkt_leg", False) and getattr(mc, "pod_image", ""))
+
+
 def contract_runs_lane_b_image(cfg, contract) -> bool:
     """Whether ``contract`` (a leg's contract) declares ``[lane_b] pod_image``
     — only a lane B leg's contract does (:func:`lane_b_leg_contract_image`)."""
@@ -650,8 +660,10 @@ class _HostHook:
     def require_qualified(self, block) -> None:
         """Raise :class:`ImageAfterUnqualified` for a post-switch leg whose
         after release is not qualified (before any lane is taken). A lane B
-        own-image leg is checked by its own pin only."""
-        if self.filters(block) and not lane_b_own_image_leg(self.runner):
+        own-image leg is checked by its own pin only, a MarketCast own-image
+        leg by :func:`require_mkt_qualified` only."""
+        if (self.filters(block) and not lane_b_own_image_leg(self.runner)
+                and not mkt_own_image_leg(self.runner)):
             require_after_qualified(self.runner.cfg, f"dispatch (contract block {int(block)})")
 
     def match_state(self, host, block):

@@ -53,6 +53,7 @@ Torch-free at import (the sidecar runs in its own environment).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
@@ -311,7 +312,27 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
     """Answer one :data:`REQUEST_SCHEMA` request (see the module docstring).
     ``ValueError`` on a malformed request; :class:`LaneDBenchSweepError` when
     the sweep cannot run here. ``house_build(king_pointer, dir)`` defaults to
-    :func:`build_house`."""
+    :func:`build_house`.
+
+    Owner 2026-12-26 (a third-party Lium host can copy what it holds): every
+    digest's W15 lease is held until the sidecar pass ends, so no process
+    sharing the cache root evicts or purges it (or its copy) mid-sweep, and
+    the materialised copies in ``work_dir`` are removed when the sweep ends,
+    whatever its outcome (the cache side is the box's purge,
+    :meth:`~cascade.eval.lane_d_cache.PrefetchCache.purge`)."""
+    dirs: list[tuple[str, Path]] = []
+    with contextlib.ExitStack() as held:
+        try:
+            return _serve_sweep(request, cache=cache, work_dir=work_dir, contract=contract,
+                                expect=expect, sidecar=sidecar, fingerprint=fingerprint,
+                                house_build=house_build, held=held, dirs=dirs)
+        finally:
+            for _dg, d in dirs:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+def _serve_sweep(request, *, cache, work_dir, contract, expect, sidecar, fingerprint,
+                 house_build, held: contextlib.ExitStack, dirs: list) -> dict:
     from .lane_d_forecasts import LaneDForecastError, _checkpoint, _scoring_lease
 
     digests, suites, contexts, grants, settings = _checked(request)
@@ -319,31 +340,28 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
     names = _gate_keys()
     rows: dict[str, dict] = {}
     aggregates: dict[str, dict] = {}
-    dirs: list[tuple[str, Path]] = []
     for dg in digests:
-        # W15 lease: no process sharing the cache root evicts the entry between
-        # the fetch and the end of the copy into work_dir (the sidecar then
-        # reads only the copy).
-        with _scoring_lease(cache, dg):
-            try:
-                entry = _checkpoint(cache, dg, grants[dg], contract=contract, expect=expect)
-            except LaneDForecastError as e:
-                if e.code == "checkpoint_unavailable" and grants[dg] is None and dg in houses:
-                    entry = _house_entry(cache, dg, houses[dg], work_dir,
-                                         build=build_house if house_build is None
-                                         else house_build)
-                elif e.code != "checkpoint_refused":
-                    raise LaneDBenchSweepError("checkpoint_unavailable",
-                                               f"{dg[:16]}: {e}") from e
-                else:
-                    log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
-                    rows[dg] = _error_rows(suites)
-                    continue
-            try:
-                dirs.append((dg, materialise(entry, work_dir, digest=dg, context=contexts[dg])))
-            except (OSError, ValueError) as e:
+        # W15 lease, held (``held``) until the sweep ends
+        held.enter_context(_scoring_lease(cache, dg))
+        try:
+            entry = _checkpoint(cache, dg, grants[dg], contract=contract, expect=expect)
+        except LaneDForecastError as e:
+            if e.code == "checkpoint_unavailable" and grants[dg] is None and dg in houses:
+                entry = _house_entry(cache, dg, houses[dg], work_dir,
+                                     build=build_house if house_build is None
+                                     else house_build)
+            elif e.code != "checkpoint_refused":
                 raise LaneDBenchSweepError("checkpoint_unavailable",
-                                           f"{dg[:16]}: cannot materialise ({e})") from e
+                                           f"{dg[:16]}: {e}") from e
+            else:
+                log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
+                rows[dg] = _error_rows(suites)
+                continue
+        try:
+            dirs.append((dg, materialise(entry, work_dir, digest=dg, context=contexts[dg])))
+        except (OSError, ValueError) as e:
+            raise LaneDBenchSweepError("checkpoint_unavailable",
+                                       f"{dg[:16]}: cannot materialise ({e})") from e
     if dirs:
         run = _default_sidecar() if sidecar is None else sidecar
         reports = list(run([d for _, d in dirs], tuple(names[s] for s in suites), settings))

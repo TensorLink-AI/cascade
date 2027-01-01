@@ -829,7 +829,9 @@ class PodJudge:
             return {"error": type(e).__name__, "msg": str(e)}
         except Exception as e:  # noqa: BLE001 — replayed on the pod where load_ft ran
             return {"error": type(e).__name__, "msg": str(e)}
-        sp = {"model": fc.model, "covariates": list(covs)}
+        sp = {"model": fc.model, "covariates": list(covs),
+              "eval_context": {str(k): int(v)
+                               for k, v in (getattr(fc, "eval_context", None) or {}).items()}}
         self._specs[pointer] = sp
         return sp
 

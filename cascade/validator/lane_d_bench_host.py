@@ -28,6 +28,7 @@ a malformed or unexpected reply): ``lane_d._run_gate`` turns it into
 from __future__ import annotations
 
 import json
+import posixpath
 import shlex
 import subprocess
 from collections.abc import Callable, Mapping
@@ -36,6 +37,10 @@ from pathlib import Path
 REQUEST_SCHEMA = "lane-d-bench-request/1"
 REPLY_SCHEMA = "lane-d-bench-reply/1"
 DEFAULT_TIMEOUT_S = 6 * 3600
+# owner 2026-12-26: the private-checkpoint purge (seconds) and the sweep's
+# default work dir beside the cache root (lane_d_bench_sweep main)
+PURGE_TIMEOUT_S = 300
+BENCH_WORK_DIR = "lane_d_bench"
 SETTINGS_KEYS = ("num_samples", "max_series", "batch_size", "workers", "data_dir")
 # The sidecar's batch size; lane A's DEC-CA-0063 sweep never overrides it
 # (``eval_offload.run_bench_via_host_many`` / ``benchmarks.run_bench_reports``).
@@ -206,6 +211,42 @@ class SSHBenchHost:
         aggs = self._aggregates(reply, ds)
         return {dg: {s: ({**e, "aggregate": aggs[dg][s]} if s in aggs.get(dg, {}) else e)
                      for s, e in per.items()} for dg, per in rows.items()}
+
+    def purge(self, keep) -> dict:
+        """Owner 2026-12-26: delete every checkpoint not in ``keep`` (the
+        public digests) from the bench host's cache and its sweep work dir
+        (``<cache_dir>/../lane_d_bench``, the sweep's default); live leases
+        (a sweep in flight) are kept by the host. Returns the host's
+        :data:`~cascade.eval.lane_d_cache.PURGE_SCHEMA` reply; raises when
+        the host does not confirm it."""
+        from ..eval.lane_d_cache import PURGE_SCHEMA
+        from ..trainer.remote import build_ssh_argv
+
+        host = self._resolve()
+        work = posixpath.join(posixpath.dirname(self.cache_dir.rstrip("/")) or "/",
+                              BENCH_WORK_DIR)
+        args = [host.remote_python, "-m", "cascade.eval.lane_d_cache", "purge",
+                "--cache-dir", self.cache_dir, "--budget-bytes", str(self.budget_bytes),
+                "--work-dir", work]
+        for dg in sorted(set(keep)):
+            args += ["--keep", str(dg)]
+        cmd = (f"cd {shlex.quote(host.workdir)} && timeout -k 30 {PURGE_TIMEOUT_S} "
+               + " ".join(shlex.quote(a) for a in args))
+        proc = self._run(build_ssh_argv(host, cmd), input=b"", capture_output=True,
+                         timeout=PURGE_TIMEOUT_S + 60, check=False)
+        err = (proc.stderr or b"").decode("utf-8", "replace")[-600:]
+        if proc.returncode != 0:
+            raise LaneDBenchHostError(f"{host.name}: lane D cache purge exited "
+                                      f"{proc.returncode}: {err}")
+        lines = [ln for ln in (proc.stdout or b"").decode("utf-8", "replace").splitlines()
+                 if ln.strip()]
+        try:
+            reply = json.loads(lines[-1]) if lines else None
+        except ValueError:
+            reply = None
+        if not isinstance(reply, dict) or reply.get("schema") != PURGE_SCHEMA:
+            raise LaneDBenchHostError(f"{host.name}: not a {PURGE_SCHEMA} reply: {err}")
+        return reply
 
     def _sweep(self, ds: list[str], ss: list[str], *,
                contexts: Mapping[str, int] | None = None,

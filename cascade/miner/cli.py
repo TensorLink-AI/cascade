@@ -1786,6 +1786,7 @@ def build_parser() -> argparse.ArgumentParser:
     from .bench import add_bench
     from .direct import add_direct
     from .discovery_check import add_discovery_check
+    from .entry_key import add_entry_key
     from .iterate import add_iterate
     from .lane_b import add_lane_b
     from .lane_c import add_lane_c
@@ -1823,6 +1824,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_lane_b(sub)
     add_lane_c(sub)
     add_lane_d(sub)
+    add_entry_key(sub)
     add_rules(sub)
     _add_json_flag(parser)
     return parser

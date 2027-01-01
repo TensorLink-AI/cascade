@@ -40,3 +40,62 @@ docs/README.md
 docs/MINER.md
 docs/AGENT_MINING.md
 docs/ARCHITECTURE.md
+# Owner 2026-12-26 / 2026-12-28: the shadow augmentation guard (the 2026-12-26
+# memorisation test v2 transforms) never changes a signed band report; the
+# old checker passes a guarded report as it passes an unguarded one.
+cascade/shared/aug_transforms.py
+cascade/validator/lane_d_aug.py
+cascade/validator/lane_d_aug_guard.py
+# Owner 2026-12-28: the shadow ADAPTIVE augmentation guard (private transforms,
+# salted draw, surprise checks, monitor) never changes a signed band report either.
+cascade/shared/aug_registry.py
+cascade/shared/aug_lifecycle.py
+# Owner 2026-12-28 21:40 ("Ok to all"): the outside honest panel and its clamped
+# statistics, and the panel's Timestral-209M pin.
+cascade/shared/aug_honest.py
+cascade/shared/aug_panel.py
+cascade/shared/retest_reference.py
+cascade/validator/lane_d_aug_adaptive.py
+tests/unit/aug_private_fixture.py
+# Owner 2026-12-28 ~23:40 ("we need to get rid of the overfitting kings"): the
+# disguised public half (shadow / enforce), its floor diagnostic and the one-time
+# retro chain replay; under enforce the copies are signed as the public rows the
+# old checker re-derives, and the swap report burns once on old checkers.
+cascade/shared/disguise.py
+cascade/validator/lane_d_disguise.py
+cascade/validator/lane_d_wiring.py
+cascade/eval/lane_d_settle.py
+cascade/audit/lane_d.py
+tests/accept/w_hz/test_lane_d_disguise.py
+tests/unit/test_lane_d_disguise.py
+# Owner 2026-12-29 ~13:00 (the duel rule): Timestral units, 3%, hidden disguises,
+# the 3-seed majority retro and the review fixes
+cascade/shared/disguise_hidden.py
+tests/unit/test_disguise_duel_rule.py
+tests/unit/test_disguise_reaudit.py
+tests/unit/test_disguise_wall.py
+tests/unit/test_retro_followups.py
+tests/unit/test_retro_half_cap.py
+# Owner 2026-12-30: the lane D retro wall from the measured work; the signed extension keys
+tests/unit/test_retro_hardening.py
+# Owner 2026-12-31 (G1 "self-consistency against Timestral"): the real-data guard, the
+# challenger against itself on real parents vs their copies (lane D shadow only)
+tests/unit/test_disguise_real_guard.py
+cascade/shared/disguise_real_guard.py
+cascade/validator/lane_d_real_guard.py
+# Owner 2026-12-31 ("sample 1 public family and increase the number of hidden ones"):
+# disguise_public_k (the public family draw) and disguise_families = [] beside the hidden draw
+tests/unit/test_disguise_public_draw.py
+# Owner 2026-12-31 / 2027-01-01: the category-stratified hidden draw (disguise_hidden_strata) (lane D)
+tests/unit/test_disguise_hidden_strata.py
+# Review P0 2027-01-01: the end-to-end target-invariance leak test (registry admission) (lane D)
+tests/unit/test_aug_target_invariance.py
+# Owner 2027-01-01 (review P0): the hidden draw's eligibility pools ("disguise_pool": main only) (lane D)
+tests/unit/test_disguise_pools.py
+# Owner 2027-01-01 (review P0): crown diagnostics (leave-one-family-out, coverage), record only (lane D)
+cascade/shared/disguise_diag.py
+tests/unit/test_disguise_diagnostics.py
+# Owner 2027-01-01 (spec change): crown integrity enforced, satellite-safe (lane D)
+cascade/shared/crown_integrity.py
+cascade/validator/lane_d_integrity.py
+tests/unit/test_crown_integrity.py

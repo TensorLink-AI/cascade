@@ -955,10 +955,10 @@ class MktSnapshotSource:
             return None
         hit = self._cache.get(meta.sha256)
         if hit is None:
-            from ..shared.hippius import fetch_pool_snapshot
+            from ..shared.hippius import SNAPSHOT_CACHE_KEEP, fetch_pool_snapshot
 
             dest = self.cache_dir / f"snapshot-{meta.effective_block}-{meta.sha256[:12]}"
-            fetch_pool_snapshot(self.store, meta, dest)
+            fetch_pool_snapshot(self.store, meta, dest, prune_keep=SNAPSHOT_CACHE_KEEP)
             hit = load_snapshot(dest, signer_hotkey=self.signer, verify_signature=self.verify,
                                 schema=self.schema, select=self.select_spec,
                                 channels=self.channels)

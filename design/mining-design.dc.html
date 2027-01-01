@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cascade mining dashboard</title>
+<link rel="stylesheet" href="./vendor/google-fonts/fonts.css">
+<script src="./vendor/open-from-disk.js" data-key="e498b476-40db-483c-89b5-8b47628f4d10" data-page="Mining.dc.html" onerror="if(location.protocol==='file:')document.addEventListener('DOMContentLoaded',function(){document.body.textContent='This page needs the files beside it. Extract the whole .zip file first, then open the page from the extracted folder.'})"></script>
+<script src="./vendor/react.js"></script>
+<script src="./vendor/react-dom.js"></script>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&amp;family=IBM+Plex+Mono:wght@400;500&amp;family=Manrope:wght@500;700;800&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#141B17}
+a{color:#EE6254}a:hover{color:#E8E1D3}
+.btn{color:#E8E1D3;text-decoration:none}.btn:hover{background:#EE6254;color:#141B17;border-color:#EE6254}
+:focus-visible{outline:2px solid #EE6254;outline-offset:3px}
+.t{width:100%;border-collapse:separate;border-spacing:0;overflow:clip;font-size:16px}
+.t th,.t td{text-align:left;vertical-align:top;padding:14px 16px 14px 0;border-bottom:1px solid rgba(232,225,211,0.14)}
+.t thead th{font-family:'IBM Plex Mono',monospace;font-size:12px;font-weight:500;letter-spacing:0.14em;text-transform:uppercase;color:#B3A68C;border-bottom:1px solid rgba(232,225,211,0.4)}
+.t tbody tr:last-child td,.t tbody tr:last-child th{border-bottom:0}
+.p thead th{padding:16px;border-bottom:0}
+.bx{border:1px solid rgba(232,225,211,0.4)}
+.bx .t th,.bx .t td{padding:14px 16px;border-right:1px solid rgba(232,225,211,0.14)}
+.bx .t tr>*:last-child{border-right:0}
+.bx .t thead th{background:#1A231E}
+.st{display:flex;flex-wrap:wrap;border-top:1px solid rgba(232,225,211,0.4);border-left:1px solid rgba(232,225,211,0.4)}
+.st>div{border-right:1px solid rgba(232,225,211,0.4);border-bottom:1px solid rgba(232,225,211,0.4)}
+.p tbody td{padding:14px 16px}
+</style>
+</helmet>
+<div style="font-family: Manrope, system-ui, sans-serif; font-weight: 500; color: #E8E1D3; background: #141B17; min-height: 100vh">
+
+<div style="background: #4B6152; color: #E8E1D3"><div style="max-width: 1280px; margin: 0 auto; padding: 14px clamp(24px, 6vw, 92px); display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center; justify-content: space-between; font-size: 16px"><span>This page is the detail for miners. For what Cascade is and how it's doing, start with the scoreboard.</span><a href="Main.dc.html" style="color: #E8E1D3; font-weight: 700">Go to the scoreboard →</a></div></div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 22px clamp(24px, 6vw, 92px); display: flex; flex-wrap: wrap; gap: 14px 32px; align-items: center; justify-content: space-between">
+<div style="display: flex; gap: 14px; align-items: center">
+<img src="./assets/e48d13fa1dc8ca83ae39388ab1adf891.png" alt="Cascade" style="width: 40px; height: 40px">
+<span style="font-family: Fraunces, Georgia, serif; font-weight: 500; font-size: 32px; letter-spacing: -0.01em; line-height: 1">cascade</span>
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; color: #B3A68C; margin-left: 10px">mining dashboard · bittensor sn91</span>
+</div>
+<a class="btn" href="Main.dc.html" style="display: inline-flex; align-items: center; height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">start with the scoreboard →</a>
+</div>
+
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 64px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">four competitions</span>
+<h1 style="margin: 0; font-weight: 800; font-size: clamp(36px, 4.4vw, 60px); letter-spacing: -0.045em; line-height: 1.2"><span style="background: #4B6152; padding: 0.02em 0.12em 0.08em; -webkit-box-decoration-break: clone; box-decoration-break: clone">Open forecasting competition.</span></h1>
+<p style="margin: 0; font-size: 20px; line-height: 1.55; color: rgba(232,225,211,0.8); text-wrap: pretty">Miners compete in four separate competitions to build better forecasting models. Each has its own goal, rules and share of the rewards.</p>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 100px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">01 · where rewards go</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">Half the rewards are paid out today.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">Model training pays its kings 50% of the miners' rewards. Model design and market fine-tuning have no winner yet, so their 35% and 15% are burned: rewards nobody has earned are burned rather than paid out for weak work.</p>
+<div style="display: flex; height: 56px; margin-top: 8px" role="img" aria-label="Model training 50% paid; model design 35% and market fine-tuning 15% burned; synthetic data 0%.">
+<div style="flex: 50 1 0; background: #EE6254; color: #22301F; display: flex; align-items: center; padding: 0 16px; font-family: 'IBM Plex Mono', monospace; font-size: 13px; font-weight: 500; letter-spacing: 0.12em; text-transform: uppercase; overflow: hidden; white-space: nowrap">50% · model training · paid</div>
+<div style="flex: 35 1 0; border: 1px solid #46627E; border-left-width: 6px; display: flex; align-items: center; padding: 0 14px; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C; overflow: hidden; white-space: nowrap">35% · model design · burned</div>
+<div style="flex: 15 1 0; border: 1px solid #628CA8; border-left-width: 6px; display: flex; align-items: center; padding: 0 14px; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C; overflow: hidden; white-space: nowrap">15% · burned</div>
+</div>
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C">filled = paid out · outlined = no winner yet, so burned rather than paid for weak work · synthetic data is finished and receives 0%</span>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 100px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">02 · the competitions</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">One model, four ways to improve it.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">Each competition asks miners to change one thing and tests the result on real data. Three are live and one has finished. Only model training has a winner so far.</p>
+<div style="overflow-x: auto; margin-top: 8px">
+<table class="t p" style="min-width: 960px">
+<thead><tr>
+<th scope="col" style="width: 16%; background: #141B17"><br></th>
+<th scope="col" style="width: 21%; background: #EE6254; color: #22301F"><span style="display: block">live · has a winner · 50%</span><span style="display: block; margin-top: 6px; font-family: Manrope, sans-serif; font-weight: 800; font-size: 24px; letter-spacing: -0.03em; text-transform: none">Model training</span></th>
+<th scope="col" style="width: 21%; background: #46627E; color: #E5DBC9"><span style="display: block">live · no winner yet · 35%</span><span style="display: block; margin-top: 6px; font-family: Manrope, sans-serif; font-weight: 800; font-size: 24px; letter-spacing: -0.03em; text-transform: none">Model design</span></th>
+<th scope="col" style="width: 21%; background: #628CA8; color: #22301F"><span style="display: block">live · no winner yet · 15%</span><span style="display: block; margin-top: 6px; font-family: Manrope, sans-serif; font-weight: 800; font-size: 24px; letter-spacing: -0.03em; text-transform: none">Market fine-tuning</span></th>
+<th scope="col" style="width: 21%; background: #7E9A8C; color: #22301F"><span style="display: block">finished · 0%</span><span style="display: block; margin-top: 6px; font-family: Manrope, sans-serif; font-weight: 800; font-size: 24px; letter-spacing: -0.03em; text-transform: none">Synthetic data</span></th>
+</tr></thead>
+<tbody>
+<tr><th scope="row" style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 500; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">goal</th><td>Train the best forecasting model you can, using any data and any method. The model design is fixed.</td><td>Design a better model. Miners submit their own model code and trained weights.</td><td>Fine-tune a small open model from Mistral AI to forecast financial markets.</td><td>Create the best artificial training data. Its winner set the first score to beat in model training.</td></tr>
+<tr><th scope="row" style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 500; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">king</th><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">5FqfSmox…hfia</td><td style="color: rgba(232,225,211,0.8)">None yet</td><td style="color: rgba(232,225,211,0.8)">None yet</td><td>Cascade I, final</td></tr>
+<tr><th scope="row" style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; font-weight: 500; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">to win</th><td>Beat the king by 3%</td><td>Also beat the model training king</td><td>Beat the base model by 1%, then confirm. Closest entry so far: 0.69%.</td><td style="color: rgba(232,225,211,0.8)">Closed to new entries</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 100px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">03 · model training</span>
+<div role="tablist" aria-label="Competitions" style="display: flex; flex-wrap: wrap; gap: 0">
+<button type="button" role="tab" aria-selected="true" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-radius: 0; background: #E8E1D3; color: #141B17; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">model training</button>
+<button type="button" role="tab" aria-selected="false" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-left: 0; border-radius: 0; background: transparent; color: #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">model design</button>
+<button type="button" role="tab" aria-selected="false" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-left: 0; border-radius: 0; background: transparent; color: #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">market fine-tuning</button>
+<button type="button" role="tab" aria-selected="false" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-left: 0; border-radius: 0; background: transparent; color: #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">synthetic data</button>
+<button type="button" role="tab" aria-selected="false" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-left: 0; border-radius: 0; background: transparent; color: #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">benchmarks</button>
+</div>
+<h2 style="margin: 12px 0 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">The current king has held the title since 7 December.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">To take the title, an entry must beat the king by 3% after allowing for luck in the test, then pass a check on a public benchmark. A narrow win can still be noise, which is why the margin exists.</p>
+
+<div class="st" style="margin-top: 8px">
+<div style="flex: 1 1 260px; box-sizing: border-box; padding: 20px 22px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">king · miner's address</span><span style="font-family: 'IBM Plex Mono', monospace; font-weight: 500; font-size: 24px">5FqfSmox…hfia</span><a href="https://hub.hippius.com/cascade/laned-king-c4096-5fqfsmox" style="font-size: 15px">Get the model</a></div>
+<div style="flex: 1 1 260px; box-sizing: border-box; padding: 20px 22px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px; position: relative">
+<span style="display: flex; gap: 8px; align-items: center; font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">margin to win <button type="button" aria-label="About margin to win" aria-expanded="true" style="width: 28px; height: 28px; border: 1px solid #B3A68C; border-radius: 0; background: transparent; color: #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; padding: 0; cursor: pointer">i</button></span>
+<span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">3%</span>
+<span style="font-size: 15px; color: rgba(232,225,211,0.8)">Then a public benchmark check</span>
+<div role="tooltip" style="margin-top: 6px; max-width: 320px; background: #141B17; border: 1px solid rgba(232,225,211,0.4); color: #E8E1D3; padding: 12px 14px; font-size: 14px; line-height: 1.45">How much better an entry must be to take the title. It must clear this margin after allowing for luck in the test.</div>
+</div>
+<div style="flex: 1 1 260px; box-sizing: border-box; padding: 20px 22px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">share of rewards</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">50%</span><span style="font-size: 15px; color: rgba(232,225,211,0.8)">Split between the king and the two before it</span></div>
+<div style="flex: 1 1 260px; box-sizing: border-box; padding: 20px 22px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">entries waiting</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">0</span><a href="https://github.com/TensorLink-AI/cascade/blob/main/docs/MINER_LANE_D.md" style="font-size: 15px">How to enter</a></div>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 48px; margin-top: 24px">
+<div style="flex: 1 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+<h3 style="margin: 0; font-weight: 800; font-size: 24px; letter-spacing: -0.03em">Who gets paid.</h3>
+<div class="bx" style="overflow-x: auto">
+<table class="t" style="min-width: 480px">
+<thead><tr><th scope="col" style="width: 34%">seat</th><th scope="col" style="width: 22%">miner id</th><th scope="col" style="width: 22%; text-align: right">of this competition</th><th scope="col" style="width: 22%; text-align: right">of all rewards</th></tr></thead>
+<tbody>
+<tr><th scope="row" style="font-weight: 800">King</th><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">179</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">80%</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">40%</td></tr>
+<tr><th scope="row" style="font-weight: 500">Previous king</th><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">187</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">15%</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">7.5%</td></tr>
+<tr><th scope="row" style="font-weight: 500">King before that</th><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">178</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">5%</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">2.5%</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+<div style="flex: 1 1 520px; min-width: 0; display: flex; flex-direction: column; gap: 14px">
+<h3 style="margin: 0; font-weight: 800; font-size: 24px; letter-spacing: -0.03em">Recent judging rounds.</h3>
+<div class="bx" style="overflow-x: auto">
+<table class="t" style="min-width: 480px">
+<thead><tr><th scope="col" style="width: 34%">time · utc</th><th scope="col" style="width: 26%; text-align: right">entries judged</th><th scope="col" style="width: 40%">result</th></tr></thead>
+<tbody>
+<tr><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">17 Dec 19:34</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">0</td><td>King holds</td></tr>
+<tr><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">17 Dec 16:34</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">0</td><td>King holds</td></tr>
+<tr><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">17 Dec 13:34</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">0</td><td>King holds</td></tr>
+<tr><td style="font-family: 'IBM Plex Mono', monospace; font-size: 15px">17 Dec 10:34</td><td style="text-align: right; font-family: 'IBM Plex Mono', monospace">0</td><td>King holds</td></tr>
+</tbody>
+</table>
+</div>
+</div>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 100px clamp(24px, 6vw, 92px) 64px; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">04 · terms</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">The words on this page.</h2>
+<div style="display: flex; flex-wrap: wrap; gap: 0 48px; margin-top: 8px">
+<sc-for list="{{ terms }}" as="t" hint-placeholder-count="6">
+<div style="flex: 1 1 420px; min-width: 0; border-top: 1px solid rgba(232,225,211,0.14); padding: 16px 0 18px; display: flex; flex-direction: column; gap: 6px">
+<b style="font-weight: 800; font-size: 18px; letter-spacing: -0.01em">{{t.term}}</b>
+<span style="font-size: 16px; line-height: 1.5; color: rgba(232,225,211,0.8)">{{t.text}}</span>
+</div>
+</sc-for>
+</div>
+<div style="display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 40px; padding-top: 18px; border-top: 1px solid rgba(232,225,211,0.4); font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C">
+<span>live figures refresh every 2 minutes · signed reports are the record of who won and who was paid</span>
+<span style="display: flex; gap: 22px"><a href="Main.dc.html">scoreboard</a><a href="https://github.com/TensorLink-AI/cascade">github</a></span>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":3180}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {
+      terms: [
+        { term: 'King', text: 'The current best entry in a competition. It keeps the title until another entry beats it by the required margin.' },
+        { term: 'Judging round', text: 'Happens about every 3 hours. New entries are tested against the current king.' },
+        { term: 'Margin to win', text: 'How much better an entry must be to take the title. It must clear this margin after allowing for luck in the test.' },
+        { term: 'Burned', text: 'Rewards nobody has earned are burned rather than paid out for weak work. No miner receives them.' },
+        { term: 'Rewards', text: 'What the Bittensor network pays out for useful work in this subnet. Cascade splits the miners\u2019 share between its competitions.' },
+        { term: 'Miner', text: 'An independent developer who enters a competition. Each one has an id number and an address.' },
+        { term: 'MASE', text: 'How far a model\u2019s central forecast misses, on average. Lower is better.' },
+        { term: 'CRPS', text: 'How good a model\u2019s full range of likely outcomes is, not just its central forecast. Lower is better.' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

@@ -41,6 +41,30 @@ def process_rss_bytes() -> int | None:
         return None
 
 
+_TRIM: list = []
+
+
+def release_free_heap() -> bool:
+    """Hand the C heap's free pages back to the OS (glibc ``malloc_trim(0)``,
+    every arena). A step's parsed JSON is freed when it ends, but glibc keeps
+    the freed pages of its arenas mapped, so the process RSS ratchets up from
+    step to step (2026-12-26: the validator started lane D steps at 0.1-2.8 GB
+    RSS). ``False`` where there is no glibc (nothing is done). Never raises."""
+    try:
+        if not _TRIM:
+            import ctypes
+
+            libc = ctypes.CDLL("libc.so.6")
+            fn = libc.malloc_trim
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _TRIM.append(fn)
+        return bool(_TRIM[0](0))
+    except (OSError, AttributeError, TypeError):
+        _TRIM[:] = [lambda _pad: 0]
+        return False
+
+
 class RssWatch:
     """Samples the RSS on a daemon thread from ``start()`` to ``stop()``."""
 
@@ -133,4 +157,5 @@ def rss_budgeted(label: str, budget_bytes: int = DEFAULT_STEP_BUDGET_BYTES, *,
 
 
 __all__ = ["DEFAULT_STEP_BUDGET_BYTES", "LOG_TOKEN", "RSS_SAMPLE_SECONDS", "RssWatch",
-           "StepRss", "process_rss_bytes", "report_rss", "rss_budgeted", "step_rss"]
+           "StepRss", "process_rss_bytes", "release_free_heap", "report_rss", "rss_budgeted",
+           "step_rss"]

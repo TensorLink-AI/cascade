@@ -551,3 +551,44 @@ def test_the_templates_agree_and_the_check_is_wired():
     assert "--path-unit ${LANED_PUBLISH_PATH_UNIT}" in check
     service = (SYSTEMD / "cascade-laned-king-publish.service").read_text()
     assert "MemoryMax=1G" in service
+
+
+# ── king-check / king-publish read the persisted reports one at a time ──────
+# 2026-12-18: 166 reports (491 MB) loaded at once broke king-check's 256 MB
+# systemd cap every hour from 06:50 UTC.
+
+
+def _persist(state: Path, boundary: int, crowned=None) -> Path:
+    from cascade.validator.lane_d_state import report_path
+
+    p = report_path(state, boundary)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"boundary": boundary, "crowned": crowned}), encoding="utf-8")
+    return p
+
+
+def test_iter_reports_yields_ascending_one_at_a_time(tmp_path):
+    state = tmp_path / "lane_d_state.json"
+    for b in (900, 1800, 2700):
+        _persist(state, b)
+    it = ops_jobs._iter_reports(state)
+    assert next(it)["boundary"] == 900
+    # lazy: a later report is read only when reached
+    (state.parent / "lane_d_state_reports" / "lane_d_report_2700.json").unlink()
+    assert next(it)["boundary"] == 1800
+    with pytest.raises(ops_jobs.JobError, match="absent"):
+        next(it)
+    assert [r["boundary"] for r in ops_jobs._reports(tmp_path / "none.json")] == []
+
+
+def test_king_check_never_holds_every_report(tmp_path, monkeypatch):
+    state = tmp_path / "lane_d_state.json"
+    for b in (900, 1800):
+        _persist(state, b)
+    monkeypatch.setattr(ops_jobs, "_reports", lambda *_a, **_k: pytest.fail(
+        "king-check loaded every report at once"))
+    args = type("A", (), {"index": str(tmp_path / "absent-index.json"), "signer_ss58": HOTKEY,
+                          "mirror": [], "vault_dir": None, "state": state,
+                          "path_unit": None, "chain_toml": None})()
+    out = ops_jobs.king_check(args)
+    assert out["crowned_reports"] == 0 and out["problems"] == {}

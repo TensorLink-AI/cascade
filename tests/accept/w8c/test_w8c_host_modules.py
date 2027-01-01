@@ -28,7 +28,7 @@ def _fake_find_spec(monkeypatch, missing):
     def find_spec(name, *a, **k):
         if name.split(".")[0] in missing:
             return None
-        if name in ("torch", "safetensors", "pyarrow", "boto3"):
+        if name in ("torch", "safetensors", "pyarrow", "boto3", "Crypto"):
             return object()          # present: never import the real one
         return real(name, *a, **k)
 
@@ -104,6 +104,20 @@ def test_every_module_present_passes(monkeypatch):
     _fake_find_spec(monkeypatch, set())
     for cmd in ("public", "forecast"):
         assert check(cmd, hippius_mirror=True) is None, cmd
+
+
+@pytest.mark.parametrize("cmd", ["forecast", "settle", "public", "aug"])
+def test_a_grant_ingesting_command_without_pycryptodome_refuses(monkeypatch, cmd):
+    """Dry test 2026-12-26: the live eval pod's venv had no ``chain`` extra, so
+    no pycryptodome; a sealed entry (cascade.shared.entry_crypt) then failed its
+    ingest with ModuleNotFoundError at every settlement. Every command that may
+    ingest through a grant refuses at start instead, naming the extra."""
+    m = h.forecasts_mod()
+    check = _check(m)
+    _fake_find_spec(monkeypatch, {"Crypto"})
+    msg = check(cmd)
+    assert msg and "Crypto" in msg and "chain" in msg and "--extra chain" in msg, msg
+    assert check("warm-public") is None
 
 
 @pytest.mark.parametrize("cmd", ["public", "forecast"])

@@ -122,8 +122,14 @@ def test_candidate_alone_is_a_checkpoint_fault_with_its_code(pattern, pinned):
 
 # ── the same pattern on every row set ⇒ bench_hold (infra) ───────────────────
 
+# A metric with no value (None / NaN / inf) on the SAME cell of every row set
+# is the window's, not a model's (2026-12-28, BOOM's all-zero series):
+# excluded alike for all roles, never a hold (asserted below).
+_NO_VALUE_PATTERNS = {"none_mase", "nan_crps", "inf_mase", "neg_inf_crps"}
 
-@pytest.mark.parametrize("pattern", sorted(set(PATTERNS) - {"drop_item", "empty_rows"}))
+
+@pytest.mark.parametrize("pattern", sorted(set(PATTERNS) - {"drop_item", "empty_rows"}
+                                           - _NO_VALUE_PATTERNS))
 @pytest.mark.parametrize("pinned", [True, None], ids=["pinned", "unpinned"])
 def test_the_same_pattern_on_all_rows_is_an_infra_hold(pattern, pinned):
     code = PATTERNS[pattern][1]
@@ -133,6 +139,15 @@ def test_the_same_pattern_on_all_rows_is_an_infra_hold(pattern, pinned):
     assert cls["code"] == code, cls
     assert cls["codes"] == {r: code for r in ROLES}, cls
     assert cls["fault_on"] == sorted(REFS), cls
+
+
+@pytest.mark.parametrize("pattern", sorted(_NO_VALUE_PATTERNS))
+@pytest.mark.parametrize("pinned", [True, None], ids=["pinned", "unpinned"])
+def test_a_cell_with_no_value_on_every_row_set_is_excluded_alike(pattern, pinned):
+    cls, res = _both(broken(triple(), ROLES, pattern), pinned=pinned)
+
+    assert cls["outcome"] == "ok" and cls["codes"] == {}, cls
+    assert res["outcome"] == "pass" and res["hold"] is False, res
 
 
 def test_an_item_missing_from_every_row_set_is_a_suite_mismatch_hold():

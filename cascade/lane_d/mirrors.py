@@ -220,19 +220,30 @@ class RepoMirror:
             raise
 
 
+def prefixed_repo_mirror(api, *, repo_id: str, prefix: str,
+                         tmp_dir: str | os.PathLike | None = None,
+                         read_api=None) -> RepoMirror:
+    """A one-king Hub repo ``repo_id`` holding ``<file>`` for the key
+    ``<prefix><file>`` (``prefix`` ends in ``/``); any other key is outside
+    it. ``api`` writes, ``read_api`` (default ``api``) reads. Lane D's
+    :func:`hub_mirror` and lane B's king mirror
+    (:mod:`cascade.laneb_arch.king_publish`) are this."""
+
+    def path_of(key: str) -> str | None:
+        return key[len(prefix):] if key.startswith(prefix) and len(key) > len(prefix) else None
+
+    return RepoMirror(api, repo_id=repo_id, repo_type=HUB_REPO_TYPE, path_of=path_of,
+                      key_of=lambda p: prefix + p, tmp_dir=tmp_dir, read_api=read_api)
+
+
 def hub_mirror(api, *, namespace: str, context: int, hotkey: str, digest: str,
                tmp_dir: str | os.PathLike | None = None, read_api=None) -> RepoMirror:
     """The Hub mirror of ONE king: its repo holds ``<file>`` for the key
     ``lane-d-kings/<digest>/<file>``; any other key is outside it. ``api``
     writes, ``read_api`` (default ``api``) reads."""
-    prefix = mirror_prefix(digest)
-
-    def path_of(key: str) -> str | None:
-        return key[len(prefix):] if key.startswith(prefix) and len(key) > len(prefix) else None
-
-    return RepoMirror(api, repo_id=hub_repo(namespace, context, hotkey),
-                      repo_type=HUB_REPO_TYPE, path_of=path_of, key_of=lambda p: prefix + p,
-                      tmp_dir=tmp_dir, read_api=read_api)
+    return prefixed_repo_mirror(api, repo_id=hub_repo(namespace, context, hotkey),
+                                prefix=mirror_prefix(digest), tmp_dir=tmp_dir,
+                                read_api=read_api)
 
 
 def hf_mirror(api, *, repo_id: str = HF_MIRROR_REPO,
@@ -478,4 +489,5 @@ def open_index_store(cfg) -> PublicStore:
 __all__ = ["HF_REPO_TYPE", "HIPPIUS_HF_ENDPOINT_DEFAULT", "HIPPIUS_HF_ENDPOINT_ENV",
            "HIPPIUS_HF_TOKEN_ENV", "HUB_REPO_TYPE", "MirrorError", "PublicStore", "RepoMirror",
            "S3Mirror", "hf_mirror", "hippius_hf_endpoint", "hub_mirror", "open_index_store",
+           "prefixed_repo_mirror",
            "open_live_mirrors", "open_live_vault", "r2_bucket"]

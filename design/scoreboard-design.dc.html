@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cascade scoreboard</title>
+<link rel="stylesheet" href="./vendor/google-fonts/fonts.css">
+<script src="./vendor/open-from-disk.js" data-key="57d7b290-f094-4284-9855-08cf5cd31941" data-page="Main.dc.html" onerror="if(location.protocol==='file:')document.addEventListener('DOMContentLoaded',function(){document.body.textContent='This page needs the files beside it. Extract the whole .zip file first, then open the page from the extracted folder.'})"></script>
+<script src="./vendor/react.js"></script>
+<script src="./vendor/react-dom.js"></script>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500&amp;family=IBM+Plex+Mono:wght@400;500&amp;family=Manrope:wght@500;700;800&amp;display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#141B17}
+a{color:#EE6254}a:hover{color:#E8E1D3}
+.btn{color:#E8E1D3;text-decoration:none}.btn:hover{background:#EE6254;color:#141B17;border-color:#EE6254}
+:focus-visible{outline:2px solid #EE6254;outline-offset:3px}
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-top:1px solid rgba(232,225,211,0.4);border-left:1px solid rgba(232,225,211,0.4)}
+@media (max-width:640px){.tiles{grid-template-columns:minmax(0,1fr)}}
+.tiles>div{border-right:1px solid rgba(232,225,211,0.4);border-bottom:1px solid rgba(232,225,211,0.4)}
+</style>
+</helmet>
+<div style="font-family: Manrope, system-ui, sans-serif; font-weight: 500; color: #E8E1D3; background: #141B17; min-height: 100vh">
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 22px clamp(24px, 6vw, 92px); display: flex; flex-wrap: wrap; gap: 14px 32px; align-items: center; justify-content: space-between">
+<div style="display: flex; gap: 14px; align-items: center">
+<img src="./assets/e48d13fa1dc8ca83ae39388ab1adf891.png" alt="Cascade" style="width: 40px; height: 40px">
+<span style="font-family: Fraunces, Georgia, serif; font-weight: 500; font-size: 32px; letter-spacing: -0.01em; line-height: 1">cascade</span>
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.16em; text-transform: uppercase; color: #B3A68C; margin-left: 10px">scoreboard</span>
+</div>
+<div style="display: flex; gap: 24px; align-items: center; flex-wrap: wrap">
+<span style="display: flex; gap: 8px; align-items: center; font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C"><span style="width: 8px; height: 8px; background: #7E9A8C"></span>live · updated 2 min ago</span>
+<a class="btn" href="Mining.dc.html" style="display: inline-flex; align-items: center; height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">for miners →</a>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 72px clamp(24px, 6vw, 92px) 0">
+<h1 style="margin: 0; font-weight: 800; font-size: clamp(40px, 4.8vw, 68px); letter-spacing: -0.045em; line-height: 1.2; text-wrap: balance"><span style="background: #4B6152; color: #E8E1D3; padding: 0.02em 0.12em 0.08em; -webkit-box-decoration-break: clone; box-decoration-break: clone">AI that forecasts anything that moves through time.</span></h1>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 44px clamp(24px, 6vw, 92px) 0">
+<p style="margin: 0; font-size: 20px; line-height: 1.55; color: rgba(232,225,211,0.8); text-wrap: pretty">Demand, energy use, prices: Cascade builds models that predict what comes next. Independent developers around the world compete to improve them, and we test every entry in public on real data, including data that arrived after it was submitted. The best model is free for anyone to use. The competition runs on Bittensor, an open network that pays people for useful AI work.</p>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 64px clamp(24px, 6vw, 92px) 0; display: flex; flex-wrap: wrap; gap: 48px 72px; align-items: flex-start">
+<div style="flex: 1 1 460px; min-width: 0; display: flex; flex-direction: column; gap: 20px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">progress so far</span>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<span style="font-weight: 800; font-size: 132px; line-height: 0.92; letter-spacing: -0.05em">67%</span>
+<span style="font-weight: 800; font-size: 28px; letter-spacing: -0.03em">of the gap closed in four weeks.</span>
+</div>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">On 10 November our best model was 19.1% less accurate than Timestral-209M, Mistral AI's forecasting model and the target we're chasing. By 7 December it was 6.3% less accurate. It is already ahead of Salesforce's Moirai2 and NXAI's TiRex, and level with Amazon's Chronos-2.</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.55; color: #B3A68C; text-wrap: pretty">Scores come from GIFT-Eval, one public benchmark, so they show part of the picture.</p>
+</div>
+<div class="tiles" style="flex: 1 1 520px; min-width: 0">
+<div style="box-sizing: border-box; padding: 22px 24px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">still to go</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">6.3%</span><span style="font-size: 15px; line-height: 1.45; color: rgba(232,225,211,0.8)">Less accurate than Timestral-209M</span></div>
+<div style="box-sizing: border-box; padding: 22px 24px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">rival models beaten</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">2</span><span style="font-size: 15px; line-height: 1.45; color: rgba(232,225,211,0.8)">Salesforce's Moirai2 and NXAI's TiRex, on both measures</span></div>
+<div style="box-sizing: border-box; padding: 22px 24px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">since launch</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">7 weeks</span><span style="font-size: 15px; line-height: 1.45; color: rgba(232,225,211,0.8)">The competition opened on 30 October 2026</span></div>
+<div style="box-sizing: border-box; padding: 22px 24px 24px; background: #1A231E; display: flex; flex-direction: column; gap: 8px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">cost to use</span><span style="font-weight: 800; font-size: 48px; letter-spacing: -0.045em; line-height: 1">Free</span><span style="font-size: 15px; line-height: 1.45; color: rgba(232,225,211,0.8)">For anyone to use, change and build on (MIT licence)</span></div>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 120px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">01 · how it compares</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05; text-wrap: balance">Closing the gap to Timestral-209M.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">We call the best model so far the king. Anyone can take its place by beating it, so progress comes in steps: the line drops when a stronger model takes over, and stays flat while the king holds its title.</p>
+
+<div style="display: flex; flex-wrap: wrap; gap: 14px 24px; align-items: center; margin-top: 6px">
+<div role="group" aria-label="Accuracy measure" style="display: flex; flex-wrap: wrap">
+<button type="button" onClick="{{ pickMase }}" aria-pressed="{{ maseOn }}" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-radius: 0; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; cursor: pointer; background: {{maseBg}}; color: {{maseFg}}">best single guess</button>
+<button type="button" onClick="{{ pickCrps }}" aria-pressed="{{ crpsOn }}" style="height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; border-left: 0; border-radius: 0; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; cursor: pointer; background: {{crpsBg}}; color: {{crpsFg}}">range of outcomes</button>
+</div>
+<span style="font-size: 15px; line-height: 1.45; color: #B3A68C; flex: 1 1 360px">{{m.def}}</span>
+</div>
+
+<div style="display: flex; flex-wrap: wrap; gap: 48px 72px; margin-top: 10px">
+<div style="flex: 1 1 560px; max-width: 760px; min-width: 0; display: flex; flex-direction: column">
+<div style="display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 12px; border-bottom: 1px solid rgba(232,225,211,0.4); font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">
+<span>forecast error · {{m.label}}</span><span>leaderboard of 21 oct 2026</span>
+</div>
+<sc-for list="{{ rows }}" as="r" hint-placeholder-count="8">
+<div style="display: flex; align-items: center; gap: 18px; padding: 12px 0; border-bottom: 1px solid rgba(232,225,211,0.14)">
+<div style="width: 190px; flex: none; display: flex; flex-direction: column; gap: 2px">
+<span style="font-weight: {{r.weight}}; font-size: 17px; letter-spacing: -0.01em">{{r.name}}</span>
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; letter-spacing: 0.1em; text-transform: uppercase; color: #B3A68C">{{r.org}}</span>
+</div>
+<div style="flex: 1; position: relative; height: 20px">
+<div style="position: absolute; left: 0; right: 0; top: 9px; height: 1px; background: rgba(232,225,211,0.2)"></div>
+<div style="position: absolute; top: 4px; width: 12px; height: 12px; margin-left: -6px; left: {{r.left}}; background: {{r.dot}}; border: {{r.border}}; box-sizing: border-box"></div>
+</div>
+<span style="width: 56px; flex: none; text-align: right; font-family: 'IBM Plex Mono', monospace; font-size: 15px">{{r.val}}</span>
+</div>
+</sc-for>
+<div style="display: flex; justify-content: space-between; gap: 12px; padding: 10px 74px 0 208px; font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #E8E1D3"><span>← more accurate</span><span style="color: #B3A68C">less accurate →</span></div>
+</div>
+
+<div style="flex: 1 1 300px; min-width: 0; display: flex; flex-direction: column; gap: 0; align-self: flex-start">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C; padding-bottom: 12px; border-bottom: 1px solid rgba(232,225,211,0.4)">where cascade ii stands</span>
+<div style="padding: 16px 0; border-bottom: 1px solid rgba(232,225,211,0.14); display: flex; flex-direction: column; gap: 6px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">ahead of</span><span style="font-weight: 800; font-size: 20px; letter-spacing: -0.02em; line-height: 1.35">{{m.ahead}}</span></div>
+<div style="padding: 16px 0; border-bottom: 1px solid rgba(232,225,211,0.14); display: flex; flex-direction: column; gap: 6px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">level with</span><span style="font-weight: 800; font-size: 20px; letter-spacing: -0.02em; line-height: 1.35">{{m.level}}</span></div>
+<div style="padding: 16px 0; display: flex; flex-direction: column; gap: 6px"><span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">still behind</span><span style="font-weight: 800; font-size: 20px; letter-spacing: -0.02em; line-height: 1.35">{{m.behind}}</span></div>
+</div>
+
+<figure style="flex: 1 1 100%; min-width: 0; margin: 0; border: 1px solid rgba(232,225,211,0.4); padding: 9px; align-self: flex-start">
+<div style="background: #1A231E; padding: 20px 16px 8px">
+<sc-if value="{{ isMase }}" hint-placeholder-val="{{ true }}">
+<svg viewBox="0 0 1000 320" style="width: 100%; height: auto; display: block" role="img" aria-label="How far Cascade's best model trails Timestral-209M on its best single guess: 19.1% on 10 November, 13.8% on 18 November, 6.6% after the model training competition's first kings, 6.3% from 7 December.">
+<rect x="451" y="20" width="529" height="260" fill="#212B25"></rect>
+<g stroke="rgba(232,225,211,0.14)"><line x1="60" x2="980" y1="40" y2="40"></line><line x1="60" x2="980" y1="100" y2="100"></line><line x1="60" x2="980" y1="160" y2="160"></line><line x1="60" x2="980" y1="220" y2="220"></line></g>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C" text-anchor="end"><text x="50" y="44">20%</text><text x="50" y="104">15%</text><text x="50" y="164">10%</text><text x="50" y="224">5%</text><text x="50" y="284">0%</text></g>
+<line x1="451" x2="451" y1="20" y2="280" stroke="rgba(232,225,211,0.4)"></line>
+<g font-family="IBM Plex Mono, monospace" font-size="12" letter-spacing="1.4" fill="#B3A68C"><text x="70" y="34">SYNTHETIC DATA COMPETITION</text><text x="463" y="34">MODEL TRAINING COMPETITION</text></g>
+<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">Gap down 67% in four weeks</text>
+<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>
+<text x="975" y="270" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">AS ACCURATE AS TIMESTRAL-209M</text>
+<text x="66" y="270" font-family="IBM Plex Mono, monospace" font-size="12" fill="#B3A68C">← LAUNCHED 30 OCT</text>
+<path d="M106 50.8 H244 V106 H290 V113.2 H589 V200.8 H658 V200.8 H727 V204.4 H980" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>
+<g fill="#EE6254"><rect x="100" y="44.8" width="12" height="12"></rect><rect x="239" y="101" width="10" height="10"></rect><rect x="284" y="107.2" width="12" height="12"></rect><rect x="583" y="194.8" width="12" height="12"></rect><rect x="652" y="194.8" width="12" height="12"></rect><rect x="721" y="198.4" width="12" height="12"></rect></g>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3" text-anchor="middle"><text x="106" y="78">19.1%</text><text x="318" y="140">13.8% · NEW KING</text><text x="589" y="228">6.6%</text><text x="658" y="228">6.6%</text><text x="727" y="232">6.3%</text></g>
+<text x="744" y="190" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">Cascade II · current king</text>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C"><text x="106" y="306" text-anchor="middle">10 NOV</text><text x="290" y="306" text-anchor="middle">18 NOV</text><text x="451" y="306" text-anchor="middle">25 NOV</text><text x="727" y="306" text-anchor="middle">7 DEC</text><text x="980" y="306" text-anchor="end">TODAY</text></g>
+</svg>
+</sc-if>
+<sc-if value="{{ isCrps }}" hint-placeholder-val="{{ false }}">
+<svg viewBox="0 0 1000 320" style="width: 100%; height: auto; display: block" role="img" aria-label="How far Cascade's best model trails Timestral-209M on its range of outcomes: 18.4% on 10 November, 14.6% on 18 November, 7.9% now.">
+<rect x="451" y="20" width="529" height="260" fill="#212B25"></rect>
+<g stroke="rgba(232,225,211,0.14)"><line x1="60" x2="980" y1="40" y2="40"></line><line x1="60" x2="980" y1="100" y2="100"></line><line x1="60" x2="980" y1="160" y2="160"></line><line x1="60" x2="980" y1="220" y2="220"></line></g>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C" text-anchor="end"><text x="50" y="44">20%</text><text x="50" y="104">15%</text><text x="50" y="164">10%</text><text x="50" y="224">5%</text><text x="50" y="284">0%</text></g>
+<line x1="451" x2="451" y1="20" y2="280" stroke="rgba(232,225,211,0.4)"></line>
+<g font-family="IBM Plex Mono, monospace" font-size="12" letter-spacing="1.4" fill="#B3A68C"><text x="70" y="34">SYNTHETIC DATA COMPETITION</text><text x="463" y="34">MODEL TRAINING COMPETITION</text></g>
+<text x="965" y="84" text-anchor="end" font-family="Manrope, sans-serif" font-weight="800" font-size="26" letter-spacing="-0.6" fill="#E8E1D3">Gap down 57% in four weeks</text>
+<line x1="60" x2="980" y1="280" y2="280" stroke="#E8E1D3" stroke-width="1.5" stroke-dasharray="6 6"></line>
+<text x="975" y="270" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3">AS ACCURATE AS TIMESTRAL-209M</text>
+<text x="66" y="270" font-family="IBM Plex Mono, monospace" font-size="12" fill="#B3A68C">← LAUNCHED 30 OCT</text>
+<path d="M106 59.2 H244 V94 H290 V104.8 H589 V181.6 H658 V185.2 H980" fill="none" stroke="#EE6254" stroke-width="3" stroke-linejoin="miter" stroke-linecap="square"></path>
+<g fill="#EE6254"><rect x="100" y="53.2" width="12" height="12"></rect><rect x="239" y="89" width="10" height="10"></rect><rect x="284" y="98.8" width="12" height="12"></rect><rect x="583" y="175.6" width="12" height="12"></rect><rect x="652" y="179.2" width="12" height="12"></rect><rect x="721" y="179.2" width="12" height="12"></rect></g>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#E8E1D3" text-anchor="middle"><text x="106" y="86">18.4%</text><text x="318" y="132">14.6% · NEW KING</text><text x="589" y="209">8.2%</text><text x="658" y="213">7.9%</text><text x="727" y="213">7.9%</text></g>
+<text x="744" y="170" font-family="Manrope, sans-serif" font-weight="800" font-size="16" fill="#E8E1D3">Cascade II · current king</text>
+<g font-family="IBM Plex Mono, monospace" font-size="13" fill="#B3A68C"><text x="106" y="306" text-anchor="middle">10 NOV</text><text x="290" y="306" text-anchor="middle">18 NOV</text><text x="451" y="306" text-anchor="middle">25 NOV</text><text x="727" y="306" text-anchor="middle">7 DEC</text><text x="980" y="306" text-anchor="end">TODAY</text></g>
+</svg>
+</sc-if>
+</div>
+<figcaption style="display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 2px 2px; font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase"><span>how far we trail timestral-209m</span><span style="color: #B3A68C">lower is better · drops when a new king is crowned</span></figcaption>
+</figure>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 120px clamp(24px, 6vw, 92px) 0; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">02 · then and now</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">Two competitions, two models.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">The first competition fixed the model and let developers change only the data it learned from. The second lets them train the model any way they like, and it moved the score much further.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 48px; margin-top: 10px">
+<div style="flex: 1 1 400px; min-width: 0; border-top: 1px solid rgba(232,225,211,0.4); padding-top: 20px; display: flex; flex-direction: column; gap: 14px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">synthetic data · finished 25 nov 2026</span>
+<h3 style="margin: 0; font-weight: 800; font-size: 30px; letter-spacing: -0.04em">Cascade I</h3>
+<p style="margin: 0; font-size: 17px; line-height: 1.55; color: rgba(232,225,211,0.8); text-wrap: pretty">The final winner of our first competition, which ran from 30 October to 25 November 2026. It finished 13.8% less accurate than Timestral-209M.</p>
+</div>
+<div style="flex: 1 1 400px; min-width: 0; border-top: 3px solid #E8E1D3; padding-top: 18px; display: flex; flex-direction: column; gap: 14px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: #B3A68C">model training · current king</span>
+<h3 style="margin: 0; font-weight: 800; font-size: 30px; letter-spacing: -0.04em">Cascade II</h3>
+<p style="margin: 0; font-size: 17px; line-height: 1.55; color: rgba(232,225,211,0.8); text-wrap: pretty">The best model so far, from a developer who trained it their own way. It took the title on 7 December 2026 and is 6.3% less accurate than Timestral-209M. It holds the title until someone beats it.</p>
+<div><a class="btn" href="https://hub.hippius.com/cascade/laned-king-c4096-5fqfsmox" style="display: inline-flex; align-items: center; height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">download the model →</a></div>
+</div>
+</div>
+</div>
+
+<div style="max-width: 1280px; margin: 0 auto; padding: 120px clamp(24px, 6vw, 92px) 64px; display: flex; flex-direction: column; gap: 22px">
+<span style="font-family: 'IBM Plex Mono', monospace; font-size: 13.5px; letter-spacing: 0.2em; text-transform: uppercase; color: #EE6254">03 · next steps</span>
+<h2 style="margin: 0; font-weight: 800; font-size: 44px; letter-spacing: -0.045em; line-height: 1.05">Get the full picture.</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: rgba(232,225,211,0.8); text-wrap: pretty">Read how Cascade works and where it's going, or talk to the team directly.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 14px">
+<a class="btn" href="#" style="display: inline-flex; align-items: center; height: 48px; padding: 0 18px; background: #E8E1D3; color: #141B17; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">read the overview →</a>
+<a class="btn" href="#" style="display: inline-flex; align-items: center; height: 48px; padding: 0 18px; border: 1px solid #E8E1D3; font-family: 'IBM Plex Mono', monospace; font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase">talk to the team →</a>
+</div>
+<div style="display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 64px; padding-top: 18px; border-top: 1px solid rgba(232,225,211,0.4); font-family: 'IBM Plex Mono', monospace; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; color: #B3A68C">
+<span>scores update from signed reports · rival scores from the gift-eval leaderboard</span>
+<span style="display: flex; gap: 22px; flex-wrap: wrap"><a href="Mining.dc.html">for miners</a><a href="https://github.com/TensorLink-AI/cascade">github</a><a href="https://x.com/cascade_sn91">x</a></span>
+</div>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":3520}}'>
+class Component extends DCLogic {
+  constructor(props) { super(props); this.state = { metric: 'mase' }; }
+  renderVals() {
+    const D = {
+      mase: { ahead: 'Salesforce\u2019s Moirai2 and NXAI\u2019s TiRex', level: 'Amazon\u2019s Chronos-2', behind: 'Mistral AI\u2019s Timestral-209M, Google\u2019s TimesFM-3 and Datadog\u2019s Toto', label: 'best single guess (MASE)', def: 'How far a model\u2019s single best forecast misses, on average. This is the measure most people mean by accuracy.', lo: 0.64, hi: 0.76,
+        rows: [['Timestral-209M', 'Mistral AI · target', 0.658, 't'], ['TimesFM-3', 'Google', 0.667, ''], ['Toto-2.0-2.5B', 'Datadog', 0.696, ''], ['Chronos-2', 'Amazon', 0.698, ''], ['Cascade II', 'Cascade · current king', 0.699, 'k'], ['TiRex', 'NXAI', 0.716, ''], ['Moirai2', 'Salesforce', 0.728, ''], ['Cascade I', 'Cascade · first winner', 0.749, 'p']] },
+      crps: { ahead: 'Amazon\u2019s Chronos-2, NXAI\u2019s TiRex and Salesforce\u2019s Moirai2', level: 'None', behind: 'Mistral AI\u2019s Timestral-209M, Google\u2019s TimesFM-3 and Datadog\u2019s Toto', label: 'range of outcomes (CRPS)', def: 'How well a model predicts the full range of likely outcomes, not just its single best guess. This matters when planning for risk.', lo: 0.43, hi: 0.53,
+        rows: [['Timestral-209M', 'Mistral AI · target', 0.446, 't'], ['TimesFM-3', 'Google', 0.456, ''], ['Toto-2.0-2.5B', 'Datadog', 0.476, ''], ['Cascade II', 'Cascade · current king', 0.481, 'k'], ['Chronos-2', 'Amazon', 0.485, ''], ['TiRex', 'NXAI', 0.488, ''], ['Cascade I', 'Cascade · first winner', 0.511, 'p'], ['Moirai2', 'Salesforce', 0.516, '']] }
+    };
+    const isMase = this.state.metric === 'mase';
+    const m = isMase ? D.mase : D.crps;
+    const rows = m.rows.map((r) => {
+      const k = r[3];
+      return {
+        name: r[0], org: r[1], val: r[2].toFixed(3),
+        left: (Math.max(0, Math.min(1, (r[2] - m.lo) / (m.hi - m.lo))) * 100).toFixed(1) + '%',
+        dot: k === 'k' ? '#EE6254' : k === 't' ? '#E8E1D3' : k === 'p' ? 'transparent' : '#7A7F70',
+        border: k === 'p' ? '2px solid #E8E1D3' : '0',
+        weight: k === 'k' || k === 'p' || k === 't' ? 800 : 500
+      };
+    });
+    const on = '#E8E1D3', onFg = '#141B17', off = 'transparent', offFg = '#E8E1D3';
+    return {
+      m, rows, isMase, isCrps: !isMase, maseOn: isMase, crpsOn: !isMase,
+      maseBg: isMase ? on : off, maseFg: isMase ? onFg : offFg,
+      crpsBg: isMase ? off : on, crpsFg: isMase ? offFg : onFg,
+      pickMase: () => this.setState({ metric: 'mase' }),
+      pickCrps: () => this.setState({ metric: 'crps' })
+    };
+  }
+}
+</script>
+</body>
+</html>
