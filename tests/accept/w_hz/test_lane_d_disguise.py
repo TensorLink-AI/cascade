@@ -257,7 +257,7 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
 
         out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "families": list(fams),
                                     "hidden": hidden,
-                                    **({"confirm_parents": {"rule": "spare/1", "n": 3000}}
+                                    **({"confirm_parents": {"rule": "spare/1", "n": 4000}}
                                        if confirm_seed(hidden) is not None else {})},
                            "replies": replies, "errors": {}, "codes": {}}
         # re-audit N3: the retro's own pinned, fully scored copies (here the
@@ -279,7 +279,7 @@ def _spare_of(draws, block_hash: str) -> list[dict]:
     alive = sorted((w for d in draws for w in d["windows"]), key=lambda w: w["window_id"])
     kept, _ = lp.keep_public(alive, boundary_block_hash=block_hash,
                              series=lp.draw_series(draws), total=int(lp.PUBLIC_KEEP_TOTAL))
-    ids = set(spare_ids(alive, [w["window_id"] for w in kept], block_hash=block_hash, n=3000))
+    ids = set(spare_ids(alive, [w["window_id"] for w in kept], block_hash=block_hash, n=4000))
     return [w for w in alive if w["window_id"] in ids]
 
 

@@ -140,7 +140,9 @@ class IntegrityConfig:
     # bound on the extra eval-host / pod forecasts; 0 = every spare window).
     # Replaces confirm_share (which reserved a share of the verdict's own
     # parents and shrank every verdict group).
-    confirm_max_parents: int = 3000
+    # Default 4000: above the ~3,450-3,740 metadata-spare windows a live draw
+    # has (~20% of them data-rule drops), so every usable one is taken.
+    confirm_max_parents: int = 4000
     confirm_min_groups: int = 2
     confirm_min_per_group: int = 100
     confirm_unavailable_action: str = INCONCLUSIVE

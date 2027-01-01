@@ -997,7 +997,7 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     drawn windows the keep rule left out (`public_cell_balance`), none of a
     series any kept window holds, one per series, ranked by
     `sha256(block hash | confirm tag | window id)`, the first
-    `confirm_max_parents` (default 3000; 0 = all), minus the data-rule drops.
+    `confirm_max_parents` (default 4000; 0 = all), minus the data-rule drops.
     The rule reads the draw's metadata only (never a target, model or
     score), so the box re-derives it from the signed `public` block and the
     eval host from its request (`confirm_parents: {rule, n}` in the disguise
@@ -1018,20 +1018,22 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     (inconclusive: a signed `bench_hold`, re-queued) and NEVER shrinks the
     verdict. The record carries `parents`, `verdict_overlap` and
     `series_overlap` (both 0 by construction).
-    Capacity (measured on the signed reports 9837000-9846000): the draw is
-    10,000 windows (5,000 per source), the kept cut 5,000; GiftEvalPretrain
-    is SHORT of its keep quota every settlement (~4,284 survive the data
-    rules, all kept), so every spare window is RMISC: 4,245-4,315 left out,
-    2,740-3,035 series-disjoint ones (8-10 datasets, the three bands
-    ~evenly). At `confirm_k = 4` that is ~685-750 copies per group (one per
-    parent per seed; the verdict's live groups are 811) against the locked
-    2 x 100: enough. Note the mix: the verdict's half is ~0.87
+    Capacity (the rule run on the signed reports 9837000-9846900): the draw
+    is 10,000 windows (5,000 per source), the kept cut 5,000;
+    GiftEvalPretrain is SHORT of its keep quota every settlement (~4,284
+    survive the data rules, all kept), so every usable spare window is
+    RMISC: 3,454-3,737 metadata-spare windows (the rest GiftEvalPretrain
+    data-rule drops), 2,740-3,035 usable parents (8-10 datasets, the three
+    bands ~evenly). At `confirm_k = 4` that is ~685-758 copies per group
+    (one per parent per seed; the verdict's live groups are 811), at
+    `confirm_k = 3` ~913-1,000, against the locked 2 x 100: enough. (A
+    3,000 cap would keep only 2,375-2,437: hence the 4,000 default.) Note the mix: the verdict's half is ~0.87
     GiftEvalPretrain, the confirmation's 100% RMISC (a different population;
     a GiftEvalPretrain confirmation needs a second draw from that index).
     There is no spare window INSIDE the kept cut at the live
     `disguise_hidden_k = 6` (6 x 1,000 wanted from 5,000 parents: the
     verdict's hidden seed takes every parent).
-    Cost (derived from the 2027-01-01 02:44 / 02:47 replies): ~2,740-3,000
+    Cost (derived from the 2027-01-01 02:44 / 02:47 replies): ~2,740-3,035
     extra copies per scored model per settlement: KING_D 3e6e77db at 26
     copies/s ~1.8 GPU-min, Timestral at 42/s ~1.2 GPU-min, each judged
     challenger ~1.8 GPU-min (about 3 GPU-min per settlement with no

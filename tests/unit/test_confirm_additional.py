@@ -75,7 +75,7 @@ def test_confirm_share_is_refused_by_name_and_the_cap_parses():
     with pytest.raises(ValueError, match="confirm_share is removed"):
         CI.parse_integrity({**VAL, "confirm_share": 0.25}, "lane_d")
     c = CI.parse_integrity({**VAL, "confirm_max_parents": 1200}, "lane_d")
-    assert c.confirm_max_parents == 1200 and CI.IntegrityConfig().confirm_max_parents == 3000
+    assert c.confirm_max_parents == 1200 and CI.IntegrityConfig().confirm_max_parents == 4000
     assert CI.parse_integrity({**VAL, "confirm_max_parents": 0}, "x").confirm_max_parents == 0
     for bad in (-1, 1.5, True, 100_001):
         with pytest.raises(ValueError, match="confirm_max_parents"):
@@ -142,7 +142,7 @@ def test_lane_d_host_builds_the_verdict_copies_byte_identically_and_the_confirma
     assert "confirm_parents" not in LD.disguise_request(_ld(priv, False), contexts=[4096],
                                                         block_hash=BH, env=env)
     spec = LD.disguise_request(_ld(priv, True), contexts=[4096], block_hash=BH, env=env)
-    assert spec["confirm_parents"] == {"rule": CI.CONFIRM_PARENTS_RULE, "n": 3000}
+    assert spec["confirm_parents"] == {"rule": CI.CONFIRM_PARENTS_RULE, "n": 4000}
     LD.check_disguise_request(LD.host_spec(spec))
     with pytest.raises(ValueError, match="confirm_parents"):
         LD.check_disguise_request({**LD.host_spec(spec), "confirm_parents": {"rule": "x",
