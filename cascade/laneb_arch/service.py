@@ -2423,6 +2423,8 @@ class _Disguise:
         out, code = self.DR.apply_integrity(rv, a, prior_inconclusive=prior,
                                             cap=int(ic.inconclusive_cap))
         rec["applied"] = code
+        # the typed-code text the signed row carries (the reasons above stay here)
+        rec["signed_reason"] = out.inconclusive or out.guard_reason
         _log.warning("lane B arch: %s integrity %s (%s): %s", self.key, code or "pass", tag,
                      CI.summary_line(a))
         return out

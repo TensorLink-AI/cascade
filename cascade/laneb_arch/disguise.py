@@ -565,25 +565,30 @@ def apply_integrity(verdict, a: Mapping, *, prior_inconclusive: int, cap: int):
     merits; the frozen ``passed => LCB >= margin`` holds trivially);
     ``inconclusive`` an inconclusive row (never crowned, never charged, the
     entry stays open for a later settlement) up to ``cap`` times for the
-    entry, then a ``block`` (a conclusive no-crown)."""
+    entry, then a ``block`` (a conclusive no-crown).
+
+    Owner 2027-01-01 (leak fix): the row's ``guard_reason`` / ``inconclusive``
+    (signed; ``receipts/index.json`` and the miner dashboard show them) carry
+    TYPED CODES only (:func:`cascade.shared.crown_integrity.public_reason`:
+    ``integrity: coverage``, ``integrity: lofo_point``, ...); ``a["reasons"]``
+    (hidden group labels, per-group counts) stays in the unsigned job record."""
     from dataclasses import replace as _rep
 
     from ..shared import crown_integrity as CI
     from .stats import Verdict
 
     act = a.get("action")
-    why = "; ".join(a.get("reasons") or []) or str((a.get("confirm") or {}).get("why") or "")
-    if act == CI.INCONCLUSIVE and int(prior_inconclusive) + 1 > int(cap):
-        act, why = CI.BLOCK, f"inconclusive cap {int(cap)} reached ({why})"
+    capped = act == CI.INCONCLUSIVE and int(prior_inconclusive) + 1 > int(cap)
+    if capped:
+        act = CI.BLOCK
+    g = CI.public_reason(a, capped=capped)
     if act == CI.BLOCK:
-        g = f"integrity: {why}"[:300]
         return _rep(verdict, passed=False, guard_reason=(f"{verdict.guard_reason}; {g}"
                                                          if verdict.guard_reason else g)), \
             "integrity_block"
     if act == CI.INCONCLUSIVE:
         return Verdict(False, None, None, None, None, verdict.n_live, verdict.n_live_clusters,
-                       verdict.n_public, f"integrity: {why}"[:300], "",
-                       verdict.bar_faults), "integrity_inconclusive"
+                       verdict.n_public, g, "", verdict.bar_faults), "integrity_inconclusive"
     return verdict, ""
 
 

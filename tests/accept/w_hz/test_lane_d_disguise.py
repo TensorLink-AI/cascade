@@ -1503,3 +1503,82 @@ def test_u_the_real_data_guard_enforced_in_lane_d_is_a_gate_regression(tmp_path,
     assert _gate_of(reps[1], dg)["outcome"] == "gate_regression" and reps[1]["crowned"] is None
     _no_integrity_in(reps)
     _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
+
+
+# ── owner 2027-01-01 (leak fix): no hidden label enters a signed / published field ──
+
+_LABEL = re.compile(r"h\d+\.\d+")
+
+
+def _label_paths(obj, path="") -> set[str]:
+    """Every JSON path (list indices as ``[]``) whose key or string value
+    carries a hidden group label."""
+    out: set[str] = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{path}.{k}"
+            if _LABEL.search(str(k)):
+                out.add(f"{p}#key")
+            out |= _label_paths(v, p)
+    elif isinstance(obj, list):
+        for v in obj:
+            out |= _label_paths(v, f"{path}[]")
+    elif isinstance(obj, str) and _LABEL.search(obj):
+        out.add(path)
+    return out
+
+
+def _status_doc(st, rep):
+    from dataclasses import replace
+
+    from cascade.shared.config import load_chain_config
+    from cascade.validator.lane_d_status import build_lane_d_status
+
+    root = Path(__file__).resolve().parents[3]
+    full = load_chain_config(root / "chain.toml")
+    cfg = band_cfg(**{**PUB, **DIS, "disguise_public_k": 1, "disguise_hidden_k": 6},
+                   disguise_mode="enforce")
+    full = replace(full, lane_d=replace(cfg, from_block=1, until_block=0))
+    return build_lane_d_status(full, state=st, report=rep, block=int(rep["boundary"]))
+
+
+@pytest.mark.parametrize("case", ("block", "inconclusive", "failed_confirmation"))
+def test_u_integrity_actions_write_no_hidden_label_into_signed_or_published_fields(
+        tmp_path, monkeypatch, case):
+    """An ENFORCED integrity action (block, inconclusive re-queue, a failed
+    confirmation) whose unsigned record names hidden groups: the signed
+    report gains no hidden label anywhere (its only label carriers are the
+    disguise's own, the public rows and ``extensions.disguise``, exactly as
+    with no integrity table); the disposition fields (gate, entries,
+    skipped, verdicts, crowned) and the published ``status/lane_d.json``
+    carry none."""
+    t, kw = {
+        "block": ({"advantage_mode": "enforce", "max_source_edge_share": 0.0,
+                   "max_cluster_edge_share": 0.0, "advantage_action": "block"}, {}),
+        "inconclusive": ({**LOWD, "coverage_mode": "enforce", "min_clusters": 10_000}, {}),
+        "failed_confirmation": (
+            {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
+             "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3},
+            {"confirm": True, "live_alice": 0.9, "keep_total": KEEP_CONF,
+             "hidden_level": {"alice": {"h0.0": 0.05, **{f"h0.{j}": 0.7 for j in range(1, 6)},
+                                        **{f"h1.{j}": 1.6 for j in range(3)}}}})}[case]
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, **kw)
+    dg = e["alice"]["digest"]
+    c = rec["candidates"][dg]
+    assert c["action"] in ("block", "inconclusive") and reps[1]["crowned"] is None, c
+    if case != "block":
+        # the unsigned box-side record keeps the detail (hidden groups named)
+        assert _LABEL.search(json.dumps(c["reasons"])), c["reasons"]
+    base = _integ_run(tmp_path / "base", monkeypatch, None,
+                      **{k: v for k, v in kw.items() if k != "confirm"})[0]
+    carriers = set().union(*(_label_paths(_unsigned(b)) for b in base))
+    for rep in reps:
+        got = _label_paths(_unsigned(rep))
+        assert got <= carriers, sorted(got - carriers)
+        assert all(p.startswith((".public", ".extensions.disguise")) for p in got), sorted(got)
+        for k in ("gate", "entries", "skipped", "verdicts", "crowned", "king_after"):
+            assert not _label_paths(rep.get(k)), (k, rep.get(k))
+    _no_integrity_in(reps)
+    doc = _status_doc(st, reps[1])
+    assert doc is not None and not _label_paths(doc), sorted(_label_paths(doc))
+    assert "integrity" not in json.dumps(doc)
