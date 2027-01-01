@@ -59,6 +59,19 @@ and the cuts are unchanged; step 4 becomes, over every drawable series
 
 Tests: `tests/accept/w_hz/test_lane_d_public_storage.py`.
 
+**Balanced storage picks** (owner 2027-01-01; `[lane_d] public_freq_floor
+= f`, `public_floor_min_values = Vf`, both 0 = off and the storage picks as
+above). `k(series)` = the GIFT-Eval base unit class of its `freq` (S/T, H,
+D, W, M, Q, A; none = never floored), `F_k = min(f * sum(quota), sum_k
+min(w, L * C / Vf))`; solve the storage `pi` over the series of unfloored
+classes for `sum(quota) - sum(floored F_k)`; every class with `sum_k pi <
+F_k` is floored at once with `pi = min(g * L * C, w, L * C / Vf)`, `g` so
+that `sum_k pi = F_k`; repeat until none is under. The systematic sample,
+cuts and `quota` are as above; the draw logs `{rule: "storage_balance/1",
+..., freq_floor, floor_min_values, floors, expected_by_class}`.
+
+Tests: `tests/accept/w_hz/test_lane_d_public_balance.py`.
+
 ## Reading and scoring
 
 - `read_public_windows(draw, index_dir=, data_root=, block_hash=,

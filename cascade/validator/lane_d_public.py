@@ -350,8 +350,92 @@ def systematic_hits(pi, keys, ordinals, start: float, most, total: int | None = 
     return np.minimum(out, np.asarray(most, dtype=np.int64))
 
 
+# ── owner 2027-01-01: the balanced storage draw (default off) ──────────────
+#
+# On top of the storage rule (``public_min_values_per_window = V > 0``),
+# ``[lane_d] public_freq_floor = f > 0`` with ``public_floor_min_values = Vf``
+# (frequency floors; a pure function of the index: no state, no score): each
+# frequency class of the source (GIFT-Eval base unit: sub-hourly, hourly,
+# daily, weekly, monthly, quarterly, yearly; :data:`FREQ_CLASSES`) draws, in
+# expectation, at least
+#
+#     F_c = min(f * n, sum_{i in c} min(w_i, L_i * C_i / Vf))
+#
+# windows: the floor is bounded by what the class can supply at one window
+# per ``Vf`` stored values, so a tiny class is never drawn more densely than
+# that (a bank of the whole class covers at most its ``F_c`` windows). A
+# class under its floor takes exactly ``F_c``, spread by stored size
+# (``pi_i = min(g * L_i * C_i, w_i, L_i * C_i / Vf)``, the fill with the
+# lowest windows per stored value), and the other classes share the rest by
+# the storage rule; repeated until no class is under its floor (at most one
+# round per class). Classes falling under together are floored in the same
+# round, so the result does not depend on class order.
+#
+# The picks are then the storage rule's systematic sample, unchanged.
+BALANCE_RULE = "storage_balance/1"
+FREQ_CLASSES = ("subhourly", "hourly", "daily", "weekly", "monthly", "quarterly", "yearly")
+_BASE_CLASS = {"S": 0, "T": 0, "H": 1, "D": 2, "W": 3, "M": 4, "Q": 5, "A": 6}
+
+
+def freq_class_id(freq) -> int:
+    """The index in :data:`FREQ_CLASSES` of a ``freq`` (GIFT-Eval base
+    unit), ``-1`` when it has none (never floored)."""
+    from ..shared.lane_d_horizons import gift_base_freq
+
+    return _BASE_CLASS.get(gift_base_freq(freq) or "", -1)
+
+
+def class_floors(klass, most, size, n: float, *, floor_share: float,
+                 floor_min_values: int) -> dict[int, float]:
+    """``{class: F_c}`` (module comment above) for the classes present."""
+    k = np.asarray(klass, dtype=np.int64)
+    supply = np.minimum(np.asarray(most, dtype=np.float64),
+                        np.asarray(size, dtype=np.float64) / float(floor_min_values))
+    out = {}
+    for c in sorted({int(x) for x in np.unique(k) if x >= 0}):
+        out[c] = min(float(floor_share) * float(n), float(supply[k == c].sum()))
+    return out
+
+
+def balanced_inclusion(base, ceiling, size, most, klass, n: float, *, floor_share: float,
+                       floor_min_values: int) -> tuple[np.ndarray, float | None, dict]:
+    """``(pi, lam, floors)``: the storage rule's ``pi = min(lam * base,
+    ceiling)`` with the frequency floors (module comment above); ``floors``
+    = ``{class: F_c}`` of the classes that took their floor. ``base > 0``
+    everywhere; ``most`` = ``w`` (the ceiling before the storage cap)."""
+    b = np.asarray(base, dtype=np.float64)
+    u = np.asarray(ceiling, dtype=np.float64)
+    sz = np.asarray(size, dtype=np.float64)
+    top = np.asarray(most, dtype=np.float64)
+    k = np.asarray(klass, dtype=np.int64)
+    want = class_floors(k, top, sz, n, floor_share=floor_share,
+                        floor_min_values=floor_min_values)
+    fmax = np.minimum(top, sz / float(floor_min_values))
+    pi = np.zeros(b.size)
+    floored: dict[int, float] = {}
+    lam = None
+    while True:
+        fixed = np.isin(k, np.asarray(sorted(floored), dtype=np.int64))
+        rest = max(0.0, float(n) - sum(floored.values()))
+        free = ~fixed
+        if free.any():
+            got, lam = storage_inclusion(b[free], u[free], rest)
+            pi[free] = got
+            del got
+        new = [c for c, f in want.items()
+               if c not in floored and float(pi[k == c].sum()) < f * (1.0 - 1e-12)]
+        if not new:
+            break
+        for c in new:
+            sel = k == c
+            pi[sel] = storage_inclusion(sz[sel], fmax[sel], want[c])[0]
+            floored[c] = want[c]
+    return pi, lam, floored
+
+
 def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bool,
-                   min_history: int, values_per_window: int):
+                   min_history: int, values_per_window: int, floor_share: float = 0.0,
+                   floor_min_values: int = 0):
     """Step 4 under the storage rule (see above): ``(picks, picked, quota,
     record)`` in :func:`draw_public`'s shapes. Memory: GiftEvalPretrain has
     3.2M drawable series, so the cells' columns are moved into lean arrays
@@ -372,6 +456,9 @@ def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bo
     base = np.empty(n_all, dtype=np.float64)
     ceiling = np.empty(n_all, dtype=np.float64)
     cix = np.empty(n_all, dtype=np.int32)
+    floors_on = float(floor_share or 0.0) > 0.0
+    sizes = np.empty(n_all, dtype=np.float64) if floors_on else None
+    klass = np.empty(n_all, dtype=np.int8) if floors_on else None
     at = 0
     for ci, name in enumerate(names):
         cell = cells[name]
@@ -387,13 +474,27 @@ def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bo
         size = L[sl].astype(np.float64) * np.maximum(1, np.frombuffer(cell.chans,
                                                                       dtype=np.int64))
         ceiling[sl] = np.minimum(w[sl].astype(np.float64), size / float(v))
+        if floors_on:
+            sizes[sl] = size
+            klass[sl] = freq_class_id(name.rsplit("|", 1)[1])
         cix[sl] = ci
         for col in ("ords", "lens", "hs", "bands", "chans"):
             setattr(cell, col, array(getattr(cell, col).typecode))
         at += k
     live = base > 0.0
     lam = None
-    if live.all():
+    floors: dict[int, float] = {}
+    if floors_on:
+        # the balanced draw's frequency floors (owner 2027-01-01, above)
+        pi = np.zeros(n_all)
+        if live.any():
+            most = w[live].astype(np.float64)
+            got, lam, floors = balanced_inclusion(
+                base[live], ceiling[live], sizes[live], most, klass[live], target,
+                floor_share=float(floor_share), floor_min_values=int(floor_min_values))
+            pi[live] = got
+            del got, most
+    elif live.all():
         pi, lam = storage_inclusion(base, ceiling, target)
     else:
         pi = np.zeros(n_all)
@@ -402,6 +503,11 @@ def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bo
             pi[live] = got
             del got
     capped = int(np.sum((ceiling < w) & (pi >= ceiling) & live))
+    by_class = None
+    if floors_on:
+        by_class = {FREQ_CLASSES[c]: round(float(pi[klass == c].sum()), 6)
+                    for c in sorted({int(x) for x in np.unique(klass) if x >= 0})}
+        del sizes, klass
     del base, ceiling, live
     keys = np.fromiter((_hint(seed, "order", int(x), 0) >> 192 for x in o),
                        dtype=np.uint64, count=n_all)
@@ -419,15 +525,22 @@ def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bo
         picked[oi] = (hi_, int(bid[i]))
         drawn[int(cix[i])] += int(hits[i])
     got_quota = {name: int(drawn[ci]) for ci, name in enumerate(names)}
-    return picks, picked, got_quota, {"rule": STORAGE_RULE, "min_values_per_window": v,
-                                      "target": target, "drawn": int(hits.sum()),
-                                      "capped": capped, "lambda": lam}
+    rec = {"rule": STORAGE_RULE, "min_values_per_window": v, "target": target,
+           "drawn": int(hits.sum()), "capped": capped, "lambda": lam}
+    if floors_on:
+        rec["rule"] = BALANCE_RULE
+        rec["freq_floor"] = float(floor_share)
+        rec["floor_min_values"] = int(floor_min_values)
+        rec["floors"] = {FREQ_CLASSES[c]: round(f, 6) for c, f in sorted(floors.items())}
+        rec["expected_by_class"] = by_class
+    return picks, picked, got_quota, rec
 
 
 def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: int,
                 n_windows: int = PUBLIC_WINDOWS_PER_SOURCE,
                 min_history: int = PUBLIC_MIN_HISTORY, bands=None,
-                max_horizon: int = 2048, min_values_per_window: int = 0) -> dict:
+                max_horizon: int = 2048, min_values_per_window: int = 0,
+                freq_floor: float = 0.0, floor_min_values: int = 0) -> dict:
     """The settlement's public draw for ``source`` from its index at
     ``index_dir`` (two streaming passes: cells, then the drawn rows). Plain
     JSON; ``windows`` sorted by ``window_id``.
@@ -440,7 +553,16 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
     ``min_values_per_window`` (owner 2027-01-01, ``[lane_d]
     public_min_values_per_window``; 0 = off, the draw byte for byte as
     before): the storage-weighted picks (:func:`_storage_picks`); the draw
-    then also carries ``storage`` (the rule as applied, never signed)."""
+    then also carries ``storage`` (the rule as applied, never signed).
+
+    ``freq_floor`` / ``floor_min_values`` (owner 2027-01-01, ``[lane_d]
+    public_freq_floor`` / ``public_floor_min_values``; 0 = off): the balanced
+    storage draw's frequency floors (:func:`balanced_inclusion`), only with
+    the storage rule on."""
+    if float(freq_floor) > 0.0 and int(min_values_per_window) <= 0:
+        raise ValueError("draw_public: the balanced draw needs min_values_per_window > 0")
+    if float(freq_floor) > 0.0 and int(floor_min_values) < 1:
+        raise ValueError("draw_public: freq_floor needs floor_min_values >= 1")
     spec = PUBLIC_SOURCES[source]
     manifest = load_manifest(index_dir)
     if manifest["source"] != source:
@@ -486,7 +608,8 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
     if int(min_values_per_window) > 0:
         picks, picked, quota, storage = _storage_picks(
             cells, caps, quota, seed=seed, multi=multi, min_history=m,
-            values_per_window=int(min_values_per_window))
+            values_per_window=int(min_values_per_window), floor_share=float(freq_floor),
+            floor_min_values=int(floor_min_values))
     for name in (sorted(cells) if storage is None else ()):
         cell = cells[name]
         remaining, r = int(quota.get(name, 0)), 1
@@ -541,9 +664,17 @@ def draw_rule_record(draws: list[dict]) -> dict | None:
     if not got:
         return None
     vs = sorted({int(r["min_values_per_window"]) for r in got.values()})
-    return {"schema": PUBLIC_DRAW_SCHEMA, "rule": STORAGE_RULE,
-            "min_values_per_window": vs[0] if len(vs) == 1 else vs,
-            "sources": dict(sorted(got.items()))}
+    out = {"schema": PUBLIC_DRAW_SCHEMA, "rule": STORAGE_RULE,
+           "min_values_per_window": vs[0] if len(vs) == 1 else vs,
+           "sources": dict(sorted(got.items()))}
+    bal = [r for r in got.values() if r.get("rule") == BALANCE_RULE]
+    if bal:
+        # owner 2027-01-01: the balanced storage draw's knobs (the same for
+        # every source: one [lane_d] config)
+        out["rule"] = BALANCE_RULE
+        for k in ("freq_floor", "floor_min_values"):
+            out[k] = bal[0][k]
+    return out
 
 
 def public_record(draws: list[dict], dropped: Mapping[str, list[dict]] | None = None) -> dict:
@@ -762,6 +893,8 @@ def score_public_windows(windows: list[dict], forecasts: Mapping[str, Mapping]) 
 
 __all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_DRAW_EXTENSION",
            "PUBLIC_DRAW_SCHEMA", "PUBLIC_KEEP_EXTENSION", "STORAGE_RULE",
+           "BALANCE_RULE", "FREQ_CLASSES", "balanced_inclusion", "class_floors",
+           "freq_class_id",
            "draw_rule_record", "storage_inclusion", "systematic_hits",
            "PUBLIC_KEEP_SCHEMA", "PUBLIC_KEEP_TOTAL", "PUBLIC_MAX_HISTORY",
            "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",

@@ -366,7 +366,24 @@ its stored values. Cells, capacities, bands, cuts, window ids, the keep rule
 and the signed report's shape are unchanged; the report's `quota` is the
 drawn count per cell and the rule is logged under `extensions.public_draw`.
 The key is box-local (never an overlay): the eval hosts read the draw the
-box sends, and lane B's `public_source = "lane_d_cut"` reuses it. Each window's score ratio is clamped to [0.5, 2]
+box sends, and lane B's `public_source = "lane_d_cut"` reuses it.
+
+*Balanced storage draw (owner 2027-01-01, off by default; needs the storage
+draw on).* The storage-weighted draw alone almost never judges the public
+monthly and weekly series: they are short and few (GiftEvalPretrain holds
+472 drawable monthly series with 0.2M values and 1,255 weekly ones with 1.8M;
+quarterly and yearly series are all shorter than one window). With
+`public_freq_floor = f` and `public_floor_min_values = Vf` each GIFT-Eval
+frequency class (sub-hourly, hourly, daily, weekly, monthly, quarterly,
+yearly) draws at least `min(f * 5000, sum over its series of min(w,
+length x channels / Vf))` windows, spread over the class by stored size. The
+floor is bounded by the class's stored supply, so a small class is never
+drawn more densely than one window per `Vf` of its values, and the index and
+the block hash alone fix the draw (no state, no score). The rule is logged
+under `extensions.public_draw` (`storage_balance/1`); box-local like the
+storage draw.
+
+Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
