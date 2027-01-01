@@ -356,47 +356,300 @@ def entry_passes(entry: Mapping | None, rule) -> bool:
 def leaks_target(t: Transform, *, trials: int = 64, seed: int = 20261229) -> bool:
     """The load-time admission test of a transform that declares
     history-only levels (owner review 2026-12-29; widened by the re-audit,
-    N7): on synthetic series of varied shape, length, horizon, channel count
-    and missing fraction, the SAME draw (same generator state) on the series
-    and on the series with its target replaced, and (pool transforms) with
-    every partner's target replaced too, must give the SAME history. True =
-    it leaks (or the test could not run it at all)."""
+    N7; END TO END since the 2027-01-01 review P0): :func:`target_invariance`
+    over the production copy path (:func:`build_copies` ->
+    :func:`make_copy` -> :func:`apply_checked`, redraws included) finds a
+    violation. True = it leaks (or the test could not build one copy)."""
+    return bool(target_invariance(t, trials=trials, seed=seed, stop_first=True))
+
+
+# ── the end-to-end target-invariance check (review P0, 2027-01-01) ──────────
+#
+# The 12-29 leak test compared ONE draw's history and skipped a trial when
+# either draw failed. The production builder does not stop there: a failed
+# draw (a plugin raise, an inf anywhere in the output) or a history-level
+# redraw makes :func:`make_copy` draw AGAIN from the same generator, so a
+# transform whose failures, or whose generator consumption, depend on the
+# target passed that test while the history of the copy it finally built
+# moved with the target. This check runs the whole construction path
+# (:func:`build_copies` with a trace) on a parent and its partners, then
+# again with every target substituted (the histories, the seed and the
+# generator unchanged), and requires the SAME eligibility, the SAME attempt
+# decisions and count, the SAME generator draws (method and value), the SAME
+# partner accesses, the SAME record and, whenever both copies are kept, the
+# SAME history. Only the last attempt may differ, keep against drop: a
+# target-validity check may drop a copy, never cause a redraw.
+
+# both lanes' copy rules (lane D :data:`cascade.validator.lane_d_aug.
+# MIN_FINITE_HISTORY` 32, lane B :data:`cascade.laneb_arch.augment.
+# MIN_FINITE_HISTORY` 128; ``MAX_DRAWS`` 16 in both; a test pins them)
+LEAK_TEST_MIN_FINITE_HISTORY = (32, 128)
+LEAK_TEST_MAX_DRAWS = 16
+# what a violation is called (generic codes: never a name or a value)
+INVARIANCE_CODES = ("eligibility", "attempts", "draws", "partners", "history", "record",
+                    "no_copy")
+
+
+class _TraceGen(np.random.Generator):
+    """A generator over ANOTHER generator's bit generator (the same state:
+    every draw advances the caller's generator exactly as a plain call
+    would) that records each public method call and its result."""
+
+    def __init__(self, bit_generator, log: list):
+        super().__init__(bit_generator)
+        self._trace_log = log
+
+    def __getattribute__(self, n):
+        a = object.__getattribute__(self, n)
+        if n.startswith("_") or n == "bit_generator" or not callable(a):
+            return a
+        log = object.__getattribute__(self, "_trace_log")
+
+        def call(*args, **kw):
+            r = a(*args, **kw)
+            log.append((n, _canon_draw(r)))
+            return r
+
+        return call
+
+
+def _canon_draw(r):
+    """A draw's value as compared: arrays copied, a spawned generator by its
+    state (two runs' generators are equal objects only by state)."""
+    if isinstance(r, np.ndarray):
+        return np.array(r, copy=True)
+    if isinstance(r, np.random.Generator):
+        return ("generator", r.bit_generator.state)
+    if isinstance(r, (list, tuple)):
+        return [_canon_draw(x) for x in r]
+    return r
+
+
+class _TracePool(T.WindowPool):
+    """A partner pool that records which partner (window id) a draw read."""
+
+    def __init__(self, pool: T.WindowPool, log: list):
+        super().__init__(pool._w, pool._mh)
+        self._trace_log = log
+
+    def __getitem__(self, j):
+        self._trace_log.append(("get", str(self._w[int(j)]["window_id"])))
+        return super().__getitem__(j)
+
+    def series(self, j: int, h: int) -> np.ndarray:
+        self._trace_log.append(("series", str(self._w[int(j)]["window_id"]), int(h)))
+        return super().series(j, h)
+
+
+def _same(a, b) -> bool:
+    """Value equality for draws and records (NaN equal to NaN, arrays by
+    value, containers recursively)."""
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        try:
+            x, y = np.asarray(a), np.asarray(b)
+            if x.shape != y.shape:
+                return False
+            if x.dtype.kind in "fc" or y.dtype.kind in "fc":
+                return bool(np.array_equal(x, y, equal_nan=True))
+            return bool(np.array_equal(x, y))
+        except (TypeError, ValueError):
+            return False
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a) == set(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, (float, np.floating)) and isinstance(b, (float, np.floating)):
+        return bool(a == b or (np.isnan(a) and np.isnan(b)))
+    try:
+        return bool(a == b)
+    except Exception:  # noqa: BLE001 — an incomparable record is a difference
+        return repr(a) == repr(b)
+
+
+def _traced(t: Transform, L: int, calls: list) -> Transform:
+    """``t`` with its fn wrapped: each call appends ``{"draws", "pool",
+    "hist", "rec", "raised"}`` (``hist``: the output's history with the
+    framework's NaN rule applied, as :func:`apply_checked` keeps it)."""
+
+    def fn(S, rng, pool=(), **kw):
+        rec_ = {"draws": [], "pool": [], "hist": None, "rec": None, "raised": None}
+        calls.append(rec_)
+        g = _TraceGen(rng.bit_generator, rec_["draws"])
+        p = _TracePool(pool, rec_["pool"]) if isinstance(pool, T.WindowPool) else pool
+        try:
+            X, rec = t.fn(S, g, p, **kw)
+        except Exception as e:
+            rec_["raised"] = type(e).__name__
+            raise
+        try:
+            Xa = np.asarray(X, dtype=np.float64)
+            if Xa.shape == np.shape(S):
+                if not t.needs_pool:
+                    Xa = np.where(np.isfinite(S), Xa, np.nan)
+                rec_["hist"] = Xa[:, :L].copy()
+        except (TypeError, ValueError):
+            pass
+        rec_["rec"] = rec
+        return X, rec
+
+    return Transform(name=t.name, origin=t.origin, fn=fn, needs_pool=t.needs_pool,
+                     min_channels=t.min_channels, min_length=t.min_length,
+                     history_levels=True)
+
+
+def _leak_series(rng: np.random.Generator, C: int, N: int) -> np.ndarray:
+    tt = np.arange(N, dtype=np.float64)
+    shape = int(rng.integers(0, 4))
+    if shape == 3:                       # count-like: non-negative, with zeros
+        lam = 2.0 + 2.0 * np.sin(2 * np.pi * tt / float(rng.integers(5, 60))) ** 2
+        return rng.poisson(lam[None, :] * np.arange(1, C + 1)[:, None]).astype(np.float64)
+    base = (np.sin(2 * np.pi * tt / float(rng.integers(5, 60))) if shape == 0 else
+            np.cumsum(rng.normal(0, 1, N)) if shape == 1 else
+            np.exp(np.sin(tt / 17.0)) * (1 + tt / N))
+    return (float(rng.uniform(-5, 50)) + float(rng.uniform(0.5, 5.0)) * base[None, :]
+            * np.arange(1, C + 1)[:, None] + rng.normal(0, 0.5, (C, N)))
+
+
+def _substitute(y: np.ndarray, hist: np.ndarray, kind: int, rng: np.random.Generator
+                ) -> np.ndarray:
+    """A replacement target of ``y``'s shape (plausible magnitudes): 0 the
+    12-29 test's reversed / rescaled / shifted one, 1 a fresh random walk at
+    another level, 2 the original with zeros, sign flips and missing
+    points."""
+    C, h = y.shape
+    hf = hist[np.isfinite(hist)]
+    lvl = float(np.mean(hf)) if hf.size else 0.0
+    sd = float(np.std(hf)) if hf.size >= 2 else 1.0
+    sd = sd if sd > 0 else 1.0
+    if kind == 0:
+        return y[:, ::-1] * float(rng.uniform(-3, 3)) + float(rng.uniform(-9, 9)) \
+            + rng.normal(0, 2.0, (C, h))
+    if kind == 1:
+        return lvl + float(rng.uniform(-3, 3)) * sd \
+            + np.cumsum(rng.normal(0, sd * float(rng.uniform(0.2, 2.0)), (C, h)), axis=1)
+    out = np.array(y, dtype=np.float64, copy=True)
+    u = rng.random((C, h))
+    out[u < 0.25] = 0.0
+    out[(u >= 0.25) & (u < 0.35)] *= -1.0
+    out[(u >= 0.35) & (u < 0.45)] = np.nan
+    return out
+
+
+def _window(wid: str, sid: str, Y: np.ndarray, L: int, flat: bool) -> dict:
+    hist, tgt = Y[:, :L], Y[:, L:]
+    return {"window_id": wid, "series_id": sid, "source": "leaktest", "family": "f",
+            "history": hist[0] if flat else hist, "target": tgt[0] if flat else tgt}
+
+
+def _invariance_diff(a: tuple, b: tuple) -> str | None:
+    """The first violated rule between a base build ``a`` and a
+    target-substituted build ``b`` (each ``(copies, trace, calls)``), else
+    None. The rule order is :data:`INVARIANCE_CODES`'."""
+    (ca, ta, fa), (cb, tb, fb) = a, b
+    ea = [(pid, nm, ev[:1]) for pid, nm, ev in ta]
+    eb = [(pid, nm, ev[:1]) for pid, nm, ev in tb]
+    if ea != eb:
+        return "eligibility"
+    for (_p, _n, da), (_q, _m, db) in zip(ta, tb, strict=True):
+        da, db = da[1:], db[1:]
+        if len(da) != len(db) or da[:-1] != db[:-1]:
+            return "attempts"
+        if da and da[-1] != db[-1] and {da[-1][0], db[-1][0]} != {"keep", "drop"}:
+            return "attempts"
+    if len(fa) != len(fb):
+        return "attempts"
+    for x, y in zip(fa, fb, strict=True):
+        if x["raised"] != y["raised"]:
+            return "attempts"
+        if not _same(x["draws"], y["draws"]):
+            return "draws"
+        if x["pool"] != y["pool"]:
+            return "partners"
+        if not _same(x["hist"], y["hist"]):
+            return "history"
+        if not _same(x["rec"], y["rec"]):
+            return "record"
+    ha = {w["parent"]: w for w in ca}
+    for w in cb:
+        v = ha.get(w["parent"])
+        if v is not None and (v["aug_family"] != w["aug_family"] or not np.array_equal(
+                np.asarray(v["history"]), np.asarray(w["history"]), equal_nan=True)):
+            return "history"
+    return None
+
+
+def target_invariance(t: Transform, *, trials: int = 64, seed: int = 20261229,
+                      min_finite_history: Sequence[int] = LEAK_TEST_MIN_FINITE_HISTORY,
+                      max_draws: int = LEAK_TEST_MAX_DRAWS, stop_first: bool = False
+                      ) -> list[str]:
+    """The END-TO-END target-invariance check of ``t`` (review P0,
+    2027-01-01; the comment block above): on synthetic parents of varied
+    shape (incl. count-like series with zeros), length, horizon, channel
+    count and missing fraction, each with three same-dataset partners, the
+    production :func:`build_copies` (history levels, ``max_draws``, each
+    ``min_finite_history`` in turn) runs once on the originals and once per
+    target substitution (three kinds, :func:`_substitute`; every partner's
+    target substituted too). Returns the sorted violated
+    :data:`INVARIANCE_CODES` (empty = invariant); ``"no_copy"`` when no
+    trial built a copy at all (fail closed). ``stop_first``: return at the
+    first violation. Deterministic in its inputs; numpy only."""
     rng = np.random.default_rng(seed)
+    mfhs = [int(m) for m in min_finite_history] or [LEAK_TEST_MIN_FINITE_HISTORY[0]]
+    found: set[str] = set()
     ran = 0
     for k in range(int(trials)):
         C = max(int(t.min_channels), 1 + int(rng.integers(0, 3)))
         h = int(rng.integers(1, 97))
         N = max(int(rng.integers(128, 1025)), int(t.min_length)) + h
         L = N - h
-        tt = np.arange(N, dtype=np.float64)
-        shape = int(rng.integers(0, 3))
-        base = (np.sin(2 * np.pi * tt / float(rng.integers(5, 60))) if shape == 0 else
-                np.cumsum(rng.normal(0, 1, N)) if shape == 1 else
-                np.exp(np.sin(tt / 17.0)) * (1 + tt / N))
-        S = (float(rng.uniform(-5, 50)) + float(rng.uniform(0.5, 5.0)) * base[None, :]
-             * np.arange(1, C + 1)[:, None] + rng.normal(0, 0.5, (C, N)))
+        flat = C == 1 and bool(rng.integers(0, 2))
+        S = _leak_series(rng, C, N)
         miss = rng.random((C, L)) < float(rng.uniform(0.0, 0.3))
+        if k % 4 != 3:
+            # most trials: gaps in the older history only (a usable recent
+            # suffix, so the kept draw is usually the first); every 4th trial
+            # scatters them over the whole history (history_short redraws,
+            # the redraw path itself under test)
+            miss[:, (3 * L) // 4:] = False
         S[:, :L][miss] = np.nan
-        S2 = S.copy()
-        S2[:, L:] = S[:, L:][:, ::-1] * float(rng.uniform(-3, 3)) + float(rng.uniform(-9, 9)) \
-            + rng.normal(0, 2.0, (C, h))
-        pool = pool2 = ()
-        if t.needs_pool:
-            parts = []
-            for _j in range(3):
-                hp = int(rng.integers(1, 2 * h + 2))
-                y = 10.0 + rng.normal(0, 1.0, (C, L + hp))
-                parts.append({"window_id": f"p{_j}", "history": y[:, :L], "target": y[:, L:]})
-            parts2 = [{**w, "target": np.asarray(w["target"]) * -2.0 + 30.0} for w in parts]
-            pool, pool2 = T.WindowPool(parts), T.WindowPool(parts2)
-        X1, _r1 = apply_checked(t, S, np.random.default_rng(1000 + k), pool, L)
-        X2, _r2 = apply_checked(t, S2, np.random.default_rng(1000 + k), pool2, L)
-        if X1 is None or X2 is None:
-            continue
-        ran += 1
-        if not np.array_equal(X1[:, :L], X2[:, :L], equal_nan=True):
-            return True
-    return ran == 0
+        parts = [S]
+        for _j in range(3):
+            hp = int(rng.integers(1, 2 * h + 2))
+            parts.append(_leak_series(rng, C, L + hp))
+        subs = []
+        for kind in range(3):
+            subs.append([np.concatenate([Y[:, :L], _substitute(Y[:, L:], Y[:, :L], kind, rng)],
+                                        axis=1) for Y in parts])
+        mfh = mfhs[(k + k // 4) % len(mfhs)]      # both rules on both gap kinds
+        tseed = hmac_hex(b"cascade-aug-leak-test/2", seed, k)
+
+        def run(series, _L=L, _mfh=mfh, _tseed=tseed, _flat=flat):
+            ws = [_window(f"leak/{i}", f"s{i}", Y, _L, _flat and i == 0)
+                  for i, Y in enumerate(series)]
+            calls: list = []
+            trace: list = []
+            tt = _traced(t, _L, calls)
+            out = build_copies([ws[0]], transforms=[{"name": t.name, "seed": _tseed}],
+                               registry_of={t.name: tt}, seed=_tseed, n_per=1,
+                               horizon_of=lambda w: int(np.shape(w["target"])[-1]),
+                               max_history=None, min_finite_history=_mfh,
+                               max_draws=int(max_draws), dataset_key=lambda w: ("leaktest",),
+                               series_id=lambda w: w["series_id"], partners=ws,
+                               label="leak", levels="history", trace=trace)
+            return out, trace, calls
+
+        base = run(parts)
+        if base[0]:
+            ran += 1
+        for sub in subs:
+            why = _invariance_diff(base, run(sub))
+            if why is not None:
+                found.add(why)
+                if stop_first:
+                    return [why]
+    if ran == 0:
+        found.add("no_copy")
+    return sorted(found)
 
 
 def history_only(transforms: Mapping[str, Transform], names: Sequence[str]) -> None:
@@ -655,24 +908,41 @@ def apply_checked(t: Transform, S: np.ndarray, rng: np.random.Generator,
 
 def make_copy(t: Transform, S: np.ndarray, L: int, rng: np.random.Generator,
               pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int,
-              levels: str = "history") -> tuple[np.ndarray, np.ndarray, object] | None:
+              levels: str = "history", trace: list | None = None
+              ) -> tuple[np.ndarray, np.ndarray, object] | None:
     """:func:`.aug_transforms.make_copy` for any registered transform:
     ``(history, target, rec)`` or None after ``max_draws`` failed draws (or
-    a ``levels="history"`` draw dropped on its target)."""
+    a ``levels="history"`` draw dropped on its target). ``trace`` (the
+    invariance check, :func:`target_invariance`; None in production): gets
+    ``("eligible", bool)`` then one ``(action, why)`` per attempt, action
+    ``failed`` / ``redraw`` / ``drop`` / ``keep``, and ``("exhausted", "")``
+    when the draws ran out. The decisions are the same with or without it."""
     hl = T.level_len(levels, L)
     if not t.applies(S, len(pool)):
+        if trace is not None:
+            trace.append(("eligible", False))
         return None
+    if trace is not None:
+        trace.append(("eligible", True))
     for _ in range(int(max_draws)):
         X, rec = apply_checked(t, S, rng, pool, hl)
         if X is None:
+            if trace is not None:
+                trace.append(("failed", str(rec)))
             continue
         bad = T.copy_problem(X, S, L, min_finite_history, levels)
         if bad is not None:
+            if trace is not None:
+                trace.append((str(bad[0]), str(bad[1])))
             if bad[0] == "drop":
                 return None
             continue
+        if trace is not None:
+            trace.append(("keep", ""))
         hist = X[:, :L]
         return hist[:, T._first_observed(hist):].copy(), X[:, L:].copy(), rec
+    if trace is not None:
+        trace.append(("exhausted", ""))
     return None
 
 
@@ -686,7 +956,8 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
                  min_finite_history: int, max_draws: int, dataset_key: Callable,
                  series_id: Callable, partners: Sequence[Mapping] | None = None,
                  label: str = "augx", levels: str = "history",
-                 require_history_levels: bool = False) -> list[dict]:
+                 require_history_levels: bool = False, trace: list | None = None
+                 ) -> list[dict]:
     """A settlement's adaptive copies. ``transforms``: ``[{"name", "seed",
     "set"}]`` (the salted draw, :func:`draw_transforms` /
     :func:`transform_seed`). Every parent gives at most ONE copy (no parent
@@ -700,7 +971,9 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     ``<label>|<parent id>|<name>``. ``levels``: :func:`make_copy`'s.
     ``require_history_levels`` (the hidden disguises): every transform must
     declare history-only levels (:func:`history_only`), else nothing is
-    built."""
+    built. ``trace`` (the invariance check; None in production) gets one
+    ``(parent id, name, make_copy trace)`` per copy attempt, and ``(parent
+    id, None, [("cut", False)])`` for a parent with no usable cut."""
     ts = [(str(d["name"]), str(d["seed"]), str(d.get("set") or "main")) for d in transforms]
     for n, _s, _set in ts:
         if n not in registry_of:
@@ -725,6 +998,8 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
         pid = str(p["window_id"])
         got = T.window_series(p, horizon_of(p), max_history)
         if got is None:
+            if trace is not None:
+                trace.append((pid, None, [("cut", False)]))
             continue
         S, L = got
         sid = series_id(p)
@@ -736,10 +1011,13 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
             if count[name] >= int(n_per):
                 continue
             t = registry_of[name]
+            ev: list | None = None if trace is None else []
             made = make_copy(t, S, L, copy_rng(tseed, pid, name),
                              pool if t.needs_pool else (),
                              min_finite_history=min_finite_history, max_draws=max_draws,
-                             levels=levels)
+                             levels=levels, trace=ev)
+            if trace is not None:
+                trace.append((pid, name, ev))
             if made is None:
                 continue
             hist, tgt, _rec = made
@@ -759,7 +1037,9 @@ __all__ = ["CATEGORY_KEY", "CHALLENGE_POOL", "MAIN_POOL", "MANIFEST_NAME", "MANI
            "REGISTRY_SCHEMA", "RESERVE_POOL", "SALT_ENV", "PrivateDirError", "PrivateRegistry",
            "SaltError", "Transform", "admitted", "apply_checked", "bad_pool_tags", "build_copies",
            "categories", "copy_rng", "pool_commitment", "pool_tagged", "pool_tags",
-           "dir_sha256", "leaks_target", "disguise_pool", "draw_transforms", "entry_passes",
+           "dir_sha256", "INVARIANCE_CODES", "LEAK_TEST_MAX_DRAWS",
+           "LEAK_TEST_MIN_FINITE_HISTORY", "leaks_target", "target_invariance", "disguise_pool",
+           "draw_transforms", "entry_passes",
            "hidden_draws", "hidden_strata_draws", "history_only", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",
            "scrub_names", "settlement_seed", "strata_draw", "transform_seed"]
