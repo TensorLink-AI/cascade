@@ -54,6 +54,17 @@ def record_lofo(rec: dict, judged: Mapping, dpub: Mapping, cfg, mode: str, bound
                      boundary, dg[:16], DG.lofo_line(x))
 
 
+def confirm_parents_spec(cfg) -> dict:
+    """Owner 2027-01-01 (#1175 follow-up): the disguise spec's confirmation
+    parents rule beside a confirmation seed (:func:`cascade.shared.
+    crown_integrity.spare_ids`: the draw's SPARE public windows, at most
+    ``confirm_max_parents``). A host without this code ignores it and builds
+    no confirmation copies on spare parents (the box then finds none: the
+    confirmation is unavailable, the verdict untouched)."""
+    return {"confirm_parents": {"rule": CI.CONFIRM_PARENTS_RULE,
+                                "n": int(CI.of(cfg).confirm_max_parents)}}
+
+
 def spare_parents(pub: Mapping, block_hash: str, rule: Mapping | None) -> list[dict]:
     """Owner 2027-01-01 (#1175 follow-up): the confirmation's parents as the
     box derives them from the SIGNED public half alone (the drawn windows,
@@ -79,6 +90,35 @@ def spare_parents(pub: Mapping, block_hash: str, rule: Mapping | None) -> list[d
         out.append({"window_id": i, "source": i.split(":", 1)[0], "family": str(w["family"]),
                     "freq": str(w["freq"]), **({"band": w["band"]} if "band" in w else {})})
     return out
+
+
+def spare_windows(draws: Sequence[Mapping], kept: Sequence[Mapping], rule: Mapping, *,
+                  public_root, block_hash: str | None, max_channels: int,
+                  mirror=None) -> list[dict]:
+    """Owner 2027-01-01 (#1175 follow-up): the confirmation draw's parents on
+    this host: :func:`cascade.shared.crown_integrity.spare_ids` over the
+    draws' windows (metadata) and the kept cut ``kept`` (the verdict's
+    parents), at most ``rule["n"]``, then ONLY those series read and cut
+    (the public cut without the size rule; the data rules drop a window
+    that cannot be scored, as the box's signed drops do). Disjoint
+    from the kept cut by window and by series."""
+    from ..eval.lane_d_forecasts import _cut_public_windows
+
+    if mirror is None and public_root is None:
+        raise RuntimeError("no public mirror for the confirmation's spare parents")
+    if rule.get("rule") != CI.CONFIRM_PARENTS_RULE:
+        raise ValueError(f"confirm_parents rule {rule.get('rule')!r} is not "
+                         f"{CI.CONFIRM_PARENTS_RULE!r}")
+    meta = [w for d in draws for w in d["windows"]]
+    ids = set(CI.spare_ids(meta, [w["window_id"] for w in kept], block_hash=block_hash,
+                           n=int(rule["n"])))
+    if not ids:
+        return []
+    sub = [{**d, "windows": [w for w in d["windows"] if w["window_id"] in ids]} for d in draws]
+    sub = [d for d in sub if d["windows"]]
+    windows, _drops = _cut_public_windows(sub, public_root=public_root, block_hash=block_hash,
+                                          max_channels=max_channels, mirror=mirror, keep=None)
+    return windows
 
 
 def confirm_copies(tabs: Sequence[Mapping], rt: Mapping, pub: Mapping, conf_g, *,
@@ -405,5 +445,6 @@ def write_integrity_record(state_path, boundary: int, recs: Mapping) -> Path | N
     return path
 
 
-__all__ = ["confirm_copies", "coverage_of", "integrity_assessments", "lofo_records",
-           "record_coverage", "record_lofo", "spare_parents", "write_integrity_record"]
+__all__ = ["confirm_copies", "confirm_parents_spec", "coverage_of", "integrity_assessments", "lofo_records",
+           "record_coverage", "record_lofo", "spare_parents", "spare_windows",
+           "write_integrity_record"]

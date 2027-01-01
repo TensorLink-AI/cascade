@@ -199,26 +199,10 @@ def disguise_request(cfg, *, contexts: Sequence[int], block_hash: str | None = N
             "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history",
             "honest": [m.pin()] if m is not None else [], "hidden": hidden,
             **({} if hidden is not None else {"hidden_why": str(why)}),
-            **_confirm_parents_spec(cfg, hidden)}
-
-
-def _confirm_parents_spec(cfg, hidden: Mapping | None) -> dict:
-    """Owner 2027-01-01 (#1175 follow-up): with a confirmation seed the spec
-    names its parents rule (:func:`cascade.shared.crown_integrity.spare_ids`:
-    the draw's SPARE public windows, at most ``confirm_max_parents``); no key
-    otherwise (the spec byte for byte as before). A host without this code
-    ignores it and builds no confirmation copies on spare parents (the box
-    then finds none: the confirmation is unavailable, the verdict untouched)."""
-    if HD.confirm_seed(hidden) is None:
-        return {}
-    from ..shared import crown_integrity as CI
-
-    return {"confirm_parents": {"rule": CI.CONFIRM_PARENTS_RULE,
-                                "n": int(CI.of(cfg).confirm_max_parents)}}
+            **({} if HD.confirm_seed(hidden) is None else _LI().confirm_parents_spec(cfg))}
 
 
 def confirm_parents_of(spec: Mapping | None) -> dict | None:
-    """The spec's confirmation parents rule (None: none asked)."""
     cp = (spec or {}).get("confirm_parents")
     return dict(cp) if isinstance(cp, Mapping) else None
 
@@ -289,17 +273,11 @@ def check_disguise_request(spec) -> dict:
     if sg is not None and (not isinstance(sg, list) or not sg
                            or not all(isinstance(g, str) for g in sg)):
         raise ValueError("disguise spec score_groups must be a non-empty list of groups")
-    cp = spec.get("confirm_parents")
-    if cp is not None:
+    if spec.get("confirm_parents") is not None:
         # owner 2027-01-01 (#1175 follow-up): the confirmation's spare parents
-        from ..shared.crown_integrity import CONFIRM_PARENTS_RULE
+        from ..shared.crown_integrity import check_confirm_parents
 
-        n = cp.get("n") if isinstance(cp, dict) else None
-        if not isinstance(cp, dict) or cp.get("rule") != CONFIRM_PARENTS_RULE \
-                or type(n) is not int or n < 0 or HD.confirm_seed(spec.get("hidden")) is None:
-            raise ValueError(f"disguise spec confirm_parents must be {{rule: "
-                             f"{CONFIRM_PARENTS_RULE!r}, n: int >= 0}} beside a confirmation "
-                             f"seed")
+        check_confirm_parents(spec["confirm_parents"], HD.confirm_seed(spec.get("hidden")))
     if spec.get("real_guard_k") is not None:
         # owner 2026-12-31: the real-data guard's raw parents (lane_d_real_guard)
         from ..shared.disguise_real_guard import check_real_guard_k
@@ -339,14 +317,7 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
     draws): every seed's private copies too (:func:`cascade.shared.
     disguise_hidden.build`: at most one per parent per seed, history levels,
     a transform not declared history-only refused), id ``aug|<parent>|h<seed>.<j>``.
-
-    Owner 2027-01-01 (#1175 follow-up): a spec's CONFIRMATION seed
-    (``hidden["confirm_seed"]``) is never built on ``parents`` (the verdict's
-    kept cut): its copies come from ``confirm_parents`` only (the draw's
-    spare windows, :func:`cascade.shared.crown_integrity.spare_ids`), at most
-    one per parent, ``per_family`` per transform; none when they are not
-    given. The verdict seeds' copies are the same with or without it (each
-    seed is built on its own)."""
+    A confirmation seed: on ``confirm_parents`` only (docs/LANE_D.md)."""
     fams = D.check_families(families, allow_empty=hidden is not None)
     groups: dict[tuple, list[Mapping]] = {}
     for w in sorted(parents, key=lambda w: str(w["window_id"])):
@@ -466,10 +437,8 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if not groups:
         return None, "no copy group (no public family, no hidden draw)"
     pubs = set(spec_families(cfg, (dis_in or {}).get("spec")))
-    # owner 2027-01-01 (#1175 follow-up): the confirmation draw's copies never
-    # touch the verdict's selection (their parents are spare windows, never a
-    # kept one, so every one of them fails the kept-parent test below); they
-    # are gathered on their own (lane_d_integrity.confirm_copies)
+    # owner 2027-01-01 (#1175 follow-up): confirmation copies (spare parents)
+    # never enter the verdict's selection; gathered apart (confirm_copies)
     conf_g = set(HD.confirm_labels(((dis_in or {}).get("spec") or {}).get("hidden")))
     pos = pub["_pos"]
     wins = pub["windows"]
@@ -508,8 +477,6 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if stats is not None:
         stats["coverage"] = _LI().coverage_of(meta, bands, by_grp, keep, groups)
         if conf_g and keep is not None:
-            # the confirmation's copies on the draw's SPARE windows (parents
-            # disjoint from the verdict's by window and by series; checked)
             stats["confirm"] = _LI().confirm_copies(
                 tabs, rt, pub, conf_g, block_hash=block_hash,
                 rule=confirm_parents_of((dis_in or {}).get("spec")),
@@ -592,9 +559,7 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
     out["_coverage"] = st.get("coverage")      # owner 2027-01-01: crown integrity
     conf = st.get("confirm") or {}
     if conf.get("copies"):
-        # owner 2027-01-01 (#1175 follow-up): the confirmation draw's copies
-        # (on the spare windows) in the verdict's own encoded units (box side
-        # only; never signed; the verdict's half above is untouched)
+        # the confirmation's copies in the verdict's units (never signed)
         out["_confirm"] = _pub_of(conf["pub"], dis_in, conf["copies"], digests, KEEP_DROP,
                                   public_record, ref=floor_digest(cfg), bars=bars)
     elif conf.get("why"):

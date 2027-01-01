@@ -544,6 +544,17 @@ def with_confirm_seed(h: dict, k: int, *, salt: bytes, block_hash, pool, lane: s
     return {**h, "seeds": [*h["seeds"], conf], "confirm_seed": int(conf["index"])}
 
 
+def check_confirm_parents(cp, confirm_seed) -> None:
+    """The eval host's check of a disguise spec's ``confirm_parents``
+    (``ValueError`` otherwise): ``{rule: CONFIRM_PARENTS_RULE, n: int >= 0}``
+    beside a confirmation seed."""
+    n = cp.get("n") if isinstance(cp, Mapping) else None
+    if not isinstance(cp, Mapping) or cp.get("rule") != CONFIRM_PARENTS_RULE \
+            or type(n) is not int or n < 0 or confirm_seed is None:
+        raise ValueError(f"disguise spec confirm_parents must be {{rule: "
+                         f"{CONFIRM_PARENTS_RULE!r}, n: int >= 0}} beside a confirmation seed")
+
+
 def spare_series(w: Mapping) -> str:
     """A public window's series key (``<source>:<series_id>``; the source is
     the window id's first field, as :func:`cascade.validator.lane_d_public.
@@ -610,7 +621,7 @@ def with_(c: IntegrityConfig, **kw) -> IntegrityConfig:
 
 
 __all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PARENTS_RULE", "CONFIRM_PREFIX",
-           "CONFIRM_TAG", "FAILURES",
+           "CONFIRM_TAG", "FAILURES", "check_confirm_parents",
            "INCONCLUSIVE", "IntegrityConfig", "MECHANISMS", "MODES", "PASS", "RETRY", "SCHEMA",
            "advantage_problems", "assess", "real_guard_problems", "config_record", "confirm_outcome",
            "coverage_problems", "edge_shares", "exposure", "exposure_problems",

@@ -1519,22 +1519,30 @@ def test_g2_integrity_confirm_on_keeps_the_verdict_byte_identical(tmp_path, monk
 def test_g2_integrity_confirm_unavailable_never_shrinks_the_verdict(tmp_path, monkeypatch):
     """No spare window served (a host one release behind, or none left): the
     confirmation cannot run; the crown that needed it is inconclusive (never
-    crowned, never charged); the verdict's copies and statistic are the
-    no-integrity job's; the frozen check pays nobody (zero burn)."""
+    crowned, never charged); the verdict's copies, coverage and LOFO
+    statistic are the confirmation-off job's; the frozen check pays nobody
+    (zero burn)."""
     seen = _spy_windows(monkeypatch)
-    base, _g = _groups_rows(tmp_path / "base", monkeypatch, disguise_public_k=1)
+    lofo = {**LOW, "lofo_max_drop_frac": 0.0001}
+    base, _g = _integrity_rows(tmp_path / "base", monkeypatch, {**lofo, "lofo_mode": "shadow"})
     b_wins = [_split(w)[0] for w in seen]
     seen.clear()
-    t = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001,
-         "lofo_drop_action": "confirm", "lofo_point_action": "confirm",
-         "lofo_confidence_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    t = {**lofo, "lofo_mode": "enforce", "lofo_drop_action": "confirm",
+         "lofo_point_action": "confirm", "lofo_confidence_action": "confirm",
+         "confirm_mode": "enforce", "confirm_k": 3}
     r, _g2 = _integrity_rows(tmp_path / "u", monkeypatch, t, n_spare=0)
     for wins, want in zip(seen, b_wins, strict=True):
         verdict, conf = _split(wins)
         assert verdict == want and conf == []
-    rec = _records(tmp_path / "u", "pass")
-    assert rec["rule"] == _records(tmp_path / "base", "pass")["rule"]
-    bar = rec["integrity"]["bar"]
+
+    def timeless(o):
+        if isinstance(o, dict):
+            return {k: timeless(v) for k, v in o.items() if k != "seconds"}
+        return o
+
+    bar = _records(tmp_path / "u", "pass")["integrity"]["bar"]
+    b0 = _records(tmp_path / "base", "pass")["integrity"]["bar"]
+    assert timeless(bar["measures"]) == timeless(b0["measures"])
     assert bar["confirm"]["status"] == "unavailable" and bar["action"] == "inconclusive", bar
     assert str(r["pass"]["inconclusive"]).startswith("integrity:")
     _frozen_ok(r)

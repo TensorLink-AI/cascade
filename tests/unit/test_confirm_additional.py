@@ -359,10 +359,12 @@ def test_lane_d_host_reads_only_the_spare_series(monkeypatch):
 
     monkeypatch.setattr(F, "_cut_public_windows", cut)
     rule = {"rule": CI.CONFIRM_PARENTS_RULE, "n": 7}
-    got = F.spare_windows(draws, kept, rule, public_root="/x", block_hash=BH, max_channels=4)
+    from cascade.validator.lane_d_integrity import spare_windows
+
+    got = spare_windows(draws, kept, rule, public_root="/x", block_hash=BH, max_channels=4)
     want = CI.spare_ids(meta, [w["window_id"] for w in kept], block_hash=BH, n=7)
     assert seen["ids"] == want and seen["keep"] is None and len(want) == 7
     assert [w["window_id"] for w in got] == want
     with pytest.raises(ValueError, match="rule"):
-        F.spare_windows(draws, kept, {"rule": "x", "n": 1}, public_root="/x", block_hash=BH,
-                        max_channels=4)
+        spare_windows(draws, kept, {"rule": "x", "n": 1}, public_root="/x", block_hash=BH,
+                      max_channels=4)

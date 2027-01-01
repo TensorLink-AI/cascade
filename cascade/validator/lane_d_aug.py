@@ -256,10 +256,8 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
     windows (called only when the aug windows are not cached under ``key``).
     The aug windows are built once per settlement and reused by every digest
     (``cut_cache``). Raises on any failure (the caller turns it into a typed
-    refusal; the public half is never touched). ``spare_of(parents, rule)``
-    (owner 2027-01-01, #1175 follow-up) gives a disguise spec's confirmation
-    parents (the draw's spare windows) when the spec asks for them
-    (``confirm_parents``); None / absent: no confirmation copies."""
+    refusal; the public half is never touched). ``spare_of(parents, rule)``:
+    a spec's confirmation parents (docs/LANE_D.md)."""
     from ..eval.lane_d_forecasts import _split_rows
 
     t0 = time.monotonic()
@@ -276,21 +274,14 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
             # (cascade/validator/lane_d_disguise.py), per family
             from .lane_d_disguise import build_disguised_windows, confirm_parents_of
 
-            # owner 2027-01-01 (#1175 follow-up): the confirmation's ADDITIONAL
-            # parents (the draw's spare windows), never the kept cut
+            # #1175 follow-up: the confirmation's spare parents; a failure
+            # builds none (not cached: a retry re-reads the same set)
             rule = confirm_parents_of(spec)
             if rule is not None and spare_of is not None:
                 try:
                     spare = spare_of(parents, rule)
-                except Exception as e:  # noqa: BLE001 — the confirmation only, never the verdict
-                    # no confirmation copies this call (the box: unavailable);
-                    # not cached, so a retry re-reads the same predetermined set
-                    spare_err = f"{type(e).__name__}"
-                    import logging
-
-                    logging.getLogger("cascade.validator.lane_d_aug").warning(
-                        "lane_d_aug_confirm_parents_failed %s: %s", type(e).__name__,
-                        str(e)[:200])
+                except Exception as e:  # noqa: BLE001 — the confirmation only
+                    spare_err = f"{type(e).__name__}: {e}"[:200]
             wins = build_disguised_windows(parents, block_hash=str(block_hash),
                                            per_family=int(spec["per_family"]),
                                            families=list(spec["families"]),
