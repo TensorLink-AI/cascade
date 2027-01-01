@@ -1691,15 +1691,66 @@ def _pub_rows(index_dir) -> tuple[dict, list[dict]]:
     return m, rows
 
 
+# owner 2027-01-01: the storage-weighted picks, re-stated from
+# cascade/validator/lane_d_public.py's rule text (never imported): a series'
+# expected windows pi = min(lam * quota * w / capacity, w, length * channels /
+# V), sum pi = sum quota, a systematic sample in H(order) order from
+# H(start) / 2**256; the report logs it under extensions["public_draw"].
+PUBLIC_DRAW_EXTENSION = "public_draw"
+PUBLIC_DRAW_SCHEMA = "lane-d-public-draw/1"
+PUBLIC_STORAGE_RULE = "storage_cap/1"
+
+
+def _pub_storage_hits(seed: str, members: list[tuple[dict, int, float]], target: int,
+                      v: int) -> dict[int, int]:
+    """``{ordinal: windows}`` of the storage rule over ``members`` =
+    ``[(row, w, base)]`` (every drawable series, cells in key order, each
+    cell by ordinal)."""
+    if not members:
+        return {}
+    base = np.asarray([b for _r, _w, b in members], dtype=np.float64)
+    w = np.asarray([x for _r, x, _b in members], dtype=np.int64)
+    size = np.asarray([int(r["length"]) * max(1, int(r.get("n_channels", 1) or 1))
+                       for r, _w, _b in members], dtype=np.float64)
+    ceil_ = np.minimum(w.astype(np.float64), size / float(v))
+    live = base > 0.0
+    pi = np.zeros(len(members))
+    if live.any() and target > 0:
+        b, u = base[live], ceil_[live]
+        if float(np.cumsum(u)[-1]) <= float(target):
+            pi[live] = u
+        else:
+            t = u / b
+            order = np.argsort(t, kind="stable")
+            done = np.concatenate([[0.0], np.cumsum(u[order])])[:-1]
+            left = np.cumsum(b[order][::-1])[::-1]
+            lam = (float(target) - done) / left
+            lam0 = float(lam[int(np.argmax(lam <= t[order]))])
+            pi[live] = np.minimum(lam0 * b, u)
+    ords = np.asarray([int(r["ordinal"]) for r, _w, _b in members], dtype=np.int64)
+    keys = np.asarray([_pub_hint(seed, "order", int(o), 0) >> 192 for o in ords],
+                      dtype=np.uint64)
+    start = _pub_hint(seed, "start", 0, 0) / float(2 ** 256)
+    order = np.lexsort((ords, keys))
+    run = np.cumsum(pi[order])
+    hi = np.minimum(np.ceil(run - start), float(target))
+    k = np.zeros(len(members), dtype=np.int64)
+    k[order] = (hi - np.concatenate([[0.0], hi[:-1]])).astype(np.int64)
+    k = np.minimum(k, w)
+    return {int(ords[i]): int(k[i]) for i in np.flatnonzero(k)}
+
+
 def public_redraw(rows: list[dict], *, source: str, block_hash: str, horizon: int,
                   n_windows: int = PUBLIC_N_WINDOWS, min_history: int = PUBLIC_MIN_HISTORY,
                   multi_window: bool | None = None, bands=None,
-                  max_horizon: int = 2048) -> dict:
+                  max_horizon: int = 2048, min_values_per_window: int = 0) -> dict:
     """The public draw re-derived from index rows: ``{capacity, quota,
     windows}`` (windows ``{window_id, ordinal, family, freq, cut, h,
     length}`` sorted by id). ``bands`` (owner 2026-11-27): each series first
     draws its band, uniform over its frequency's GIFT-Eval bands that fit
-    its length, by ``H(band, ordinal, 0)``; its slots and cuts use that h."""
+    its length, by ``H(band, ordinal, 0)``; its slots and cuts use that h.
+    ``min_values_per_window`` (owner 2027-01-01; 0 = the even-split picks):
+    the storage-weighted picks, ``quota`` then the drawn count per cell."""
     multi = PUBLIC_PINS[source][2] if multi_window is None else bool(multi_window)
     h0, m = int(horizon), int(min_history)
     seed = f"{block_hash}:{PUBLIC_SEED_TAG}:{source}"
@@ -1727,7 +1778,23 @@ def public_redraw(rows: list[dict], *, source: str, block_hash: str, horizon: in
     caps = {k: (sum(slots_r(r) for r in v) if multi else len(v)) for k, v in cells.items()}
     quota = _pub_quota(caps, n_windows)
     taken: dict[int, list[int]] = {}
-    for k in sorted(cells):
+    v_min = int(min_values_per_window or 0)
+    if v_min > 0:
+        members = []
+        for k in sorted(cells):
+            for r in sorted(cells[k], key=lambda r: r["ordinal"]):
+                wr = slots_r(r) if multi else 1
+                members.append((r, wr, float(quota.get(k, 0)) * wr / float(max(1, caps[k]))))
+        hits = _pub_storage_hits(seed, members, sum(int(quota.get(k, 0)) for k in cells), v_min)
+        by_o0 = {r["ordinal"]: r for r in rows}
+        quota = {k: 0 for k in cells}
+        for o, n in sorted(hits.items()):
+            r = by_o0[o]
+            for rnd in range(1, n + 1):
+                c = _pub_cut(seed, o, rnd, int(r["length"]), h_of(r), m, multi, taken.get(o, []))
+                taken.setdefault(o, []).append(c)
+            quota[f"{r['family']}|{r['freq']}"] += n
+    for k in (sorted(cells) if v_min <= 0 else ()):
         left, rnd = quota.get(k, 0), 1
         members = sorted(cells[k], key=lambda r: r["ordinal"])
         while left > 0:
@@ -1798,6 +1865,28 @@ def _public_index_problems(report: dict, public_indexes) -> list[str]:
     return out
 
 
+def _public_draw_rule(report: dict, cfg) -> tuple[int, str | None]:
+    """``(V, problem)``: the logged storage rule's ``min_values_per_window``
+    (0 = the even-split picks) and a problem when the record is malformed or
+    is not the auditor's config."""
+    rec = (report.get("extensions") or {}).get(PUBLIC_DRAW_EXTENSION)
+    want = int(getattr(cfg, "public_min_values_per_window", 0) or 0)
+    if rec is None:
+        v = 0
+    elif (not isinstance(rec, dict) or rec.get("schema") != PUBLIC_DRAW_SCHEMA
+          or rec.get("rule") != PUBLIC_STORAGE_RULE
+          or type(rec.get("min_values_per_window")) is not int
+          or rec["min_values_per_window"] < 1):
+        return 0, (f"public draw: extensions.{PUBLIC_DRAW_EXTENSION} is not the "
+                   f"{PUBLIC_DRAW_SCHEMA} {PUBLIC_STORAGE_RULE} record")
+    else:
+        v = int(rec["min_values_per_window"])
+    if v != want:
+        return v, (f"public draw: the report's storage rule V={v} is not the config's "
+                   f"public_min_values_per_window={want}")
+    return v, None
+
+
 def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
     """``ld_draw`` for the public half: the seed is the settlement's block
     hash, the draw constants are the spec's (``n_windows`` 5000,
@@ -1808,6 +1897,12 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         return []
     bh = _public_block_hash(report)
     out = []
+    # owner 2027-01-01: the storage-weighted picks, when the report logs them
+    # (extensions["public_draw"]); the auditor's [lane_d]
+    # public_min_values_per_window must be the logged one
+    v_rule, why = _public_draw_rule(report, cfg)
+    if why:
+        out.append(why)
     for s in report["public"]["sources"]:
         src = s["source"]
         if src not in PUBLIC_PINS:
@@ -1832,7 +1927,8 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
             continue          # ld_public_index names it
         got = public_redraw(rows, source=src, block_hash=bh, horizon=int(cfg.horizon),
                             bands=tuple(cfg.horizon_bands) if bands_on(cfg) else None,
-                            max_horizon=int(getattr(cfg, "max_horizon", 2048)))
+                            max_horizon=int(getattr(cfg, "max_horizon", 2048)),
+                            min_values_per_window=v_rule)
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
