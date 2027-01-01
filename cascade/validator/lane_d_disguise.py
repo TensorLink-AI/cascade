@@ -2330,9 +2330,11 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             rec["verdicts"] = _plain(shadow_verdicts(judged=judged, dpub=dpub, cfg=cfg,
                                                      crown_bar=float(cfg.disguise_margin)))
             # owner 2027-01-01: leave-one-family-out on the verdicts that pass
-            # or sit within one point of the bar (record only, reduced B)
+            # or sit within one point of the bar (record only, reduced B; only
+            # with a [lane_d.integrity] table: the box heap budget)
             lofo = lofo_records(judged=judged, dpub=dpub, cfg=cfg,
-                                crown_bar=float(cfg.disguise_margin), verdicts=rec["verdicts"])
+                                crown_bar=float(cfg.disguise_margin), verdicts=rec["verdicts"]) \
+                if getattr(cfg, "integrity", None) is not None else {}
             if lofo:
                 rec["lofo"] = _plain(lofo)
                 for dg, x in sorted(lofo.items()):

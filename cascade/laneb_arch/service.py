@@ -2400,7 +2400,8 @@ class _Disguise:
                 self.coverage = self.DR.job_coverage(self.wins, fams, groups,
                                                      horizon=self.ctx.horizon)
             bar = max(float(cfg.disguise_margin), float(self.ctx.terms.gain_margin))
-            if rv is not None and rv.target_lcb is not None \
+            if getattr(cfg, "integrity", None) is not None and rv is not None \
+                    and rv.target_lcb is not None \
                     and DG.near(rv.target_lcb, bar, bool(rv.passed)):
                 self.lofo[tag] = self.DR.lofo_stat(
                     lh, fams, w=cfg.public_weight, alpha=self.ctx.terms.alpha,

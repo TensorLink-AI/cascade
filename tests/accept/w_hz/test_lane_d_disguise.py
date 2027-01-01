@@ -1120,8 +1120,9 @@ def test_t_crown_diagnostics_are_record_only_on_every_satellite(tmp_path, monkey
     from cascade.shared import disguise_diag as DG
     from cascade.validator import lane_d_disguise as LD
 
-    over = {"disguise_public_k": 1}
+    over = {"disguise_public_k": 1, "integrity": {}}      # a table: the LOFO record runs
     reps = _groups_run(tmp_path, monkeypatch, **over)
+    over.pop("integrity")
     for rep in reps[:2]:
         text = json.dumps(rep)
         assert "lofo" not in text and "coverage" not in text and "discard_pct" not in text

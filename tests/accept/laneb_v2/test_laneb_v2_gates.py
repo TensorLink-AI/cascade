@@ -1213,7 +1213,11 @@ def test_g2_frozen_passes_rows_with_the_crown_diagnostics(tmp_path, monkeypatch)
 
     ov = read_overrides(DRAFT)
     cfg = _current_cfg(ov)
-    r, groups = _groups_rows(tmp_path, monkeypatch, disguise_public_k=1)
+    from cascade.shared.crown_integrity import IntegrityConfig
+
+    # an (all-off) integrity table: the record-only LOFO runs
+    r, groups = _groups_rows(tmp_path, monkeypatch, disguise_public_k=1,
+                             integrity=IntegrityConfig())
     recs = {}
     for name in ("pass", "memoriser"):
         (rec,) = [json.loads(f.read_text())
