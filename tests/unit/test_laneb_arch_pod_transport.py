@@ -147,6 +147,44 @@ def test_a_slow_pod_completes_inside_the_size_scaled_bound(tmp_path, monkeypatch
     assert len(slow_lines) == 1 and "87.203.233.21:20100" in slow_lines[0]
 
 
+def test_a_box_side_ssh_killed_mid_chunk_is_resumed(tmp_path, monkeypatch):
+    """2027-01-01 dry judge: the box-side ssh of a chunk SIGKILLed (rc -9, e.g.
+    the OOM killer) after part of the chunk landed: the pull resumes from the
+    bytes on disk (like rc 255), it never ends the attempt."""
+    monkeypatch.setattr(P, "PULL_CHUNK_BYTES", 64 << 10)
+    data = _blob(300_000, 3)
+    tr, run, _ = _pod(tmp_path, {"reply.json": b"{}", "forecasts.npz": data})
+    state = {"n": 0}
+
+    def kill(cmd, kw):
+        if _chunk(cmd) and "forecasts.npz" in cmd:
+            state["n"] += 1
+            if state["n"] == 2:
+                off = int(cmd.split("+", 1)[1].split()[0]) - 1
+                kw["stdout"].write(data[off:off + 7_000])
+                kw["stdout"].flush()
+                return subprocess.CompletedProcess(["ssh"], -9, b"", b"")
+        return None
+
+    run.always = kill
+    out = tmp_path / "box"
+    tr.pull(out)
+    assert (out / "forecasts.npz").read_bytes() == data
+    offs = [int(c.split("+", 1)[1].split()[0]) - 1 for c in run.cmds
+            if _chunk(c) and "forecasts.npz" in c]
+    assert offs[1] == 64 << 10 and offs[2] == offs[1] + 7_000
+
+
+def test_a_signal_killed_pull_that_never_progresses_is_still_infra(tmp_path):
+    tr, run, sleeps = _pod(tmp_path, {"reply.json": b"{}", "forecasts.npz": _blob(5000)})
+    run.always = lambda cmd, kw: (subprocess.CompletedProcess(["ssh"], -9, b"", b"")
+                                  if _chunk(cmd) and "forecasts" in cmd else None)
+    with pytest.raises(PodInfraError, match="rc=-9"):
+        tr.pull(tmp_path / "box")
+    assert sum(_chunk(c) and "forecasts" in c for c in run.cmds) == P.PULL_TRIES
+    assert not list((tmp_path / "box").glob("*.part"))
+
+
 def test_a_persistent_pull_failure_is_still_infra_after_the_retries(tmp_path):
     tr, run, sleeps = _pod(tmp_path, {"reply.json": b"{}", "forecasts.npz": _blob(5000)})
     run.always = lambda cmd, kw: (subprocess.CompletedProcess(["ssh"], 255, b"", b"")
