@@ -1018,7 +1018,8 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   settlement is refused and re-run on the same draw); an enforced check that
   cannot be computed is INCONCLUSIVE; a confirmation that ran and did not
   clear is CHARGED (a block). Nothing falls through to a pass. Also recorded
-  (record only): `coverage` and `lofo` in the per-settlement record, lines
+  (record only): `coverage` (always) and `lofo` (only with a `[lane_d.integrity]`
+  table, the box heap budget) in the per-settlement record, lines
   `lane_d_disguise_coverage` / `lane_d_disguise_lofo`; cascade-ops
   `disguise_coverage`. Box cost (measured, live sizes): LOFO 0.75 s CPU /
   5 MB per near cohort, the confirmation statistic 0.12 s / 20 MB.
