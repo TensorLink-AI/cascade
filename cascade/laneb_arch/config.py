@@ -409,6 +409,11 @@ class ArchConfig:
     # exactly disguise_hidden_k of them; () (default) = the uniform draw,
     # byte-identical. Main-only (no signed field, no record).
     disguise_hidden_strata: tuple = ()
+    # owner 2027-01-01 (crown integrity, cascade/shared/crown_integrity.py):
+    # [lane_b_arch.integrity] coverage / exposure / LOFO / advantage /
+    # confirmation, each off | shadow | enforce with its own *_from activation
+    # settlement (a TOML sub-table; absent = all off). Main validator only.
+    integrity: object = None
     # owner review 2026-12-29: incomplete enforce retro attempts before a past
     # king with no forecasts fails its crown (alerted: laneb_disguise_retro_stuck)
     disguise_retro_max_attempts: int = 8
@@ -765,6 +770,19 @@ def disguise_problems(c: ArchConfig) -> list[str]:
         check_hidden_strata(c.disguise_hidden_strata, c.disguise_hidden_k)
     except (TypeError, ValueError) as e:
         out.append(str(e))
+    if c.integrity is not None:
+        # owner 2027-01-01: crown integrity (a parsed table only)
+        from ..shared.crown_integrity import IntegrityConfig, integrity_problems
+
+        if not isinstance(c.integrity, IntegrityConfig):
+            out.append("integrity must be a [lane_b_arch.integrity] table")
+        else:
+            out += [f"integrity: {p}" for p in integrity_problems(c.integrity)]
+            if c.integrity.real_guard_mode != "off":
+                out.append("integrity real_guard_mode is lane D's switch: lane B enforces the "
+                           "real-data guard with disguise_real_guard")
+            if c.integrity.on() and c.disguise_mode == "off":
+                out.append("integrity needs disguise_mode shadow / enforce")
     for k, lo, hi in (("disguise_windows_per_family", ALL_WINDOWS, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_min_per_family", 1, MAX_WINDOWS_PER_FAMILY),
                       ("disguise_retro_shadow_every", 0, 10_000),
@@ -1033,6 +1051,11 @@ def load_arch_config(path: str | Path | None = DEFAULT_PATH) -> ArchConfig:
     if "live_short_horizons" in table and isinstance(table["live_short_horizons"], dict):
         # owner 2026-12-28: a TOML table {frequency class: points}
         table = {**table, "live_short_horizons": dict(table["live_short_horizons"])}
+    if "integrity" in table:
+        # owner 2027-01-01: [lane_b_arch.integrity] (crown integrity)
+        from ..shared.crown_integrity import parse_integrity
+
+        table = {**table, "integrity": parse_integrity(table["integrity"], "lane_b_arch")}
     if "reference" in table:
         # [lane_b_arch.reference] (owner 2026-12-21): a sub-table; anything
         # else is refused by config_problems ("reference must be a table")

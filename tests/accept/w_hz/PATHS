@@ -92,3 +92,10 @@ tests/unit/test_disguise_hidden_strata.py
 tests/unit/test_aug_target_invariance.py
 # Owner 2027-01-01 (review P0): the hidden draw's eligibility pools ("disguise_pool": main only) (lane D)
 tests/unit/test_disguise_pools.py
+# Owner 2027-01-01 (review P0): crown diagnostics (leave-one-family-out, coverage), record only (lane D)
+cascade/shared/disguise_diag.py
+tests/unit/test_disguise_diagnostics.py
+# Owner 2027-01-01 (spec change): crown integrity enforced, satellite-safe (lane D)
+cascade/shared/crown_integrity.py
+cascade/validator/lane_d_integrity.py
+tests/unit/test_crown_integrity.py

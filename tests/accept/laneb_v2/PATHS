@@ -134,3 +134,10 @@ tests/unit/test_disguise_pools.py
 # Incident 2027-01-01 (#1163's in-dir LRU marker refused 15 entries files_mismatch): markers beside
 # the entry dirs, check_entry ignores a legacy one, the wrong refusals reopened as ours (lane B)
 tests/unit/test_laneb_arch_marker_incident.py
+# Owner 2027-01-01 (review P0): crown diagnostics (leave-one-family-out, coverage), record only (lane B)
+cascade/shared/disguise_diag.py
+tests/unit/test_disguise_diagnostics.py
+# Owner 2027-01-01 (spec change): crown integrity enforced (lane B)
+cascade/shared/crown_integrity.py
+cascade/laneb_arch/config.py
+tests/unit/test_crown_integrity.py

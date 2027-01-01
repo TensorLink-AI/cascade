@@ -956,6 +956,76 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   byte for byte as before. No pool name, membership or size is in a signed
   report, row or log. Tagging changes the private directory's sha256: the
   same synchronized box + eval host swap as the categories, never mid-retro.
+- **Crown integrity (owner 2027-01-01; every mechanism off by default).**
+  `[lane_d.integrity]` (`cascade/shared/crown_integrity.py`; identical keys
+  in `[lane_b_arch.integrity]`). Five mechanisms, each `*_mode` = `off` |
+  `shadow` | `enforce` with its own activation settlement `*_from` (enforce
+  acts only at settlements `>= *_from`, shadow before it: every replay
+  re-derives the same disposition from the config, the signed rows and the
+  draw the box records):
+  - **coverage**: per verdict copy group at least `min_retained` kept
+    copies, `min_parents` distinct parents, `min_clusters` dataset clusters
+    (`source|family`), and `min_bands` horizon bands over the half ->
+    INCONCLUSIVE (the draw's shortfall, never the entry's);
+  - **exposure**: no source / cluster holds more than
+    `max_source_copy_share` / `max_cluster_copy_share` of the kept copies or
+    distinct parents -> INCONCLUSIVE;
+  - **lofo**: the combined statistic with each copy group left out in turn
+    (the verdict's own max-T over the whole cohort, live half kept, B 2000):
+    a POINT REVERSAL (the point <= 0 or below the bar) takes
+    `lofo_point_action`, a CONFIDENCE-ONLY failure (point >= bar, LCB < bar)
+    `lofo_confidence_action`, an LCB drop above `lofo_max_drop_frac` of the
+    full LCB (0 = off) `lofo_drop_action`; the failing groups are IMPLICATED;
+  - **advantage**: no source / cluster (`live|<source>`, `<source>|<family>`)
+    contributes more than `max_source_edge_share` / `max_cluster_edge_share`
+    of the combined point edge -> `advantage_action`;
+  - **real_guard** (lane D only; lane B enforces the guard with its own
+    `disguise_real_guard`): the #1166 real-data guard ENFORCED through this
+    path: `disguise_real_guard = "shadow"` computes it, `real_guard_mode =
+    "enforce"` (from `real_guard_from`) makes a clearing verdict's
+    `would_block` a BLOCK (a folded gate regression); an unscored guard of an
+    enforced verdict is INCONCLUSIVE; too few clusters is never a block;
+  - **confirm**: with `confirm_mode` on, every settlement's hidden spec
+    carries ONE more seed (`confirm_seed`, `confirm_k` main transforms under
+    the HMAC tag `cascade-disguise-confirm/1`), forecast by the eval host in
+    the same request for the same pinned digests. The verdict's copies
+    never use the reserved `confirm_share` of the kept public windows
+    (`sha256(block hash, confirm tag, window id)` rank), so the
+    confirmation's parents are DISJOINT; the groups reusing an implicated
+    transform are left out, the rest equalised. A crown that needs
+    confirmation must clear the bar on it (its result stands; an infra retry
+    re-runs the same predetermined draw); one that cannot be evaluated (fewer
+    than `confirm_min_groups` x `confirm_min_per_group`) takes
+    `confirm_unavailable_action` (inconclusive).
+  Every mechanism `enforce` needs `validation_sha256` (the sha256 of the
+  passed GPU validation report, `scripts/integrity_validation_eval.py`): no
+  enforce boundary without one. Default thresholds (the held-out backtest,
+  locked 2027-01-01T00:54Z): coverage 200 / 200 / 5, exposure 0.9 source
+  (lane D's public half is ~0.87 gift_eval_pretrain by construction) / 0.2
+  cluster, advantage 1.0 source / 0.35 cluster, LOFO point and confidence ->
+  confirm. Precedence inconclusive > block > confirm > pass; only enforced
+  mechanisms act. **Satellite-safe enforcement** (the frozen 09f19baa /
+  890fe6d1 / 0445a442 checkers, w_hz `test_u_*`): a BLOCK joins the gate as a
+  folded king_d regression (`merge_into_gate`, the aug / eval-pool guard's
+  path: a signed `gate_regression`, a judged loss); an INCONCLUSIVE clear is
+  a signed `bench_hold` with the entry re-queued `pending` (judged afresh,
+  a new draw, at the next settlement; `integrity_holds` counted, the
+  `inconclusive_cap`-th a block). A block the gate cannot sign (no bench)
+  holds and stays a block at the hold's re-gate (`integrity_block`). The
+  confirmation is never a signed group (the signed rows are seed 0's).
+  Records: `<state>_disguise/integrity-<boundary>.json` (unsigned); lines
+  `lane_d_integrity`. An untagged / absent table: the reports byte for byte
+  as before (tested). Operational failures (the failure table
+  `crown_integrity.FAILURES`): eval host unreachable, pod infra, the
+  reference, a registry mismatch and a short pool are RETRIED (ours, the
+  settlement is refused and re-run on the same draw); an enforced check that
+  cannot be computed is INCONCLUSIVE; a confirmation that ran and did not
+  clear is CHARGED (a block). Nothing falls through to a pass. Also recorded
+  (record only): `coverage` (always) and `lofo` (only with a `[lane_d.integrity]`
+  table, the box heap budget) in the per-settlement record, lines
+  `lane_d_disguise_coverage` / `lane_d_disguise_lofo`; cascade-ops
+  `disguise_coverage`. Box cost (measured, live sizes): LOFO 0.75 s CPU /
+  5 MB per near cohort, the confirmation statistic 0.12 s / 20 MB.
 - **Counts and GPU.** Every group (each public family and each hidden
   transform) holds the same number of copies, `disguise_windows_per_family`
   (default 1,000, owner 2026-12-29 ~13:40; the parents in the block-hash
@@ -965,7 +1035,9 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   model twice and a crash recovery re-builds the same report.
 - **Real-data guard** (owner 2026-12-31, G1 "self-consistency against
   Timestral"; `[lane_d] disguise_real_guard`, default `"off"`; `"shadow"`
-  only: lane D refuses `"enforce"`, because the frozen 09f19baa checker
+  only as `disguise_real_guard`: lane D enforces it through `[lane_d.integrity]
+  real_guard_mode` (owner 2027-01-01, a folded gate regression, above); the
+  knob itself refuses `"enforce"`, because the frozen 09f19baa checker
   re-derives every cleared verdict, gate outcome and crown from signed data
   and a block after a clear would fail it on the other validators). On up
   to `disguise_real_guard_k` (1000) real public parents of the verdict's
