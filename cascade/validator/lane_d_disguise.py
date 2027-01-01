@@ -100,9 +100,7 @@ import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain, parts_maxt_lcbs
 from ..shared import aug_transforms as T
-from ..shared import crown_integrity as CI
 from ..shared import disguise as D
-from ..shared import disguise_diag as DG
 from ..shared import disguise_hidden as HD
 from .lane_d_aug import (
     AUG_MAX_HISTORY,
@@ -115,6 +113,28 @@ from .lane_d_aug import (
 )
 
 log = logging.getLogger("cascade.validator.lane_d_disguise")
+
+
+class _Lazy:
+    """A module imported on first use (owner 2027-01-01: crown integrity and
+    its diagnostics cost a settlement nothing, not even an import, while no
+    ``[lane_d.integrity]`` table is configured: the box heap budget)."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attr):
+        import importlib
+
+        return getattr(importlib.import_module(self._name), attr)
+
+
+CI = _Lazy("cascade.shared.crown_integrity")
+DG = _Lazy("cascade.shared.disguise_diag")
+
+
+def _integrity_table(cfg) -> bool:
+    return getattr(cfg, "integrity", None) is not None
 
 REQUEST_SCHEMA = "lane-d-disguise-request/3"
 RECORD_SCHEMA = "lane-d-disguise/2"
@@ -553,7 +573,7 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
                                                  "disguise_hidden_k > 0)")
     st: dict = {}
     copies, why = select_copies(dis_in, digests, cfg=cfg, block_hash=block_hash, pub=pub,
-                                stats=st)
+                                stats=st if _integrity_table(cfg) else None)
     if copies is None:
         raise LaneDPublicError("public_missing", f"disguised public half: {why}")
     out = _pub_of(pub, dis_in, seed_copies(copies, 0), digests, KEEP_DROP, public_record,
@@ -2272,8 +2292,8 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
                 return _finish(rec, state_path, mode)
             st: dict = {}
             copies, why = select_copies(dis_in, scored, cfg=cfg, block_hash=str(block_hash),
-                                        pub=pub, stats=st) if scored else (None,
-                                                                           "no judged model")
+                                        pub=pub, stats=st if _integrity_table(cfg) else None) \
+                if scored else (None, "no judged model")
             if copies is None:
                 # no would-be verdicts (nothing judged, e.g. while the retro is
                 # pending): the retro runs on its own pinned copies (run_retro)
@@ -2334,7 +2354,7 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             # with a [lane_d.integrity] table: the box heap budget)
             lofo = lofo_records(judged=judged, dpub=dpub, cfg=cfg,
                                 crown_bar=float(cfg.disguise_margin), verdicts=rec["verdicts"]) \
-                if getattr(cfg, "integrity", None) is not None else {}
+                if _integrity_table(cfg) else {}
             if lofo:
                 rec["lofo"] = _plain(lofo)
                 for dg, x in sorted(lofo.items()):

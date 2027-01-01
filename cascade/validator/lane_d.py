@@ -988,6 +988,8 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
 
 
 def _integrity_on(cfg) -> bool:
+    if getattr(cfg, "integrity", None) is None:
+        return False                             # no table: not even an import
     from ..shared.crown_integrity import of
 
     return of(cfg).on()
