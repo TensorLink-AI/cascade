@@ -69,6 +69,29 @@ left unpatched. No expert banks may live outside them. A trusted graph check
 and expert ablations enforce this (`moe_missing`, `moe_bypassed`,
 `moe_immaterial`, `graph_unfaithful`, ...).
 
+## Eligibility: no external pretrained weights
+
+**Eligibility rule (miner-facing).** Entry weights must not include, or be
+derived from, any external pretrained model: Timestral, Chronos, Toto,
+TimesFM, Moirai, TiRex, MOMENT, Lag-Llama or any other published checkpoint.
+This covers every form:
+- copied, fine-tuned or perturbed;
+- renamed, reshaped, transposed, permuted, split or stacked;
+- quantised or stored in another dtype;
+- shipped whether or not the forward uses it.
+
+The permitted initialisations are:
+- random initialisation;
+- the pinned Cascade MoE Base 69.02M reference;
+- this competition's published lane B kings.
+
+Small heads and adapters you train yourself are fine. The trusted side-input
+encoders belong to the harness and are not part of your weights. Such an
+entry is refused at intake with the typed code `external_pretrained_weights`:
+it is never judged, counted or paid. Disclose every third-party component
+(code or data) in a `model/NOTICE.py`. Disclosure does not make external
+weights eligible.
+
 ## How it is judged
 
 - Each job runs on a credential-free GPU judge pod. Your code runs only inside

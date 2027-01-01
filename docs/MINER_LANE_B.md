@@ -8,6 +8,14 @@
 > see [LANE_B_V2.md](LANE_B_V2.md) and the agent guide
 > [llms-model-design.txt](../cascade/website/llms-model-design.txt). The rest
 > of this brief describes the retired expert lane.
+>
+> **Model design eligibility (2027-01-01).** Weights must not include or be
+> derived from any external pretrained model, in any form. The permitted
+> initialisations are random initialisation, the pinned Cascade MoE Base
+> 69.02M reference, and this competition's published lane B kings. Such an
+> entry is refused at intake (`external_pretrained_weights`): it is never
+> judged or paid. Disclose every third-party component in `model/NOTICE.py`.
+> See [LANE_B_V2.md](LANE_B_V2.md#external-pretrained-weights-the-intake-screen-2027-01-01-owner-enforce).
 
 This is the competition brief for lane B. The step-by-step walkthrough and
 every refusal code are in [MINER.md lane B](MINER.md#13-cascade-v2-and-domain-experts-lane-b).
