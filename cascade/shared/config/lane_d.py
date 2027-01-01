@@ -279,6 +279,13 @@ class LaneDConfig:
     # settlement, a category with none left falling back to "any". () (the
     # default) = the uniform draw, byte-identical. Box side only.
     disguise_hidden_strata: tuple = ()
+    # owner 2027-01-01 (crown integrity, cascade/shared/crown_integrity.py):
+    # [lane_d.integrity] coverage / exposure / LOFO / advantage / confirmation,
+    # each off | shadow | enforce with its own *_from activation settlement.
+    # Main validator only (never a signed field; _JUDGE_SKIP_FIELDS). Lane D
+    # enforces through the gate (block = gate_regression, hold / inconclusive
+    # = bench_hold with the entry re-queued): states the frozen checkers accept.
+    integrity: object = None
     # owner review 2026-12-29 (GPU budget): the SHADOW retro runs once (at the
     # first shadow settlement, retried until complete), then every N > 0
     # settlements; the enforce retro runs once regardless
@@ -572,6 +579,20 @@ def _aug_adaptive(ld: dict) -> dict:
             "aug_honest_panel": _honest_panel(ld.get("aug_honest_panel"))}
 
 
+def _integrity(ld: dict):
+    """``[lane_d.integrity]`` (owner 2027-01-01, crown integrity; absent = every
+    mechanism off)."""
+    from ..crown_integrity import parse_integrity
+
+    if ld.get("integrity") is None:
+        return None                              # absent: the pre-integrity config, byte for byte
+    ic = parse_integrity(ld.get("integrity"), "lane_d")
+    if ic.real_guard_mode != "off" and ld.get("disguise_real_guard", "off") == "off":
+        raise ValueError("[lane_d.integrity] real_guard_mode needs disguise_real_guard = "
+                         "\"shadow\" (the guard is computed there)")
+    return ic
+
+
 def _disguise(ld: dict) -> dict:
     """The disguised public half's keys (owner 2026-12-28 ~23:40; the duel
     rule 2026-12-29 ~13:00), parsed and guarded (:mod:`cascade.shared.disguise`)."""
@@ -596,11 +617,11 @@ def _disguise(ld: dict) -> dict:
     guard = ld.get("disguise_real_guard", "off")
     if guard == "enforce":
         # owner 2026-12-31: shadow only in lane D (the frozen checker)
-        raise ValueError("[lane_d] disguise_real_guard = \"enforce\" is not supported in lane "
-                         "D: the frozen 09f19baa satellite checker re-derives every cleared "
-                         "verdict, gate outcome and crown from signed data, so a block after "
-                         "a clear would fail it on the other validators; use \"shadow\" (or "
-                         "\"off\")")
+        raise ValueError("[lane_d] disguise_real_guard = \"enforce\" is not the lane D "
+                         "switch: keep disguise_real_guard = \"shadow\" (it computes the "
+                         "guard) and set [lane_d.integrity] real_guard_mode = \"enforce\" "
+                         "(owner 2027-01-01: a block joins the gate as a folded regression, "
+                         "a signed state the frozen satellite checkers accept)")
     try:
         mode = check_mode(ld.get("disguise_mode", "off"))
         # owner 2026-12-31: [] (no public family) with disguise_hidden_k >= 1;
@@ -824,6 +845,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         **_aug_guard(ld),
         **_aug_adaptive(ld),
         **_disguise(ld),
+        integrity=_integrity(ld),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,
