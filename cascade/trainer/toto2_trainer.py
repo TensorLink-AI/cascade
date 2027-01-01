@@ -93,9 +93,22 @@ class _TimedStream:
     """
 
     def __init__(self, stream: Iterator[np.ndarray], observer=None) -> None:
+        import threading
+
         self._it = iter(stream)
         self._observer = observer
-        self.wait_s = 0.0
+        self._lock = threading.Lock()     # a batch prefetch thread reads; the loop restores
+        self._wait_s = 0.0
+
+    @property
+    def wait_s(self) -> float:
+        with self._lock:
+            return self._wait_s
+
+    @wait_s.setter
+    def wait_s(self, value: float) -> None:
+        with self._lock:
+            self._wait_s = float(value)
 
     def __iter__(self) -> _TimedStream:
         return self
@@ -105,7 +118,9 @@ class _TimedStream:
         try:
             s = next(self._it)
         finally:
-            self.wait_s += time.perf_counter() - t0
+            dt = time.perf_counter() - t0
+            with self._lock:
+                self._wait_s += dt
         if self._observer is not None:
             self._observer(s)
         return s

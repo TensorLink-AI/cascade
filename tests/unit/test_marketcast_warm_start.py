@@ -112,7 +112,11 @@ def test_the_audit_re_derives_the_lineage_from_signed_manifests(monkeypatch):
     cfg = SimpleNamespace(manifest=SimpleNamespace(trainer_hotkey="trainer"))
     assert _mkt_init_lineage(PTR, 200.0, cfg, texts, {}) == ""
     assert "not before" in _mkt_init_lineage(PTR, 100.0, cfg, texts, {})
-    assert "no trainer-signed" in _mkt_init_lineage("ghost", 200.0, cfg, texts, {})
+    # absent from every manifest: a broken lineage only when the auditor holds
+    # the whole window (2026-12-28: a partial window is missing, not a FAIL)
+    assert "no trainer-signed" in _mkt_init_lineage("ghost", 200.0, cfg, texts, {},
+                                                    complete=True)
+    assert _mkt_init_lineage("ghost", 200.0, cfg, texts, {}) is None
     assert _mkt_init_lineage(PTR, 200.0, cfg, {}, {}) is None              # nothing to settle it
     monkeypatch.setattr(LM, "verify_lane_c_manifest", lambda m, hk: False)
     assert _mkt_init_lineage(PTR, 200.0, cfg, texts, {}) is None           # unsigned ⇒ unusable

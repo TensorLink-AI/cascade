@@ -1,5 +1,14 @@
 # Lane B miner guide: domain and suite experts
 
+> **Retired.** This expert-generator lane is not judged while lane B's only
+> slot is `arch` (Model design, live on mainnet since block 9,723,600 via
+> signed overlay seq 14). Do not fund an expert leg (`cascade lane-b fund`).
+> Model design entries go through the arch intake
+> (`https://submissions.cascadesub.net/v1/lane-b-arch/{submit,ready,queue}`):
+> see [LANE_B_V2.md](LANE_B_V2.md) and the agent guide
+> [llms-model-design.txt](../cascade/website/llms-model-design.txt). The rest
+> of this brief describes the retired expert lane.
+
 This is the competition brief for lane B. The step-by-step walkthrough and
 every refusal code are in [MINER.md lane B](MINER.md#13-cascade-v2-and-domain-experts-lane-b).
 The live numbers are in `cascade rules b`, which reads the same `chain.toml`
@@ -80,6 +89,52 @@ Add any of the lever flags above to the `fund` line, for example
 `--train-tokens 20e9 --ema 0.15 --lr-scale 1.5`. Repeat `--target` once per
 declared target (or give them comma-separated with `--targets`). One
 commitment funds one leg. Re-funding a spent commitment returns `spent`.
+
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A real-data consistency check.** A configurable guard
+  (`disguise_real_guard`, off by default) compares the challenger with
+  itself: its edge over Timestral on the disguised copies against its edge
+  over Timestral on the real public windows those copies were made from. A
+  challenger that does clearly better on the copies than on the real windows
+  can be blocked from the crown in lane B (lane D only records it). The king
+  plays no part in it, and the real windows add nothing to the duel's score.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
+
+**Model design (lane B) only: crowns are corrected for the number of
+challengers (owner 2026-12-31).** When many challengers are judged at one
+settlement, one of them can clear the bar by luck. So the crown's lower
+confidence bound is taken at `alpha / m` instead of `alpha` (0.05). `m` is the
+number of distinct hotkeys among the settlement's challengers, counted when
+the settlement's jobs are planned, and capped at `multiplicity_cap` (10 when
+armed; 1 = off). The cap limits the effect of one miner registering many
+hotkeys. Some hotkeys are not counted:
+- the sitting king's hotkey, and any hotkey under the king's coldkey;
+- unregistered hotkeys;
+- entries refused before judging;
+- hotkeys with an entry fault in the last 8 settlements.
+
+`m` is fixed at plan time, so a retried job keeps it. The guards keep the
+plain `alpha`, and the 3% bar is unchanged. Lane D is not affected.
 
 ## How it is scored
 

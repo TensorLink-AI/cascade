@@ -127,7 +127,7 @@ def fresh_feasible(window_ids: Iterable[str], embargo: Iterable[str], cfg) -> bo
 
 
 def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed: str,
-                       exclude=()) -> dict:
+                       exclude=(), reopen: bool = False) -> dict:
     """One check of an entry's set (see the module docstring).
 
     ``progress`` is ``None`` (a new entry) or an earlier return value, possibly
@@ -142,8 +142,16 @@ def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed:
     A window's class is its verdict in the earliest of ``pools`` admitting it
     (the version the draw judges, ``lane_d._admitted_versions``), else the
     class recorded when it joined; a window of a record written before the
-    key existed and absent from ``pools`` counts as fresh (as before)."""
-    frozen = progress is not None and bool(progress.get("frozen"))
+    key existed and absent from ``pools`` counts as fresh (as before).
+
+    ``reopen``: the frozen set's W5j draw missed the floors or the fresh
+    share this settlement (``lane_d._cohort_plan``): it reopens as if
+    unfrozen, keeping its windows as its union, and the freeze test runs
+    again with ``seed``. On a reopen only ids some pool in ``pools`` admits
+    count toward the freeze floors (a union id no loaded snapshot admits
+    stays in the union but cannot be drawn, so it cannot carry the set over
+    the floors again)."""
+    frozen = progress is not None and bool(progress.get("frozen")) and not reopen
     if frozen and float(getattr(cfg, "min_fresh_window_share", 0.0)) <= 0.0:
         return copy.deepcopy(progress)
     klass: dict[str, bool] = {}
@@ -173,7 +181,8 @@ def advance_frozen_set(progress, pools, *, t_entry: int, t_king: int, cfg, seed:
         sources = {str(k): str(v) for k, v in (progress.get("sources") or {}).items()
                    if str(k) not in skip}
     sources.update({k: v for k, v in admitted.items() if k not in skip and k not in sources})
-    union = [{"window_id": k, "source": sources[k]} for k in sorted(sources)]
+    union = [{"window_id": k, "source": sources[k]} for k in sorted(sources)
+             if not reopen or k in admitted]
     capped = cap_source_share(union, max_share=float(cfg.max_source_share), seed=str(seed))
     ids = [w["window_id"] for w in capped]
     emb = embargo_of(ids)

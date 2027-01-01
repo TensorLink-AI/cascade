@@ -427,6 +427,14 @@ day's partitions keep growing. The resulting `pool_d` metadata records
 replay` keeps the old byte-identical rebuild as an opt-in check.
 `tests/accept/w6b/README.md` has the contract.
 
+Lane B can have its own `pool_d/1` snapshot (owner 2026-12-28). With
+`[pool_d_builder] laneb_pool_prefix` set, the same builder run makes a second
+build after lane D's snapshot is published. That build has every series the
+forge selected and none of lane D's `build_args`. Refused and quarantined
+series are still left out. It has its own frontier priors and its own prefix.
+Lane D's snapshot, pins and terms do not change. See
+[LANE_B_V2.md](LANE_B_V2.md#live-windows-owner-2026-12-28).
+
 ## Adding a source
 
 Implement the `DataSource` protocol (`cascade/pool/source.py`) — a `name` and

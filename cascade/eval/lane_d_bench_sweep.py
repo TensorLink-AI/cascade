@@ -25,6 +25,19 @@ request order:
    :func:`cascade.eval.benchmarks.run_bench_reports`), each report parsed by
    :func:`~cascade.eval.benchmarks.item_rows_from_report`.
 
+**Masked, canonical, the same for every entry (owner 2026-12-01: "it's meant
+to mask NaN").** The materialised ``model.py`` / ``forecast_wrapper.py`` are
+this release's own bytes (:func:`canonical_code`), never the entry's copies
+(W4 already admits only those bytes; writing them from the release makes the
+rule independent of when an entry was admitted). The pass runs under
+:data:`~cascade.eval.benchmarks.BENCH_METHOD` passed EXPLICITLY (never the
+host's ``$CASCADE_BENCH_METHOD``): the sidecar wraps the pyramid wrapper in
+:class:`cascade.eval.pad_mask.ObservedMaskWrapper`, so NaN / inf and left
+padding are filled with 0.0 and passed to the model as unobserved (scaler,
+patch mask; fully padded patches never attention keys) on every suite, the
+gate's and the king full bench's alike. A report stamped with another method
+fails the sweep (``sweep_failed``, the gate holds): never a silent impute.
+
 **Faults.** Infrastructure fails the whole sweep (:class:`LaneDBenchSweepError`,
 nothing swept; the box raises, the gate holds): a miss without a grant or a
 house source, a failed fetch or house build (or one that does not hash to its
@@ -40,6 +53,7 @@ Torch-free at import (the sidecar runs in its own environment).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import logging
 import math
@@ -177,10 +191,20 @@ def _checked_settings(s) -> dict:
     return {k: s[k] for k in SETTINGS_KEYS}
 
 
-def materialise(entry_dir, work_dir, *, digest: str, context: int) -> Path:
-    """``work_dir/<digest>-c<context>``: the entry's sidecar files with
-    ``config.json``'s ``context_length`` set to ``context`` (rebuilt each
-    call; the entry is only read)."""
+def canonical_code() -> dict[str, bytes]:
+    """The release's ``model.py`` / ``forecast_wrapper.py`` bytes (every lane
+    D entry's code, :func:`cascade.miner.lane_d.repo_code`)."""
+    from ..miner.lane_d import repo_code
+
+    return repo_code()
+
+
+def materialise(entry_dir, work_dir, *, digest: str, context: int,
+                code: Mapping[str, bytes] | None = None) -> Path:
+    """``work_dir/<digest>-c<context>``: the entry's ``config.json`` (its
+    ``context_length`` set to ``context``) and ``weights.safetensors``, with
+    the release's code files (``code``, default :func:`canonical_code`) in
+    place of the entry's copies (rebuilt each call; the entry is only read)."""
     src, out = Path(entry_dir), Path(work_dir) / f"{digest}-c{int(context)}"
     if out.exists():
         shutil.rmtree(out)
@@ -191,16 +215,21 @@ def materialise(entry_dir, work_dir, *, digest: str, context: int) -> Path:
     cfg["context_length"] = int(context)
     (out / "config.json").write_text(json.dumps(cfg, sort_keys=True, indent=1),
                                      encoding="utf-8")
+    code = canonical_code() if code is None else code
     for name in SIDECAR_FILES[1:]:
-        shutil.copyfile(src / name, out / name)
+        if name in code:
+            (out / name).write_bytes(bytes(code[name]))
+        else:
+            shutil.copyfile(src / name, out / name)
     return out
 
 
 def _default_sidecar(device: str = "cuda") -> Callable:
     def run(dirs, suites, settings):
-        from .benchmarks import run_bench_reports
+        from .benchmarks import BENCH_METHOD, run_bench_reports
 
         return run_bench_reports(list(dirs), project_dir=_REPO / "benchmarks",
+                                 bench_method=BENCH_METHOD,
                                  suites=tuple(suites), device=device,
                                  num_samples=int(settings["num_samples"]),
                                  max_series=int(settings["max_series"]),
@@ -283,7 +312,27 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
     """Answer one :data:`REQUEST_SCHEMA` request (see the module docstring).
     ``ValueError`` on a malformed request; :class:`LaneDBenchSweepError` when
     the sweep cannot run here. ``house_build(king_pointer, dir)`` defaults to
-    :func:`build_house`."""
+    :func:`build_house`.
+
+    Owner 2026-12-26 (a third-party Lium host can copy what it holds): every
+    digest's W15 lease is held until the sidecar pass ends, so no process
+    sharing the cache root evicts or purges it (or its copy) mid-sweep, and
+    the materialised copies in ``work_dir`` are removed when the sweep ends,
+    whatever its outcome (the cache side is the box's purge,
+    :meth:`~cascade.eval.lane_d_cache.PrefetchCache.purge`)."""
+    dirs: list[tuple[str, Path]] = []
+    with contextlib.ExitStack() as held:
+        try:
+            return _serve_sweep(request, cache=cache, work_dir=work_dir, contract=contract,
+                                expect=expect, sidecar=sidecar, fingerprint=fingerprint,
+                                house_build=house_build, held=held, dirs=dirs)
+        finally:
+            for _dg, d in dirs:
+                shutil.rmtree(d, ignore_errors=True)
+
+
+def _serve_sweep(request, *, cache, work_dir, contract, expect, sidecar, fingerprint,
+                 house_build, held: contextlib.ExitStack, dirs: list) -> dict:
     from .lane_d_forecasts import LaneDForecastError, _checkpoint, _scoring_lease
 
     digests, suites, contexts, grants, settings = _checked(request)
@@ -291,39 +340,41 @@ def serve_sweep(request, *, cache, work_dir, contract=None, expect=None,
     names = _gate_keys()
     rows: dict[str, dict] = {}
     aggregates: dict[str, dict] = {}
-    dirs: list[tuple[str, Path]] = []
     for dg in digests:
-        # W15 lease: no process sharing the cache root evicts the entry between
-        # the fetch and the end of the copy into work_dir (the sidecar then
-        # reads only the copy).
-        with _scoring_lease(cache, dg):
-            try:
-                entry = _checkpoint(cache, dg, grants[dg], contract=contract, expect=expect)
-            except LaneDForecastError as e:
-                if e.code == "checkpoint_unavailable" and grants[dg] is None and dg in houses:
-                    entry = _house_entry(cache, dg, houses[dg], work_dir,
-                                         build=build_house if house_build is None
-                                         else house_build)
-                elif e.code != "checkpoint_refused":
-                    raise LaneDBenchSweepError("checkpoint_unavailable",
-                                               f"{dg[:16]}: {e}") from e
-                else:
-                    log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
-                    rows[dg] = _error_rows(suites)
-                    continue
-            try:
-                dirs.append((dg, materialise(entry, work_dir, digest=dg, context=contexts[dg])))
-            except (OSError, ValueError) as e:
+        # W15 lease, held (``held``) until the sweep ends
+        held.enter_context(_scoring_lease(cache, dg))
+        try:
+            entry = _checkpoint(cache, dg, grants[dg], contract=contract, expect=expect)
+        except LaneDForecastError as e:
+            if e.code == "checkpoint_unavailable" and grants[dg] is None and dg in houses:
+                entry = _house_entry(cache, dg, houses[dg], work_dir,
+                                     build=build_house if house_build is None
+                                     else house_build)
+            elif e.code != "checkpoint_refused":
                 raise LaneDBenchSweepError("checkpoint_unavailable",
-                                           f"{dg[:16]}: cannot materialise ({e})") from e
+                                           f"{dg[:16]}: {e}") from e
+            else:
+                log.warning("lane_d_bench_refused digest=%s detail=%s", dg[:16], e)
+                rows[dg] = _error_rows(suites)
+                continue
+        try:
+            dirs.append((dg, materialise(entry, work_dir, digest=dg, context=contexts[dg])))
+        except (OSError, ValueError) as e:
+            raise LaneDBenchSweepError("checkpoint_unavailable",
+                                       f"{dg[:16]}: cannot materialise ({e})") from e
     if dirs:
         run = _default_sidecar() if sidecar is None else sidecar
         reports = list(run([d for _, d in dirs], tuple(names[s] for s in suites), settings))
         if len(reports) != len(dirs) or all(r is None for r in reports):
             raise LaneDBenchSweepError("sweep_failed", "the sidecar pass returned no report")
-        from .benchmarks import item_rows_from_report
+        from .benchmarks import BENCH_METHOD, item_rows_from_report
 
         for (dg, _), rep in zip(dirs, reports, strict=True):
+            stamp = rep.get("bench_method") if isinstance(rep, Mapping) else None
+            if stamp is not None and stamp != BENCH_METHOD:
+                raise LaneDBenchSweepError("sweep_failed",
+                                           f"{dg[:16]}: the sidecar ran {stamp!r}, not the "
+                                           f"masked {BENCH_METHOD!r}")
             got = item_rows_from_report(rep)
             rows[dg] = _error_rows(suites) if got is None else got
             agg = suite_aggregates(rep)
@@ -389,4 +440,4 @@ if __name__ == "__main__":
 
 
 __all__ = ["REPLY_SCHEMA", "REQUEST_SCHEMA", "SWEEP_ERROR_CODES", "LaneDBenchSweepError",
-           "materialise", "probe_fingerprint", "serve_sweep", "suite_aggregates"]
+           "canonical_code", "materialise", "probe_fingerprint", "serve_sweep", "suite_aggregates"]

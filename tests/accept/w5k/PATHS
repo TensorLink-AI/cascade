@@ -7,3 +7,7 @@ cascade/validator/lane_d_public.py
 # report's `public` block (the same windows for KING_D, the house and every
 # challenger).
 cascade/validator/lane_d.py
+# Owner 2026-12-01 ("it's meant to mask NaN"): a kept public window carries its
+# whole history (NaN left for the scorer to mask) instead of its finite
+# suffix; the drop decisions and the MASE scale (scale_history) still read the
+# finite suffix, so public.dropped and the judged set are unchanged.

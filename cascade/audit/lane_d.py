@@ -102,6 +102,7 @@ from pathlib import Path
 import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain, parts_maxt_lcbs
+from ..shared.disguise import encoded_rows_problems
 from ..shared.lane_d_horizons import (
     band_slots,
     bands_for,
@@ -110,6 +111,13 @@ from ..shared.lane_d_horizons import (
     seen_on,
     signed_seen,
     signed_seen_ids,
+)
+from ..shared.lane_d_panels import (
+    merge_clocks,
+    merge_frontier,
+    panel_candidates,
+    panel_record,
+    stack_right,
 )
 from .checks import CheckResult, _fail, _ok, _warn
 
@@ -1357,7 +1365,13 @@ def _snapshot_channels_problem(z, s: dict, w: dict) -> str | None:
     univariate is not a C ≥ 2 series."""
     sid = str(s["series_id"])
     try:
-        hist = np.asarray(z[sid], dtype=np.float64)
+        if s.get("channel_series"):
+            # owner 2026-12-12 ([lane_d] live_multichannel): a live panel's
+            # (C, L) history is its channels' common span, right-aligned
+            hist = stack_right([np.asarray(z[x], dtype=np.float64)
+                                for x in s["channel_series"]])
+        else:
+            hist = np.asarray(z[sid], dtype=np.float64)
     except (OSError, KeyError, ValueError) as e:
         return f"window {w['window_id']}: history unreadable ({type(e).__name__})"
     multi = hist.ndim == 2 and hist.shape[0] > 1
@@ -1430,6 +1444,62 @@ def _band_records(d: Path, meta: dict, cfg) -> dict:
     return out
 
 
+def _panel_records(d: Path, meta: dict, cfg) -> dict:
+    """Owner 2026-12-12 (``[lane_d] live_multichannel``): ``{window_id:
+    panel record}`` of a snapshot's live panels judged as one ``(C, L)``
+    window (:mod:`cascade.shared.lane_d_panels`): the fixed-horizon window
+    and, under the band rule, each band candidate over the panel's merged
+    region clocks. A panel whose clocks do not align has no record (the
+    loader keeps it per channel)."""
+    out: dict = {}
+    series = [s for s in meta.get("series") or [] if isinstance(s, dict)]
+    cands = panel_candidates(series)
+    if not cands:
+        return out
+    h = int(cfg.horizon)
+    rec = meta.get("clocks")
+    clk = None
+    if bands_on(cfg) and isinstance(rec, dict) and (d / str(rec.get("file"))).is_file():
+        if hashlib.sha256((d / str(rec["file"])).read_bytes()).hexdigest() != rec.get("sha256"):
+            return out
+        clk = np.load(d / str(rec["file"]))
+    try:
+        for gid, members in cands:
+            fronts = [m.get("frontier") if isinstance(m.get("frontier"), list) else None
+                      for m in members]
+            try:
+                p = panel_record(gid, members, merge_frontier(fronts))
+            except (TypeError, ValueError):
+                continue
+            if p["frontier"] is None:
+                p["frontier"] = []
+            out[f"{gid}:{int(p['target_ts'][0])}:h{h}"] = p
+            if not bands_on(cfg):
+                continue
+            clocks = []
+            for m in members:
+                x = str(m["series_id"])
+                if clk is not None and x in clk.files:
+                    c = clk[x]
+                    clocks.append((c[0], c[1]))
+                else:
+                    clocks.append((m.get("target_ts") or [], m.get("first_seen_ts") or []))
+            merged = merge_clocks(clocks)
+            if merged is None:
+                continue
+            ts, seen = [int(t) for t in merged[0]], [int(t) for t in merged[1]]
+            for _band, hb, start in band_slots(ts, p.get("freq"), cfg.horizon_bands,
+                                               slots=int(cfg.band_slots),
+                                               max_horizon=int(cfg.max_horizon)):
+                t, f = ts[start:start + hb], seen[start:start + hb]
+                out[f"{gid}:{int(t[0])}:h{hb}"] = {**p, "target_ts": t, "first_seen_ts": f,
+                                                   "end_ts": t[-1], "h": hb}
+    finally:
+        if clk is not None:
+            clk.close()
+    return out
+
+
 def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None:
     """README rules 12-14 against the provided snapshot directories."""
     metas: dict[str, object] = {}
@@ -1476,6 +1546,8 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
                 by_id[f"{sid}:{int(ts[0])}:h{h}"] = s
         if bands_on(cfg):
             by_id.update(_band_records(dirs[sha], meta, cfg))
+        if getattr(cfg, "live_multichannel", False):
+            by_id.update(_panel_records(dirs[sha], meta, cfg))
         why = _snapshot_windows_channels(dirs[sha], judged[sha], by_id)
         if why is not None:
             return why
@@ -1764,9 +1836,13 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
-        if got["windows"] != s["windows"]:
+        # owner 2026-12-28 ~23:40 (disguise enforce): the disguised copies
+        # "aug|<parent>|<family>" ride the draw's window list; the draw is the
+        # rest (the report validator binds each copy to a drawn parent)
+        drawn = [w for w in s["windows"] if not str(w["window_id"]).startswith("aug|")]
+        if got["windows"] != drawn:
             mine = {w["window_id"] for w in got["windows"]}
-            theirs = {w["window_id"] for w in s["windows"]}
+            theirs = {w["window_id"] for w in drawn}
             diff = sorted(mine ^ theirs)[:3] or ["(same ids, other fields)"]
             out.append(f"public {src}: the drawn windows are not the re-derived draw "
                        f"(first differences {diff})")
@@ -1966,6 +2042,10 @@ REFUSAL_CODES: dict[str, str] = {
     "ld_snapshot": ALERT,
     "ld_public_index": ALERT,
     "ld_bench": ALERT,
+    # owner 2026-12-29 ~13:00 (the duel rule): an enforce report's encoded
+    # public rows are not its signed real scores encoded (ours only; the
+    # verdict is re-derived from the rows themselves under ld_cohort)
+    "ld_disguise": ALERT,
     # rev6.18 B5/B7 (F5): the signed host's environment is not qualified at
     # the boundary (not one of the four pay-stopping checks).
     "ld_host": ALERT,
@@ -2157,6 +2237,7 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         # index (``public_indexes``) and the block hash; the pinned revision
         # and the index / file-list hashes. Both alert class.
         alert("ld_public_index", lambda: _public_index_problems(report, public_indexes))
+        alert("ld_disguise", lambda: encoded_rows_problems(report))
         alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes))
         # owner 2026-11-30: the public half's judged set (exactly 5000, split
         # by series count), re-derived when the report records the rule.

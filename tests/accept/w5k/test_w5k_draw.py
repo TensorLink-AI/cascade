@@ -232,9 +232,11 @@ def test_unscorable_windows_are_dropped_for_every_model(tmp_path):
     assert why is None, "a target with a missing point is judged on the points it has"
     assert np.isnan(win["target"][10]) and np.isfinite(win["target"]).sum() == H - 1
     a = good.copy()
-    a[150] = np.nan                                       # finite suffix 49: used as it is
+    a[150] = np.nan                                       # finite suffix 49: kept, masked
     win, why = build(a)
-    assert why is None and win["history"].shape == (49,), "a short history is used"
+    assert why is None, "a finite suffix of one patch or more keeps the window"
+    assert win["history"].shape == (200,) and np.isnan(win["history"][150]), (
+        "owner 2026-12-01: the whole history reaches the model, the NaN masked")
     assert pub.PUBLIC_MIN_FINITE_HISTORY == 32, "the floor is one model patch"
     a = good.copy()
     a[180] = np.nan                                       # finite suffix 19 < one patch
@@ -336,3 +338,39 @@ def test_one_draw_serves_the_king_the_house_and_every_challenger():
     # never a per-entry input: still one draw for every model.
     assert params == {"index_dir", "source", "boundary_block_hash", "horizon", "n_windows",
                       "min_history", "bands", "max_horizon"}
+
+
+def test_a_kept_window_carries_its_whole_masked_history_with_drops_unchanged(tmp_path):
+    """Owner 2026-12-01 ("it's meant to mask NaN"): a kept public window's
+    history is everything before the cut (leading all-missing columns
+    trimmed), its NaN left for the scorer to mask, instead of the finite
+    suffix. The drop decision still reads the finite suffix (``public.dropped``
+    and the judged set the checker re-derives are unchanged) and so does the
+    MASE scale."""
+    pub = _pub()
+    from cascade.eval.lane_d_scorer import score_window
+
+    base = {"window_id": "gift_eval_pretrain:x/y#0:300:h64", "series_id": "x/y#0",
+            "family": "x", "freq": "H", "cut": 300, "h": H}
+    a = 50.0 + np.sin(np.arange(500) / 5.0)
+    a[:20] = np.nan                                       # leading missing: trimmed
+    a[[100, 101, 160]] = np.nan                           # gaps: kept, masked
+    win, why = pub.build_window(a, base, block_hash=fx.BLOCK_HASH, max_channels=32)
+    assert why is None
+    assert win["history"].shape == (280,), "the whole history, not the 139-point suffix"
+    assert np.isfinite(win["history"][0]) and np.isnan(win["history"][[80, 81, 140]]).all()
+    assert np.array_equal(pub.scale_history(win["history"]), a[161:300]), (
+        "the MASE scale is still the finite suffix")
+    q = _quantiles(win["target"] + 0.1, 0.5)
+    (row,) = pub.score_public_windows([win], {"m": {win["window_id"]: q}})["m"][GIFT]
+    want = score_window(q, win["target"], a[161:300], win["seasonal_period"])
+    assert np.allclose((row["crps"], row["mase"]), want) and np.isfinite(row["mase"])
+    a[290] = np.nan                                       # suffix 9 < one patch: dropped as before
+    assert pub.build_window(a, base, block_hash=fx.BLOCK_HASH,
+                            max_channels=32) == (None, "public_short_history")
+    m = np.vstack([50.0 + np.sin(np.arange(500) / 5.0), 60.0 + np.cos(np.arange(500) / 7.0)])
+    m[1, 50] = np.nan
+    win, why = pub.build_window(m, {**base, "window_id": "rmisc:x/y#0:300:h64"},
+                                block_hash=fx.BLOCK_HASH, max_channels=32)
+    assert why is None and win["history"].shape == (2, 300) and np.isnan(win["history"][1, 50])
+    assert pub.scale_history(win["history"]).shape == (2, 249)

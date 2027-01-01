@@ -763,6 +763,30 @@ def _covariate_rows(windows, snap, mc, covs) -> tuple[list, list]:
     return past, known
 
 
+def trim_to_eval_context(fc, windows, idx, past, known):
+    """``(contexts, past rows, known rows)`` for ``windows[idx]`` as the
+    fine-tune ``fc`` declared (its recipe's ``eval_context``, owner
+    2026-12-11): at a bar the map names, only the last n context points and
+    the matching covariate columns (past: the context's; known: context +
+    horizon, so the horizon columns stay). Windows themselves, the base and
+    every published / satellite-checked number are untouched."""
+    ec = dict(getattr(fc, "eval_context", None) or {})
+    ctxs, pp, kk = [], [], []
+    for i in idx:
+        w = windows[i]
+        c, p, k = w.context, past[i], known[i]
+        n = ec.get(int(w.freq_minutes))
+        cut = len(c) - int(n) if n else 0
+        if cut > 0:
+            c = c[cut:]
+            p = None if p is None else np.asarray(p)[..., cut:]
+            k = None if k is None else np.asarray(k)[..., cut:]
+        ctxs.append(c)
+        pp.append(p)
+        kk.append(k)
+    return ctxs, pp, kk
+
+
 def _ft_forward(fc, windows, idx, steps, *, knots, batch, past, known):
     """The fine-tune's forecasts on ``windows[idx]`` (one step count).
     ``ValueError`` (valid input rejected) propagates as-is; any other
@@ -770,10 +794,9 @@ def _ft_forward(fc, windows, idx, steps, *, knots, batch, past, known):
     :class:`MktForwardError` (red-team F7); infra propagates unchanged."""
     from ..eval.timestral_adapter import batched_forecasts
 
-    pp = [past[i] for i in idx]
-    kk = [known[i] for i in idx]
+    ctxs, pp, kk = trim_to_eval_context(fc, windows, idx, past, known)
     try:
-        return batched_forecasts(fc, [windows[i].context for i in idx], steps,
+        return batched_forecasts(fc, ctxs, steps,
                                  batch=batch, levels=knots,
                                  past=pp if any(p is not None for p in pp) else None,
                                  known=kk if any(k is not None for k in kk) else None)
@@ -1265,7 +1288,7 @@ class MarketCastMixin:
             safetensors_all_finite,
             same_structure,
         )
-        from ..shared.marketcast_recipe import meta_problem
+        from ..shared.marketcast_recipe import eval_context_map, meta_problem
 
         base_dir = self._mkt_base_dir_local()
         dest = self._fetch_checkpoint_dir(SimpleNamespace(trained_pointer=pointer))
@@ -1283,6 +1306,8 @@ class MarketCastMixin:
             sess = self.__dict__.get("_mkt_sess")
             fc = (sess.forecaster(dest) if sess is not None
                   else TimestralQuantileForecaster.from_dir(dest, device=str(self.device)))
+            # owner 2026-12-11: the fine-tune's own per-bar eval context
+            fc.eval_context = eval_context_map(meta, self._mkt_cfg())
         except MktFault:
             raise
         except (ValueError, KeyError, OSError) as e:

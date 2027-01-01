@@ -196,6 +196,10 @@ from .gpu_choice import GpuCatalog, GpuChoice, parse_gpu_headers, wall_warning
 from .queue import LIVE_LEG_PHASES, FundedQueue
 from .vault import PayerKeyVault
 
+# Lane B's model design slot (cascade.laneb_arch.SLOT; a literal so the intake
+# never imports the arch package, which older intake trees do not ship).
+ARCH_SLOT = "arch"
+
 __all__ = [
     "FRESHNESS_WINDOW_SECONDS",
     "FundingIntake",
@@ -1607,6 +1611,20 @@ class FundingIntake:
         if len(set(sent)) != len(sent) or any("|" in t for t in sent):
             return 400, {"code": "bad_targets",
                          "message": f"{LANE_B_TARGETS_HEADER} must list distinct targets"}
+        if action == "lane-b-fund":
+            # Model design (lane B's `arch` slot, live 2026-12-14 overlay seq 14)
+            # is entered through its own intake, never as a funded
+            # expert-generator leg: a leg on it would be paid for and never
+            # judged. With `arch` the only slot, this route funds nothing.
+            # (Withdrawals of older entries still pass.)
+            expert = None if self.lane_b_targets is None else tuple(
+                t for t in self.lane_b_targets if t != ARCH_SLOT)
+            if ARCH_SLOT in sent or expert == ():
+                return 409, {"code": "lane_b_expert_retired",
+                             "message": "lane-B expert-generator legs are not judged while "
+                                        f"lane B's only slot is '{ARCH_SLOT}' (model design); "
+                                        "enter model design through /v1/lane-b-arch/submit "
+                                        "(see llms-model-design.txt). Nothing was charged."}
         if self.lane_b_targets is not None:
             unknown = [t for t in sent if t not in self.lane_b_targets]
             if unknown:
@@ -2310,7 +2328,8 @@ class FundingIntake:
                 super().__init__(*args, **kwargs)
                 self._slots = threading.BoundedSemaphore(max_connections)
                 self._live_lock = threading.Lock()
-                self._live: dict[int, tuple] = {}   # id(sock) → (sock, started)
+                self._live: dict[int, tuple] = {}   # id(sock) → (sock, started, ip)
+                self._reaped: set[int] = set()      # keys the reaper already closed
                 self._reaper_stop = threading.Event()
                 threading.Thread(target=self._reap_over_deadline, daemon=True,
                                  name="intake-conn-reaper").start()
@@ -2327,16 +2346,22 @@ class FundingIntake:
                     with self._live_lock:
                         stuck = [(key, sock) for key, (sock, t0, _ip) in
                                  self._live.items()
-                                 if now - t0 > request_deadline_s]
-                    for key, sock in stuck:
+                                 if now - t0 > request_deadline_s
+                                 and key not in self._reaped]
+                        self._reaped.update(key for key, _ in stuck)
+                    for _key, sock in stuck:
                         log.warning("closing connection past the %.0fs "
                                     "deadline", request_deadline_s)
                         with contextlib.suppress(OSError):
                             sock.shutdown(_socket.SHUT_RDWR)
                         with contextlib.suppress(OSError):
                             sock.close()
-                        with self._live_lock:
-                            self._live.pop(key, None)
+                    # 2026-12-30: the entry stays in _live until the handler's
+                    # _release, which needs its ip to return the per-ip slot.
+                    # Popping it here leaked one slot per reaped connection;
+                    # behind Caddy every client shares 127.0.0.1, so 8 reaps
+                    # (slow chain reads after the 12-30 Finney halt) turned
+                    # every later request into a 429 until a restart.
 
             def server_close(self) -> None:
                 self._reaper_stop.set()
@@ -2374,6 +2399,7 @@ class FundingIntake:
             def _release(self, request) -> None:
                 with self._live_lock:
                     live = self._live.pop(id(request), None)
+                    self._reaped.discard(id(request))
                 self._slots.release()
                 if live is not None:
                     limiter.connection_close(live[2])

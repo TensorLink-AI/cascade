@@ -33,8 +33,9 @@ by `deploy/laned/elastic.toml`. Owner execution WP: the live run writes
   and a per-host `UserKnownHostsFile`; keys are pinned with R12's
   `pin-host-key`. Never `accept-new` or `/dev/null`.
 - **First-seen append-only.** Builder state lives in the `pool_d` bucket under
-  `<pool_d_prefix>/_builder/`; `state-push` refuses (`state_conflict`) a log
-  the bucket copy is not a byte prefix of, or a HEAD that moved since
+  `<pool_d_prefix>/_builder/` as segments + manifests (2026-12-27,
+  `test_r13_state_segments.py`); `state-push` refuses (`state_conflict`) a log
+  the newest manifest is not a byte prefix of, or a manifest that moved since
   `state-pull`; `mirror-sync` never touches `first_seen/`.
 - **Same host per cohort (B6).** A cohort keeps its hosts; `down` refuses
   (`cohort_open`) until `--cohort-done`; `up` for another cohort refuses.

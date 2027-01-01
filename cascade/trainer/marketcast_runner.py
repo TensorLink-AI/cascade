@@ -24,8 +24,10 @@ three differences:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import re
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,8 +73,20 @@ class MktLegRecipe:
                            **({"train_time": float(self.train_time)} if self.train_time else {}),
                            **({"init_pointer": self.init_pointer,
                                "init_sha256": self.init_sha256} if self.init_pointer else {}),
-                           **({"instance": json.loads(self.instance)} if self.instance else {})},
+                           **({"instance": json.loads(self.instance)} if self.instance else {}),
+                           **({"train_hook_sha256": self.train_hook_sha256}
+                              if getattr(self, "train_hook_sha256", "") else {})},
                           sort_keys=True, separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class MktHookLegRecipe(MktLegRecipe):
+    """A leg whose tree ships the miner's ``train.py`` (DEC-CA-0069; only
+    with the trainer gate on): ``train_hook_sha256`` is the sha256 of the
+    ``train.py`` the trainer scanned — the pod runs exactly those bytes in
+    the sealed child. A separate class so that a leg WITHOUT one keeps
+    ``asdict`` / its recipe JSON / the driver's state byte-identical."""
+    train_hook_sha256: str = ""
 
 
 def has_generator_tree(d: Path) -> bool:
@@ -136,6 +150,182 @@ def resolve_mkt_init(init: str, lineage: dict, *, submission_time: float | None)
     return str(init), str(rec.get("checkpoint_sha256", ""))
 
 
+# ── 2026-12-27: the warm-start init travels WITH the leg ────────────────────
+# A lane C pod holds no credential (isolated payer / operator lanes), but the
+# worker fetched ``init_pointer`` from the Hub itself. Since #1095 the
+# trainer's checkpoints are PRIVATE (Hippius Hub over huggingface_hub, plus a
+# private HF mirror), and the rc9b image predates #1095's Hippius path, so the
+# pod asked real HF and got 401 after ~1.5 h of data download (5CFtBZyT, u191
+# init). The trainer now fetches and verifies the init on the box (it holds
+# HIPPIUS_HF_TOKEN), BEFORE renting, and pushes it to the pod's worker fetch
+# dest with its completion marker: every worker image (fetch_from_hub returns
+# a complete snapshot as-is) then trains from it with no network and no token,
+# and still checks its sha256 against the trainer-resolved one.
+
+MKT_INIT_CACHE = "_mkt_init_cache"
+MKT_INIT_CACHE_KEEP = 4
+# the worker's own init dest: ``Path(--work-root) / "_mkt_init"`` with the
+# worker's default ``--work-root ./_train_work`` (worker_argv never passes one),
+# relative to the dispatch cwd ``host.workdir``
+POD_MKT_INIT_DIR = "_train_work/_mkt_init"
+POD_MKT_INIT_STAGE = "_train_work/.mkt_init.stage"
+MKT_INIT_WEIGHTS = "model.safetensors"
+MKT_INIT_PUSH_TIMEOUT_S = 1800
+_POD_FILE_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def recipe_init(finetune_recipe) -> tuple[str, str]:
+    """``(init_pointer, init_sha256)`` of a dispatched MarketCast recipe JSON
+    (:meth:`MktLegRecipe.to_json`); ``("", "")`` without one / unparseable."""
+    try:
+        wrap = json.loads(finetune_recipe) if finetune_recipe else {}
+    except (TypeError, ValueError):
+        return "", ""
+    if not isinstance(wrap, dict):
+        return "", ""
+    return str(wrap.get("init_pointer", "") or ""), str(wrap.get("init_sha256", "") or "")
+
+
+def _sha256_file(p: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fetch_mkt_init(cfg, work_root, init_pointer: str, init_sha256: str, *,
+                   fetch=None) -> Path:
+    """The verified local copy of a lane C warm-start init, fetched on the
+    TRAINER (its credentials, its Hippius-first ``hf:`` path) into
+    ``<work_root>/_mkt_init_cache/<pointer hash>`` and reused while cached.
+    Its ``model.safetensors`` must hash to ``init_sha256`` (the lineage's).
+    ``RuntimeError`` otherwise — always the OPERATOR's side: the pointer is a
+    checkpoint this trainer produced (:func:`resolve_mkt_init`). Reads files
+    only (no torch). ``fetch(ref, dest)`` is injectable (tests)."""
+    import hashlib
+    import shutil
+
+    from ..shared.manifest import parse_trained_pointer
+
+    ref = parse_trained_pointer(str(init_pointer or ""))
+    if ref is None:
+        raise RuntimeError(f"warm-start init {str(init_pointer)[:80]!r} is not a trained pointer")
+    if not init_sha256:
+        raise RuntimeError("warm-start init carries no checkpoint sha256 to verify against")
+    root = Path(work_root) / MKT_INIT_CACHE
+    dest = root / hashlib.sha256(str(init_pointer).encode()).hexdigest()[:16]
+    if fetch is None:
+        from ..shared.hippius import HubConfig, fetch_from_hub
+
+        def fetch(r, d):
+            return fetch_from_hub(r, d, HubConfig.from_storage(cfg.storage))
+    fetch(ref, dest)
+    weights = dest / MKT_INIT_WEIGHTS
+    if not weights.is_file() or _sha256_file(weights) != str(init_sha256):
+        shutil.rmtree(dest, ignore_errors=True)
+        raise RuntimeError(f"warm-start init {ref} is not the checkpoint the trainer resolved "
+                           f"(sha256 {str(init_sha256)[:12]}…)")
+    with contextlib.suppress(OSError):
+        dest.touch()                      # the newest-used survives the prune
+        olds = sorted((d for d in root.iterdir() if d.is_dir() and d != dest),
+                      key=lambda d: d.stat().st_mtime, reverse=True)
+        for old in olds[MKT_INIT_CACHE_KEEP - 1:]:
+            shutil.rmtree(old, ignore_errors=True)
+    return dest
+
+
+def stage_mkt_init_on(host, src_dir, *, run=None) -> str:
+    """Push a fetched init (:func:`fetch_mkt_init`) to the pod's worker init
+    dir (:data:`POD_MKT_INIT_DIR`) and return that path: every top-level file
+    (the weights, config, meta and the completion marker) into a stage dir,
+    then one rename over whatever a previous leg left there. Same transport
+    policy as every dispatch (pinned host key). ``RemoteDispatchError`` on any
+    failed step (ssh rc 255 kept: a pod fault). ``run(argv, timeout)`` is
+    injectable (tests)."""
+    import shlex
+    import subprocess
+
+    from .remote import RemoteDispatchError, build_scp_argv, build_ssh_argv
+
+    src = Path(src_dir)
+    files = sorted(p for p in src.iterdir() if p.is_file())
+    bad = [p.name for p in files if not _POD_FILE_NAME.fullmatch(p.name)]
+    if bad or not (src / MKT_INIT_WEIGHTS).is_file():
+        raise RemoteDispatchError(f"warm-start init at {src} is not stageable "
+                                  f"(bad names {bad[:3]} or no {MKT_INIT_WEIGHTS})")
+    if run is None:
+        def run(argv, timeout):
+            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    wd = shlex.quote(host.workdir)
+    stage, final = shlex.quote(POD_MKT_INIT_STAGE), shlex.quote(POD_MKT_INIT_DIR)
+
+    def step(argv, what, timeout):
+        try:
+            proc = run(argv, timeout)
+        except subprocess.TimeoutExpired as e:
+            raise RemoteDispatchError(f"staging the warm-start init on {host.name}: "
+                                      f"{what} timed out") from e
+        if proc.returncode != 0:
+            raise RemoteDispatchError(
+                f"staging the warm-start init on {host.name}: {what} failed "
+                f"(rc={proc.returncode}): {(proc.stderr or '')[-300:]}",
+                returncode=255 if proc.returncode == 255 else None)
+
+    step(build_ssh_argv(host, f"cd {wd} && rm -rf {stage} && mkdir -p {stage}"),
+         "stage dir", 120)
+    for p in files:
+        step(build_scp_argv(host, str(p), f"{host.workdir}/{POD_MKT_INIT_STAGE}/{p.name}"),
+             f"copy {p.name}", MKT_INIT_PUSH_TIMEOUT_S)
+    step(build_ssh_argv(host, f"cd {wd} && rm -rf {final} && mv {stage} {final}"),
+         "rename into place", 120)
+    log.info("lane C: warm-start init staged on %s (%d files) → %s/%s",
+             host.name, len(files), host.workdir, POD_MKT_INIT_DIR)
+    return f"{host.workdir}/{POD_MKT_INIT_DIR}"
+
+
+def mkt_init_pre_rent(runner, hotkey: str, recipe, *, fetch=None) -> None:
+    """Before anything is rented: a recipe's warm-start init must be
+    fetchable and verified on the box (then cached for the push). Failure is
+    :class:`~cascade.trainer.lane_c_driver.LegFailure` on the OPERATOR's side
+    (requeued, unburned, nothing billed) — never the 2026-12-27 shape of a
+    pod paying ~1.5 h before the init 401s."""
+    init_ptr = str(getattr(recipe, "init_pointer", "") or "")
+    if not init_ptr:
+        return
+    try:
+        fetch_mkt_init(runner.cfg, runner.work_root, init_ptr,
+                       str(getattr(recipe, "init_sha256", "") or ""), fetch=fetch)
+    except Exception as e:  # noqa: BLE001 — our checkpoint, our storage: operator side
+        from .lane_c_driver import LegFailure
+
+        log.error("lane C leg %s: refused before renting: warm-start init %s not "
+                  "fetchable on the trainer: %s", hotkey[:12], init_ptr[:100], e)
+        raise LegFailure(f"the warm-start init could not be fetched on the trainer "
+                         f"(operator side, nothing rented): {e}", miner_fault=False,
+                         error_class="operator_transient", burn=False) from e
+
+
+def mkt_init_stager(runner):
+    """``RemoteDispatcher.stage_init`` of this trainer:
+    ``stage(host, init_pointer, init_sha256)`` fetches (cached) + verifies on
+    the box, then pushes to the pod."""
+    def stage(host, init_pointer: str, init_sha256: str) -> str:
+        src = fetch_mkt_init(runner.cfg, runner.work_root, init_pointer, init_sha256)
+        return stage_mkt_init_on(host, src)
+    return stage
+
+
+def ships_miner_code(d: Path) -> bool:
+    """Whether a recipe tree ships code that runs in training: a generator
+    OR a ``train.py`` — either is embargo-scanned."""
+    from ..shared.marketcast_recipe import TRAIN_HOOK_FILE
+
+    return has_generator_tree(d) or (Path(d) / TRAIN_HOOK_FILE).is_file()
+
+
 def embargo_scan_or_refuse(d: Path, has_generator: bool, scan, *, train_time: float | None
                            ) -> tuple[tuple[str, object], ...]:
     """DEC-CA-0074 guard (b), before anything is rented: the receipt of
@@ -164,7 +354,8 @@ def embargo_scan_or_refuse(d: Path, has_generator: bool, scan, *, train_time: fl
 
 def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None = None,
                     train_time: float | None = None, lineage: dict | None = None,
-                    embargo_scan=None, instance: str = "") -> MktLegRecipe:
+                    embargo_scan=None, instance: str = "",
+                    allow_train_hook: bool | None = None) -> MktLegRecipe:
     """``marketcast.json`` at the root of the fetched tree, validated with
     the shared rule; :class:`~cascade.trainer.finetune.RecipeError` (miner
     fault) on anything wrong. ``submission_time`` (the commitment's time on
@@ -173,8 +364,22 @@ def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None 
     CLI's check is advisory. ``embargo_scan`` (DEC-CA-0074,
     :func:`embargo_scan_or_refuse`) scans the generator against the embargo
     (None = no scan: the miner CLI's local check; the trainer always passes
-    one, :class:`~cascade.trainer.lane_c_competitions.MarketCastTrainer`)."""
-    from ..shared.marketcast_recipe import MARKETCAST_RECIPE_FILE, parse_marketcast_recipe
+    one, :class:`~cascade.trainer.lane_c_competitions.MarketCastTrainer`).
+
+    A root ``train.py`` (DEC-CA-0069 train hooks) is admitted only when
+    ``allow_train_hook`` (None = the trainer's local gate,
+    :func:`cascade.trainer.train_hook.train_hook_enabled`, off by default;
+    the miner CLI passes True to validate the file) — otherwise the tree is
+    REFUSED ("train hooks are not enabled"), never trained with ``train.py``
+    silently ignored. An admitted ``train.py`` is checked statically
+    (:func:`cascade.trainer.train_hook.static_problem`: parses, defines a
+    hook, size caps, blocked imports), the tree is embargo-scanned, and the
+    file's sha256 rides the leg (:class:`MktHookLegRecipe`)."""
+    from ..shared.marketcast_recipe import (
+        MARKETCAST_RECIPE_FILE,
+        TRAIN_HOOK_FILE,
+        parse_marketcast_recipe,
+    )
     from .finetune import RecipeError
 
     p = Path(d) / MARKETCAST_RECIPE_FILE
@@ -187,13 +392,30 @@ def read_mkt_recipe(d: Path, cfg, *, target: str, submission_time: float | None 
                                      submission_time=submission_time, has_generator=gen)
     except (ValueError, OSError) as e:
         raise RecipeError(f"{MARKETCAST_RECIPE_FILE}: {e}") from e
+    hook_sha = ""
+    from .train_hook import hook_sha256, ships_train_hook, static_problem, train_hook_enabled
+
+    if ships_train_hook(d):
+        if allow_train_hook is None:
+            allow_train_hook = train_hook_enabled()
+        if not allow_train_hook:
+            raise RecipeError(f"the recipe tree ships {TRAIN_HOOK_FILE} but train hooks are not "
+                              f"enabled on this trainer; remove {TRAIN_HOOK_FILE} (it would "
+                              "never run)")
+        sg = getattr(cfg, "static_guard", None)
+        why = static_problem(d, tuple(getattr(sg, "blocked", ()) or ()))
+        if why:
+            raise RecipeError(why)
+        hook_sha = hook_sha256(d)
     ip, isha = resolve_mkt_init(rc.init, lineage or {}, submission_time=submission_time)
-    scan = (embargo_scan_or_refuse(d, gen, embargo_scan, train_time=train_time)
+    scan = (embargo_scan_or_refuse(d, ships_miner_code(d), embargo_scan, train_time=train_time)
             if embargo_scan is not None else ())
-    return MktLegRecipe(target=str(target), has_generator=gen,
-                        payload=json.dumps(obj, sort_keys=True, separators=(",", ":")),
-                        train_time=float(train_time or 0.0), init_pointer=ip, init_sha256=isha,
-                        embargo_scan=scan, instance=str(instance or ""))
+    cls, extra = ((MktHookLegRecipe, {"train_hook_sha256": hook_sha}) if hook_sha
+                  else (MktLegRecipe, {}))
+    return cls(target=str(target), has_generator=gen,
+               payload=json.dumps(obj, sort_keys=True, separators=(",", ":")),
+               train_time=float(train_time or 0.0), init_pointer=ip, init_sha256=isha,
+               embargo_scan=scan, instance=str(instance or ""), **extra)
 
 
 # ── W-CMP2: the MarketCast table of the leg running on this thread ──────────
@@ -513,6 +735,7 @@ def train_mkt_leg(ops, leg: dict, recipe: MktLegRecipe, *, mc=None,
         raise LegFailure(failure_message(refusal), miner_fault=refusal.miner_side,
                          error_class=(INFEASIBLE_CLASS if refusal.miner_side
                                       else "operator_blocked"), burn=False)
+    mkt_init_pre_rent(r, gen.hotkey, recipe)
     try:
         # owner 2026-11-24: the leg rents the miner's chosen type (any Lium
         # GPU: the worker is one process on cuda:0), else the cheapest fitting
@@ -571,6 +794,7 @@ def train_mkt_leg(ops, leg: dict, recipe: MktLegRecipe, *, mc=None,
 
 
 __all__ = ["POOL_RELAY_FILE", "instance_pool_corpus", "leg_mc", "LINEAGE_FILE", "load_mkt_lineage", "record_mkt_lineage", "resolve_mkt_init",
+           "fetch_mkt_init", "mkt_init_pre_rent", "mkt_init_stager", "recipe_init", "stage_mkt_init_on",
            "MktLegRecipe", "has_generator_tree", "mkt_leg_contract", "mkt_leg_hours",
            "read_mkt_recipe", "train_mkt_leg",
            "verify_harvested_mkt_checkpoint"]

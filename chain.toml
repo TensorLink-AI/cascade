@@ -1666,6 +1666,12 @@ eval_host          = ""                       # set on the deployment at the S4 
 queue_max_inflight = 1                        # forecast jobs in flight on the eval host
 queue_max_pending  = 64                       # intake backpressure (advisory; caps live in [lane_d])
 queue_poll_seconds = 60                       # ready-queue poll interval
+# Owner 2026-12-26: every lane B / lane D file a miner uploads is sealed to this
+# X25519 PUBLIC key (cascade/shared/entry_crypt.py; the CLI reads it from here and
+# `cascade entry-key` prints it). The private half is $CASCADE_ENTRY_KEY_FILE on
+# the box only. "" = not configured: the intakes then take no new upload.
+entry_pubkey            = "55ec706ba28486fd0c6e30397774e1c908d443d253a0082b99ec03c1fcc14934"   # key_id b8527c55… (owner keygen 2026-12-27)
+allow_plaintext_uploads = false               # main-only emergency knob: also take unsealed new uploads
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
 # from_block = 0: never active, no digest/receipt/weight moves (invariant 1).
@@ -1673,6 +1679,7 @@ queue_poll_seconds = 60                       # ready-queue poll interval
 # never an edit here and never a DEC-CA-0045 vote. Kill switch: an overlay
 # until_block or share = 0. Every key but remainder is overlay-settable.
 [lane_d]
+live_multichannel = true         # live since 2026-12-12: a multichannel live-pool panel scores as one (C, L) window (cascade lane-d test previews the same)
 from_block      = 0              # 0 = off; arm by signed overlay at an era boundary
 until_block     = 0              # 0 = no end; an era boundary after from_block closes the lane
 share           = 0.0            # of the total, carved from takes_from (D1: 0.25 from lane_a by overlay)

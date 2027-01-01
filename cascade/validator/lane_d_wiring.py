@@ -237,6 +237,28 @@ def _court_uids(report: Mapping) -> list[int | None]:
     return [s["uid"] for s in report["pay"]["court"]]
 
 
+def _own_retro_swap(pay, report: Mapping, b: int) -> bool:
+    """Owner 2026-12-28 ~23:40 (:mod:`.lane_d_disguise`): the main validator's
+    OWN swap report (the retro chain replay put the surviving king on the
+    throne) fails a released checker's crown rule (``ld_crown``) by design.
+    Its signature and every check before the crown rule passed (the checks
+    stop at the first burn), and the signed ``extensions["disguise_retro"]``
+    records the swap at exactly this boundary: follow it, so a restart at
+    that boundary does not burn lane D on the main too."""
+    from .lane_d_disguise import RETRO_EXTENSION, RETRO_SCHEMA_PREFIX
+
+    if pay.court is None or pay.transient or pay.code != "lane_d_report_unverified" \
+            or not str(pay.detail).startswith("ld_crown"):
+        return False
+    ext = (report.get("extensions") or {}).get(RETRO_EXTENSION)
+    ok = isinstance(ext, Mapping) and str(ext.get("schema") or "").startswith(
+        RETRO_SCHEMA_PREFIX)
+    swap = ext.get("swap") if ok else None
+    return (isinstance(swap, Mapping) and ext.get("applied_at") == int(b)
+            and (report.get("king_after") or {}).get("digest") == swap.get("to")
+            and (report.get("king_before") or {}).get("digest") == swap.get("from"))
+
+
 class LaneDStep:
     """The production lane D step (see the module docstring). ``step(boundary)``
     runs one settlement tick; :meth:`court_for` is the weight fold's only
@@ -736,6 +758,10 @@ class LaneDStep:
                 return None
         if not self.cfg.lane_d.active(b):
             return None
+        # owner 2026-12-26: no private checkpoint on a rented host outlives
+        # the settlement that used it (start: a crash's leftovers; finally:
+        # this settlement's, success or failure)
+        self._purge_private(b, "start")
         try:
             return self._produce(b)
         except LaneDWiringError as e:
@@ -754,6 +780,21 @@ class LaneDStep:
                             "A/B/C unchanged). A lost state is restored from a backup "
                             "bound to the last published posterior (restore_state).", b, e)
             raise
+        finally:
+            self._purge_private(b, "end")
+
+    def _purge_private(self, boundary: int, phase: str) -> None:
+        """The inputs source's :meth:`~cascade.validator.lane_d_inputs.
+        LaneDInputsSource.purge_private` (no source or none: nothing). Never
+        raises."""
+        purge = getattr(self._inputs, "purge_private", None)
+        if not callable(purge):
+            return
+        try:
+            purge(int(boundary), phase=phase)
+        except Exception as e:  # noqa: BLE001 — a purge never fails the settlement
+            log.warning("lane_d_private_purge_failed settlement %d phase=%s: %s: %s",
+                        boundary, phase, type(e).__name__, e)
 
     def load_published(self, boundary: int) -> bool:
         """The weight fold's catch-up read (2026-11-28): when this process
@@ -821,10 +862,14 @@ class LaneDStep:
         except Exception as e:  # noqa: BLE001 — following never raises
             log.warning("lane D settlement %d: published settlement unreadable (%s)", b, e)
             return False
-        if not pay.paid:
+        if not pay.paid and not _own_retro_swap(pay, report, b):
             log.warning("lane D settlement %d: the published settlement does not verify "
                         "(%s); not followed", b, pay.why or pay.transient)
             return False
+        if not pay.paid:
+            log.warning("lane D settlement %d: followed our own retro chain swap report (%s: "
+                        "released satellites burn lane D for this settlement only)", b,
+                        pay.why)
         self._set_court(b, report)
         log.warning("lane D settlement %d: court taken from the signed published settlement "
                     "(not settled by this node)", b)
@@ -860,17 +905,20 @@ class LaneDStep:
                                    f"settlement {b}: the inputs picked channels by block hash "
                                    f"{str(picked_with)[:18]}, not the boundary's")
         state = self._local_state(inp.house)
-        settled = int(state["boundary"])
+        settled, has_report = int(state["boundary"]), "last_report" in state
+        # 2026-12-26 (memory): settle_lane_d loads the state itself; this
+        # check's copy (~265 MB parsed at 177 MB of JSON) is not held beside it.
+        del state
         latest_b = None if latest is None else int(latest["boundary"])
         if latest_b is not None and latest_b > b:
             cause = LaneDStateError("stale_boundary", f"lane D is published through "
                                     f"{latest_b}; got {b}")
             raise LaneDWiringError("settle_refused", str(cause)) from cause
-        if (0 < settled < b and "last_report" in state
+        if (0 < settled < b and has_report
                 and (latest_b is None or settled > latest_b)):
             latest = self._catch_up(settled, inp, latest)
             latest_b = settled
-        if settled == b and "last_report" in state:
+        if settled == b and has_report:
             # A re-call at a settled boundary: nothing re-scored, no bench.
             published = latest_b == b
             s = self._settle(b, inp,

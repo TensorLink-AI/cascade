@@ -1221,6 +1221,7 @@ audit row keeps the code.
 | `ld_snapshot` | snapshot / pool files | alert |
 | `ld_public_index` | public index / file list / revision hash (A6) | alert |
 | `ld_bench` | §1.3b gate rows (W3b6b) | alert |
+| `ld_disguise` | the duel rule's encoded public rows re-encode from `extensions.disguise.real` (owner 2026-12-29; main audit only) | alert |
 | (WARN) verifier unavailable | sr25519 verifier missing | transient (retry; neither) |
 
 Tests: one burn case (`ld_rows_sha256`: lane D burns, A/B/C unchanged) and

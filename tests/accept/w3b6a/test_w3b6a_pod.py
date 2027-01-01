@@ -51,20 +51,33 @@ def test_one_paired_pass_returns_item_rows_per_digest(tmp_path):
 def test_materialised_dir_is_the_entry_at_its_effective_context(tmp_path, context):
     from cascade.eval.checkpoint_guard import verify_checkpoint_code
 
+    class Inspect(h.Sidecar):
+        """Reads the materialised dir while the pass runs (owner 2026-12-26:
+        the copy is removed when the sweep ends)."""
+
+        def __call__(self, dirs, suites, settings=None):
+            d = Path(dirs[0])
+            self.seen = {"code": verify_checkpoint_code(d),
+                         "files": {p.name: p.read_bytes() for p in d.iterdir()
+                                   if not p.name.startswith(".")}}
+            return super().__call__(dirs, suites, settings)
+
     e = h.Entry(3)
     cache = h.cache(tmp_path, e)
-    sidecar = h.Sidecar({e.digest: h.report_for(3)})
+    sidecar = Inspect({e.digest: h.report_for(3)})
     _serve(tmp_path, h.request([e.digest], contexts={e.digest: context}), cache, sidecar)
     (d,) = sidecar.calls[0]["dirs"]
     assert d.name == f"{e.digest}-c{context}", "one sidecar dir per (digest, context)"
-    assert verify_checkpoint_code(d) == "cascade_pyramid", "the release's own pinned code"
-    cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+    assert sidecar.seen["code"] == "cascade_pyramid", "the release's own pinned code"
+    files = sidecar.seen["files"]
+    cfg = json.loads(files["config.json"].decode("utf-8"))
     want = json.loads(e.files["config.json"])
     assert cfg == dict(want, context_length=context), "only context_length changes"
     for name in ("forecast_wrapper.py", "model.py", "weights.safetensors"):
-        assert (d / name).read_bytes() == e.files[name], f"{name} is the cached entry's"
-    assert sorted(p.name for p in d.iterdir() if not p.name.startswith(".")) == \
+        assert files[name] == e.files[name], f"{name} is the cached entry's"
+    assert sorted(files) == \
         ["config.json", "forecast_wrapper.py", "model.py", "weights.safetensors"]
+    assert not d.exists(), "the materialised copy is removed when the sweep ends"
     cached = cache.get(e.digest)
     assert json.loads((Path(cached) / "config.json").read_text()) == want, \
         "the cache entry itself is never modified"
@@ -191,8 +204,10 @@ def test_bench_sweep_module_is_torch_free_at_import():
 def test_each_entry_is_leased_from_fetch_through_materialise(tmp_path, monkeypatch):
     """W15 shared-root lease: while ``serve_sweep`` copies an entry into its
     sidecar dir, the entry is under a live lease (no process sharing the cache
-    root may evict it mid-copy); the lease is released once the copy is made,
-    also when the copy fails."""
+    root may evict it mid-copy). Owner 2026-12-26: every lease is held until
+    the sidecar pass ends (the box's private-checkpoint purge skips leased
+    digests and their copies) and released when the sweep ends, also when
+    the copy fails."""
     m = h.sweep_mod()
     a, b = h.Entry(6), h.Entry(7)
     cache = h.cache(tmp_path, a, b)
@@ -204,10 +219,17 @@ def test_each_entry_is_leased_from_fetch_through_materialise(tmp_path, monkeypat
         return real(entry, work_dir, digest=digest, context=context)
 
     monkeypatch.setattr(m, "materialise", spy)
-    sidecar = h.Sidecar({a.digest: h.report_for(6), b.digest: h.report_for(7)})
+    class During(h.Sidecar):
+        def __call__(self, dirs, suites, settings=None):
+            self.leased = cache.leased()
+            return super().__call__(dirs, suites, settings)
+
+    sidecar = During({a.digest: h.report_for(6), b.digest: h.report_for(7)})
     _serve(tmp_path, h.request([a.digest, b.digest]), cache, sidecar)
-    assert seen == [(a.digest, frozenset({a.digest})), (b.digest, frozenset({b.digest}))]
-    assert cache.leased() == frozenset(), "the leases are released after the copy"
+    assert seen == [(a.digest, frozenset({a.digest})),
+                    (b.digest, frozenset({a.digest, b.digest}))]
+    assert sidecar.leased == frozenset({a.digest, b.digest}), "held through the pass"
+    assert cache.leased() == frozenset(), "the leases are released when the sweep ends"
 
     def broken(entry, work_dir, *, digest, context):
         raise OSError("disk full")

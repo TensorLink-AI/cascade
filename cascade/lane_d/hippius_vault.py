@@ -32,7 +32,7 @@ from dataclasses import dataclass
 
 from .intake import IntakeError
 from .service import UPLOAD_PATH, GrantMinter
-from .storage import LaneDStorage, check_key, copy_stream
+from .storage import LaneDStorage, check_key, unsealed_copy, unsealed_get
 
 MIB = 1 << 20
 # Hippius multipart limits (plan §1.2): parts of at most 512 MiB, at most
@@ -175,10 +175,17 @@ def _is_missing(exc: BaseException) -> bool:
 
 class S3VaultStorage(LaneDStorage):
     """The vault bucket behind :class:`LaneDStorage`: a missing object is
-    ``KeyError``; every other failure propagates (the intake answers 503)."""
+    ``KeyError``; every other failure propagates (the intake answers 503).
 
-    def __init__(self, client: VaultClient):
+    Reads (``get`` / ``get_to``) decrypt a sealed miner file with
+    ``entry_key`` (None = the box key from ``$CASCADE_ENTRY_KEY_FILE``, read
+    only when a sealed object is met) and pass any other object through, so
+    every box-side reader sees plaintext (:mod:`cascade.shared.entry_crypt`);
+    ``head_bytes`` is a ranged GET of the stored bytes."""
+
+    def __init__(self, client: VaultClient, entry_key=None):
         self._c = client
+        self.entry_key = entry_key
 
     def put(self, key: str, data: bytes) -> None:
         self._c().put_object(Bucket=self._c.bucket, Key=check_key(key), Body=bytes(data),
@@ -193,7 +200,24 @@ class S3VaultStorage(LaneDStorage):
             raise
         body = resp["Body"]
         try:
-            return body.read()
+            raw = body.read()
+        finally:
+            body.close()
+        return unsealed_get(raw, self.entry_key)
+
+    def head_bytes(self, key: str, n: int) -> bytes:
+        """The object's first ``n`` STORED bytes (a ranged GET; never
+        decrypted): the intake reads a sealed file's header with it."""
+        try:
+            resp = self._c().get_object(Bucket=self._c.bucket, Key=check_key(key),
+                                        Range=f"bytes=0-{max(0, int(n) - 1)}")
+        except Exception as e:
+            if _is_missing(e):
+                raise KeyError(key) from None
+            raise
+        body = resp["Body"]
+        try:
+            return body.read(int(n))
         finally:
             body.close()
 
@@ -219,7 +243,8 @@ class S3VaultStorage(LaneDStorage):
 
     def get_to(self, key: str, fileobj) -> None:
         """``get`` written to ``fileobj`` in chunks (king publication: a
-        checkpoint is never held in memory)."""
+        checkpoint is never held in memory); a sealed object is decrypted
+        on the way."""
         try:
             resp = self._c().get_object(Bucket=self._c.bucket, Key=check_key(key))
         except Exception as e:
@@ -228,7 +253,7 @@ class S3VaultStorage(LaneDStorage):
             raise
         body = resp["Body"]
         try:
-            copy_stream(body, fileobj)
+            unsealed_copy(body, fileobj, self.entry_key)
         finally:
             body.close()
 

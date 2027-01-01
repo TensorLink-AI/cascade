@@ -3306,7 +3306,8 @@ Schema 1:
   win pays in full for `full_pay_min_days` (5) at the competition's
   `gain_margin`, rising linearly to `full_pay_max_days` (20) at
   `full_pay_max_gain` (0.05) or more, rounded up to eras on the grid at the
-  win; then its slot ends. `[lane_c] full_pay_tiers` / `half_life_rounds` /
+  win; then its slot ends. Mainnet: signed overlay seq 12 (block 9669600)
+  sets both to 30, a flat 30 days. `[lane_c] full_pay_tiers` / `half_life_rounds` /
   `floor` / `win_ttl_eras` and `[marketcast] full_pay_tiers` are retired
   (`RETIRED_KEYS`: ignored at load, refused in overlays).
 - **Gain-tiered full-pay period (owner 2026-10-20), lane B.** `[lane_b]
@@ -3805,9 +3806,11 @@ promotion engine to the overlay at the same block.
 **Launch history (done).** This is the runbook as run for the 2026-11-25
 launch. Lane D armed at 9586800 (seq 3). The `public_weight = 0.0` and
 `embargo_hours = 24` values below were launch settings. They are not in
-force now: a later signed overlay set `public_weight = 0.5`, and seq 9 set
-`embargo_hours = 48` from block 9619200. Check `cascade status --json` and
-the signed reports for the values in force.
+force now: seq 7 set `public_weight = 0.5`, seq 11 0.6 (block 9651600) and seq 18 0.8
+(block 9777600);
+seq 9 set `embargo_hours = 48` from block 9619200, and seq 13 (block 9676800)
+set it to 0 with `eval_delay_hours = 24` and `min_windows = 300`. Check
+`cascade status --json` and the signed reports for the values in force.
 
 Owner decision (2026-11-24, 22:30): lane D goes live at the launch block
 9586800, together with lanes B and C. Publish two overlays, both at least
@@ -4277,6 +4280,17 @@ configured by `deploy/laned/elastic.toml` (operator-only, never consensus).
 | `pool-d-builder` | Shadeform CPU VM (VM mode, user `shadeform`); any type with `num_gpus > 0` is refused | every 3 h (`cascade-laned-pool-d.timer`, 00/03/…/21:05 UTC) | right after `pool_d_publish` and `state-push`, unless `keep_warm = true`; always on failure |
 | `lane-d-eval-host` | Lium, through the existing adapter (digest-pinned worker image, host quarantine, lemon recording) | for a settlement with lane D work: `ceil(entries / per_host_entries)` hosts, at most `max_hosts` | when that settlement's scoring has decided (`down --cohort-done`) |
 
+**Standing Lium builder** (owner 2026-12-27, after the Shadeform VM was
+reclaimed and its IP reused). `[pool_d_builder] provider = "lium"` with
+`host`, `port`, `host_name` (and optionally `known_hosts`) points the builder
+at a pod the operator rented with `lium up` and keeps up. `up`, `cycle`,
+`down` and `quote` refuse (renting and deleting it are operator actions);
+`bootstrap` and `run` take exactly the Shadeform steps. The host key is
+pinned on first contact into `known_hosts` (default
+`<state_dir>/known_hosts/<host_name>`) and a changed key refuses
+`host_key_changed`. Use `ssh_user = "root"` and paths under `/root` (Lium pods
+mount their large disk there) and the key the Lium ssh watchdog installs.
+
 **Builder speed.** `pool_d_build --jobs N` (through `[pool_d_builder]
 build_args`) builds feeds in N worker processes and merges them in feed
 order, so the snapshot sha256 is the same for every N. The default is 1.
@@ -4325,18 +4339,45 @@ then the merge refuses `host_mismatch` when hosts disagree on the king.
 (the next build's `--prior-dir`) live in the private `pool_d` bucket under
 `<pool_d_prefix>/_builder/`. Object storage, not a Shadeform volume: a volume
 is tied to one cloud and region, which would defeat the cheapest-available
-pick. `state-push` refuses (`state_conflict`) unless the bucket copy is a
-byte prefix of the local log and the bucket `HEAD.json` is the one
-`state-pull` saw.
-Both stream, because `records.jsonl` is 20 GB and growing. `state-push` proves
-the prefix by hashing the local file's first `size` bytes against HEAD's
-sha256, without downloading the bucket copy. It uploads above 256 MiB as a
-multipart upload (at most 10,000 parts, aborted on failure) and does not
-upload a file equal to the bucket copy again. `HEAD.json` records each file's
-sha256 and `sizes`. `state-pull` streams each file to a temp file, verifies
-it against HEAD, and only then replaces the local copy. A failed push leaves
-the previous HEAD, so the next cycle retries. `mirror-sync` never touches
-`first_seen/`.
+pick.
+
+The log is stored **incrementally** (2026-12-27; before, every push
+re-uploaded the whole 26.8 GB `records.jsonl`):
+
+- `first_seen/seg/<file>/<offset>-<sha256>`: immutable, content-addressed
+  segments, at most 256 MiB each (one PUT).
+- `first_seen/manifest/<seq>.json`: the only commit point. It lists, for
+  `records.jsonl`, `roots.jsonl` and `quarantine.jsonl` together, the
+  segments in log order with offset, size and sha256, the total size and a
+  hash chained over the segments (a reordered, missing, swapped or duplicated
+  segment is refused). Created once with `If-None-Match` and read back; the
+  newest 24 are kept.
+- `state-push` checks that the local log starts with exactly the newest
+  manifest's bytes, uploads only the bytes past it, then creates manifest
+  seq+1. It refuses (`state_conflict`) a rewritten prefix or a manifest that
+  moved since `state-pull` (another builder). A push that dies before its
+  manifest commits nothing; the retry reuses the segments already uploaded.
+  Nothing new: no upload and no manifest.
+- `state-pull` fetches only the segments the local copy lacks, checks each
+  against its sha256 and size, and appends them (a cold builder reassembles
+  the file and `os.replace`s it in). A local copy ahead of the manifest (a
+  stale-data skip) is kept. Prefix segments verified by an earlier pull are
+  trusted while the size and the first and last 64 KiB are unchanged; the
+  whole local log is re-hashed once a day.
+- **Migration** (the first push on new code): manifest 1 takes each legacy
+  object `first_seen/<file>` as segment 0 in place, with HEAD.json's sha256
+  and size, so nothing is re-uploaded. HEAD.json and the legacy objects are
+  never written by the new code. The manifest records HEAD.json's sha256: if
+  HEAD.json changes (an older release pushed after a rollback), the legacy
+  layout is in charge again and the next push migrates again.
+- **Rollback** to a release without segments: first run
+  `cascade-laned elastic state-materialise` on the builder, with the same
+  arguments as `state-push` minus the pool_d dir. It uploads the whole log
+  once and rewrites the legacy objects and HEAD.json. Without it, a warm builder
+  keeps working on the old release, but a fresh one restores the frozen
+  legacy object (missing everything since the migration).
+
+`mirror-sync` never touches `first_seen/`.
 
 **Keys the owner fills (names only).**
 
@@ -4406,6 +4447,7 @@ is blocked on an owner step.
 | `cascade-laned-vault-sweep` | daily 04:30 UTC | `ops_jobs vault-ledger`, then `python -P -m cascade.laned.vault_sweeper --dry-run` | `LANED_STATE`, `LANED_LEDGER`, `LANED_VAULT_DIR` / `LANED_ARCHIVE_DIR` (fs mode, testnet), `LANED_SWEEP_LOG_DIR` | A `--live` sweep needs the standing approval **D16** and a drop-in. S3 mode (`--s3 --archive-bucket`) takes its credentials from the owner's own mode-600 env file, never this one. |
 | `cascade-laned-king-check` | hourly | `ops_jobs king-check` | `LANED_STATE` (its persisted reports), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_PUBLISH_PATH_UNIT` (`--path-unit`: the installed `cascade-laned-king-publish.path`); optional `--vault-dir` and `--mirror hub=… r2=… hf=…` local copies for the full re-hash (files are hashed as they stream) | A red check after `cascade-laned-king-publish` ran is an owner look. `path_unit_mismatch` / `path_unit_unreadable` under `problems.path_unit`: the installed path unit does not watch the validator's request folder (below); fix its `PathChanged=`. |
 | `cascade-laned-king-publish` (+ `.path`) | on each publish request, hourly backstop; **runs on the validator host, the 7 GB box included** (bounded memory, `MemoryMax=1G`) | `ops_jobs king-publish` | `LANED_STATE` (its reports and `lane_d_publish_requests/`), `LANED_INTAKE_STATE` (ready licences), `LANED_INDEX`, `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*`, `HIPPIUS_HF_TOKEN` (the Hub `hip_` key; optional `HIPPIUS_HF_ENDPOINT`), `HF_TOKEN` (the opt-in HF mirror only), `BACKUP_S3_*` | The validator's settlement step writes `lane_d_publish_requests/<boundary>.json` for each crowning (with the era's sentinel record). The job copies the king vault → the king mirrors of `[lane_d_ops] king_mirrors` (default the Hub only: `{hub_namespace}/laned-king-c{context}-{hotkey8}` (hotkey8 lowercased); opt-in R2 `[storage] backup_bucket`, else `manifest_bucket`, under `lane-d-kings/`, and HF `tensorlink-dev/cascade-lane-d-kings`), re-signs the index, puts it on the manifest store and writes `LANED_INDEX`. Exit 3 without a ready licence record or a missing armed sentinel record. Live drop-in. Memory, spool and trigger folder: below. **Takedown** (B13) is a one-shot: `ops_jobs takedown --digest D --reason licence\|rights --block B --index … --signer-ss58 … --chain-toml …` (`--dry-run` first). |
+| `cascade-laneb-king-publish` | every 30 min; **runs on the validator host, the 7 GB box included** (bounded memory, `MemoryMax=1G`) | `python -P -m cascade.laneb_arch.king_publish` | `LANEB_STATE` (the validator's `validator_state.db.lane_b.json`, read only), `LANEB_INDEX` (local copy of `champions/lane_b/index.json`), `LANED_SIGNER_SS58`, `LANED_CHAIN_TOML` (`[storage]` names, `[lane_d_ops] vault_bucket` / `king_mirrors`), `LANED_WALLET_NAME` / `LANED_WALLET_HOTKEY`; env credentials by name only: `HIPPIUS_S3_*` (or `CASCADE_LANE_D_VAULT_*` for the vault read), `HIPPIUS_HF_TOKEN` (optional `HIPPIUS_HF_ENDPOINT`), `BACKUP_S3_*` (opt-in R2) | Lane B (Track A) kings, owner 2026-12-26. Every crowned `arch` king in the lane B state (history + sitting win) not yet indexed is copied vault (`lane-b-arch/<hotkey>/<digest>/`) -> a public Hub repo `{hub_namespace}/laneb-king-{hotkey8}-{digest12}` (lane D's spool, stream and read-back re-hash; lane B uses the `hub` / `r2` entries of `[lane_d_ops] king_mirrors`, the HF dataset is lane D's only), the index is re-signed with the sitting king, put on the manifest store with `champions/lane_b/<digest>/PROVENANCE.json`, and written to `LANEB_INDEX`. A king that fails (exit 1, `laneb_king_publish_failed`) leaves the others published and is retried next run; `spool_disk_low` below the entry's size + one read-back + 1 GiB beside `LANEB_INDEX` (`--spool-dir` moves it). A vacated king stays indexed; only `sitting` changes. A king vacated as derived from private (the lineage rule's ledger record) is marked `vacated` in the index (re-signed once), and one not yet indexed is never published. Live drop-in. Miners: `cascade lane-b kings` / `pull-king` (docs/LANE_B_V2.md "Published kings"). |
 
 **Hub credentials for king publication (`HIPPIUS_HF_TOKEN`).** Since
 2026-12-01 the Hippius registry API refuses model pushes ("the registry API

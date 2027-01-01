@@ -413,6 +413,18 @@ def main(argv: list[str] | None = None) -> int:
                             format="%(asctime)s %(levelname)s %(name)s: %(message)s")
         return _run_direct(args)
     logging.basicConfig(level=args.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # owner 2026-12-26: lane B / lane D uploads are sealed to the entry key;
+    # the main validator decrypts them on fetch (never fatal: weights go on)
+    import os as _os
+
+    from ..shared import entry_crypt
+
+    if _os.environ.get(entry_crypt.KEY_FILE_ENV):
+        entry_crypt.startup_check(logging.getLogger("cascade.validator"))
+    else:
+        logging.getLogger("cascade.validator").info(
+            "entry_crypt_no_key $%s unset: this validator cannot decrypt sealed lane B / "
+            "lane D entries", entry_crypt.KEY_FILE_ENV)
 
     eval_host_fn = None
     private_eval_host_fn = None
@@ -623,6 +635,15 @@ def main(argv: list[str] | None = None) -> int:
         store=lane_d_store, inputs=lane_d_inputs,
         bench=None if lane_d_inputs is None else lane_d_inputs.bench,
         cfg_at=runner.cfg_at, always=True, king_bench=lane_d_king_bench)
+    # Lane B v2 Track A (cascade.laneb_arch.dispatch): the judge dispatcher,
+    # built only when laneb_arch.toml enables the track on the MAIN validator;
+    # it judges from the lane D inputs' eval host and pinned pool_d.
+    from ..laneb_arch.dispatch import build_dispatcher
+
+    runner.laneb_arch_dispatch = build_dispatcher(
+        runner, lane_d_inputs=args.lane_d_inputs,
+        chain_factory=lambda: ChainClient.from_config(
+            runner.cfg, network=args.network, history_network=_history(args)))
     if armed_at_start:
         log.info("lane D armed from block %d: settlements run off the poll thread",
                  int(runner.cfg.lane_d.from_block))

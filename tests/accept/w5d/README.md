@@ -250,7 +250,9 @@ call. A `(1, L)` series is the univariate window.
   channels, channels_sha256`).
 - `score_window(q, target, history, sp)` with `q` of shape `(C, horizon,
   9)`: each channel scored as a univariate window, `crps` averaged
-  (arithmetic) over the channels with `sum|y_c| > 0` (zero-target channels
+  (arithmetic) over the channels with scale (`target_has_scale`: `sum|y_c|`
+  over the observed points above `n_observed * float32 tiny`, owner
+  2026-12-28; zero-target channels, all zero or all float32 denormals,
   masked from the quantile half only), `mase` over every channel;
   `ValueError` when no channel has scale or a shape disagrees. A 2-D `q`
   runs the pre-F2 path unchanged.

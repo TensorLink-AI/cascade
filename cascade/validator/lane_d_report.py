@@ -697,8 +697,17 @@ def _check_public(report: dict) -> None:
             raise ReportSchemaError("bad_value", _join(at, "windows"),
                                     "window ids not unique and sorted")
         spans: dict[str, list[tuple[int, int]]] = {}
+        drawn = {w["window_id"]: w for w in s["windows"] if not _is_copy(w["window_id"])}
         for j, w in enumerate(s["windows"]):
             wat = _join(_join(at, "windows"), j)
+            if _is_copy(w["window_id"]):
+                # owner 2026-12-28 ~23:40 (lane_d_disguise, enforce): a disguised
+                # copy "aug|<parent id>|<family>" of a drawn window of this
+                # source, with its parent's draw fields
+                why = _copy_problem(w, drawn)
+                if why:
+                    raise ReportSchemaError("bad_value", _join(wat, "window_id"), why)
+                continue
             k = f"{w['family']}|{w['freq']}"
             count[k] = count.get(k, 0) + 1
             cut = int(w["cut"])
@@ -728,6 +737,31 @@ def _check_public(report: dict) -> None:
         if dropped != sorted(set(dropped)) or not set(dropped) <= set(ids):
             raise ReportSchemaError("bad_value", _join(at, "dropped"),
                                     "dropped windows not unique, sorted and drawn")
+
+
+_COPY_FAMILIES = ("tsmix", "tirex", "mvmix")
+
+
+def _is_copy(window_id: str) -> bool:
+    return str(window_id).startswith("aug|")
+
+
+def _copy_problem(w: dict, drawn: dict) -> str | None:
+    """A disguised copy's public window (owner 2026-12-28 ~23:40): its id
+    names a drawn window of the source and a disguise family, and every
+    other field is its parent's."""
+    from ..shared.disguise import is_hidden
+
+    parts = str(w["window_id"]).split("|")
+    # owner 2026-12-29 ~13:00: a hidden copy's family is opaque, h<seed>.<j>
+    if len(parts) != 3 or not (parts[2] in _COPY_FAMILIES or is_hidden(parts[2])) \
+            or parts[1] not in drawn:
+        return "a copy must be aug|<drawn window id of this source>|<family or h<seed>.<j>>"
+    parent = drawn[parts[1]]
+    if {k: v for k, v in w.items() if k != "window_id"} != \
+            {k: v for k, v in parent.items() if k != "window_id"}:
+        return "a copy's draw fields must be its parent's"
+    return None
 
 
 def _check_host(report: dict) -> None:
@@ -793,6 +827,23 @@ def canonical_json(obj) -> bytes:
     A non-finite number raises ``ValueError``."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                       allow_nan=False).encode("utf-8")
+
+
+def iter_canonical_text(obj):
+    """:func:`canonical_json`'s (ASCII) text in pieces: their concatenation,
+    encoded, is its result byte for byte
+    (:func:`cascade.shared.json_stream.iter_json`). The lane D state is
+    written, hashed and checked one piece at a time."""
+    from ..shared.json_stream import iter_json
+
+    return iter_json(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                     allow_nan=False)
+
+
+def iter_canonical_json(obj):
+    """:func:`canonical_json` in pieces (bytes)."""
+    for piece in iter_canonical_text(obj):
+        yield piece.encode("utf-8")
 
 
 def rows_sha256(rows: list) -> str:
@@ -886,5 +937,6 @@ __all__ = ["BURN_REASONS", "CONFIRMATION_STAGES", "ENTRY_REASONS",
            "ENTRY_STATUSES", "GATE_OUTCOMES", "GATE_REFS", "REPORT_SCHEMA", "SCHEMA_ERROR_CODES",
            "SCHEMA_PATH", "SIGNATURE_PATTERN", "SIGNATURE_SCHEME", "SKIP_REASONS",
            "VERDICT_OUTCOMES", "WINDOW_REFUSAL_REASONS", "ReportSchemaError", "canonical_body",
-           "canonical_json", "load_schema", "pinned_report_signer", "rows_sha256",
+           "canonical_json", "iter_canonical_json", "iter_canonical_text",
+           "load_schema", "pinned_report_signer", "rows_sha256",
            "sign_report", "validate_report", "verify_report"]

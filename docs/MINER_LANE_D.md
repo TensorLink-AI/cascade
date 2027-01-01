@@ -1,9 +1,10 @@
 # Lane D miner guide: open weights
 
 Lane D's competition brief. The mechanics (file format, every refusal and
-skip code, the intake protocol) are in [LANE_D.md](LANE_D.md). Live values
-come from `cascade rules d`, which reads the same `chain.toml` the
-validators load.
+skip code, the intake protocol) are in [LANE_D.md](LANE_D.md). `cascade
+rules d` prints the checked-in `chain.toml`; signed overlays override it on
+mainnet, so read live values from `cascade status --json` and the signed
+reports (`params`).
 
 ```bash
 cascade rules d            # headline lane D rules
@@ -19,19 +20,50 @@ does not. You train a `cascade_pyramid` checkpoint anywhere, on your own
 hardware and data, and submit only the weights. The winner is published
 under MIT so everyone can build on it.
 
-Half the score is a live pool of recent real-world series. Every one of
+40% of the score is a live pool of recent real-world series. Every one of
 those windows is data nobody had when you submitted, so memorising public
 data cannot win.
 
-**Launch.** Lane D opens on mainnet at block 9586800 (about Wed 2026-11-25
-22:28 UTC), set by the signed launch overlay. It launched on live windows
-only. **The public half is now on**: a signed overlay set `public_weight` to
-0.5, so the score is 50/50 live/public (`params.public_weight` in every
-signed report shows the value in force).
+**Launch.** Lane D is live on mainnet, armed from block 9590400 by the signed
+overlays (the launch was block 9586800, about 2026-11-25). It launched on live windows
+only. **The public half is now on**: `public_weight` is 0.8 (signed
+overlay seq 18, from block 9777600; it was 0.6 from seq 11 and 0.5 from seq 7),
+so the score is 20% live and 80% public. `params.public_weight` in every signed report shows
+the value in force.
 
 **Try it first.** An [example round](#example-round) with real evaluation
 windows and the king's score on each one is public. Score your checkpoint
 on it before you submit.
+
+**Coming change to Model design (lane B) and Model training (lane D) judging.**
+The switch-over will be announced; until then the rules above apply. After it,
+both lanes judge the same way:
+
+- **One public evaluation.** Lane B's public half moves to the same public
+  evaluation as lane D (GIFT-Eval pretraining series plus rmisc), off
+  BOOM / TIME.
+- **Disguised copies.** The public half is judged only on disguised copies of
+  the public windows: the named public families `tsmix` and `tirex` (from the
+  Chronos TSMixup and TiRex training augmentations), plus several additional
+  transformations that are not disclosed and are drawn fresh each settlement.
+- **Exact targets.** Every copy takes its transformation levels from its
+  history only, so the target is the exact transformed truth and the history
+  carries nothing of it.
+- **The duel.** The verdict is still the challenger against the king: on each
+  copy the gap between their scores is measured in units of a fixed reference
+  model's score on that copy (Timestral), combined with the live half, and a
+  crown needs the lower confidence bound to reach 3% in both lanes.
+- **A real-data consistency check.** A configurable guard
+  (`disguise_real_guard`, off by default) compares the challenger with
+  itself: its edge over Timestral on the disguised copies against its edge
+  over Timestral on the real public windows those copies were made from. A
+  challenger that does clearly better on the copies than on the real windows
+  can be blocked from the crown in lane B (lane D only records it). The king
+  plays no part in it, and the real windows add nothing to the duel's score.
+- **A one-time retro replay.** At the switch-over past crowns are re-judged
+  under this rule; kings whose crowns do not stand stop being paid.
+- **What to do.** Build models that generalise rather than memorise public
+  benchmark series: a memorised series does not help on a disguised copy.
 
 ## What you submit
 
@@ -59,8 +91,8 @@ Score your checkpoint offline first, with the validators' own lane D code
 the king's checkpoint as `--king`; before the first crown that is the house
 (the lane A king). It prints per-window and aggregate CRPS/MASE, the LCB
 against the bar and whether it would clear. The tool defaults to live-only
-(`--public-weight 0`). The live deployment scores at 0.5, so pass
-`--public-weight 0.5 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
+(`--public-weight 0`). The live deployment scores at 0.8 (seq 18), so pass
+`--public-weight 0.8 --public-pool-dir DIR` to match it, and `--tenure N` sets the bar for a king of that
 tenure. Without the house weights, use the [example round](#example-round)
 below: it needs no `--king`.
 
@@ -113,7 +145,7 @@ scores. Preview on those (`windows.npz`) or on your own data with
 
 Real lane D evaluation windows, each with the score of the current king (the
 house, the best lane A checkpoint), and a script that judges your checkpoint
-against it by the settlement rule (both halves, 50/50, the crown bar).
+against it by the settlement rule (both halves, the crown bar).
 
 One command downloads it (about 860 MB, every file checked against a sha256
 pinned in the CLI) and scores your checkpoint:
@@ -181,6 +213,17 @@ cascade lane-d status https://submissions.cascadesub.net --hotkey <ss58>
 on chain with an immediate reveal. Run it within `ready_ttl_blocks` (7200
 blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
 
+**Your upload is encrypted (since 2026-12-26).** `submit` encrypts every
+file to the validator's entry key before it leaves your machine (X25519 +
+AES-256-GCM; `cascade entry-key` prints the key and its id). Only the
+validator can decrypt it, so neither the vault's S3 key nor the storage
+provider can read your weights. You have nothing to do except update the CLI
+(`git pull`, then `pip install -e '.[hippius,chain]'`). The digest and the
+commitment are over your plaintext files, as before. An older CLI is refused
+with `encryption_required`. The encrypted copies are staged next to your
+entry directory during the upload, so leave room for one more copy of it on
+that disk. Details: [LANE_D.md](LANE_D.md#uploads-are-encrypted-to-the-validator-owner-2026-12-26).
+
 ## How it is scored
 
 - **Metric.** The geometric mean of the CRPS and MASE ratios against the
@@ -197,25 +240,28 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   live pool in the short / medium / long horizon mix, fewer while the pool
   holds fewer (about 1,400 per settlement on 2026-11-30, growing as data
   arrives). Every one is **unseen**: nobody, the operator included, had its
-  targets when you submitted. A window is *fresh* when all its target data
-  arrived after your entry, or *embargo* when it was held back up to
-  `embargo_hours` (48 h) and released after your entry. The embargo was
-  24 h at launch; signed overlay seq 9 set it to 48 h from block 9619200
-  (about 2026-11-30 10:27 UTC).
-  At least 20% of the live windows are fresh (`min_fresh_window_share`).
-- **Public windows (on, weight 0.5).** Each settlement also judges 5000
+  targets when you submitted. `embargo_hours` is 0 (signed overlay seq 13,
+  from block 9676800), so every live window is *fresh*: all its target data
+  arrived after your entry. The embargo was 24 h at launch and 48 h from
+  seq 9 (block 9619200) until seq 13.
+  A multichannel live panel (aligned channels of one series: same feed,
+  frequency and target time) is one `(C, L)` window: the model forecasts its channels jointly and the
+  window scores the mean over channels (`[lane_d] live_multichannel`, on
+  since 2026-12-12). Channels that do not align stay separate windows.
+- **Public windows (on, weight 0.8 from block 9777600, seq 18).** Each settlement also judges 5000
   windows drawn from `Salesforce/GiftEvalPretrain` and `nju-zhangsq/RMISC`,
   split between them by their number of series (about 4664 / 336; a source
   that falls short is filled from the other). Missing target points are
   masked; a history of 32 clean points or more is used at its own length.
   The score is
   `L = (1 − public_weight) · L_live + public_weight · L_public` with
-  `public_weight` = 0.5, and you must gain on each half separately.
+  `public_weight` = 0.8, and you must gain on each half separately.
 - **Volume.** `max_windows_per_settlement` (5000) windows on each half, so
-  about 10,000 per settlement. A verdict needs `min_windows` (1000) from `min_clusters` (20)
-  sources, no source above `max_source_share` (25%).
-- **Timing.** Judging starts at least 6 h after your entry is ready
-  (`eval_delay_hours`). Settlements are about 3 h apart. Slow series (daily,
+  about 10,000 per settlement. A verdict needs `min_windows` (300) from `min_clusters` (20)
+  sources, no source above `max_source_share` (10% live since seq 13; 25%
+  shipped).
+- **Timing.** Judging starts at least 24 h after your entry is ready
+  (`eval_delay_hours`, 24 h since seq 13; it was 6 h). Settlements are about 3 h apart. Slow series (daily,
   weekly) add windows only as new data arrives.
 - **Context.** You are scored at your declared context if it is armed,
   otherwise at the highest armed context below it. If none is armed below
@@ -230,18 +276,36 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   you are scored at, never padded: a window with 20,000 stored points gives
   a 32768 entry 20,000. A window that older pinned snapshots also hold
   keeps its 16384-point copy until those snapshots retire.
+- **Missing values are masked (owner 2026-12-01).** A NaN or inf in a
+  window's history is never a refusal and is never cut away. The scorer
+  fills it with 0.0 and passes it to your model as unobserved, in the same
+  point mask the model already takes for the forecast horizon. The scaler
+  then counts observed points only, and a patch that is more than half
+  missing is unobserved as a whole (the GluonTS observed-mask rule of the
+  public bench). A public window keeps its whole history before the cut,
+  gaps included. Before this, it was cut to the points after its last gap.
+  Which windows are judged did not change, and neither did the MASE scale,
+  which still uses that finite suffix. The public bench suites (the gate's
+  rotating suites and the king's full bench) run every entry with the
+  release's own `forecast_wrapper.py` / `model.py` under the
+  `observed_mask/3` method. That method masks left padding and missing
+  values the same way, so the wrapper's own refusal of a non-finite history
+  is never reached. `cascade lane-d test` uses the same scorer. Private pool
+  histories have their gaps interpolated when the pool_d snapshot is built,
+  so they reach the model finite.
 - **The bar.** Your gain's LCB must clear the crown bar against the lane D
-  king (KING_D). The house (the current lane A king) exists only for lane
+  king (KING_D). The house (the final lane A king) exists only for lane
   D's genesis (owner 2026-11-24, DEC-CA-0076).
   - **Before the first miner crown,** the house holds KING_D, so the first
     crown must beat max(house, lane A king). The house is the lane A king,
     so this is the lane A king.
   - **After the first crown,** the house is gone. It is no second bar and it
     never retakes the crown, so you only need to beat KING_D.
-  - The bar is **3%** (`d_margin_start`) against a fresh king and falls
-    linearly to **1%** (`d_margin`) over 32 lane D settlements of the king's
-    tenure (`d_margin_warmup_settlements`, about 4 days). The signed report
-    records the bar used (`crown_bar`).
+  - The bar is **fixed at 3% live** (signed report params
+    `d_margin = d_margin_start = 0.03`, so it does not decay with tenure).
+    The `chain.toml` template's 3% falling to 1% over 32 settlements is not
+    what is live. The signed report records the bar used (`crown_bar`,
+    `params.d_margin`).
   - The crown is decided at the first verdict. There is no confirmation
     duel.
 - **The gate.** An entry that clears the bar must also pass a public
@@ -261,19 +325,27 @@ blocks, about 24 h) of `submit`, or the entry expires (`ready_expired`).
   no new entry is duelled there. New entries wait in `pending`
   (`pending_floor`), unjudged and never charged, and are duelled at the next
   settlement against whoever is king then (the held entry if it passed).
-- **Your windows start at your own reveal.** Every entry is judged in a
-  cohort of its own, on the windows that are unseen from its own reveal
-  time T (and the king's, if the king is newer). A later entry never
-  shrinks your set, and an earlier entry that cannot meet the floors yet
-  never blocks yours. Entries are judged in reveal order, earliest first,
-  sharing the settlement's `max_windows_per_settlement` budget, which
-  counts each window once: a window an earlier entry was already judged on
-  this settlement costs a later entry nothing. If the new windows a later
-  entry's draw needs do not fit what is left, its draw shrinks to fit; below
-  `min_windows` it waits (`pending_floor`) for the next settlement. Only the cut-off decides
+- **Same submission period, one cohort (from 2026-12-04, #1067).** Entries
+  revealed in the same settlement period (reveal block in the same 3 h
+  window between two boundaries) are judged together: one cohort, on the
+  windows they all share, with one max-T bootstrap, so the LCB is corrected
+  for the number of challengers (family-wise, alpha 0.05). The shared set is
+  the windows unseen from the latest member's reveal time T (and the king's,
+  if the king is newer), so no window predates any member's reveal. If that
+  shared set does not meet the floors yet, the whole group waits together
+  (`pending_floor`) and is judged at a later settlement once it does.
+  Entries from different periods are judged in cohorts of their own, on the
+  windows unseen from their own reveal, in reveal order, sharing the
+  settlement's `max_windows_per_settlement` budget, which counts each window
+  once: a window an earlier cohort was already judged on this settlement
+  costs a later cohort nothing. If the new windows a later cohort's draw
+  needs do not fit what is left, its draw shrinks to fit; below
+  `min_windows` it waits (`pending_floor`) for the next settlement. Only the
+  cut-off decides
   which windows you can be judged on: entries may share windows, and a
   window you were judged on in an earlier duel (against any king) stays
-  eligible.
+  eligible. If several members of a cohort clear the bar, the highest LCB
+  is crowned (ties: earliest reveal).
 
 ## How you are paid
 
@@ -326,8 +398,8 @@ These are shares of the validators' weight vector, not TAO or dollars.
   `--lr`, `--context-length`, `--dry-run`) is a starting point.
 - **Distil only from teachers you may republish.** Restricted-licence
   outputs breach the MIT attestation and lead to a takedown.
-- **Time your entry.** The bar is 3% against a new king and 1% after about
-  4 days of tenure.
+- **Clear the bar with room.** The live bar is a flat 3% whatever the
+  king's tenure (read `crown_bar` / `params.d_margin` in the signed report).
 
 ## Costs
 
@@ -354,8 +426,10 @@ deleted after `loser_ttl_eras` (4).
 - **Context:** a value not in `contexts` (`bad_context` at the intake,
   `context_not_armed` locally).
 - **Duplicates:** the same weights as another entry (`duplicate_weights`).
-- **Caps:** `max_open_per_coldkey` (2) open entries (`coldkey_cap_open`),
-  `max_judged_per_coldkey_per_settlement` (2) judged per settlement, and
+- **Caps:** `max_open_per_coldkey` (2) open entries (`coldkey_cap_open`; an
+  entry the validator has judged final, lost or crowned, closes at the intake
+  and no longer counts, so the same hotkey can submit again),
+  `max_judged_per_coldkey_per_settlement` (1 live; 2 shipped) judged per settlement, and
   `max_entries_per_settlement` (8) overall. An entry pending longer than
   `max_reveal_delay_days` (14) closes.
 - **Timing:** committing after `ready_ttl_blocks` (`ready_expired`).
@@ -393,7 +467,7 @@ no keys needed):
 | Spent pools index | [`lane-d/spent/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/spent/index.json) | Every published spent `pool_d` snapshot (`pools[]`: `as_of_ts`, `windows`, `windows_sha256`, `manifest_url`, `windows_url`, `readme_url`). Updated hourly; append-only |
 | One spent pool | `lane-d/spent/pool-preview-<as_of_ts>/` | `windows.npz` (history as the judge used it, up to 131072 points; target, both clocks, the house's 9 quantiles, CRPS and MASE per window), `manifest.json` (sha256s, counts, the spent rule's `cut_ts`), `README.md` (load snippet). Every window of the snapshot, not a settlement's draw; consecutive pools overlap, dedupe by `window_id` |
 | Settlement eval sets index | [`lane-d/evals/index.json`](https://s3.hippius.com/cascade-manifests/lane-d/evals/index.json) | Every published settlement eval set (`items[]`: `boundary`, `windows`, `windows_sha256`, `cut_ts`, `report_url`, `manifest_url`, `windows_url`, `readme_url`) and the settlements still `waiting` to retire. Updated hourly |
-| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` |
+| One settlement's eval set | `lane-d/evals/<boundary>/` | `windows.npz`: exactly the windows that settlement judged, each with its history (the points the judge used: up to 131072, or up to 16384 for a window from a snapshot built before 2026-11-29) and target as the settlement cut them (any band `h`), both clocks, `band`, `embargo_window`; `manifest.json` (sha256s, the report it came from, the retirement `cut_ts`), `README.md` (load snippet). Per-window scores per model are the report's `rows` (under the disguise duel rule the PUBLIC rows of a report are encoded Timestral units, `crps = mase = exp(y)`; the real CRPS / MASE are in `extensions.disguise.real`, docs/LANE_D.md "The duel rule") |
 | Live lane D board | `status/lane_d.json` | King, prior kings, queue, latest board and verdicts |
 
 A boundary is a block number that is a multiple of 900 (`epoch_blocks`,
@@ -402,7 +476,7 @@ by 900 for earlier ones. Not every boundary has a report: deferred ones have
 none.
 
 **Am I competitive?** In the report, `crown_bar.margin` is the bar in force
-(3% against a fresh king, decaying to 1%). `king_before` / `king_after` name
+(fixed at 3% live; `params.d_margin`). `king_before` / `king_after` name
 the king (`house: true` = the lane A house model). Each `verdicts` row is one
 judged entry: `outcome` (`lost`, `cleared`, `crowned`), its `lcb` against
 the king, the `fresh` and `embargo` sub-scores, and `cells` (your point
@@ -431,7 +505,8 @@ the [example round](#example-round). Examples:
 **Can I submit a different architecture?** No. Lane D is the
 `cascade_pyramid` code with your weights.
 
-**Is the public half scored?** Yes, at weight 0.5 (it was off at launch).
+**Is the public half scored?** Yes, at weight 0.8 (off at launch, 0.5
+from seq 7, 0.6 from seq 11, 0.8 from seq 18 at block 9777600).
 You need a positive gain on the live half and on the public half, and the
 combined lower bound at or above the bar.
 
@@ -442,9 +517,13 @@ combined lower bound at or above the bar.
 `cascade lane-d status`. Common ones: `pending_floor` (not enough unseen
 windows yet), `context_below_armed`, `coldkey_cap_settlement`, `bench_hold`.
 
-**What bar will I face?** 3% against a fresh king, down to 1% after 32
-settlements of its tenure. The signed report records the bar each verdict
-used.
+**What bar will I face?** Fixed at 3% live (signed report params
+`d_margin = d_margin_start = 0.03`); the template's decay to 1% is not live.
+The signed report records the bar each verdict used.
+
+**Several challengers submitted in the same 3 h period?** They are one
+cohort on their shared windows, with an LCB corrected for all of them, and
+they wait together until the shared set meets the floors.
 
 **Does winning lane A help in lane D?** The lane A king is the house. It is
 the bar for the first crown only, and never a paid seat.

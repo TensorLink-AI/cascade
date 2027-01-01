@@ -56,11 +56,24 @@ Owner 2026-11-30 (the data rules, the same for every model): a missing
 (non-finite) target point is MASKED, never a reason to drop: the scorers
 average over the points that exist (:func:`~cascade.eval.crps.pinball_components`,
 :func:`~cascade.eval.mase.mase`). A short history is used at its own length.
+
+Owner 2026-12-01 ("it's meant to mask NaN"): a kept window's history is the
+WHOLE history before the cut (at most :data:`PUBLIC_MAX_HISTORY` points,
+leading columns with no finite value trimmed), its missing points left in as
+NaN: the scorer fills them and passes them to the model as unobserved
+(:func:`cascade.eval.lane_d_scorer.observed_rows`). The drop decisions below
+are unchanged, byte for byte: they still read the finite suffix (so
+``public.dropped``, and the judged set the checker re-derives from it, are
+what they were), and the MASE scale is still the finite suffix's
+(:func:`scale_history`). Only what the model receives inside a kept window
+changed.
 A window is dropped only when it cannot be scored at all: its target has no
 finite point (``public_nonfinite_target``), its finite history suffix is
 shorter than one model patch (:data:`PUBLIC_MIN_FINITE_HISTORY` points,
 ``public_short_history``), no channel can be scored (``public_no_channel``)
-or its target is all zero (``public_no_scale``). A channel of a
+or no channel of its target has scale (``public_no_scale``: all zero, or
+since 2026-12-28 all float32 denormals, :func:`cascade.eval.lane_d_scorer.
+target_has_scale`). A channel of a
 multichannel series whose target is entirely missing leaves with the empty
 channels.
 
@@ -85,6 +98,8 @@ returns per-source per-window scores. Combining the halves is F4's.
 from __future__ import annotations
 
 import hashlib
+import heapq
+from array import array
 from collections.abc import Mapping
 
 import numpy as np
@@ -241,6 +256,24 @@ def series_band(seed: str, row: Mapping, bands, *, min_history: int,
     return fits[_hint(seed, "band", int(row["ordinal"]), 0) % len(fits)]
 
 
+class _Cell:
+    """One draw cell's members as compact columns (:func:`draw_public`)."""
+
+    __slots__ = ("bands", "hs", "lens", "ords")
+
+    def __init__(self):
+        self.ords = array("q")
+        self.lens = array("q")
+        self.hs = array("q")
+        self.bands = array("B")
+
+    def add(self, ordinal: int, length: int, h: int, band: int) -> None:
+        self.ords.append(ordinal)
+        self.lens.append(length)
+        self.hs.append(h)
+        self.bands.append(band)
+
+
 def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: int,
                 n_windows: int = PUBLIC_WINDOWS_PER_SOURCE,
                 min_history: int = PUBLIC_MIN_HISTORY, bands=None,
@@ -259,55 +292,73 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
         raise ValueError(f"{index_dir}: index of {manifest['source']!r}, not {source!r}")
     h, m, multi = int(horizon), int(min_history), bool(spec.multi_window)
     seed = public_seed(str(boundary_block_hash), source)
-    cells: dict[str, list[tuple[int, int]]] = {}
-    band_of: dict[int, tuple[str, int]] = {}
+    # 2026-12-26 (memory, the lane D step's box_budget_exceeded): each cell's
+    # members are compact columns (ordinal, length, h, band), not a tuple and
+    # a dict entry per series: GiftEvalPretrain's 3,356,339 rows held ~1.2 GB
+    # of Python objects per draw, twice per settlement. Same draw: the index
+    # streams in ordinal order (iter_index checks it), so a cell's members are
+    # already sorted, and each round's ranking keeps only the ``remaining``
+    # first (heapq.nsmallest is sorted(...)[:remaining], ties included).
+    cells: dict[str, _Cell] = {}
+    band_names: list[str] = []
+    band_ids: dict[str, int] = {}
     n_series = 0
     for row in iter_index(index_dir):
         n_series += 1
+        band, hw = None, h
         if bands:
             got = series_band(seed, row, bands, min_history=m, max_horizon=int(max_horizon))
             if got is None:
                 continue
-            band_of[int(row["ordinal"])] = got
-        k = series_slots(row["length"], band_of.get(int(row["ordinal"]), (None, h))[1], m)
-        if k >= 1:
-            cells.setdefault(cell_of(row), []).append((int(row["ordinal"]), int(row["length"])))
+            band, hw = got
+        if series_slots(row["length"], hw, m) >= 1:
+            cell = cells.get(cell_of(row))
+            if cell is None:
+                cell = cells[cell_of(row)] = _Cell()
+            if band is not None and band not in band_ids:
+                band_ids[band] = len(band_names)
+                band_names.append(band)
+            cell.add(int(row["ordinal"]), int(row["length"]), int(hw),
+                     0 if band is None else band_ids[band])
 
-    def h_of(o: int) -> int:
-        return band_of[o][1] if bands else h
-
-    caps = {c: (sum(series_slots(L, h_of(o), m) for o, L in ms) if multi else len(ms))
-            for c, ms in cells.items()}
+    caps = {c: (sum(series_slots(L, hw, m) for L, hw in zip(cell.lens, cell.hs, strict=True))
+                if multi else len(cell.ords)) for c, cell in cells.items()}
     quota = split_quota(caps, int(n_windows))
     picks: dict[int, list[int]] = {}
-    for cell in sorted(cells):
-        members = sorted(cells[cell])
-        length = dict(members)
-        remaining, r = int(quota.get(cell, 0)), 1
+    picked: dict[int, tuple[int, int]] = {}       # ordinal -> (h, band id)
+    for name in sorted(cells):
+        cell = cells[name]
+        remaining, r = int(quota.get(name, 0)), 1
         while remaining > 0:
-            pool = [o for o, L in members
-                    if len(picks.get(o, ())) == r - 1 and series_slots(L, h_of(o), m) >= r]
-            if not pool:
+            pool = (i for i, (o, L, hw) in enumerate(zip(cell.ords, cell.lens, cell.hs,
+                                                         strict=True))
+                    if len(picks.get(o, ())) == r - 1 and series_slots(L, hw, m) >= r)
+            ranked = heapq.nsmallest(
+                remaining, pool, key=lambda i, r=r, cell=cell: (
+                    _hint(seed, "pick", cell.ords[i], r), cell.ords[i]))
+            if not ranked:
                 break
-            ranked = sorted(pool, key=lambda o: (_hint(seed, "pick", o, r), o))
-            for o in ranked[:remaining]:
-                cut = pick_cut(seed, o, r, length[o], h_of(o), m, multi, picks.get(o, []))
+            for i in ranked:
+                o, L, hw = cell.ords[i], cell.lens[i], cell.hs[i]
+                cut = pick_cut(seed, o, r, L, hw, m, multi, picks.get(o, []))
                 picks.setdefault(o, []).append(cut)
+                picked[o] = (hw, cell.bands[i])
                 remaining -= 1
             if not multi:
                 break
             r += 1
+    del cells
     windows = []
     for row in iter_index(index_dir):
         o = int(row["ordinal"])
         for cut in picks.get(o, ()):
-            hw = h_of(o)
+            hw, bid = picked[o]
             windows.append({"window_id": f"{source}:{row['series_id']}:{cut}:h{hw}",
                             "ordinal": o, "series_id": row["series_id"],
                             "dataset": row["dataset"], "family": row["family"],
                             "freq": row["freq"], "cut": int(cut), "h": hw,
                             "length": int(row["length"]), "n_channels": int(row["n_channels"]),
-                            **({"band": band_of[o][0]} if bands else {})})
+                            **({"band": band_names[bid]} if bands else {})})
     windows.sort(key=lambda w: w["window_id"])
     return {"source": source, "repo": spec.repo, "revision": spec.revision,
             "index_sha256": manifest["index_sha256"], "files_sha256": manifest["files_sha256"],
@@ -353,6 +404,21 @@ def _finite_suffix(hist: np.ndarray) -> int:
     return int(bad[-1]) + 1 if bad.size else 0
 
 
+def _first_observed(hist: np.ndarray) -> int:
+    """Index of the first column holding a finite value (in any channel)."""
+    seen = np.flatnonzero(np.isfinite(hist).any(axis=0))
+    return int(seen[0]) if seen.size else int(hist.shape[1])
+
+
+def scale_history(history) -> np.ndarray:
+    """The finite suffix of a window history: what the MASE scale is
+    computed on (the pre-2026-12-01 window history, so MASE is unchanged)."""
+    h = np.asarray(history, dtype=np.float64)
+    h2 = h.reshape(1, -1) if h.ndim == 1 else h
+    out = h2[:, _finite_suffix(h2):]
+    return out[0] if h.ndim == 1 else out
+
+
 def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_channels: int,
                  min_history: int = PUBLIC_MIN_FINITE_HISTORY) -> tuple[dict | None, str | None]:
     """One drawn window from its ``(C, L)`` series: ``(window, None)`` or
@@ -360,7 +426,11 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
 
     Owner 2026-11-30: the target keeps its missing points (the scorers mask
     them) and the history is its finite suffix at whatever length it has, as
-    long as it holds ``min_history`` points (one model patch)."""
+    long as it holds ``min_history`` points (one model patch).
+
+    Owner 2026-12-01: that rule still decides the drop, but a kept window
+    carries its whole history (NaN included, leading all-missing columns
+    trimmed); the scorer masks the missing points."""
     a = np.asarray(series, dtype=np.float64)
     a = a.reshape(1, -1) if a.ndim == 1 else a
     cut, h = int(w["cut"]), int(w["h"])
@@ -392,10 +462,15 @@ def build_window(series: np.ndarray, w: Mapping, *, block_hash: str | None, max_
     seen = np.isfinite(tgt)
     if not seen.any():
         return None, "public_nonfinite_target"
-    hist = hist[:, _finite_suffix(hist):]
-    if hist.shape[1] < int(min_history):
+    if hist.shape[1] - _finite_suffix(hist) < int(min_history):
         return None, "public_short_history"
-    if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any():
+    hist = hist[:, _first_observed(hist):]
+    # owner 2026-12-28: "no scale" is lane D's one zero-target rule (all
+    # zero, or all float32 denormals: target_has_scale) on every channel.
+    from ..eval.lane_d_scorer import target_has_scale
+
+    if not (np.where(seen, np.abs(tgt), 0.0).sum(axis=1) > 0).any() \
+            or not target_has_scale(tgt).any():
         return None, "public_no_scale"
     uni = hist.shape[0] == 1
     return {**base, "history": hist[0].copy() if uni else hist.copy(),
@@ -501,7 +576,8 @@ def score_public_windows(windows: list[dict], forecasts: Mapping[str, Mapping]) 
             if w["window_id"] not in fc:
                 raise ValueError(f"{dg}: no forecast for public window {w['window_id']}")
             crps, mase = score_window(np.asarray(fc[w["window_id"]], dtype=np.float64),
-                                      w["target"], w["history"], int(w["seasonal_period"]))
+                                      w["target"], scale_history(w["history"]),
+                                      int(w["seasonal_period"]))
             per.setdefault(w["source"], []).append(
                 {"window_id": w["window_id"], "family": w["family"], "crps": float(crps),
                  "mase": float(mase)})
@@ -514,5 +590,5 @@ __all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_KEEP_EXTENSION",
            "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
            "PUBLIC_SEED_TAG", "PUBLIC_WINDOWS_PER_SOURCE", "build_window", "cell_of",
            "draw_public", "draw_series", "keep_public", "keep_quotas", "keep_record",
-           "pick_cut", "public_record", "public_seed", "read_public_windows", "series_band",
-           "score_public_windows", "seasonal_period", "series_slots"]
+           "pick_cut", "public_record", "public_seed", "read_public_windows", "scale_history",
+           "series_band", "score_public_windows", "seasonal_period", "series_slots"]

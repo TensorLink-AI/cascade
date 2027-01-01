@@ -313,7 +313,8 @@ def test_every_lane_renders_from_published_fixtures(tmp_path):
     # lane C: targets, queue and the settlement records
     assert "● live" in _text(els, "lc-status")
     settle = _text(els, "lc-settle")
-    assert "lane_c/round-12135123300179706659.json" in settle and "no lane C record" in settle
+    # redesign 2026-12-18: visible copy names lane C "market fine-tuning"
+    assert "lane_c/round-12135123300179706659.json" in settle and "no market fine-tuning record" in settle
     # lane D: throne, entries, settlements
     throne = _text(els, "ld-throne")
     for want in ("● open", "the house", "2.75%", "3.00%", "1.00%", "32 settlements", "50%",
@@ -351,11 +352,13 @@ def test_nothing_published_renders_every_empty_state(tmp_path):
 
     fx = _bucket(v2_from=1000, block=50_000, lane_b=False)
     els = _render(fx, LANE_CALLS, tmp_path)
-    assert "No lane B queue published" in _text(els, "lb-queue")
-    assert "Lane C not live" in _text(els, "lc-settle")
-    assert "Lane D not live" in _text(els, "ld-throne")
-    assert "No lane D entries" in _text(els, "ld-queue")
-    assert "No lane D settlements" in _text(els, "ld-settle")
+    # redesign 2026-12-18: visible copy names lanes B/C/D "model design",
+    # "market fine-tuning" and "model training"
+    assert "No model design queue published" in _text(els, "lb-queue")
+    assert "Market fine-tuning not live" in _text(els, "lc-settle")
+    assert "Model training not live" in _text(els, "ld-throne")
+    assert "No model training entries" in _text(els, "ld-queue")
+    assert "No model training settlements" in _text(els, "ld-settle")
     for panel in ("ld-throne", "ld-queue", "ld-settle", "lb-queue", "lc-settle"):
         assert "undefined" not in _text(els, panel) and "NaN" not in _text(els, panel), panel
 

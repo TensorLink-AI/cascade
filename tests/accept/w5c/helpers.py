@@ -201,8 +201,15 @@ def fixture_key(name: str):
     return keypair_class().create_from_uri(f"//w5c-{name}")
 
 
-def entry(name: str, *, reveal_ts: int, ready_block: int = ARM_BLOCK + 40,
-          reveal_block: int = ARM_BLOCK + 60) -> dict:
+def entry(name: str, *, reveal_ts: int, ready_block: int | None = None,
+          reveal_block: int | None = None) -> dict:
+    # owner 2026-12-03: entries revealed in the same settlement period share a
+    # cohort, so a fixture's reveal block follows its reveal time (12 s blocks
+    # from T0); T_A / T_B / T_C (a day apart) are in different periods
+    if reveal_block is None:
+        reveal_block = ARM_BLOCK + 60 + (int(reveal_ts) - T0) // 12
+    if ready_block is None:
+        ready_block = int(reveal_block) - 20
     return {"hotkey": fixture_key(name).ss58_address, "digest": digest(f"w5c {name}"),
             "context": 4096, "coldkey_at_ready": fixture_key(f"{name}-cold").ss58_address,
             "ready_block": int(ready_block), "reveal_block": int(reveal_block),

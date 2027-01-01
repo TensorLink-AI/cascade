@@ -955,6 +955,16 @@ def v2_index_fields(receipt) -> dict:
             if r.get("targets"):
                 # DEC-CA-0059 multi-target leg: one row per declared target
                 v["targets"] = list(r["targets"])
+            if r.get("track") == "arch":
+                # owner 2026-12-24 "is the miner cli clear why ppl fail": the
+                # signed arch row's halves, so the dashboard can say why
+                # (display only; the signed row is unchanged)
+                v.update(track="arch", live_gain=_finite(r.get("live_gain")),
+                         public_gain=_finite(r.get("public_gain")),
+                         public_lcb=_finite((r.get("public_lcbs") or {}).get("public")),
+                         guard_reason=str(r.get("guard_reason") or "") or None,
+                         inconclusive=str(r.get("inconclusive") or "") or None,
+                         n_live=r.get("n_live"), n_public=r.get("n_public"))
             vs.append(v)
         out["lane_b_verdicts"] = vs
         # owner 2026-11-25: which domain evals each generator ACTUALLY improved,
