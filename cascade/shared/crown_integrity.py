@@ -52,7 +52,15 @@ never charged; the entry stays open for a later settlement, at most
 inconclusive > block > confirm > pass. Only ENFORCED mechanisms set the
 disposition; every computed mechanism sets the would-be disposition
 (``would``). Nothing here fails open: an error computing an enforced
-mechanism is INCONCLUSIVE (:data:`FAILURES`), never a pass.
+mechanism is INCONCLUSIVE (:data:`FAILURES`), never a pass. Go/no-go
+2027-01-01 (fail closed): every measure is read through an allow-list, so a
+record that is absent, empty, missing a key, non-finite or of a status the
+check does not name is NOT COMPUTED (INCONCLUSIVE), never a pass and never
+a charged block: the real-data guard decides only ``judged`` (its LCB) and
+``too_few`` (a pass, :data:`REAL_GUARD_DECIDED`); an empty advantage record
+is inconclusive, not ``advantage_action``; a confirmation without a finite
+LCB / point is unavailable, not failed; an unknown action is inconclusive
+under enforce (:func:`enforced_action`).
 
 OPERATIONAL FAILURES (:data:`FAILURES`): one deterministic disposition per
 class, ``retry`` (ours: uncharged, the same predetermined draw re-run, up to
@@ -346,12 +354,32 @@ def coverage_problems(cov: Mapping | None, c: IntegrityConfig) -> list[str]:
     return out
 
 
+def _num(v) -> float | None:
+    """``v`` as a finite float, else None (a bool, a string, NaN, inf: None)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, np.floating, np.integer)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
 def exposure_problems(exp: Mapping | None, c: IntegrityConfig) -> list[str]:
-    if not exp:
+    """Fail closed (go/no-go 2027-01-01): a record without a finite ``max``
+    for BOTH keys, or over no kept copy (``argmax`` None), is not computed
+    (INCONCLUSIVE), never a 0.0 share that passes."""
+    if not isinstance(exp, Mapping) or not exp:
         return ["exposure not computed"]
+    gaps = []
+    for key in ("source", "cluster"):
+        x = exp.get(key)
+        if not isinstance(x, Mapping) or _num(x.get("max")) is None:
+            gaps.append(f"exposure {key} not computed")
+        elif x.get("argmax") is None:
+            gaps.append(f"exposure {key}: no kept copy")
+    if gaps:
+        return gaps
     out = []
     for key, cap in (("source", c.max_source_copy_share), ("cluster", c.max_cluster_copy_share)):
-        m = float((exp.get(key) or {}).get("max") or 0.0)
+        m = float(exp[key]["max"])
         if m > float(cap):
             out.append(f"one {key} holds {m:.3f} of the kept copies / parents > {cap}")
     return out
@@ -363,13 +391,20 @@ def lofo_problems(rec: Mapping | None, *, bar: float, c: IntegrityConfig
     ``confidence``, ``drop``. A record that could not compute every drop is
     ``compute_failure`` (reasons)."""
     kinds: dict[str, list[str]] = {"point_reversal": [], "confidence": [], "drop": []}
-    if not rec or rec.get("error") or rec.get("errors"):
+    if not isinstance(rec, Mapping) or not rec or rec.get("error") or rec.get("errors"):
         return kinds, [f"lofo not computed ({(rec or {}).get('error') or 'drop errors'})"]
-    base = rec.get("base_lcb")
+    by = rec.get("by_group")
+    if not isinstance(by, Mapping) or not by:
+        # fail closed (go/no-go 2027-01-01): no drop computed is not a pass
+        return kinds, ["lofo not computed (no group dropped)"]
+    base = _num(rec.get("base_lcb"))
+    if c.lofo_max_drop_frac > 0 and base is None:
+        return kinds, ["lofo not computed (no finite base LCB for the drop fraction)"]
     pts = rec.get("by_group_point") or {}
-    for g, lcb in sorted((rec.get("by_group") or {}).items()):
-        p = pts.get(g)
+    for g, lcb_ in sorted(by.items()):
+        lcb, p = _num(lcb_), _num(pts.get(g))
         if lcb is None or p is None:
+            # None / NaN / inf: every comparison below would be False (a pass)
             return kinds, [f"lofo drop {g} not computed"]
         if p <= 0.0 or p < float(bar):
             kinds["point_reversal"].append(g)
@@ -381,16 +416,38 @@ def lofo_problems(rec: Mapping | None, *, bar: float, c: IntegrityConfig
     return kinds, []
 
 
-def advantage_problems(adv: Mapping | None, c: IntegrityConfig) -> list[str]:
-    if not adv:
+def _advantage_gaps(adv) -> list[str]:
+    """Why an advantage record is NOT COMPUTED (go/no-go 2027-01-01): absent,
+    empty, a key missing, or a share max that is not a finite number (no
+    positive combined edge to decompose on a clearing verdict included)."""
+    if not isinstance(adv, Mapping) or not adv:
         return ["advantage not computed"]
+    return [f"advantage {key} shares not computed" for key in ("source", "cluster")
+            if not isinstance(adv.get(key), Mapping) or _num(adv[key].get("max")) is None]
+
+
+def advantage_problems(adv: Mapping | None, c: IntegrityConfig) -> list[str]:
+    gaps = _advantage_gaps(adv)
+    if gaps:
+        return gaps
     out = []
     for key, cap in (("source", c.max_source_edge_share), ("cluster", c.max_cluster_edge_share)):
-        x = adv.get(key) or {}
-        m = x.get("max")
-        if m is not None and float(m) > float(cap):
-            out.append(f"one {key} contributes {float(m):.3f} of the combined edge > {cap}")
+        m = float(adv[key]["max"])
+        if m > float(cap):
+            out.append(f"one {key} contributes {m:.3f} of the combined edge > {cap}")
     return out
+
+
+def advantage_disposition(adv: Mapping | None, c: IntegrityConfig) -> tuple[list[str], str]:
+    """``(reasons, action)``: a record that is NOT COMPUTED (absent, empty,
+    no finite share) is INCONCLUSIVE (go/no-go 2027-01-01: an empty record
+    was charged as ``advantage_action``); a computed concentration takes
+    ``advantage_action``."""
+    gaps = _advantage_gaps(adv)
+    if gaps:
+        return gaps, INCONCLUSIVE
+    probs = advantage_problems(adv, c)
+    return probs, (c.advantage_action if probs else PASS)
 
 
 # ── the disposition ────────────────────────────────────────────────────────
@@ -400,18 +457,48 @@ def _worse(a: str, b: str) -> str:
     return a if _RANK[a] >= _RANK[b] else b
 
 
+# the real-data guard statuses that are NOT inconclusive (go/no-go
+# 2027-01-01, fail closed): ``judged`` is decided by its LCB; ``too_few``
+# passes (the guard's own rule: fewer clusters than the floor is never a
+# block; OPEN owner decision whether it should be inconclusive instead).
+# EVERY other status (no_raw_parents, reference_unscored, unscored, error,
+# not_computed, None, anything added later) is INCONCLUSIVE, never a pass.
+REAL_GUARD_DECIDED = ("judged", "too_few")
+
+
 def real_guard_problems(rec: Mapping | None) -> tuple[list[str], str]:
     """``(reasons, action)`` of one model's real-data guard record
-    (:func:`cascade.shared.disguise_real_guard.real_guard`)."""
-    if not rec or rec.get("status") in (None, "unscored", "error"):
-        return [f"real-data guard not computed ({(rec or {}).get('status') or 'none'})"], \
-            INCONCLUSIVE
-    if rec.get("status") == "too_few":
+    (:func:`cascade.shared.disguise_real_guard.real_guard`, or a top-level
+    status of :func:`cascade.validator.lane_d_real_guard.real_guard_records`
+    / lane B's ``real_guard`` record). An allow-list, never a deny-list
+    (:data:`REAL_GUARD_DECIDED`): a status it does not name is INCONCLUSIVE;
+    a ``judged`` record without a finite LCB or a boolean ``would_block`` is
+    INCONCLUSIVE too."""
+    st = rec.get("status") if isinstance(rec, Mapping) else None
+    if st not in REAL_GUARD_DECIDED:
+        return [f"real-data guard not computed ({st or 'none'})"], INCONCLUSIVE
+    if st == "too_few":
         return [], PASS                                   # never a block (the guard's rule)
-    if rec.get("would_block"):
-        return [f"real-data guard LCB {float(rec.get('lcb') or 0):.4f} > tau "
-                f"{rec.get('tau')}"], BLOCK
+    lcb, wb = _num(rec.get("lcb")), rec.get("would_block")
+    if lcb is None or not isinstance(wb, bool):
+        return ["real-data guard not computed (judged without a finite LCB / would_block)"], \
+            INCONCLUSIVE
+    if wb:
+        return [f"real-data guard LCB {lcb:.4f} > tau {rec.get('tau')}"], BLOCK
     return [], PASS
+
+
+def enforced_action(act, *, enforced: bool) -> str:
+    """A lane's action from an assessment's ``action`` (go/no-go 2027-01-01,
+    fail closed): ``pass`` / ``block`` / ``inconclusive`` as they are; an
+    unresolved ``confirm`` INCONCLUSIVE; anything else (absent, unknown) is
+    INCONCLUSIVE when a mechanism is enforced at the settlement, else
+    ``pass`` (nothing enforced acts)."""
+    if act in (PASS, BLOCK, INCONCLUSIVE):
+        return str(act)
+    if act == CONFIRM:
+        return INCONCLUSIVE
+    return INCONCLUSIVE if enforced else PASS
 
 
 def assess(c: IntegrityConfig, *, settlement: int | None, bar: float, passed: bool,
@@ -461,9 +548,8 @@ def assess(c: IntegrityConfig, *, settlement: int | None, bar: float, passed: bo
         if not passed:
             put("advantage", [], PASS, na=True)
         else:
-            probs = advantage_problems(advantage, c)
-            put("advantage", probs, INCONCLUSIVE if probs and advantage is None
-                else c.advantage_action)
+            probs, act = advantage_disposition(advantage, c)
+            put("advantage", probs, act)
     if c.real_guard_mode != "off":
         if not passed:
             put("real_guard", [], PASS, na=True)
@@ -499,9 +585,13 @@ def confirm_outcome(c: IntegrityConfig, a: Mapping, *, settlement: int | None,
     elif int(confirm.get("groups") or 0) < int(c.confirm_min_groups):
         res.update(status="unavailable", why=f"{int(confirm.get('groups') or 0)} confirmation "
                    f"group(s) < {c.confirm_min_groups}", action=c.confirm_unavailable_action)
+    elif _num(confirm.get("lcb")) is None or _num(confirm.get("point")) is None:
+        # go/no-go 2027-01-01: a confirmation without a finite LCB / point did
+        # not run to a result: unavailable, never charged as a failed one
+        res.update(status="unavailable", why="no finite confirmation LCB / point",
+                   action=c.confirm_unavailable_action)
     else:
-        ok = (confirm.get("lcb") is not None and float(confirm["lcb"]) >= float(bar)
-              and float(confirm.get("point") or 0.0) > 0.0)
+        ok = float(confirm["lcb"]) >= float(bar) and float(confirm["point"]) > 0.0
         res.update(status="passed" if ok else "failed", lcb=confirm.get("lcb"),
                    point=confirm.get("point"), groups=int(confirm.get("groups") or 0),
                    action=PASS if ok else BLOCK)
@@ -623,9 +713,10 @@ def with_(c: IntegrityConfig, **kw) -> IntegrityConfig:
 
 
 __all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PARENTS_RULE", "CONFIRM_PREFIX",
-           "CONFIRM_TAG", "FAILURES", "check_confirm_parents",
+           "CONFIRM_TAG", "FAILURES", "REAL_GUARD_DECIDED", "check_confirm_parents",
            "INCONCLUSIVE", "IntegrityConfig", "MECHANISMS", "MODES", "PASS", "RETRY", "SCHEMA",
-           "advantage_problems", "assess", "real_guard_problems", "config_record", "confirm_outcome",
+           "advantage_disposition", "advantage_problems", "assess", "config_record",
+           "confirm_outcome", "enforced_action", "real_guard_problems",
            "coverage_problems", "edge_shares", "exposure", "exposure_problems",
            "failure_disposition", "integrity_problems", "lofo_problems", "of", "parse_integrity",
            "spare_ids", "spare_rank", "spare_series", "summary_line", "with_",
