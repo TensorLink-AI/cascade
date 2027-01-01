@@ -145,3 +145,7 @@ tests/unit/test_crown_integrity.py
 # public windows served beside the kept cut, never a share of the verdict's parents) (lane B)
 cascade/eval/lane_d_forecasts.py
 tests/unit/test_confirm_additional.py
+# Owner 2027-01-01 (leak fix): signed / miner-visible integrity reasons are typed codes only
+# (crown_integrity.public_reason); the index columns and the miner dashboard's lines (lane B)
+cascade/shared/v2_status.py
+cascade/miner/dashboard.py

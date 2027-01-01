@@ -277,8 +277,15 @@ def lane_b_arch_why(row: dict, *, bar: float | None = None,
     from its index row (owner 2026-12-24: miners must see why they fail)."""
     if row.get("passed"):
         return "passed"
+    integ = "integrity: "
+    if str(row.get("inconclusive") or "").startswith(integ):
+        # owner 2027-01-01: crown integrity's typed codes (never a group)
+        return f"not scored, crown integrity check ({row['inconclusive'][len(integ):]})"
     if row.get("inconclusive"):
         return f"not scored ({row['inconclusive']})"
+    if integ in str(row.get("guard_reason") or ""):
+        return ("blocked by the crown integrity check ("
+                f"{str(row['guard_reason']).split(integ, 1)[1]})")
     plcb = _as_float(row.get("public_lcb"))
     if row.get("guard_reason") and plcb is not None:
         limit = f", limit {_signed_pct(-tau_public)}" if tau_public is not None else ""
