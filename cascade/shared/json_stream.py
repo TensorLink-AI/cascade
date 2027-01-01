@@ -79,5 +79,47 @@ def text_equals_chunks(text: str, chunks) -> bool:
     return pos == len(text)
 
 
+def share_strings(k, v, memo: dict):
+    """``(k, v)`` with ``k``, a ``str`` ``v`` and the ``str`` items of a
+    ``list`` ``v`` replaced IN PLACE by the equal string already in ``memo``
+    (one parse's string table, :func:`shared_strings_hook`).
+
+    2027-01-01 (the lane D step's ``box_budget_exceeded``): the live 180 MB
+    lane D state holds 2.3M window-id strings of which 81k are distinct (each
+    lost entry keeps its frozen set); ``json.loads`` builds one ``str`` per
+    occurrence, so the parsed state was 248 MB held, 53 MB with equal strings
+    shared. Only object identity changes: every value is ``==`` to the one
+    ``json.loads`` builds, of the same type, so the serialisation, a digest
+    and everything read from it are the same. A list is walked only when its
+    first item is a ``str`` (the id lists); other lists are left as parsed."""
+    k = memo.setdefault(k, k)
+    t = type(v)
+    if t is str:
+        v = memo.setdefault(v, v)
+    elif t is list and v and type(v[0]) is str:
+        for i, x in enumerate(v):
+            if type(x) is str:
+                v[i] = memo.setdefault(x, x)
+    return k, v
+
+
+def shared_strings_hook():
+    """A fresh ``object_pairs_hook`` for ONE ``json.loads`` call: the same
+    object as the hook-less parse (``dict`` of the pairs in order, a repeated
+    key keeps its first position and its last value) with equal strings
+    shared (:func:`share_strings`). Use one hook per parse: its table lives as
+    long as the hook."""
+    memo: dict = {}
+
+    def hook(pairs):
+        out = {}
+        for k, v in pairs:
+            k, v = share_strings(k, v, memo)
+            out[k] = v
+        return out
+
+    return hook
+
+
 __all__ = ["DEFAULT_SEPARATORS", "iter_json", "iter_json_bytes", "sha256_of_chunks",
-           "text_equals_chunks"]
+           "share_strings", "shared_strings_hook", "text_equals_chunks"]

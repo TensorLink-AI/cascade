@@ -63,7 +63,7 @@ import sys
 from pathlib import Path
 
 from ..shared.atomic import write_chunks_atomic, write_text_atomic
-from ..shared.json_stream import sha256_of_chunks, text_equals_chunks
+from ..shared.json_stream import sha256_of_chunks, share_strings, text_equals_chunks
 from ..shared.marketcast_report import INFRA_DEFERRED, REPORT_ABSENT
 from . import lane_d_report
 
@@ -177,13 +177,17 @@ def _parse_object(raw: bytes | str, where) -> dict:
     """``raw`` as a JSON object, refusing bad UTF-8, bad JSON, NaN/Infinity,
     a non-object top level (``bad_json``) and a key repeated in any object at
     any depth (``duplicate_key``, checked while parsing). ``raw`` may be the
-    text already decoded from UTF-8."""
+    text already decoded from UTF-8. Equal strings share one object
+    (:func:`~cascade.shared.json_stream.share_strings`, 2027-01-01: the live
+    state's parsed size 248 -> 53 MB); the values are unchanged."""
+    memo: dict = {}
 
     def pairs_hook(pairs):
         out = {}
         for k, v in pairs:
             if k in out:
                 raise LaneDStateError("duplicate_key", f"{where}: key {k!r} repeats")
+            k, v = share_strings(k, v, memo)
             out[k] = v
         return out
 
