@@ -90,7 +90,9 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
     if not strata:
         draws = R.hidden_draws(salt, tag=f"{HIDDEN_TAG}:{lane}", block_hash=str(block_hash),
                                pool=pool, k=k, seeds=int(seeds))
-        return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws, **extra}, ""
+        return _with_confirm({"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws,
+                              **extra}, cfg, salt=salt, block_hash=block_hash, pool=pool,
+                             lane=lane, seeds=int(seeds)), ""
     try:
         strata = D.check_hidden_strata(list(strata), k)
     except ValueError as e:
@@ -107,7 +109,75 @@ def plan(cfg, *, block_hash: str, seeds: int, lane: str,
         _log.warning("disguise hidden strata (%s): %d of %d slot(s) fell back to \"any\" "
                      "(%s)", lane, sum(fell.values()), len(strata) * int(seeds),
                      ", ".join(f"{c} {n}" for c, n in sorted(fell.items())))
-    return {"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws, **extra}, ""
+    return _with_confirm({"private_dir": d, "registry_sha256": reg.sha256, "seeds": draws,
+                          **extra}, cfg, salt=salt, block_hash=block_hash, pool=pool, lane=lane,
+                         seeds=int(seeds)), ""
+
+
+def confirm_k(cfg) -> int:
+    """The confirmation draw's transforms (owner 2027-01-01, crown
+    integrity; 0 = no confirmation draw): ``[*.integrity] confirm_k`` when
+    its ``confirm_mode`` is not off."""
+    ic = getattr(cfg, "integrity", None)
+    if ic is None or getattr(ic, "confirm_mode", "off") == "off":
+        return 0
+    return int(getattr(ic, "confirm_k", 0) or 0)
+
+
+def _with_confirm(h: dict, cfg, *, salt: bytes, block_hash, pool, lane: str, seeds: int) -> dict:
+    """Owner 2027-01-01 (crown integrity, :mod:`cascade.shared.crown_integrity`
+    CONFIRMATION): with the confirmation armed (shadow or enforce) and one
+    verdict seed (never beside the multi-seed retro), one more seed, index
+    ``seeds``, of ``confirm_k`` main transforms drawn under its OWN HMAC tag
+    (``CONFIRM_TAG``): an independent draw, predetermined by the block hash
+    (an infra retry re-runs the same one). ``h["confirm_seed"]`` names it; it
+    is never a verdict seed (:func:`seed_count`, :func:`labels`). An old eval
+    host builds and scores it as one more seed."""
+    from .crown_integrity import CONFIRM_TAG
+
+    kc = confirm_k(cfg)
+    if kc <= 0 or int(seeds) != 1 or len(pool) < 1:
+        return h
+    kc = min(kc, len(pool))
+    t = f"{CONFIRM_TAG}:{lane}#0"
+    names = R.draw_transforms(salt, tag=t, block_hash=str(block_hash), pool=pool, k=kc)
+    conf = {"index": len(h["seeds"]), "seed": R.settlement_seed(salt, tag=t,
+                                                                block_hash=str(block_hash)),
+            "transforms": [{"name": n, "set": "main",
+                            "seed": R.transform_seed(salt, tag=t, block_hash=str(block_hash),
+                                                     name=n)} for n in names]}
+    return {**h, "seeds": [*h["seeds"], conf], "confirm_seed": int(conf["index"])}
+
+
+def confirm_seed(h: Mapping | None) -> int | None:
+    """The spec's confirmation seed index (None: no confirmation draw)."""
+    v = (h or {}).get("confirm_seed")
+    return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def verdict_seeds(h: Mapping | None) -> list[dict]:
+    """The spec's verdict seeds (every seed but the confirmation one)."""
+    c = confirm_seed(h)
+    return [s for s in (h or {}).get("seeds") or () if c is None or int(s["index"]) != c]
+
+
+def confirm_labels(h: Mapping | None) -> list[str]:
+    """The confirmation seed's copy labels (``h<index>.<j>``; [] when none)."""
+    c = confirm_seed(h)
+    if c is None:
+        return []
+    s = next((s for s in (h or {}).get("seeds") or () if int(s["index"]) == c), None)
+    return [D.hidden_label(c, j) for j in range(len((s or {}).get("transforms") or ()))]
+
+
+def transform_of_label(h: Mapping | None) -> dict[str, str]:
+    """``{label: transform name}`` over every seed (box and our eval host
+    only: names never leave them)."""
+    out = {}
+    for s in (h or {}).get("seeds") or ():
+        for j, t in enumerate(s.get("transforms") or ()):
+            out[D.hidden_label(int(s["index"]), j)] = str(t["name"])
+    return out
 
 
 def _pool_record(reg, salt: bytes, *, lane: str, pool) -> dict:
@@ -193,6 +263,10 @@ def check_spec(h) -> dict:
                 isinstance(n, str) and R.NAME_RE.match(n) and isinstance(t.get("seed"), str)
                 for n, t in zip(names, ts, strict=True)):
             raise ValueError("hidden spec transforms: {name, seed} each, names unique")
+    c = h.get("confirm_seed")
+    if c is not None and (not isinstance(c, int) or isinstance(c, bool) or c != len(seeds) - 1
+                          or len(seeds) < 2):
+        raise ValueError("hidden spec confirm_seed must be the last seed's index")
     p = h.get("pool")
     if p is not None:
         c = p.get("commitment") if isinstance(p, dict) else None
@@ -204,12 +278,14 @@ def check_spec(h) -> dict:
 
 
 def seed_count(h: Mapping | None) -> int:
-    return len((h or {}).get("seeds") or ())
+    """The spec's VERDICT seeds (the confirmation seed is not one)."""
+    return len(verdict_seeds(h))
 
 
 def labels(h: Mapping | None) -> list[str]:
-    """Every hidden copy label a spec asks for, seed by seed."""
-    return [D.hidden_label(int(s["index"]), j) for s in (h or {}).get("seeds") or ()
+    """Every VERDICT hidden copy label a spec asks for, seed by seed (the
+    confirmation seed's: :func:`confirm_labels`)."""
+    return [D.hidden_label(int(s["index"]), j) for s in verdict_seeds(h)
             for j in range(len(s.get("transforms") or ()))]
 
 
@@ -272,5 +348,6 @@ def _build(parents, h, *, copy_id, horizon_of, max_history, min_finite_history, 
     return out
 
 
-__all__ = ["HIDDEN_TAG", "HiddenBuildError", "build", "check_spec", "commitment", "labels", "plan",
-           "pool_of", "scrub", "seed_count"]
+__all__ = ["HIDDEN_TAG", "HiddenBuildError", "build", "check_spec", "commitment",
+           "confirm_k", "confirm_labels", "confirm_seed", "labels", "plan", "pool_of", "scrub",
+           "seed_count", "transform_of_label", "verdict_seeds"]

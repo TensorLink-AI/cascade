@@ -189,16 +189,30 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     # one share, each hidden transform one share), so every group gets its
     # fair part of the parents
     order = family_order(fams)
-    seeds_h = list((hidden or {}).get("seeds") or [])
+    from ..shared import disguise_hidden as HDc
+
+    seeds_h = HDc.verdict_seeds(hidden)
     n_hid = len(seeds_h[0].get("transforms") or ()) if seeds_h else 0
-    shares = len(order) + int(n_hid)
+    # owner 2027-01-01 (crown integrity): the confirmation seed's transforms
+    # take their OWN shares of the parents (disjoint from the verdict's)
+    cs = HDc.confirm_seed(hidden)
+    conf = next((x for x in (hidden or {}).get("seeds") or () if cs is not None
+                 and int(x["index"]) == cs), None)
+    n_conf = len((conf or {}).get("transforms") or ())
+    shares = len(order) + int(n_hid) + int(n_conf)
     if shares <= 0:
         return []
     dealt: dict[str, list] = {f: [] for f in order}
     hid_parents: list = []
+    conf_parents: list = []
     for i, p in enumerate(parents):
         j = i % shares
-        (dealt[order[j]] if j < len(order) else hid_parents).append(p)
+        if j < len(order):
+            dealt[order[j]].append(p)
+        elif j < len(order) + int(n_hid):
+            hid_parents.append(p)
+        else:
+            conf_parents.append(p)
     for f in order:
         got = augment_windows(dealt[f], cands, block_hash=str(block_hash),
                               settlement=int(settlement), families=(f,), horizon=horizon,
@@ -213,11 +227,24 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
         from .augment import _series_id as aug_series_id
         from .stats import window_h
 
-        out += HD.build(parents, hidden, copy_id=lambda pid, lab: f"{HALF}|{pid}|{lab}",
-                        horizon_of=lambda w: window_h(w, horizon), max_history=None,
-                        min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
-                        dataset_key=dataset_key, series_id=aug_series_id,
-                        per_transform=0 if cap is None else int(cap))
+        verdict = {k: v for k, v in hidden.items() if k != "confirm_seed"}
+        verdict["seeds"] = list(seeds_h)
+        kw = {"horizon_of": lambda w: window_h(w, horizon), "max_history": None,
+              "min_finite_history": MIN_FINITE_HISTORY, "max_draws": MAX_DRAWS,
+              "dataset_key": dataset_key, "series_id": aug_series_id,
+              "per_transform": 0 if cap is None else int(cap)}
+        out += HD.build(parents, verdict, copy_id=lambda pid, lab: f"{HALF}|{pid}|{lab}", **kw)
+        if conf is not None and conf_parents:
+            # the confirmation copies: opaque labels c<j> (never a verdict group)
+            from ..shared.crown_integrity import CONFIRM_PREFIX
+
+            got = HD.build(conf_parents, {**verdict, "seeds": [{**conf, "index": 0}]},
+                           copy_id=lambda pid, lab: f"{HALF}|{pid}|{lab}", **kw)
+            for w in got:
+                lab = f"{CONFIRM_PREFIX}{str(w['aug_family']).split('.', 1)[1]}"
+                w["aug_family"] = lab
+                w["window_id"] = f"{HALF}|{w['parent']}|{lab}"
+            out += got
     return out
 
 
@@ -309,7 +336,22 @@ def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed:
     correction; ``None`` = ``alpha``): the level of the combined (crown)
     ``lcb`` only, from the same replicates; ``pub_lcb`` (the public guard)
     keeps ``alpha``. The retro replay never passes it."""
-    from .stats import joint_boot, studentised_lcb
+    from .stats import studentised_lcb
+
+    t, T, tl = _combined(live, fams, w=w, B=B, seed=seed)
+    pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public")
+    ca = alpha if crown_alpha is None else crown_alpha
+    return {"lcb": studentised_lcb(t, T, ca), "point": float(t),
+            "pub_lcb": studentised_lcb(pt, PT, alpha), "pub_point": float(pt),
+            "live_point": float(tl), "by_family": by}
+
+
+def _combined(live, fams: Mapping, *, w: float, B: int, seed: str
+              ) -> tuple[float, np.ndarray, float]:
+    """``(point, (B,) replicates, live point)`` of the combined ``(1 - w)
+    live + w disguised`` statistic (:func:`disguised_stat`): the live half one
+    draw, then the families one joint draw."""
+    from .stats import joint_boot
 
     names = sorted(f for f, h in fams.items() if h.x.size)
     if not names:
@@ -332,11 +374,195 @@ def disguised_stat(live, fams: Mapping, *, w: float, alpha: float, B: int, seed:
     Tp = np.mean(np.stack([Tm for _m, Tm in res]), axis=0)
     t = (1.0 - w) * tl + w * tp
     T = (1.0 - w) * np.asarray(Tl, dtype=np.float64) + w * Tp
-    pt, PT, by = _fam_replicates(fams, B=B, seed=seed + "|public")
+    return t, T, tl
+
+
+def lofo_stat(live, fams: Mapping, *, w: float, alpha: float, seed: str, bar: float,
+              crown_alpha: float | None = None) -> dict:
+    """Owner 2027-01-01 (record only, :func:`cascade.shared.disguise_diag.
+    lofo`): the combined (crown) LCB of :func:`disguised_stat` with each
+    copy group left out in turn, the live half kept, at
+    :data:`~cascade.shared.disguise_diag.DIAG_B` replicates (one seed for
+    every drop and the base). Never raises."""
+    from ..shared import disguise_diag as DG
+    from .stats import studentised_lcb
+
     ca = alpha if crown_alpha is None else crown_alpha
-    return {"lcb": studentised_lcb(t, T, ca), "point": float(t),
-            "pub_lcb": studentised_lcb(pt, PT, alpha), "pub_point": float(pt),
-            "live_point": float(tl), "by_family": by}
+    names = sorted(f for f, h in fams.items() if h.x.size)
+
+    def lcb(kept):
+        t, T, _tl = _combined(live, {f: fams[f] for f in kept}, w=w, B=DG.DIAG_B,
+                              seed=f"{seed}|lofo")
+        return studentised_lcb(t, T, ca), float(t)
+
+    return DG.lofo(names, lcb, bar=bar, base=lambda: lcb(names))
+
+
+def job_coverage(windows: Sequence[Mapping], fams: Mapping, groups: Sequence[str], *,
+                 horizon: int | None) -> dict:
+    """Owner 2027-01-01 (record only, :func:`cascade.shared.disguise_diag.
+    coverage`): per group the copies built (``valid``) and the copies the
+    verdict scored (``retained``: lane B never equalises, the scorer drops a
+    copy with no target scale), their parents, dataset clusters and
+    horizons. Never raises."""
+    from ..shared import disguise_diag as DG
+
+    try:
+        built, kept = _group_rows(windows, fams, groups, horizon=horizon)
+        return DG.coverage(built, kept, groups, equalised=False)
+    except Exception as e:  # noqa: BLE001 — record only
+        return {"error": f"{type(e).__name__}"}
+
+
+def _group_rows(windows: Sequence[Mapping], fams: Mapping, groups: Sequence[str], *,
+                horizon: int | None) -> tuple[dict, dict]:
+    """``(built, kept)`` copy rows per group (``parent``, ``source``,
+    ``cluster`` the statistic's dataset cluster, ``band`` the horizon) for
+    the coverage and exposure checks; ``kept`` = the scored copies (the
+    scorer drops a copy with no target scale, so kept rows are the first
+    ``n`` built ones with the statistic's own clusters)."""
+    from .stats import window_h
+
+    built: dict[str, list] = {}
+    for w in windows:
+        g = SD.group_of(str(w.get("aug_family")))
+        try:
+            h = window_h(w, horizon)
+        except Exception:  # noqa: BLE001 — record only
+            h = None
+        built.setdefault(g, []).append({"parent": w.get("parent"),
+                                        "source": str(w.get("source") or ""),
+                                        # the statistic's public cluster (stats.score_half)
+                                        "cluster": f"{w.get('source') or ''}|"
+                                                   f"{w.get('family', '')}",
+                                        "band": None if h is None else f"h{int(h)}"})
+    kept = {}
+    for g in groups:
+        hs = fams.get(g)
+        n = 0 if hs is None else int(np.asarray(hs.x).size)
+        rows = list(built.get(g) or ())
+        if hs is not None and len(hs.clusters) == n and len(rows) >= n:
+            rows = [{**r, "cluster": str(c)} for r, c in zip(rows[:n], hs.clusters,
+                                                              strict=True)]
+        kept[g] = rows[:n]
+    return built, kept
+
+
+def advantage(live, fams: Mapping, kept: Mapping, *, w: float) -> dict:
+    """Owner 2027-01-01 (crown integrity, winning-advantage concentration):
+    the combined point ``(1 - w) mean(live) + w mean_g mean(g)`` decomposed
+    by SOURCE (live rows: ``live``; copies: their source) and by CLUSTER
+    (``live|<cluster>`` / ``dis|<dataset cluster>``)."""
+    from ..shared.crown_integrity import edge_shares
+
+    names = sorted(f for f, h in fams.items() if h.x.size)
+    a, x, src, cl = [], [], [], []
+    lx = np.asarray(live.x, dtype=np.float64)
+    a += [(1.0 - float(w)) / max(lx.size, 1)] * int(lx.size)
+    x += lx.tolist()
+    src += ["live"] * int(lx.size)
+    cl += [f"live|{c}" for c in live.clusters]
+    for g in names:
+        gx = np.asarray(fams[g].x, dtype=np.float64)
+        rows = list(kept.get(g) or ())
+        a += [float(w) / (len(names) * gx.size)] * int(gx.size)
+        x += gx.tolist()
+        src += [str((rows[i] if i < len(rows) else {}).get("source") or "?")
+                for i in range(gx.size)]
+        cl += [f"dis|{c}" for c in fams[g].clusters]
+    return {"source": edge_shares(np.asarray(a), np.asarray(x), src),
+            "cluster": edge_shares(np.asarray(a), np.asarray(x), cl)}
+
+
+def integrity_assess(cfg, *, live, fams: Mapping, windows: Sequence[Mapping], idx, fc_bar,
+                     fc_ent, fc_ref, groups: Sequence[str], verdict, settlement: int, terms,
+                     horizon: int | None, seed: str, crown_alpha_: float | None,
+                     confirm_same: Mapping | None) -> dict:
+    """Owner 2027-01-01 (:mod:`cascade.shared.crown_integrity`): one lane B
+    verdict's crown-integrity assessment: coverage + exposure of the kept
+    copies, LOFO (the crown LCB with each group left out, live half kept)
+    and the advantage shares of a clearing verdict, and, when the
+    disposition asks for it, the CONFIRMATION: the combined statistic on
+    the job's confirmation copies (labels ``c<j>``: their own HMAC draw,
+    parents disjoint from the verdict's, forecast in the same pod run), the
+    confirmation groups that reuse an implicated transform left out
+    (``confirm_same``: verdict label -> confirmation labels of the same
+    transform). Raises nothing an enforced check could turn into a pass:
+    the caller maps an exception to ``compute_failure`` (inconclusive)."""
+    from ..shared import crown_integrity as CI
+    from ..shared import disguise_diag as DG
+
+    ic = CI.of(cfg)
+    bar = max(float(cfg.disguise_margin), float(terms.gain_margin))
+    built, kept = _group_rows(windows, fams, groups, horizon=horizon)
+    cov = DG.coverage(built, kept, groups, equalised=False)
+    exp = CI.exposure([r for g in groups for r in kept.get(g) or ()])
+    passed = bool(verdict is not None and verdict.passed)
+    lofo = adv = None
+    if passed and ic.lofo_mode != "off":
+        lofo = lofo_stat(live, fams, w=cfg.public_weight, alpha=terms.alpha,
+                         seed=f"{seed}|integrity-lofo", bar=bar, crown_alpha=crown_alpha_)
+    if passed and ic.advantage_mode != "off":
+        adv = advantage(live, fams, kept, w=cfg.public_weight)
+    a = CI.assess(ic, settlement=settlement, bar=bar, passed=passed, coverage=cov,
+                  exposure_=exp, lofo=lofo, advantage=adv)
+    a["measures"] = {"coverage": cov, "exposure": exp, "lofo": lofo, "advantage": adv}
+    if CI.CONFIRM not in (a["action"], a["would"]):
+        return a
+    conf = None
+    try:
+        labs = sorted({str(w.get("aug_family")) for w in windows
+                       if str(w.get("aug_family")).startswith(CI.CONFIRM_PREFIX)})
+        drop = {c for g in a["implicated"] for c in (confirm_same or {}).get(g, ())}
+        keep = [c for c in labs if c not in drop]
+        cf = family_halves(windows, idx, fc_bar, fc_ent, fc_ref, cfg=cfg, horizon=horizon,
+                           families=keep)
+        cf = {g: h for g, h in cf.items() if int(h.x.size) >= int(ic.confirm_min_per_group)}
+        if not cf:
+            conf = {"error": f"no confirmation group with >= {ic.confirm_min_per_group} "
+                             f"copies ({len(labs)} built, {len(drop)} implicated)",
+                    "groups": 0}
+        else:
+            st = disguised_stat(live, cf, w=cfg.public_weight, alpha=terms.alpha,
+                                B=terms.bootstrap_B, seed=f"{seed}|integrity-confirm",
+                                crown_alpha=crown_alpha_)
+            conf = {"lcb": float(st["lcb"]), "point": float(st["point"]), "groups": len(cf),
+                    "excluded": sorted(drop), "by_group": {g: int(h.x.size)
+                                                           for g, h in sorted(cf.items())}}
+    except Exception as e:  # noqa: BLE001 — unavailable (the failure table), never a pass
+        conf = {"error": f"{type(e).__name__}"}
+    out = CI.confirm_outcome(ic, a, settlement=settlement, confirm=conf, bar=bar)
+    out["measures"] = a["measures"]
+    return out
+
+
+def apply_integrity(verdict, a: Mapping, *, prior_inconclusive: int, cap: int):
+    """``(verdict, code)``: the assessment's action applied to a lane B rule
+    verdict (enforce only; the caller passes ``a["action"]``'s record):
+    ``pass`` keeps it; ``block`` makes it a fail (the entry's loss on the
+    merits; the frozen ``passed => LCB >= margin`` holds trivially);
+    ``inconclusive`` an inconclusive row (never crowned, never charged, the
+    entry stays open for a later settlement) up to ``cap`` times for the
+    entry, then a ``block`` (a conclusive no-crown)."""
+    from dataclasses import replace as _rep
+
+    from ..shared import crown_integrity as CI
+    from .stats import Verdict
+
+    act = a.get("action")
+    why = "; ".join(a.get("reasons") or []) or str((a.get("confirm") or {}).get("why") or "")
+    if act == CI.INCONCLUSIVE and int(prior_inconclusive) + 1 > int(cap):
+        act, why = CI.BLOCK, f"inconclusive cap {int(cap)} reached ({why})"
+    if act == CI.BLOCK:
+        g = f"integrity: {why}"[:300]
+        return _rep(verdict, passed=False, guard_reason=(f"{verdict.guard_reason}; {g}"
+                                                         if verdict.guard_reason else g)), \
+            "integrity_block"
+    if act == CI.INCONCLUSIVE:
+        return Verdict(False, None, None, None, None, verdict.n_live, verdict.n_live_clusters,
+                       verdict.n_public, f"integrity: {why}"[:300], "",
+                       verdict.bar_faults), "integrity_inconclusive"
+    return verdict, ""
 
 
 def SD_seed(s: str) -> int:

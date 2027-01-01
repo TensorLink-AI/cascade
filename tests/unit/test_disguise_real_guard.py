@@ -450,7 +450,9 @@ def test_lane_d_defaults_off_shadow_parses_and_enforce_is_refused():
             disguise_real_guard_tau=0.1)
     assert (s.disguise_real_guard, s.disguise_real_guard_k, s.disguise_real_guard_tau) == (
         "shadow", 50, 0.1)
-    with pytest.raises(ValueError, match="frozen 09f19baa"):
+    # owner 2027-01-01: lane D enforces the guard through [lane_d.integrity]
+    # real_guard_mode (a folded gate regression the frozen checkers accept)
+    with pytest.raises(ValueError, match="real_guard_mode"):
         _ld(disguise_real_guard="enforce")
     for bad in ({"disguise_real_guard": "on"}, {"disguise_real_guard_k": 0},
                 {"disguise_real_guard_tau": 2.0}):

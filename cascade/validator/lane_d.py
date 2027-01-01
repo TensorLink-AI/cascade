@@ -987,6 +987,101 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     return {**record, "results": [by_dg[c["digest"]] for c in _ranked(cands)]}, outcomes
 
 
+def _integrity_on(cfg) -> bool:
+    from ..shared.crown_integrity import of
+
+    return of(cfg).on()
+
+
+INTEGRITY_BLOCK_FOLD = {"folded": {"crps": -1.0, "mase": -1.0}}
+
+
+def _merge_folds(aug: dict | None, folds: dict) -> dict:
+    """The aug guard's folds and crown integrity's, per digest: a hold
+    (``None``) wins, else the elementwise minimum."""
+    out = dict(aug or {})
+    for dg, f in folds.items():
+        prev = out.get(dg, {})
+        if f is None or (dg in out and prev is None):
+            out[dg] = None
+        elif not prev:
+            out[dg] = f
+        else:
+            out[dg] = {"folded": {m: min(float(prev["folded"][m]), float(f["folded"][m]))
+                                  for m in ("crps", "mase")}}
+    return out
+
+
+def _integrity_folds(cfg, state, candidates, judged, pub, public_scores, crown_bar, boundary,
+                     block_hash, state_path) -> tuple[dict, dict[str, int], set[str]]:
+    """Owner 2027-01-01: crown integrity's gate folds for this settlement's
+    fresh clears: ``({digest: None (hold) | block fold}, {digest: hold
+    count}``; the records are written beside the state and logged. An
+    enforced mechanism that could not be computed is inconclusive (the
+    failure table), never a pass; the ``inconclusive_cap``-th inconclusive
+    of an entry is a block (a conclusive no-crown)."""
+    from ..shared import crown_integrity as CI
+    from . import lane_d_disguise as disguise
+
+    ic = CI.of(cfg)
+    folds: dict = {}
+    # a held clear an integrity block marked (the gate could not sign it then)
+    for c in candidates:
+        if c.get("held") and (state["entries"].get(c["digest"]) or {}).get("integrity_block"):
+            folds[c["digest"]] = dict(INTEGRITY_BLOCK_FOLD)
+    fresh = [c for c in candidates if not c.get("held") and not c.get("house")]
+    if not fresh:
+        return folds, {}, set()
+    try:
+        guard = None
+        if ic.real_guard_mode != "off":
+            # owner 2027-01-01: the #1166 real-data guard, enforced here
+            from .lane_d_real_guard import real_guard_records
+
+            guard = real_guard_records(judged=judged, dpub=pub,
+                                       dis_in=(public_scores or {}).get("disguise"),
+                                       public_scores=public_scores, cfg=cfg,
+                                       king_d=str(state["king"]["digest"]),
+                                       block_hash=block_hash, boundary=int(boundary))
+        recs = disguise.integrity_assessments(
+            judged=judged, dpub=pub, dis_in=(public_scores or {}).get("disguise"), cfg=cfg,
+            crown_bar=float(crown_bar), boundary=int(boundary), block_hash=str(block_hash),
+            digests=[c["digest"] for c in fresh], real_guard=guard)
+    except Exception as e:  # noqa: BLE001 — compute_failure
+        recs = {c["digest"]: {"error": f"{type(e).__name__}: {e}"[:200]} for c in fresh}
+    enforced = any(ic.mode_at(m, int(boundary)) == "enforce" for m in CI.MECHANISMS)
+    requeue: dict[str, int] = {}
+    blocked: set[str] = set()
+    for c in fresh:
+        dg = c["digest"]
+        r = recs.get(dg) or {"error": "not assessed"}
+        act = r.get("action") if not r.get("error") else (
+            CI.INCONCLUSIVE if enforced else CI.PASS)
+        if act == CI.CONFIRM:                      # unresolved: never a pass
+            act = CI.INCONCLUSIVE
+        applied = ""
+        if act == CI.INCONCLUSIVE:
+            n = int((state["entries"].get(dg) or {}).get("integrity_holds") or 0) + 1
+            if n > int(ic.inconclusive_cap):
+                act = CI.BLOCK
+                applied = f"inconclusive cap {ic.inconclusive_cap} reached: block"
+            else:
+                folds[dg] = None
+                requeue[dg] = n
+                applied = f"inconclusive {n}/{ic.inconclusive_cap}: held + re-queued"
+        if act == CI.BLOCK:
+            folds[dg] = dict(INTEGRITY_BLOCK_FOLD)
+            blocked.add(dg)
+            applied = applied or "block: gate_regression"
+        r["applied"] = applied or "pass"
+        disguise.log.warning("lane_d_integrity boundary=%s digest=%s applied=%s %s",
+                             boundary, dg[:16], r["applied"],
+                             CI.summary_line(r) if not r.get("error") else
+                             f"error={r['error']}")
+    disguise.write_integrity_record(state_path, int(boundary), recs)
+    return folds, requeue, blocked
+
+
 def _adopted_gate(cands: list[dict], persisted: dict, where) -> tuple[dict | None, dict[str, str]]:
     """RV7 B1 recovery: ``(gate record, {digest: outcome})`` as the persisted
     (verified) report recorded them, with no bench call. A crashed settlement
@@ -2384,6 +2479,8 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2026-12-31 / 2027-01-01: the stratified
                                 # hidden draw (box side; the categories are private)
                                 "disguise_hidden_strata",
+                                # owner 2027-01-01: crown integrity (box side)
+                                "integrity",
                                 "disguise_retro_seeds", "disguise_retro_shadow_every",
                                 "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
                                 "disguise_retro_step_seconds",
@@ -2827,6 +2924,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                              public_scores=public_scores, crown_bar=crown_bar,
                              king_d=str(king_before["digest"]), state_path=state_path,
                              persisted=persisted)
+    # owner 2027-01-01 (crown integrity, cascade/shared/crown_integrity.py):
+    # an ENFORCED block joins the gate as a folded regression (a signed judged
+    # loss), an inconclusive / unconfirmable clear a bench_hold with the entry
+    # re-queued unjudged (judged afresh next settlement): the states the frozen
+    # satellite checkers accept. Shadow: recorded and logged only.
+    integ_requeue: dict[str, int] = {}
+    integ_blocked: set[str] = set()
+    if persisted is None and disguise.enforced(cfg) and _integrity_on(cfg):
+        folds, integ_requeue, integ_blocked = _integrity_folds(
+            cfg, state, candidates, judged, pub, public_scores, crown_bar, boundary,
+            boundary_block_hash, state_path)
+        if folds:
+            aug_folds = _merge_folds(aug_folds, folds)
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
                                         sentinel, bench, bench_texts, guard=guard,
@@ -2852,6 +2962,14 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
             rec.pop("gate_hold", None)
             passing.append(c)
             continue
+        if outcome == "bench_hold" and dg in integ_requeue and not c.get("held"):
+            # owner 2027-01-01 (crown integrity): inconclusive / unconfirmable:
+            # never crowned, lost or charged; re-queued unjudged, judged afresh
+            # (a new draw) next settlement; counted toward inconclusive_cap
+            rec.pop("gate_hold", None)
+            rec.update(status="pending", reason="pending_floor", confirm=None, frozen_set=None,
+                       integrity_holds=int(integ_requeue[dg]))
+            continue
         if outcome == "bench_hold":
             # Infrastructure, never the miner's fault: never crowned, lost or
             # charged. W5g (§10.4): the consecutive holds of one held clear
@@ -2871,6 +2989,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                     "lcb": c["lcb"], "set_sha256": c["set_sha256"]}), "holds": holds}
                 rec["status"] = "hold"
             reason = "bench_hold"
+            if dg in integ_blocked and rec.get("status") == "hold":
+                # owner 2027-01-01: an integrity block the gate could not sign
+                # (no bench) stays a block at the hold's re-gate
+                rec["integrity_block"] = True
         else:
             rec.pop("gate_hold", None)
             # gate_regression is a judged loss; checkpoint_fault the miner's fault.

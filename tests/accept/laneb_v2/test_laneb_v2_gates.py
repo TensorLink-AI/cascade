@@ -1198,3 +1198,235 @@ def test_g2_frozen_passes_rows_with_the_main_pool_draw(tmp_path, monkeypatch, ov
     (x,) = res["results"]
     assert x["status"] == "PASS" and x["pay_why"] is None, x
     assert x["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+def test_g2_frozen_passes_rows_with_the_crown_diagnostics(tmp_path, monkeypatch):
+    """Owner 2027-01-01 (review P0, crown diagnostics, record only): the real
+    job driver writes the job's copy coverage and, for the near / passing
+    verdict, the leave-one-family-out combined LCB (B 2000, live half kept)
+    into the UNSIGNED job record; the rows carry none of it, keep the frozen
+    shape, PASS the frozen 890fe6d1 check_lane_b and pay exactly the crowned
+    pass (zero burn)."""
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch.stats import frozen_row_problem
+    from cascade.shared import disguise_diag as DG
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    r, groups = _groups_rows(tmp_path, monkeypatch, disguise_public_k=1)
+    recs = {}
+    for name in ("pass", "memoriser"):
+        (rec,) = [json.loads(f.read_text())
+                  for f in (tmp_path / name / "dis" / DR.SIDE_DIR).rglob("*.json")]
+        recs[name] = rec
+        cov = rec["coverage"]
+        assert cov["schema"] == DG.SCHEMA_COVERAGE and cov["equalised"] is False
+        assert set(cov["groups"]) == set(groups[name])
+        assert {g: x["valid"] for g, x in cov["groups"].items()} == groups[name]
+        assert all(0 < x["retained"] <= x["valid"] for x in cov["groups"].values())
+    lofo = recs["pass"]["lofo"]
+    assert recs["pass"]["rule"]["passed"] and "bar" in lofo
+    x = lofo["bar"]
+    assert x["B"] == DG.DIAG_B and set(x["by_group"]) == set(groups["pass"])
+    assert x["min_lcb"] == min(x["by_group"].values())
+    assert abs(x["base_lcb"] - recs["pass"]["rule"]["target_lcb"]) < 0.02
+    # the memoriser is far below the bar: no diagnostic
+    mem = recs["memoriser"]["rule"]
+    assert not DG.near(mem["target_lcb"], 0.03, mem["passed"]) and "lofo" not in recs["memoriser"]
+    for row in r.values():
+        assert frozen_row_problem(row, TERMS) is None
+        text = json.dumps(row, allow_nan=False)
+        assert "lofo" not in text and "coverage" not in text and "discard" not in text
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["pass"])
+    _judge(st, B1, "2" * 64, KD, r["memoriser"])
+    rc = [_receipt("diag_crown", st, cfg, B1,
+                   fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                   "r1")]
+    res = _run_frozen(tmp_path, ov, rc)
+    (y,) = res["results"]
+    assert y["status"] == "PASS" and y["pay_why"] is None, y
+    assert y["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+# ── owner 2027-01-01 (spec change): crown integrity ENFORCED (lane B) ──────
+
+LOW = {"min_retained": 3, "min_parents": 3, "min_clusters": 1, "confirm_min_per_group": 3,
+       "confirm_min_groups": 1}
+
+
+def _integrity_rows(tmp_path, monkeypatch, table, **over):
+    from cascade.shared.crown_integrity import parse_integrity
+
+    ic = parse_integrity({"validation_sha256": "ab" * 32, **table}, "lane_b_arch")
+    return _groups_rows(tmp_path, monkeypatch, integrity=ic, disguise_public_k=1, **over)
+
+
+def _records(tmp_path, name):
+    from cascade.laneb_arch import disguise as DR
+
+    (rec,) = [json.loads(f.read_text())
+              for f in (tmp_path / name / "dis" / DR.SIDE_DIR).rglob("*.json")]
+    return rec
+
+
+def _frozen_pays(tmp_path, r, tag):
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    st = LaneBState()
+    _judge(st, B1, "1" * 64, KD, r["pass"])
+    _judge(st, B1, "2" * 64, KD, r["memoriser"])
+    recs = [_receipt(tag, st, cfg, B1,
+                     fold(st, boundary=B1, round_id="r1", lane_d_king_digest=KD, terms=TERMS),
+                     "r1")]
+    (x,) = _run_frozen(tmp_path, ov, recs)["results"]
+    assert x["status"] == "PASS" and x["pay_why"] is None, x
+    return x["paid_wins"]
+
+
+def _frozen_ok(r):
+    from cascade.laneb_arch.stats import frozen_row_problem
+
+    for row in r.values():
+        assert frozen_row_problem(row, TERMS) is None
+        json.dumps(row, allow_nan=False)
+        assert not [k for k in row if "integrity" in k or "lofo" in k]
+
+
+def test_g2_integrity_off_is_byte_identical(tmp_path, monkeypatch):
+    """An all-off integrity table: the rows equal the rows without one."""
+    a, _ = _groups_rows(tmp_path / "a", monkeypatch, disguise_public_k=1)
+    b, _ = _integrity_rows(tmp_path / "b", monkeypatch, {})
+    for k in ("pass", "memoriser"):
+        assert json.dumps(a[k], sort_keys=True) == json.dumps(b[k], sort_keys=True)
+
+
+def test_g2_integrity_stable_pass_is_paid_with_every_mechanism_enforced(tmp_path, monkeypatch):
+    """Every mechanism enforced at permissive thresholds: the honest pass is
+    assessed (coverage, exposure, LOFO, advantage), stays a pass and is paid
+    by the frozen 890fe6d1 check_lane_b; the memoriser stays a fail."""
+    t = {**LOW, "coverage_mode": "enforce", "exposure_mode": "enforce",
+         "max_source_copy_share": 1.0, "max_cluster_copy_share": 1.0,
+         "lofo_mode": "enforce", "lofo_point_action": "confirm",
+         "lofo_confidence_action": "confirm", "advantage_mode": "enforce",
+         "max_source_edge_share": 10.0, "max_cluster_edge_share": 10.0,
+         "confirm_mode": "enforce", "confirm_k": 2}
+    r, groups = _integrity_rows(tmp_path, monkeypatch, t)
+    rec = _records(tmp_path, "pass")
+    bar = rec["integrity"]["bar"]
+    assert set(bar["checks"]) == {"coverage", "exposure", "lofo", "advantage"}
+    assert all(x["status"] in ("ok", "na") or x["action"] != "block"
+               for x in bar["checks"].values()), bar
+    # the confirmation copies were built on disjoint parents and forecast
+    assert not [g for g in groups["pass"] if g.startswith("c")]
+    assert bar["action"] == "pass" and bar["checks"]["lofo"]["status"] == "ok"
+    _frozen_ok(r)
+    assert r["pass"]["passed"] and not r["memoriser"]["passed"]
+    assert _frozen_pays(tmp_path, r, "integ_pass") == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+def test_g2_integrity_confirmation_runs_on_the_same_pod_and_stands(tmp_path, monkeypatch):
+    """A LOFO drop threshold that always fires sends the pass to
+    CONFIRMATION: the combined statistic on the job's own confirmation
+    copies (own HMAC draw, disjoint parents, implicated groups excluded). The
+    honest pass confirms and is paid; the result stands (recorded)."""
+    t = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001,
+         "lofo_drop_action": "confirm", "lofo_point_action": "confirm",
+         "lofo_confidence_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    r, _g = _integrity_rows(tmp_path, monkeypatch, t)
+    rec = _records(tmp_path, "pass")["integrity"]["bar"]
+    assert rec["checks"]["lofo"]["status"] == "fail"
+    conf = rec["confirm"]
+    assert conf["status"] == "passed" and conf["groups"] == 3, conf
+    assert rec["action"] == "pass" and rec["implicated"]
+    _frozen_ok(r)
+    assert r["pass"]["passed"]
+    assert _frozen_pays(tmp_path, r, "integ_conf") == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+def test_g2_integrity_unconfirmable_crown_is_inconclusive(tmp_path, monkeypatch):
+    """A confirmation that cannot be evaluated (too few copies per group)
+    takes confirm_unavailable_action (inconclusive: never crowned, never
+    charged); the frozen check pays nobody."""
+    t = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001,
+         "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3,
+         "confirm_min_per_group": 100_000}
+    r, _g = _integrity_rows(tmp_path, monkeypatch, t)
+    rec = _records(tmp_path, "pass")["integrity"]["bar"]
+    assert rec["confirm"]["status"] == "unavailable" and rec["action"] == "inconclusive"
+    assert str(r["pass"]["inconclusive"]).startswith("integrity:")
+    _frozen_ok(r)
+    assert _frozen_pays(tmp_path, r, "integ_unconf") == []
+
+
+def test_g2_integrity_block_turns_a_pass_into_a_fail_with_zero_burn(tmp_path, monkeypatch):
+    """ADVANTAGE enforced at a 0 share: the pass is BLOCKED (a fail, the
+    entry's loss); the frozen 890fe6d1 check_lane_b PASSES the receipt and
+    pays nobody (zero burn: passed => LCB >= margin holds trivially)."""
+    t = {"advantage_mode": "enforce", "max_source_edge_share": 0.0,
+         "max_cluster_edge_share": 0.0, "advantage_action": "block"}
+    r, _g = _integrity_rows(tmp_path, monkeypatch, t)
+    rec = _records(tmp_path, "pass")["integrity"]["bar"]
+    assert rec["action"] == "block" and rec["applied"] == "integrity_block"
+    assert not r["pass"]["passed"] and "integrity:" in r["pass"]["guard_reason"]
+    assert not r["pass"]["inconclusive"]
+    _frozen_ok(r)
+    assert _frozen_pays(tmp_path, r, "integ_block") == []
+
+
+def test_g2_integrity_inconclusive_keeps_the_entry_open_with_zero_burn(tmp_path, monkeypatch):
+    """COVERAGE enforced above what the scored copies reach (clusters): the
+    verdict is INCONCLUSIVE (never crowned, never charged, the entry open);
+    the frozen check PASSES and pays nobody."""
+    t = {**LOW, "coverage_mode": "enforce", "min_clusters": 10_000}
+    from cascade.laneb_arch.service import run_job
+    from cascade.shared import aug_registry as R
+    from cascade.shared.crown_integrity import parse_integrity
+    from tests.unit.aug_private_fixture import SALT, write_private_wide
+    from tests.unit.test_laneb_arch_public_source import CUT, _cut_ctx
+
+    # pre-rental: the BUILT copies already miss the bar: no pod, ours, retried
+    monkeypatch.setenv(R.SALT_ENV, SALT)
+    priv = write_private_wide(tmp_path / "private").resolve()
+    cfg = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6, disguise_public_k=1,
+                  aug_private_dir=str(priv), disguise_min_per_family=3,
+                  integrity=parse_integrity({"validation_sha256": "ab" * 32, **t},
+                                            "lane_b_arch"))
+    ctx, key, _ = _cut_ctx(tmp_path / "pre", cfg=cfg, memoriser=False, n_pub=200)
+    assert run_job(ctx, key) in ("failed", "abandoned")
+    job = Ledger(ctx.state).get(key)
+    assert str(job["error"]).startswith("integrity_coverage") and not job.get("row")
+
+
+def test_g2_integrity_post_scoring_inconclusive_keeps_the_entry_open(tmp_path, monkeypatch):
+    """EXPOSURE enforced at a 0 share (judged after scoring): INCONCLUSIVE
+    rows (never crowned, never charged, the entries stay open); the frozen
+    check PASSES and pays nobody."""
+    t = {"exposure_mode": "enforce", "max_source_copy_share": 0.0,
+         "max_cluster_copy_share": 0.0}
+    r, _g = _integrity_rows(tmp_path, monkeypatch, t)
+    for name in ("pass", "memoriser"):
+        rec = _records(tmp_path, name)["integrity"]["bar"]
+        assert rec["action"] == "inconclusive" and rec["applied"] == "integrity_inconclusive"
+        assert str(r[name]["inconclusive"]).startswith("integrity:") and not r[name]["passed"]
+    _frozen_ok(r)
+    assert _frozen_pays(tmp_path, r, "integ_inc") == []
+
+
+def test_g2_integrity_replays_identically(tmp_path, monkeypatch):
+    """The same job (same seeds, the same predetermined confirmation draw)
+    signs the same rows and records the same integrity on a replay."""
+    t = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001,
+         "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    a, _ = _integrity_rows(tmp_path / "1", monkeypatch, t)
+    b, _ = _integrity_rows(tmp_path / "2", monkeypatch, t)
+    for k in ("pass", "memoriser"):
+        assert json.dumps(a[k], sort_keys=True) == json.dumps(b[k], sort_keys=True)
+    ra, rb = (_records(tmp_path / d, "pass")["integrity"] for d in ("1", "2"))
+
+    def clean(o):
+        if isinstance(o, dict):
+            return {k: clean(v) for k, v in o.items() if k != "seconds"}
+        return [clean(v) for v in o] if isinstance(o, list) else o
+
+    assert clean(ra) == clean(rb)
