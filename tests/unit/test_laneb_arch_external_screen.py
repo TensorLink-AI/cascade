@@ -957,3 +957,151 @@ def test_tensor_index_agrees_with_the_registry_rows(world):
         assert idx[name][2] == t.offset and idx[name][1] == t.shape
         raw = p.read_bytes()[t.offset: t.offset + t.nbytes]
         assert hashlib.sha256(raw).hexdigest() == t.sha256
+
+
+# ── the 2027-01-01 hardening (external_screen_hardened / _materialised) ─────
+
+
+def _hard_setup(world, tmp_path, *, index=True):
+    from cascade.laneb_arch import external_stream as XS
+
+    hp = XS.HardenParams()
+    idx = None
+    if index:
+        vals = {t.sha256: world.store.get(world.reg, t).reshape(-1) for t in world.reg.tensors}
+        XS.build_index(world.reg, hp, lambda t: vals[t.sha256], tmp_path / "sidx")
+        idx = XS.load_index(tmp_path / "sidx", world.reg, hp)
+    return X.ScreenSetup(registry=world.reg, params=X.Params(), harden=hp, index=idx,
+                         index_error="" if index else "no stream index configured")
+
+
+def _blob_entry(world, name):
+    flat = np.concatenate([world.ext[k].reshape(-1) for k in LAYERS])
+    return _entry(world.root, name, {"blob": flat})
+
+
+def test_the_hardening_knobs_default_off_and_round_trip(tmp_path):
+    c = ArchConfig()
+    assert c.external_screen_hardened is False and c.external_screen_materialised is False
+    p = tmp_path / "laneb_arch.toml"
+    p.write_text("[lane_b_arch]\nexternal_screen_hardened = true\n"
+                 "external_screen_materialised = true\n")
+    got = load_arch_config(p)
+    assert got.external_screen_hardened is True and got.external_screen_materialised is True
+    for bad in ('external_screen_hardened = "yes"', "external_screen_materialised = 1"):
+        p.write_text(f"[lane_b_arch]\n{bad}\n")
+        with pytest.raises(ValueError):
+            load_arch_config(p)
+
+
+def test_hardened_enforce_refuses_a_flat_blob_the_merged_rule_misses(tmp_path, world):
+    e = _blob_entry(world, "blob")
+    v, d, ran = _dispatcher(tmp_path / "off", world, [_arch(e, "b")],
+                            _cfg(external_screen="enforce"))
+    assert d.external_screen(d.prepare(900, None)) == []   # the merged rule: judged
+    su = _hard_setup(world, tmp_path)
+    v, d, ran = _dispatcher(tmp_path / "on", world, [_arch(e, "b")],
+                            _cfg(external_screen="enforce", external_screen_hardened=True))
+    d._ext_setup = su
+    assert d.run_boundary(900) == [] and not ran and not d.host.requests
+    job = v.state.arch_jobs[job_key(900, "b" * 64, REF)]
+    assert job["status"] == "refused" and job["error"] == X.CODE
+    assert not job["external_screen"]["charged"]
+    assert job["external_screen"]["rule1"]["stream"]["runs"] > 0
+
+
+def test_hardened_enforce_holds_an_entry_it_could_not_screen(tmp_path, world):
+    e = _entry(world.root, "own", {})
+    su = _hard_setup(world, tmp_path, index=False)          # no stream index: incomplete
+    v, d, ran = _dispatcher(tmp_path, world, [_arch(e, "c")],
+                            _cfg(external_screen="enforce", external_screen_hardened=True))
+    d._ext_setup = su
+    d.run_boundary(900)
+    assert not ran and not d.host.requests                  # held, never judged
+    assert job_key(900, "c" * 64, REF) not in v.state.arch_jobs   # and never refused
+    # shadow: recorded, judged as normal
+    v, d, ran = _dispatcher(tmp_path / "s", world, [_arch(e, "c")],
+                            _cfg(external_screen="shadow", external_screen_hardened=True))
+    d._ext_setup = su
+    with pytest.raises((AssertionError, TypeError)):        # it reaches the host request
+        d.run_boundary(900)
+
+
+def test_hardened_off_keeps_the_screen_identity(tmp_path, world):
+    """A deploy with the knob off re-uses every logged verdict (same sha)."""
+    v, d, _ran = _dispatcher(tmp_path, world, [], _cfg(external_screen="enforce"))
+    assert d._external_sha() == D._params_sha(X.Params())
+
+
+def _mat_ctx(tmp_path, e, cfg):
+    return SimpleNamespace(cfg=cfg, work=tmp_path, extra={"entry_dir": e},
+                           bar=SimpleNamespace(arch_dir=None), param_cap=10 ** 6,
+                           persist=lambda: None)
+
+
+def _mat_out(tmp_path, arrays: dict | None, rep: dict):
+    from cascade.laneb_arch.materialise import write_safetensors
+
+    out = tmp_path / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "reply.json").write_text(json.dumps({"verify": {"materialised": rep}}))
+    if arrays is not None:
+        write_safetensors(out / "materialised.safetensors", arrays)
+    return out
+
+
+def test_the_materialised_state_is_screened_before_any_verdict(tmp_path, world, monkeypatch):
+    from cascade.laneb_arch import service as S
+    from cascade.laneb_arch.pod import PodInfraError
+
+    su = _hard_setup(world, tmp_path)
+    monkeypatch.setattr(S, "_mat_setup", lambda cfg: su)
+    e = _entry(world.root, "dec", {})
+    key = job_key(900, "d" * 64, REF)
+    cfg = _cfg(external_screen="enforce", external_screen_materialised=True,
+               external_screen_cache_dir=str(tmp_path / "work" / X.CACHE_DIR))
+    ctx = _mat_ctx(tmp_path, e, cfg)
+    cache = tmp_path / "work" / X.CACHE_DIR
+    cache.mkdir(parents=True, exist_ok=True)
+    for t in world.reg.tensors:
+        (cache / f"{t.sha256}.bin").write_bytes(
+            world.files(X.model_url(world.reg.models[t.model]), t.offset, t.nbytes))
+    assert S._materialise_spec(ctx) == {"materialise": True, "materialise_max_elems": 2 * 10 ** 6}
+    assert S._materialise_spec(_mat_ctx(tmp_path, e, _cfg())) == {}
+    st = LaneBState()
+    led = Ledger(st)
+    job = led.ensure(key, hotkey="hk", uid=1, reveal_ts=1, king_kind="reference")
+    led.start(key, max_attempts=2)
+    # the graph computed the external model's layers from its state
+    comp = {f"n.{i}": world.ext[k] for i, k in enumerate(LAYERS)}
+    out = _mat_out(tmp_path / "a", comp, {"frontier": 9, "screened": len(comp)})
+    assert S._materialised_screen(ctx, led, key, job, out) is True
+    assert job["status"] == "refused" and job["error"] == X.CODE
+    assert job["external_screen"]["refused"] and not job["external_screen"]["charged"]
+    assert led.external_refused() == {"d" * 64}
+    # clear: nothing computed that matches
+    k2, k3 = job_key(900, "f" * 64, REF), job_key(900, "e" * 64, REF)
+    job2 = led.ensure(k2, hotkey="hk", uid=1, reveal_ts=1, king_kind="reference")
+    rng = np.random.default_rng(0)
+    out = _mat_out(tmp_path / "b", {"n.0": rng.standard_normal((96, 160)).astype(np.float32)},
+                   {"frontier": 1, "screened": 1})
+    assert S._materialised_screen(ctx, led, k2, job2, out) is False
+    assert job2["external_screen_materialised"]["verdict"] == "clear"
+    # missing or incomplete under enforce: ours (retried), never judged
+    for arrays, rep in ((None, {"frontier": 3, "screened": 2}), (None, {}),
+                        (None, {"incomplete": "frontier elements > 7"})):
+        with pytest.raises(PodInfraError):
+            S._materialised_screen(ctx, led, k2, job2, _mat_out(tmp_path / "c", arrays,
+                                                                       rep))
+    # nothing computed at all (a plain model): clear, no file needed
+    out = _mat_out(tmp_path / "d", None, {"frontier": 4, "screened": 0, "pooled": 0})
+    assert S._materialised_screen(ctx, led, k2, job2, out) is False
+    # shadow: recorded only
+    ctx2 = _mat_ctx(tmp_path, e, _cfg(external_screen="shadow", external_screen_materialised=True,
+                                      external_screen_cache_dir=str(tmp_path / "work" /
+                                                                    X.CACHE_DIR)))
+    job3 = led.ensure(k3, hotkey="hk", uid=1, reveal_ts=1, king_kind="reference")
+    out = _mat_out(tmp_path / "e", comp, {"frontier": 9, "screened": len(comp)})
+    assert S._materialised_screen(ctx2, led, k3, job3, out) is False
+    assert job3["external_screen_materialised"]["verdict"] == "external_weights"
+    assert "external_screen" not in job3

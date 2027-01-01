@@ -66,6 +66,29 @@ MODELS = (
     ("AutonLab/MOMENT-1-small", "411e288267f82cce86296dbe4d6c8bc533cc162f"),
 )
 
+# the 2027-01-01 hardening's extension (cascade/laneb_arch/data/
+# external_registry_ext.json; merged only with external_screen_hardened):
+# further public forecasters, pinned by revision (safetensors checkpoints
+# only: nothing is unpickled)
+EXT_MODELS = (
+    ("ibm-granite/granite-timeseries-ttm-r1", "f04bebdd4c13475b006ce72672e74c9dc28871dc"),
+    ("ibm-granite/granite-timeseries-ttm-r2", "d6a79570cac0f33d526601cd3a0fc7c80a8f9a2f"),
+    ("ibm-granite/granite-timeseries-flowstate-r1", "05effc6cb39ee16dce9dd0064ed1a76e4b8ff464"),
+    ("ibm-granite/granite-timeseries-patchtst-fm-r1", "151f9c6d576281b95c2ff784d0863bd3f12c80f1"),
+    ("time-series-foundation-models/Lag-Llama", "72dcfc29da106acfe38250a60f4ae29d1e56a3d9"),
+    ("Maple728/TimeMoE-50M", "446753ee48ff3726d0606a81d0092d54acee995e"),
+    ("Maple728/TimeMoE-200M", "794591bfeb1225fdf742cec0f4c71f20c3f3b87e"),
+    ("mldi-lab/Kairos_10m", "786ecafbb3fb1e33208ebdd706e0ccb09e3486ef"),
+    ("mldi-lab/Kairos_23m", "5123edcc9d6ee6f495bef78ec9fb63bb00ce878d"),
+    ("mldi-lab/Kairos_50m", "b788434dd95f9893be002e6858bfb2afb0e3f360"),
+    ("amazon/chronos-t5-mini", "dfd63b70f89d0839c6475db37fc86a52f166ab32"),
+    ("amazon/chronos-t5-small", "9f3b5a35068afff053d560264a07c79f8f777a53"),
+    ("amazon/chronos-t5-base", "532b2355ce68626be9929d01754c8cd9def1f06d"),
+    ("amazon/chronos-t5-large", "8959a67124eaa6219911b50c06d832c64c541836"),
+    ("amazon/chronos-bolt-base", "64e60f42d25e2774fb7b95e1f6ea8d9999d6dcd3"),
+    ("thuml/sundial-base-128m", "3212e42564493f520593e5414af4367fc4b49226"),
+)
+
 # the public TSFM package sources (the audit's set), pinned
 WHEELS = (
     ("chronos", "https://files.pythonhosted.org/packages/8a/83/8907d104e2e80751ce04283b1775a6d2d1"
@@ -208,18 +231,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", action="append", default=None,
                     help="rebuild only these repos (the rest is kept from --out)")
     ap.add_argument("--skip-code", action="store_true", help="keep the code vocabulary")
+    ap.add_argument("--ext", action="store_true",
+                    help="build the hardening's extension registry (EXT_MODELS, no code "
+                         "vocabulary) into external_registry_ext.json")
     args = ap.parse_args(argv)
+    if args.ext and args.out == str(X.REGISTRY_PATH):
+        args.out = str(X.EXT_REGISTRY_PATH)
     out = Path(args.out)
     old = json.loads(out.read_text()) if out.is_file() else {}
     keep = {m["repo"]: m for m in old.get("models") or []}
     models = []
-    for repo, rev in MODELS:
+    for repo, rev in (EXT_MODELS if args.ext else MODELS):
         if args.only and repo not in args.only and repo in keep and keep[repo]["revision"] == rev:
             models.append(keep[repo])
             continue
         models.append(summarise(repo, rev))
-    code = dict(old.get("code") or {}) if args.skip_code else {
-        "packages": code_vocabulary(), "names": list(NAMES)}
+    code = {"packages": {}, "names": []} if args.ext else \
+        dict(old.get("code") or {}) if args.skip_code else {
+            "packages": code_vocabulary(), "names": list(NAMES)}
     doc = {"schema": X.REGISTRY_SCHEMA, "min_elems": X.MIN_ELEMS, "head": X.HEAD,
            "built": time.strftime("%Y-%m-%d", time.gmtime()),
            "row": ["name", "dtype", "shape", "offset", "nbytes", "norm", "sha256", "head"],

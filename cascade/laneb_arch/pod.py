@@ -74,7 +74,8 @@ RUN_DIR = "run"                        # the detached job's lock dir, exit code,
 RUN_POLL_S = 30.0
 RUN_POLL_TIMEOUT_S = 60.0
 RUN_POLL_FAILURES = 10                 # consecutive unreachable polls before infra
-PULL_FILES = ("reply.json", "forecasts.npz", "shadow_dis.npz")   # the allowlist
+PULL_FILES = ("reply.json", "forecasts.npz", "shadow_dis.npz",
+              "materialised.safetensors")   # the allowlist (the last: hardening only)
 PULL_MIN_RATE_BPS = 500_000            # under 2026-12-31's slowest pod (0.7 MB/s)
 PULL_CHUNK_BYTES = 128 << 20           # one resumable range read
 PULL_CHUNK_SLACK_S = 60.0

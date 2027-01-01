@@ -389,6 +389,47 @@ entry read-only with
 `nice -n 19 python -P -m cascade.laneb_arch.external_screen --entry <dir>`
 (exit 1 on a rule 1 flag).
 
+### Screen hardening (2027-01-01; default off)
+
+Two `[lane_b_arch]` knobs harden the screen. Both are main-only and act
+only while `external_screen` is on, under its mode and `external_screen_from`.
+The miner-facing rule above does not change: it already covers every form.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `external_screen_hardened` | `false` | Rule 1 also uses the packaged extended registry (`cascade/laneb_arch/data/external_registry_ext.json`, more public checkpoints, pinned, no weights), a content index of the registry's value streams (`cascade/laneb_arch/external_stream.py`) and an exact singular-value match. Coverage is counted per registry tensor across every route. Under `enforce`, an entry whose screen timed out, faulted or stayed `incomplete` is **held**: it is not judged at that boundary, and it is screened again at the next. |
+| `external_screen_materialised` | `false` | The judge pod's trusted verifier (no miner code) also returns the tensors the entry's exported graph computes from its state before they meet the input (`cascade/laneb_arch/materialise.py`, `materialised.safetensors`). The box screens them with the hardened rule 1 right after the pull, before any verdict exists. Under `enforce`, a flag refuses the job with `external_pretrained_weights`; this refusal is always uncharged. A missing, unreadable or incomplete state fails the job as infra: it is retried, never judged, never charged. |
+
+The hardening's parameters and the stream index path live in the PRIVATE
+params file, in its `"harden"` section (`external_stream.HardenParams`). The
+public defaults are safe. The stream index is built once per registry and
+params change. It is sha256-checked against the pinned revisions, and it
+streams every pinned checkpoint once:
+
+```sh
+nice -n 19 python -P -m cascade.laneb_arch.external_screen --hardened \
+    --private <the private params file> --build-stream-index <its "harden" index dir>
+```
+
+If the index is missing, or was built for another registry or other params,
+the screen logs it. Every unflagged entry is then `incomplete`, so under
+`enforce` it is held. Build the index before arming. Rebuild the extended
+registry with
+`nice -n 19 python -P scripts/build_laneb_external_registry.py --ext`.
+
+**Arming** (after the release carrying the code is on the box and the pods):
+
+```toml
+[lane_b_arch]
+external_screen_hardened = true
+external_screen_materialised = true
+external_screen_private = "<a private params file with a \"harden\" section>"
+```
+
+A changed params file, registry or index re-screens every entry once.
+`--hardened --private <file>` on the CLI screens an entry read-only with the
+hardened rule.
+
 ## Live windows (owner 2026-12-28)
 
 Lane B's live windows used lane D's rules unchanged, so few were eligible.

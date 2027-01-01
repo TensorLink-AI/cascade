@@ -215,6 +215,18 @@ class ArchConfig:
     # external_screen.load_params); "" = the public defaults. Never a
     # miner-visible path or value.
     external_screen_private: str = ""
+    # 2027-01-01 hardening (default off; both act only while external_screen
+    # is on, under its mode and boundary): HARDENED adds the packaged
+    # extended registry, the flat-stream matcher (the private params file's
+    # "harden" section + its stream index), the exact-spectrum match, and
+    # HOLDS (never judges) an entry whose screen timed out, faulted or stayed
+    # incomplete under enforce; MATERIALISED asks the judge pod's trusted
+    # verifier for the tensors the entry's graph computes from its state and
+    # screens them on the box before the verdict can fold (flagged under
+    # enforce: barred, uncharged; missing or incomplete under enforce: the
+    # job fails as infra, never judged)
+    external_screen_hardened: bool = False
+    external_screen_materialised: bool = False
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -575,6 +587,9 @@ def config_problems(c: ArchConfig) -> list[str]:
             load_params(c.external_screen_private)
         except (OSError, ValueError, TypeError) as e:
             out.append(f"external_screen_private: {e}")
+    for f in ("external_screen_hardened", "external_screen_materialised"):
+        if not isinstance(getattr(c, f), bool):
+            out.append(f"{f} must be true or false")
     v = c.external_screen_entry_timeout_seconds
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
             or not 0.0 < float(v) <= 3600.0:

@@ -110,6 +110,9 @@ SCHEMA = "laneb-external-screen/1"
 REGISTRY_SCHEMA = "laneb-external-registry/1"
 CODE = "external_pretrained_weights"   # the typed, miner-visible refusal code
 REGISTRY_PATH = Path(__file__).resolve().parent / "data" / "external_registry.json"
+# the 2027-01-01 hardening's extra public checkpoints (merged only when
+# ``external_screen_hardened`` is on)
+EXT_REGISTRY_PATH = Path(__file__).resolve().parent / "data" / "external_registry_ext.json"
 SHADOW_LOG = "external_screen.jsonl"   # one line per screened entry (operator record)
 CACHE_DIR = "external_cache"            # under the dispatcher work dir by default
 MODES = ("off", "shadow", "enforce")
@@ -201,6 +204,70 @@ def load_params(path: str | Path | None) -> tuple[Params, list[str]]:
     regs = [str(x if Path(x).is_absolute() else p.parent / x)
             for x in doc.get("registries") or []]
     return prm, regs
+
+
+def load_harden(path: str | Path | None):
+    """The private params file's ``"harden"`` section
+    (:class:`.external_stream.HardenParams`; the public defaults when the
+    file or the section is absent)."""
+    from .external_stream import HardenParams
+    from .external_stream import load_harden as _load
+
+    if not path:
+        return HardenParams()
+    p = Path(path)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    return _load(doc.get("harden") or {}, base=p.parent)
+
+
+@dataclass
+class ScreenSetup:
+    """What one screen pass needs: the registry (the packaged one, the
+    extended one when hardened, the private extras), rule 1's params, and
+    (hardened) the hardening params + the stream index (None with
+    ``index_error`` when it is missing or built for another registry)."""
+
+    registry: Registry
+    params: Params
+    harden: object = None
+    index: object = None
+    index_error: str = ""
+
+    def sha(self) -> str:
+        """The screen's identity for the once-per-entry log reuse: a
+        changed threshold, hardening param or index re-screens every entry."""
+        base = json.dumps(self.params.__dict__, sort_keys=True, default=list)
+        if self.harden is not None:
+            base += "|" + self.harden.digest() + "|" + str(
+                (getattr(self.index, "meta", None) or {}).get("built", "none"))
+        return hashlib.sha256(base.encode()).hexdigest()[:16]
+
+
+def screen_setup(private: str | Path | None, *, hardened: bool = False) -> ScreenSetup:
+    """:class:`ScreenSetup` from the PRIVATE params file (``private``)."""
+    prm, extra = load_params(private)
+    regs = [load_registry()]
+    if hardened:
+        regs.append(load_registry(EXT_REGISTRY_PATH))
+    regs.extend(load_registry(x) for x in extra)
+    reg = regs[0] if len(regs) == 1 else merge_registries(regs)
+    if not hardened:
+        return ScreenSetup(registry=reg, params=prm)
+    from . import external_stream as XS
+
+    hp = load_harden(private)
+    n0 = len(regs[0].models)
+    reg.no_align = frozenset(i for i in range(n0, n0 + len(regs[1].models))
+                             if int(reg.models[i].get("float_elems") or 0) > int(hp.large_elems))
+    idx, err = None, ""
+    if not hp.index:
+        err = "no stream index configured"
+    else:
+        try:
+            idx = XS.load_index(hp.index, reg, hp)
+        except (OSError, ValueError, KeyError) as e:
+            err = f"stream index: {type(e).__name__}: {e}"[:200]
+    return ScreenSetup(registry=reg, params=prm, harden=hp, index=idx, index_error=err)
 
 
 def merge_registries(regs: Sequence[Registry]) -> Registry:
@@ -318,13 +385,18 @@ class Registry:
     tensors: list                   # [RegTensor]
     code: dict                      # {"packages": {name: {"ids": [...]}}, "names": [...]}
     sha256: str = ""
+    # models the one-to-one matches skip (the hardening's extended models
+    # above HardenParams.large_elems: no entry can hold them whole; the
+    # stream matcher still covers them)
+    no_align: frozenset = frozenset()
 
     def by_numel(self) -> dict:
         """``{numel: [RegTensor]}``: the WHOLE-tensor candidates (same
         shape, transpose, or any reshape with the same element count)."""
         out: dict[int, list] = {}
         for t in self.tensors:
-            out.setdefault(t.numel, []).append(t)
+            if t.model not in self.no_align:
+                out.setdefault(t.numel, []).append(t)
         return out
 
     def by_shape2d(self) -> dict:
@@ -332,6 +404,8 @@ class Registry:
         whole registry tensor: a concatenation / stack in the entry)."""
         out: dict[tuple, list] = {}
         for t in self.tensors:
+            if t.model in self.no_align:
+                continue
             s = t.shape2d
             out.setdefault(s, []).append((t, False))
             if s[0] != s[1]:
@@ -344,6 +418,8 @@ class Registry:
         SPLIT into entry tensors: fused QKV / gate-up halves)."""
         out: dict[tuple, list] = {}
         for t in self.tensors:
+            if t.model in self.no_align:
+                continue
             r, c = t.shape2d
             for axis, k, norms in t.blocks:
                 s = (r // k, c) if axis == "r" else (r, c // k)
@@ -495,16 +571,7 @@ class TensorStore:
         tmp.write_bytes(raw)
         os.replace(tmp, p)
 
-    def get(self, reg: Registry, t: RegTensor) -> np.ndarray:
-        p = self._path(t)
-        if p.is_file():
-            raw = p.read_bytes()
-            # written only after its sha256 check (the box's own cache dir)
-            if len(raw) == t.nbytes:
-                self.hits += 1
-                os.utime(p)
-                return decode(raw, t.dtype).reshape(t.shape)
-            p.unlink(missing_ok=True)
+    def _fetch(self, reg: Registry, t: RegTensor) -> bytes:
         if self.offline:
             raise StoreError("not cached (offline)")
         m = reg.models[t.model]
@@ -518,7 +585,31 @@ class TensorStore:
             raise StoreError("registry sha256 mismatch")
         self.fetched += len(raw)
         self._write(t, raw)
-        return decode(raw, t.dtype).reshape(t.shape)
+        return raw
+
+    def get(self, reg: Registry, t: RegTensor) -> np.ndarray:
+        p = self._path(t)
+        if p.is_file():
+            raw = p.read_bytes()
+            # written only after its sha256 check (the box's own cache dir)
+            if len(raw) == t.nbytes:
+                self.hits += 1
+                os.utime(p)
+                return decode(raw, t.dtype).reshape(t.shape)
+            p.unlink(missing_ok=True)
+        return decode(self._fetch(reg, t), t.dtype).reshape(t.shape)
+
+    def path(self, reg: Registry, t: RegTensor) -> Path:
+        """The cached raw bytes' path (fetched and sha256-checked first when
+        absent): the stream matcher memory-maps slices of it."""
+        p = self._path(t)
+        if p.is_file() and p.stat().st_size == t.nbytes:
+            self.hits += 1
+            os.utime(p)
+            return p
+        p.unlink(missing_ok=True)
+        self._fetch(reg, t)
+        return p
 
 
 # ── rule 1: weights ─────────────────────────────────────────────────────────
@@ -804,7 +895,8 @@ def _factorised(weights, idx, matched: set, shape_ix: Mapping, get, ev, P, thr: 
 
 
 def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
-                   deadline: float | None = None, params: Params | None = None) -> dict:
+                   deadline: float | None = None, params: Params | None = None,
+                   harden=None, stream_index=None, bits: bool = True) -> dict:
     """RULE 1 on one weights file: every float or integer entry tensor with
     >= :data:`MIN_ELEMS` elements that is not :func:`trivial`, under any
     name, against the pinned registry:
@@ -827,8 +919,17 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
     ``d <= MAX_REL_L2``) and ``d``; whole tensors are compared with no norm
     prefilter (a scaled copy has any norm). A match: any distance <=
     :data:`MAX_REL_L2` or the spectral distance <= :data:`SPECTRAL_TOL`.
-    Whether the tensors are USED by the forward never matters."""
+    Whether the tensors are USED by the forward never matters.
+
+    ``harden`` (:class:`.external_stream.HardenParams`, the
+    ``external_screen_hardened`` knob) adds: a whole 2-D tensor whose
+    singular values AND norm equal a registry tensor's (``rotated``: an
+    orthogonal transform of it on either side); and, with ``stream_index``,
+    the flat-stream matcher over every value stream of the file
+    (:func:`.external_stream.match_streams`), its coverage merged with the
+    matches above per registry tensor."""
     P = params or Params()
+    HP = harden
     THR, SPEC = float(P.max_rel_l2), float(P.spectral_tol)
     idx = _entry_index(weights)
     numel_ix = reg.by_numel()
@@ -941,8 +1042,15 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
                         # permutation proves (independent matrices share spectra)
                         if not sa:
                             sa.append(_spectrum(m2))
-                        sd = _spec_dist(sa[0], ev.spectrum(t, sb.a))
-                        if sd <= SPEC and x.a.size <= PERM_MAX_ELEMS:
+                        sb_spec = ev.spectrum(t, sb.a)
+                        sd = _spec_dist(sa[0], sb_spec)
+                        if HP is not None and sd <= float(HP.spectral_exact) and \
+                                abs(math.sqrt(se.n2) - t.norm) <= float(HP.spectral_exact) * t.norm \
+                                and _informative_spectrum(sb_spec):
+                            # a rotated copy: every singular value and the norm
+                            k, v, extra = "spectral_exact", sd, {"spectral": round(sd, 6)}
+                            view = "rotated"
+                        elif sd <= SPEC and x.a.size <= PERM_MAX_ELEMS:
                             pd = perm_distance(x.a, sb.a)
                             if pd <= THR:
                                 k, v, extra = "permuted", pd, {"spectral": round(sd, 5)}
@@ -1027,13 +1135,83 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
     # unmatched 2-D entry tensors, r < min(R, C)), within a work budget
     matched_elems += _factorised(weights, idx, {r["tensor"] for r in ev.rows}, shape_ix,
                                  get, ev, P, THR, deadline)
+    stream = None
+    if HP is not None and stream_index is not None:
+        from . import external_stream as XS
+
+        tens = XS.open_tensors(weights, idx)
+        # a tensor matched whole above needs no stream pass
+        whole = {r["tensor"] for r in ev.rows
+                 if r["kind"] in ("same", "transposed", "reshaped", "rotated", "permuted")}
+        sr = XS.match_streams(XS.entry_streams(tens, small=MIN_ELEMS, bits=bits, skip=whole),
+                              stream_index, reg, store, HP, THR, deadline=deadline,
+                              sizes={t.name: t.numel for t in tens})
+        stream = sr
+        # past the candidate budget the pass is not finished: the entry is
+        # incomplete (held under hardened enforce), never cleared
+        unchecked += int(sr.unchecked) + int(sr.capped)
+        matched_elems = _merged_entry_elems(ev.rows, sr.entry_elems)
+    out = _verdict(reg, ev, P, matched_elems, stream)
+    rows = sorted(ev.rows, key=lambda r: (-r["elems"], r["tensor"]))
+    matched = {r["tensor"] for r in ev.rows} | set(stream.entry_elems if stream else {})
+    return {**out, "entry_float_elems": int(total), "matched_tensors": sorted(matched),
+            "checked_tensors": checked, "unchecked_tensors": unchecked,
+            "candidates": candidates, "fetched_bytes": int(store.fetched - fetched0),
+            "nearest_unmatched": {k: round(v, 4) for k, v in sorted(ev.nearest.items())},
+            "matches": rows[:64]}
+
+
+def _informative_spectrum(s) -> bool:
+    """A spectrum that can identify a tensor: not (nearly) flat, as an
+    orthogonal or scaled-orthogonal initialisation is."""
+    if s is None or s.size < 2:
+        return False
+    return float(np.std(s) / max(float(np.mean(s)), 1e-30)) >= 0.05
+
+
+def _merged_entry_elems(rows: Sequence[Mapping], stream_elems: Mapping[str, int]) -> int:
+    """Entry elements matched by any route: per entry tensor the larger of
+    the one-to-one matches and the stream runs (never counted twice)."""
+    per: dict[str, int] = {}
+    for r in rows:
+        per[r["tensor"]] = per.get(r["tensor"], 0) + int(r["elems"])
+    for n, e in stream_elems.items():
+        per[n] = max(per.get(n, 0), int(e))
+    return int(sum(per.values()))
+
+
+def _verdict(reg: Registry, ev: _Pairs, P: Params, matched_elems: int, stream=None) -> dict:
+    """Per registry model: the covered elements (per registry tensor the
+    larger of the one-to-one matches and the union of stream runs), its
+    share, and the flag."""
+    cov: dict[tuple, int] = {}
+    numel = {(t.model, t.name): t.numel for t in reg.tensors}
+    for (m, name), blocks in ev.covered.items():
+        n = numel[(m, name)]
+        cov[(m, name)] = n if "all" in blocks else min(n, sum(blocks.values()))
+    per = {i: dict(pm) for i, pm in ev.per_model.items()}
+    if stream is not None:
+        T = len(reg.tensors)
+        for ti, iv in stream.covered.items():
+            # a registry tensor's C-order and column-order runs: the larger
+            # union (never added: they may cover the same elements)
+            t = reg.tensors[ti % T]
+            key = (t.model, t.name)
+            cov[key] = min(t.numel, max(cov.get(key, 0), sum(b - a for a, b in iv)))
+            pm = per.setdefault(t.model, {"entry_elems": 0, "tensors": 0, "kinds": {}})
+            kind = "stream" if ti < T else "stream_cols"
+            pm["kinds"][kind] = pm["kinds"].get(kind, 0) + len(iv)
+        for r in stream.runs:
+            pm = per[reg.tensors[r["ext"] % T].model]
+            pm["entry_elems"] += int(r["e1"] - r["e0"])
+            pm["tensors"] += 1
     models = {}
     flagged, why = False, []
-    for i, pm in sorted(ev.per_model.items()):
+    for i, pm in sorted(per.items()):
         m = reg.models[i]
-        cov = ev.coverage(i)
-        share = cov / max(1, int(m["float_elems"]))
-        models[m["repo"]] = {**pm, "ext_covered_elems": int(cov), "ext_share": round(share, 5),
+        c = sum(v for (mm, _n), v in cov.items() if mm == i)
+        share = c / max(1, int(m["float_elems"]))
+        models[m["repo"]] = {**pm, "ext_covered_elems": int(c), "ext_share": round(share, 5),
                              "revision": m["revision"]}
         if share >= P.model_share:
             flagged = True
@@ -1041,13 +1219,18 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
     if matched_elems >= P.entry_elems:
         flagged = True
         why.append("entry_elems")
-    rows = sorted(ev.rows, key=lambda r: (-r["elems"], r["tensor"]))
-    return {"flagged": flagged, "why": why, "entry_float_elems": int(total),
-            "matched_entry_elems": int(matched_elems), "models": models,
-            "checked_tensors": checked, "unchecked_tensors": unchecked,
-            "candidates": candidates, "fetched_bytes": int(store.fetched - fetched0),
-            "nearest_unmatched": {k: round(v, 4) for k, v in sorted(ev.nearest.items())},
-            "matches": rows[:64]}
+    out = {"flagged": flagged, "why": why, "matched_entry_elems": int(matched_elems),
+           "models": models}
+    if stream is not None:
+        out["stream"] = {"runs": len(stream.runs), "seeds": int(stream.seeds),
+                         "verified": int(stream.verified_groups),
+                         "unchecked": int(stream.unchecked), "capped": bool(stream.capped),
+                         "top": [{**r, "ext": reg.tensors[r["ext"] % T].name,
+                                  "cols": r["ext"] >= T,
+                                  "model": reg.models[reg.tensors[r["ext"] % T].model]["repo"]}
+                                 for r in sorted(stream.runs,
+                                                 key=lambda r: r["e0"] - r["e1"])[:16]]}
+    return out
 
 
 # ── rule 2: structure (ast only) ────────────────────────────────────────────
@@ -1644,7 +1827,9 @@ class ScreenVerdict:
                                                            "kinds", "revision")}
                                      for k, v in (w.get("models") or {}).items()},
                           "unchecked_tensors": int(w.get("unchecked_tensors") or 0),
-                          "top": list((w.get("matches") or [])[:8])},
+                          "top": list((w.get("matches") or [])[:8]),
+                          **({"stream": {k: v for k, v in (w.get("stream") or {}).items()
+                                         if k != "top"}} if w.get("stream") else {})},
                 "rule2": {"flagged": bool(self.structure.get("flagged")),
                           "groups": [g for g in self.structure.get("groups") or []
                                      if g.get("flagged")]},
@@ -1658,16 +1843,23 @@ class ScreenVerdict:
 
 def screen_entry(entry_dir: str | Path, reg: Registry, store: TensorStore, *,
                  digest: str = "", deadline: float | None = None,
-                 params: Params | None = None) -> ScreenVerdict:
+                 params: Params | None = None, harden=None, stream_index=None
+                 ) -> ScreenVerdict:
     """All three rules on one entry dir (``weights.safetensors``, ``model/``,
-    ``config.json``). Past ``deadline`` raises :class:`ScreenTimeout`."""
+    ``config.json``). Past ``deadline`` raises :class:`ScreenTimeout`.
+    ``harden`` without a ``stream_index``: the stream pass cannot run, so an
+    unflagged entry is ``incomplete``."""
     from .lineage import tensor_index
 
     t0 = time.monotonic()
     d = Path(entry_dir)
     w = d / "weights.safetensors"
     v = ScreenVerdict(digest=digest or d.name, registry_sha256=reg.sha256)
-    v.weights = screen_weights(w, reg, store, deadline=deadline, params=params)
+    v.weights = screen_weights(w, reg, store, deadline=deadline, params=params,
+                               harden=harden, stream_index=stream_index)
+    if harden is not None and stream_index is None:
+        v.weights["unchecked_tensors"] = int(v.weights.get("unchecked_tensors") or 0) + 1
+        v.weights["stream"] = {"missing_index": True}
     sources = model_sources(d)
     v.structure = screen_structure(d, tensor_index(w), sources)
     v.code = screen_code(d, reg, sources)
@@ -1713,7 +1905,7 @@ def _summary(v: ScreenVerdict) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -P -m cascade.laneb_arch.external_screen",
                                  description="Read-only lane B external-weights screen.")
-    ap.add_argument("--entry", action="append", required=True, help="an entry dir (repeatable)")
+    ap.add_argument("--entry", action="append", default=[], help="an entry dir (repeatable)")
     ap.add_argument("--registry", default=None, help="registry json (default: the packaged one)")
     ap.add_argument("--cache-dir", default=None,
                     help="registry tensor cache (default /root/cascade/laneb_arch_work/"
@@ -1722,18 +1914,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--offline", action="store_true", help="never fetch (cached tensors only)")
     ap.add_argument("--timeout", type=float, default=600.0, help="per-entry cap in seconds")
     ap.add_argument("--json", action="store_true", help="one JSON line per entry")
+    ap.add_argument("--private", default="",
+                    help="the PRIVATE params file (thresholds; its \"harden\" section)")
+    ap.add_argument("--hardened", action="store_true",
+                    help="the external_screen_hardened screen (extended registry, stream "
+                         "matcher: needs the params file's stream index)")
+    ap.add_argument("--build-stream-index", default="", metavar="DIR",
+                    help="build the stream index of the (hardened) registry into DIR and "
+                         "exit (streams every pinned checkpoint once; --files uses local copies)")
+    ap.add_argument("--files", default="", help="local checkpoint copies for the index build")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     """Exit 0 = nothing flagged by rule 1, 1 = at least one entry flagged."""
     args = build_arg_parser().parse_args(argv)
-    reg = load_registry(args.registry)
     store = TensorStore(args.cache_dir or f"/root/cascade/laneb_arch_work/{CACHE_DIR}",
                         max_bytes=int(args.cache_mb) << 20, offline=args.offline)
+    if args.build_stream_index:
+        from . import external_stream as XS
+
+        su = screen_setup(args.private or None, hardened=True)
+        vals = XS.SequentialValues(su.registry, store, args.files or None)
+        try:
+            meta = XS.build_index(su.registry, su.harden, vals, args.build_stream_index,
+                                  log=lambda m: print(m, flush=True))
+        finally:
+            vals.close()
+        print(f"stream index: {meta['keys']} keys for registry {meta['registry_sha256'][:12]}")
+        return 0
+    if args.hardened or args.private:
+        su = screen_setup(args.private or None, hardened=args.hardened)
+        reg, prm = su.registry, su.params
+        hk = {"harden": su.harden, "stream_index": su.index} if args.hardened else {}
+        if su.index_error:
+            print(f"hardening: {su.index_error}")
+    else:
+        reg, prm, hk = load_registry(args.registry), None, {}
     flagged = 0
     for e in args.entry:
-        v = screen_entry(e, reg, store, deadline=time.monotonic() + float(args.timeout))
+        v = screen_entry(e, reg, store, deadline=time.monotonic() + float(args.timeout),
+                         params=prm, **hk)
         flagged += int(v.flagged)
         if args.json:
             print(json.dumps({"digest": v.digest, **v.record(), "weights": v.weights,

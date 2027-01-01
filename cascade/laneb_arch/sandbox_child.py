@@ -283,7 +283,8 @@ def _verify_main(spec: dict, out) -> int:  # pragma: no cover — pod sandbox on
                                    "constants": "/job/model/constants.npz",
                                    "weights": "/job/model/weights.safetensors",
                                    "smoke": "/job/model/smoke.npz"})
-        out.write(encode_frame({"op": "ready", "ok": True, "report": report}))
+        arrays = report.pop(verify.MATERIALISED_KEY, None) or None
+        out.write(encode_frame({"op": "ready", "ok": True, "report": report}, arrays))
     except Exception as e:  # noqa: BLE001
         out.write(_fault("ready", e))
     out.flush()
