@@ -2245,7 +2245,11 @@ class SSHEvalHost:
                 judge.pop("state", None)
 
         line = self._ssh_spooled(host, args, write, timeout_s=limit, release=release)
-        return json.loads(line)
+        # 2027-01-01 (memory): the reply carries the posterior state; equal
+        # strings share one object (the same values, ~1/5 of the parse held)
+        from ..shared.json_stream import shared_strings_hook
+
+        return json.loads(line, object_pairs_hook=shared_strings_hook())
 
     def _ssh_spooled(self, host, args: list[str], write: Callable[[Any], None], *,
                      timeout_s: float, release: Callable[[], None] | None = None) -> str:

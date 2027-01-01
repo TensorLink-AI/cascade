@@ -15,6 +15,7 @@ from cascade.shared.json_stream import (
     iter_json,
     iter_json_bytes,
     sha256_of_chunks,
+    shared_strings_hook,
     text_equals_chunks,
 )
 
@@ -96,3 +97,54 @@ def test_digest_and_compare_need_no_join():
     assert not text_equals_chunks(text + " ", iter_json(obj, sort_keys=True))
     assert not text_equals_chunks(text[:-1], iter_json(obj, sort_keys=True))
     assert not text_equals_chunks(text.replace("d", "e"), iter_json(obj, sort_keys=True))
+
+
+# ── shared strings (2027-01-01, the lane D step's box_budget_exceeded) ──────
+
+
+def _same(a, b) -> bool:
+    """``a == b`` with the same types, key order and NaN positions all the way
+    down (``==`` alone ignores key order, equates 1 and 1.0, and NaN != NaN)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, float) and math.isnan(a):
+        return math.isnan(b)
+    return a == b
+
+
+def test_shared_strings_hook_parses_the_hookless_object():
+    rng = random.Random(20270101)
+    docs = []
+    for _ in range(400):
+        obj = {"state": _value(rng, 0), "ids": [f"w{rng.randrange(30)}" for _ in range(20)],
+               "mixed": [1, "a", ["b", "a"], None, "a", 2.5],
+               "entries": {str(i): _value(rng, 1) for i in range(3)}}
+        docs += [json.dumps(obj), json.dumps(obj, sort_keys=True, separators=(",", ":"))]
+    # what the hook-less parse does that a hook could change: a repeated key
+    # (first position, last value), NaN/Infinity, a non-object top level,
+    # empty containers, a list whose first item is not a str
+    docs += ['{"a":1,"b":2,"a":3}', '{"x":{"k":"v","k":"w"},"k":"v"}',
+             '{"n":NaN,"i":-Infinity,"l":[NaN,"s"]}', '["a","a",{"a":"a"}]', '"a"', '7',
+             '{"e":{},"l":[],"s":""}', '{"l":[1,"a","a"],"m":["a",1,"a",[["a"]]]}']
+    for text in docs:
+        want = json.loads(text)
+        got = json.loads(text, object_pairs_hook=shared_strings_hook())
+        assert _same(got, want), text
+        assert json.dumps(got, sort_keys=True) == json.dumps(want, sort_keys=True)
+        assert json.dumps(got) == json.dumps(want), "key order unchanged"
+
+
+def test_shared_strings_hook_shares_equal_strings():
+    text = json.dumps({"a": {"ids": ["w:1:h64", "w:2:h64"], "src": {"w:1:h64": "feed"}},
+                       "b": {"ids": ["w:2:h64", "w:1:h64"], "v": "feed"}})
+    got = json.loads(text, object_pairs_hook=shared_strings_hook())
+    assert got["a"]["ids"][0] is got["b"]["ids"][1]
+    assert got["a"]["ids"][1] is got["b"]["ids"][0]
+    assert got["a"]["src"]["w:1:h64"] is got["b"]["v"]
+    assert next(iter(got["a"]["src"])) is got["a"]["ids"][0], "keys share with values"
+    plain = json.loads(text)
+    assert plain["a"]["ids"][0] is not plain["b"]["ids"][1]

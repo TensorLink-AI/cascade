@@ -59,6 +59,32 @@ def _peak(fn):
         tracemalloc.stop()
 
 
+def _table(raw: bytes) -> int:
+    """Bytes of one parse's shared-string table (2027-01-01,
+    :func:`cascade.shared.json_stream.shared_strings_hook`): a dict over the
+    document's distinct strings, alive only while the parse runs. On the live
+    state (81k distinct ids, 2.3M occurrences) ~3 MB; on an all-distinct
+    synthetic file it is the whole cost of sharing."""
+    seen: set = set()
+
+    def walk(x):
+        if isinstance(x, str):
+            seen.add(x)
+        elif isinstance(x, dict):
+            for k, v in x.items():
+                seen.add(k)
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+
+    walk(json.loads(raw))
+    memo: dict = {}
+    for x in seen:
+        memo.setdefault(x, x)
+    return sys.getsizeof(memo)
+
+
 def _held(fn) -> int:
     """Traced bytes ``fn()``'s result keeps alive."""
     tracemalloc.start()
@@ -245,8 +271,10 @@ def test_state_load_digest_save_are_byte_identical_and_light(tmp_path):
     assert out.read_bytes() == raw, "save writes the canonical bytes, byte for byte"
     assert S.load_prior_state(p, house, 9808200, expect_prior_sha256=sha) == state
     # released: bytes + text + state + a whole serialisation + its bytes
-    # (~4.6x the file); now the text and the state while parsing
-    assert load < held + 1.15 * size, f"load peak {load} B (state {held} B, file {size} B)"
+    # (~4.6x the file); now the text and the state while parsing, plus the
+    # parse's shared-string table (2027-01-01; every id here is distinct)
+    assert load < held + 1.15 * size + _table(raw), \
+        f"load peak {load} B (state {held} B, file {size} B)"
     # released: a serialisation and its bytes (2x the file); now one piece
     assert dig < 0.1 * size and save < 0.1 * size, (dig, save, size)
 
@@ -274,6 +302,70 @@ def test_state_load_refusals_are_unchanged(tmp_path):
     assert ei.value.code == "state_digest_mismatch"
     state, back = S._read_state_file(p)
     assert back == raw and state == S.load_state(p, house)
+
+
+def _shared_state_file(tmp_path, n_entries: int = 40, ids: int = 600, pool: int = 900):
+    """The live state's shape (2027-01-01): every entry's frozen set and used
+    windows are drawn from the SAME pool of window ids (live: 2.3M id strings,
+    81k distinct, 28x), so the parse holds each id many times over."""
+    from cascade.validator.lane_d_report import canonical_json
+    from cascade.validator.lane_d_state import STATE_SCHEMA
+
+    rng = random.Random(9)
+    wids = [(f"tsforge__feed_{rng.randrange(10**6)}~feed_{rng.randrange(10**4)}.c"
+             f"{rng.randrange(4)}:{1795000000 + rng.randrange(10**6)}:h64") for _ in range(pool)]
+    entries = {}
+    for _ in range(n_entries):
+        dg = hashlib.sha256(str(rng.random()).encode()).hexdigest()
+        ws = rng.sample(wids, ids)
+        entries[dg] = {"coldkey_at_ready": "5G" + "x" * 46, "confirm": None, "context": 4096,
+                       "frozen_set": {"embargo_ids": rng.sample(wids, ids),
+                                      "frozen": True, "seed": "s" * 20, "set_sha256": "c" * 64,
+                                      "sources": {w: w.split("~")[0] for w in ws[:ids // 2]},
+                                      "t_max": 1796000000, "window_ids": ws},
+                       "hotkey": "5F" + "y" * 46, "ready_block": 9800000, "reason": "lost_duel",
+                       "reveal_block": 9800001, "reveal_ts": 1798000000, "status": "lost",
+                       "used_windows": rng.sample(wids, ids // 4)}
+    house = {"digest": "b0" * 32, "reveal_ts": 1794914412}
+    state = {"boundary": 9845100, "entries": entries, "house": house,
+             "king": {**house, "hotkey": None, "house": True}, "king_tenure": 3,
+             "prior_kings": [], "schema": STATE_SCHEMA}
+    raw = canonical_json(state)
+    p = tmp_path / "lane_d_state.json"
+    p.write_bytes(raw)
+    return p, raw, house
+
+
+def test_state_parse_shares_window_ids_byte_identical(tmp_path):
+    """2027-01-01: the parsed live state was 248 MB held for a 180 MB file, the
+    same ids once per entry. Equal strings now share one object: the same
+    state (``==``, key order, the canonical bytes, the digest), ~1/4 held."""
+    from cascade.validator import lane_d_report as R
+    from cascade.validator import lane_d_state as S
+
+    p, raw, house = _shared_state_file(tmp_path)
+    sha = hashlib.sha256(raw).hexdigest()
+    state = S.load_state(p, house, expect_sha256=sha)
+    plain = json.loads(raw)
+    assert state == plain
+    assert json.dumps(state) == json.dumps(plain), "key order unchanged"
+    assert R.canonical_json(state) == raw
+    assert S.state_digest(state) == sha
+    assert S.load_prior_state(p, house, 9845100, expect_prior_sha256=sha) == plain
+    out = tmp_path / "saved.json"
+    S.save_state(out, state)
+    assert out.read_bytes() == raw
+    a, b = list(state["entries"].values())[:2]
+    common = set(a["frozen_set"]["window_ids"]) & set(b["frozen_set"]["window_ids"])
+    w = next(iter(common))
+    assert a["frozen_set"]["window_ids"][a["frozen_set"]["window_ids"].index(w)] is \
+        b["frozen_set"]["window_ids"][b["frozen_set"]["window_ids"].index(w)]
+    held = _held(lambda: S.load_state(p, house))
+    held_plain = _held(lambda: json.loads(raw))
+    assert held < 0.35 * held_plain, f"parsed state held {held} B vs {held_plain} B unshared"
+    _, load = _peak(lambda: S.load_state(p, house))
+    # the floor: the bytes and their text while decoding (2x the file)
+    assert load < 2.1 * len(raw), f"load peak {load} B for a {len(raw)} B file"
 
 
 # ── the SSH settle round trip ───────────────────────────────────────────────
@@ -318,7 +410,29 @@ def test_ssh_settle_spools_both_ways_and_releases_the_prior_state(tmp_path, monk
     held = _held(lambda: S.load_state(p, house))
     assert reply["judge"]["state"] == S.load_state(p, house)
     assert reply["grants"] == {"a" * 64: None}
-    assert peak < held + 1.3 * len(raw), (peak, held, len(raw))
+    # + the reply parse's shared-string table (2027-01-01; all ids distinct)
+    assert peak < held + 1.3 * len(raw) + _table(raw), (peak, held, len(raw))
+
+
+def test_ssh_settle_reply_shares_the_posterior_states_strings(tmp_path, monkeypatch):
+    """2027-01-01: the settle reply carries the posterior state; its parse now
+    shares equal strings (the hook-less parse's object, ~1/4 held)."""
+    from cascade.validator import lane_d_state as S
+    from cascade.validator.lane_d import plain_json
+
+    p, raw, house = _shared_state_file(tmp_path)
+    host = _host(monkeypatch)
+    prior = plain_json(S.load_state(p, house), "state")
+    want = json.loads(json.dumps({"need": {"a" * 64: 4096}, "judge": {"state": prior},
+                                  "grants": {"a" * 64: None}}, sort_keys=True))
+
+    reply = host.settle({"need": {"a" * 64: 4096},
+                         "judge": {"state": plain_json(S.load_state(p, house), "state")}})
+    assert reply == want and json.dumps(reply) == json.dumps(want)
+    held = _held(lambda: host.settle({"need": {"a" * 64: 4096},
+                                      "judge": {"state": json.loads(raw)}})["judge"])
+    held_plain = _held(lambda: json.loads(raw))
+    assert held < 0.5 * held_plain, (held, held_plain)
 
 
 def test_ssh_settle_sends_the_same_bytes_to_an_injected_run(monkeypatch):
