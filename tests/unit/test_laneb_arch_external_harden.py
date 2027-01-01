@@ -305,3 +305,9 @@ def test_a_weakly_correlated_pair_is_left_to_the_one_to_one_rule(world):
     assert not XS.pair_matches({"mask": N}, {"stored": W + N}, reg, get, 0.5, budget=10_000,
                                min_cos=0.45)
     assert X.distances(W + N, W)["scaled"] < 0.45                # and rule 1 catches S alone
+
+
+def test_smooth_tables_never_count_as_runs():
+    t = np.arange(4096, dtype=np.float64)
+    assert XS.roughness(np.sin(t / 50.0)) < 0.1
+    assert XS.roughness(np.random.default_rng(0).standard_normal(4096)) > 1.2

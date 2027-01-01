@@ -72,6 +72,10 @@ class HardenParams:
     block_tol: float = 0.5         # a block's scaled distance to keep extending
     min_run: int = 64              # a counted run's length (values)
     run_max_d: float = 0.1         # a counted run's scaled distance (<= rule 1's max_rel_l2)
+    # a run's registry values must be rough (||diff|| / ||x - mean||; i.i.d.
+    # ~1.41): smooth analytic tables (sinusoids, ramps) any model can compute
+    # never count
+    min_rough: float = 0.5
     max_seeds: int = 2_000_000     # candidate key hits verified per entry
     spectral_exact: float = 0.004  # whole-tensor singular values + norm (rule 1 "rotated")
     pair_max: int = 20_000         # two-term checks per entry
@@ -98,6 +102,8 @@ class HardenParams:
             out.append("harden.min_run must be >= 2 x harden.k (a key alone is never a run)")
         if not 0.0 < float(self.run_max_d) <= 0.5:
             out.append("harden.run_max_d must be in (0, 0.5]")
+        if not 0.0 <= float(self.min_rough) < 1.4:
+            out.append("harden.min_rough must be in [0, 1.4)")
         if not 0.0 < float(self.spectral_exact) < 0.05:
             out.append("harden.spectral_exact must be in (0, 0.05)")
         return out
@@ -316,17 +322,20 @@ def _bit_stream(t: _Tensor, as_dtype: str) -> Stream:
     return Stream(f"{t.name}#{as_dtype}", u16.size, read, elems)
 
 
-def entry_streams(tensors: Sequence[_Tensor], *, small: int = 4096) -> list[Stream]:
-    """Every stream of the entry (see the module doc), in a fixed order."""
+def entry_streams(tensors: Sequence[_Tensor], *, small: int = 4096, bits: bool = True,
+                  skip: frozenset | set = frozenset()) -> list[Stream]:
+    """Every stream of the entry (see the module doc), in a fixed order;
+    ``skip``: tensors already matched whole; ``bits`` False: no byte
+    re-reads (the materialised state is the trusted verifier's float32)."""
     out, smalls = [], []
     for t in sorted(tensors, key=lambda t: t.name):
-        if t.numel < small:
+        if t.numel < small or t.name in skip:
             continue
         out.append(_c_stream(t.name, [t]))
         r, c = t.rc()
         if r >= 2 and c >= 2:
             out.append(_f_stream(t))
-        if _WIDTH[t.dtype] >= 4:
+        if bits and _WIDTH[t.dtype] >= 4:
             out.append(_bit_stream(t, "BF16"))
             out.append(_bit_stream(t, "F16"))
     smalls = [t for t in tensors if 0 < t.numel < small]
@@ -482,6 +491,18 @@ class RegValues:
         return _decode(raw.reshape(r, c)[:, c0:c1].T.reshape(-1)[a - c0 * r: b - c0 * r], dt)
 
 
+def roughness(x: np.ndarray) -> float:
+    """``||diff(x)|| / ||x - mean(x)||`` (i.i.d. values ~1.41, a smooth
+    curve ~0)."""
+    x = np.asarray(x, dtype=np.float64)
+    c = x - x.mean()
+    den = float(np.dot(c, c))
+    if den <= 0.0 or x.size < 3:
+        return 0.0
+    d = np.diff(x)
+    return math.sqrt(float(np.dot(d, d)) / den)
+
+
 def _scaled(e: np.ndarray, r: np.ndarray) -> tuple[float, float]:
     """``(alpha, ||e - alpha r|| / ||alpha r||)``, alpha the least-squares
     scale (inf when either side is zero)."""
@@ -626,7 +647,7 @@ def match_streams(streams: Sequence[Stream], idx: StreamIndex, reg, store, hp: H
                 bad_tensors.add(t_i)
                 res.unchecked += 1
                 continue
-            if e.size != k or r.size != k:
+            if e.size != k or r.size != k or roughness(r) < float(hp.min_rough):
                 continue
             alpha, d0 = _scaled(e, r)
             if not d0 <= float(hp.block_tol):
@@ -641,7 +662,7 @@ def match_streams(streams: Sequence[Stream], idx: StreamIndex, reg, store, hp: H
             ev, rvals = st.read(a_e, b_e), rv.read(t_i, a_e + (r0 - e0), b_e + (r0 - e0))
             alpha, d = _scaled(ev, rvals)
             if not d <= min(float(max_rel_l2), float(hp.run_max_d)) or trivial(rvals) or \
-                    np.unique(rvals).size < 16:
+                    np.unique(rvals).size < 16 or roughness(rvals) < float(hp.min_rough):
                 continue
             r_a = a_e + (r0 - e0)
             res.runs.append({"stream": st.label, "ext": t_i, "e0": a_e, "e1": b_e,
@@ -767,7 +788,7 @@ def screen_materialised(path: str | Path, entry_weights: str | Path, setup, stor
 
     reg, P, hp = setup.registry, setup.params, setup.harden
     w = X.screen_weights(path, reg, store, deadline=deadline, params=P, harden=hp,
-                         stream_index=setup.index)
+                         stream_index=setup.index, bits=False)
     if setup.index is None:
         w["unchecked_tensors"] = int(w.get("unchecked_tensors") or 0) + 1
     done = set(w.get("matched_tensors") or ())

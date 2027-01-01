@@ -896,7 +896,7 @@ def _factorised(weights, idx, matched: set, shape_ix: Mapping, get, ev, P, thr: 
 
 def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
                    deadline: float | None = None, params: Params | None = None,
-                   harden=None, stream_index=None) -> dict:
+                   harden=None, stream_index=None, bits: bool = True) -> dict:
     """RULE 1 on one weights file: every float or integer entry tensor with
     >= :data:`MIN_ELEMS` elements that is not :func:`trivial`, under any
     name, against the pinned registry:
@@ -1140,8 +1140,11 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
         from . import external_stream as XS
 
         tens = XS.open_tensors(weights, idx)
-        sr = XS.match_streams(XS.entry_streams(tens, small=MIN_ELEMS), stream_index, reg, store,
-                              HP, THR, deadline=deadline,
+        # a tensor matched whole above needs no stream pass
+        whole = {r["tensor"] for r in ev.rows
+                 if r["kind"] in ("same", "transposed", "reshaped", "rotated", "permuted")}
+        sr = XS.match_streams(XS.entry_streams(tens, small=MIN_ELEMS, bits=bits, skip=whole),
+                              stream_index, reg, store, HP, THR, deadline=deadline,
                               sizes={t.name: t.numel for t in tens})
         stream = sr
         unchecked += int(sr.unchecked)
