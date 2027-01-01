@@ -181,7 +181,9 @@ def test_inputs_forecast_each_horizon_group_once():
     from types import SimpleNamespace
 
     inputs = need("cascade.validator.lane_d_inputs")
-    assert hasattr(inputs.LaneDInputsSource, "_forecast_group"), \
+    # W-OFFBOX (#1000) moved the grouping out of the class: the box and the
+    # eval host share the module-level function.
+    assert hasattr(inputs, "_forecast_group"), \
         "the inputs source has no per-horizon forecast group"
     calls = []
 

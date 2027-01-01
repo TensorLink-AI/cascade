@@ -8,3 +8,5 @@ cascade/validator/lane_d_frozen.py
 # RV5: the audit counts the house's rows and re-derives the house judgement
 # (cohorts[].house_digest, verdicts[].house) from the signed rows.
 cascade/audit/lane_d.py
+# owner 2026-12-01: the miner doc states the own-T cohort rule.
+docs/MINER_LANE_D.md

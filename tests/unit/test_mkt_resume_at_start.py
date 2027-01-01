@@ -144,3 +144,22 @@ def test_the_first_poll_resumes_and_ticks():
     assert calls == [("resume", 9100), ("tick", 9100)] and len(heads) == 1
     ValidatorRunner._mkt_retry_poll(f, client)         # nothing waits: nothing is read
     assert len(calls) == 2 and len(heads) == 1
+
+
+def test_the_resume_judges_under_the_adopted_overlay(monkeypatch):
+    """2026-12-17: the resume took the BASE file's [marketcast] (48 windows /
+    cell) while overlay #17 set 4 — the fold refused the rows' draw and the
+    judge was re-run a settlement later. The resume uses cfg_at(head)."""
+    v = _validator(monkeypatch, [_item("R1")])
+    overlay_mc = SimpleNamespace(active=lambda b: True, backtest_windows_per_cell=4)
+    seen = []
+
+    def cfg_at(b):
+        seen.append(b)
+        return SimpleNamespace(round=None, lane_c=None, netconfig=v.cfg.netconfig,
+                               marketcast=overlay_mc)
+
+    v.cfg_at = cfg_at
+    assert v._mkt_resume_at_start(9100) == 1
+    assert seen == [9100]
+    assert v.__dict__["_mkt_pub_retry"]["mkt"]["ctx"].mc is overlay_mc

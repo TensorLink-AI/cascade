@@ -1494,6 +1494,23 @@ guard_factor             = 1.25
 # worse than the anchor king (the era's promotion member) at these tolerances.
 tau_anchor_public        = 0.0
 tau_anchor_domain        = 0.0
+# Owner 2026-12-01 (TRAINER-ONLY, release-only — never an overlay; no
+# validator reads them): lane B funded legs' OWN worker image, decoupled from
+# lane A's seed-epoch pins. Both or neither; absent/"" = lane B runs the
+# epoch image (today's behaviour, byte for byte).
+#   pod_image               = "<repo>:<tag>@sha256:<64 hex>"
+#   worker_code_fingerprint = "<64 hex>"   # scripts/worker_code_fingerprint.py
+# Set, ONLY lane B funded legs (never lane A / king / lane C / MarketCast /
+# bench) rent this image, pass the pod code-fingerprint check on this
+# fingerprint, declare it as their leg contract's runtime pin
+# (train_image_digest; the numerics digest is unchanged) and get a pushed
+# chain.deployed.laneb.toml whose image pins (incl. [v2] *_after and an armed
+# ops_continuation_image_digest) all name it. Checked by its own pin, never by
+# the [v2] *_after qualification. Lane B's WB19 step-rate table stays keyed
+# on the epoch image. Flip only with no lane B leg in flight (a re-attached
+# leg re-derives its contract with the current pins).
+# pod_image                = ""
+# worker_code_fingerprint  = ""
 
 
 [lane_c]
@@ -1649,6 +1666,12 @@ eval_host          = ""                       # set on the deployment at the S4 
 queue_max_inflight = 1                        # forecast jobs in flight on the eval host
 queue_max_pending  = 64                       # intake backpressure (advisory; caps live in [lane_d])
 queue_poll_seconds = 60                       # ready-queue poll interval
+# Owner 2026-12-26: every lane B / lane D file a miner uploads is sealed to this
+# X25519 PUBLIC key (cascade/shared/entry_crypt.py; the CLI reads it from here and
+# `cascade entry-key` prints it). The private half is $CASCADE_ENTRY_KEY_FILE on
+# the box only. "" = not configured: the intakes then take no new upload.
+entry_pubkey            = "55ec706ba28486fd0c6e30397774e1c908d443d253a0082b99ec03c1fcc14934"   # key_id b8527c55… (owner keygen 2026-12-27)
+allow_plaintext_uploads = false               # main-only emergency knob: also take unsealed new uploads
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
 # from_block = 0: never active, no digest/receipt/weight moves (invariant 1).
@@ -1656,6 +1679,7 @@ queue_poll_seconds = 60                       # ready-queue poll interval
 # never an edit here and never a DEC-CA-0045 vote. Kill switch: an overlay
 # until_block or share = 0. Every key but remainder is overlay-settable.
 [lane_d]
+live_multichannel = true         # live since 2026-12-12: a multichannel live-pool panel scores as one (C, L) window (cascade lane-d test previews the same)
 from_block      = 0              # 0 = off; arm by signed overlay at an era boundary
 until_block     = 0              # 0 = no end; an era boundary after from_block closes the lane
 share           = 0.0            # of the total, carved from takes_from (D1: 0.25 from lane_a by overlay)
@@ -1670,7 +1694,7 @@ horizon         = 64             # points; <= 512 (§1.1); the fixed rule when h
 horizon_bands   = ["short", "medium", "long"]  # [] = the fixed `horizon` rule
 max_horizon     = 2048           # cap on any band horizon (points, a multiple of 32)
 band_slots      = 1              # candidate targets per band per series per snapshot (each snapshot adds its newest; box memory ~3x windows at 1)
-min_cell_windows = 50            # a (freq class, band) cell below this is left out; the rest balance to equal counts
+min_cell_windows = 50            # decides nothing since 2026-11-30 (no cut to equal counts, no cell left out); kept: the signed horizon_bands record carries it
 dtypes          = ["BF16"]       # D14: BF16 only
 forward_margin_hours = 0.0       # D5; rev6.14 (a): the eligibility / fresh boundary b = T + this (6 -> 0)
 eval_delay_hours = 6.0           # rev6.14 (a): judging start j = T + this ("delay eval by 6 hours"); >= forward_margin_hours
@@ -1753,6 +1777,11 @@ eval_context_length = 32768                     # owner 2026-11-21: UP TO 32k co
 # closed in the snapshot. Nothing waits for windows to close.
 embargo_eval_days  = 28                         # overlay-settable, 1 .. embargo_days - 1
 backtest_windows_per_cell = 48                  # overlay-settable, 1 .. 256: drawn per (asset, series, horizon)
+# Owner 2026-11-29: "draw" = the hash-ranked windows above; "newest" = each
+# cell's latest complete windows before the dispatch (and the latest closed
+# forward windows). A consensus rule: activate by overlay only once every
+# validator runs a release that knows it (an older one refuses the report).
+backtest_pick      = "draw"                     # overlay-settable: "draw" | "newest"
 forward_horizons   = ["1mx60", "5mx36"]         # also scored on closed forward windows (never waited for)
 windows_per_cell   = 48                         # forward windows per (asset, horizon), spread evenly
 start_margin_seconds = 3600                     # forward windows start >= 1 h after dispatch

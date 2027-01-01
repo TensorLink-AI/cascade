@@ -261,10 +261,12 @@ settlement after the release `settle_lane_d` migrates it:
   `confirm.king_digest` names: `pending` / `pending_floor`, the first clear
   discarded (the old D20 (a) outcome). The legacy `confirm` record carries
   no first-clear LCB, so the entry cannot be ranked or gated as a crown
-  candidate; it is re-judged under the first-verdict rule once fresh
-  windows meet the floors. Its first-clear windows stay in `used_windows`,
-  so it is never re-judged on them (§1.3: an entry is never judged twice on
-  a window). Testnet only: lane D was never armed on mainnet.
+  candidate; it is re-judged under the first-verdict rule once its windows
+  meet the floors. Its first-clear windows stay recorded in `used_windows`;
+  since owner 2026-12-01 ("miners should be able to use the same windows; it
+  should be driven by cut-off") they are not excluded, so it is re-judged at
+  b2 on everything eligible from its cut-off, those windows included.
+  Testnet only: lane D was never armed on mainnet.
 - Either way the settlement's signed report carries the typed tag
   `confirm_state_migrated` as a string value somewhere in its body (where is
   the implementer's choice; `extensions` is the open place). The next

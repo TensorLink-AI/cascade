@@ -1,0 +1,84 @@
+# Lane B v2 (Track A) validator knobs: copy next to the validator's state db as
+# `laneb_arch.toml` (cascade.laneb_arch.runtime). Main-only; NOT a consensus term.
+# OFF until the owner arms it (docs/LANE_B_V2.md "Deploying and arming").
+[lane_b_arch]
+enabled = false
+# owner 2026-12-12: verdict LCB = (1 - w) live + w public; the public guard still applies
+public_weight = 0.8   # live since 2026-12-22 08:18 UTC (was 0.75)
+# owner 2026-12-23: the public half from the benchmark suites (a block-hash-seeded rotation
+# balanced across them; cascade.laneb_arch.bench_public) instead of lane D's pretraining-
+# corpus draw. Needs the suites on the lane D eval host under public_bench_root
+# (default /data/bench: gift-eval, boom, time, fev as cascade-benchmark-download lays
+# them out). Absent = lane D's public draw (GiftEvalPretrain + RMISC).
+# public_suites = ["gift", "boom", "time", "fev"]
+# public_bench_root = "/data/bench"
+# owner 2026-12-29 ~07:45 ("move lane B's whole public scoring to GIFT/rmisc"): the public
+# half = EVERY window lane D keeps and scores at the boundary block hash (its draw, its keep
+# total, whole histories, read lazily on the box), and the aug guard / disguise parents are
+# those same windows by lane D's rules (docs/LANE_B_V2.md "Public source"). "bench"
+# (default) = the two rules above. "lane_d_cut" needs public_suites = [].
+# public_source = "bench"                # bench | lane_d_cut
+# Owner 2026-12-26: the augmentation guard ("edge retention"; docs/LANE_B_V2.md
+# "Augmentation guard", hardened by the red team). aug_windows copies of public series
+# WITHHELD from the public half, each under ONE seeded transform family of the owner's
+# 2026-12-26 memorisation test v2 (owner 2026-12-28): tsmix (Chronos TSMixup with other
+# public series of the same dataset), tirex (TiRex amplitude / censor / spikes), mvmix
+# (Chronos-2 multivariatizer, multivariate only); no stacking, no affine, no live
+# partners. Forecast in a FRESH sandbox launch with decoys (every singleton
+# audit runs there too). The public half is credited at min(public, aug / aug_credit_div)
+# in an extra combined LCB (aug_combined_lcb) that must also reach gain_margin. "shadow"
+# writes the row fields only (owner: 24 h = 8 settlements before any enforce); "enforce"
+# blocks a pass below it (needs public_suites). On = public_windows >= 2000 and
+# statistic = "base_skill". aug_credit_div / aug_families are PROVISIONAL (calibrate on
+# Chronos-3 / Timestral / Toto 2 retention). Main-only (only ever blocks a pass).
+# aug_guard_mode = "off"                 # off | shadow | enforce
+# aug_windows = 800                      # withheld twins (the host is asked for these too)
+# aug_families = ["tsmix", "tirex", "mvmix"]      # one family per copy
+# aug_credit_div = 0.85                  # credit = min(public, aug / div), (0, 1]
+# aug_min_windows = 300                  # fewer usable aug windows = aug_short (ours, retried)
+# aug_audit_fraction = 0.2               # singleton re-run share of the aug windows
+# Owner 2026-12-28 ("lane B: more live target windows"), lane B's LIVE windows only (lane
+# D's pool, pins and [lane_d] terms are never touched; docs/LANE_B_V2.md "Live windows").
+# The defaults are the owner's: the short band's horizon per frequency class (only ever
+# shortens; multiples of 32; {} = lane D's GIFT bands) and the over_lag limit (lane D: 6 h).
+# Every other window rule stays lane D's (every target point dated AND first seen after
+# the bound). The eval host must run this release (the box refuses a host that ignores it).
+# live_short_horizons = { subdaily = 32, daily = 32 }
+# live_max_mirror_lag_hours = 168.0
+# Lane B's own unfiltered pool (the builder's [pool_d_builder] laneb_pool_prefix build:
+# every series the forge selected, none of lane D's build flags; refused + quarantined
+# series still out). Both set or neither (neither = lane D's pool_d pins and eval_pool_root).
+# live_pool_pins = "/root/cascade-state/lane-b/pool_b_pins.json"   # on the box
+# live_pool_root = "/root/lane_d_pool_d/pool_b"                    # on the lane D eval host
+pod_sku = "L40S"
+# judge pod image (deploy/laneb_judge; publish-laneb.yml run 49035958598, tag laneb-v0.1.0-rc1)
+# tag + digest: Lium's launch API takes the tag (it 400-rejects a digest ref), the
+# digest is the pin (laneb-v0.1.0-rc1 resolves to it on ghcr)
+pod_image = "ghcr.io/tensorlink-ai/cascade-laneb-judge:laneb-v0.1.0-rc1@sha256:161a00c6445a3f41f281632dfbcc758e9c000387e4ddb7408c01bc808b37e016"
+
+[lane_b_arch.base_model]
+repo = "amazon/chronos-3-large"
+revision = "7145d9f8c5e26d06b13dd03a26cb3276e22be9f6"
+license = "Apache-2.0"
+# base runtime image (deploy/laneb_base; same run)
+runtime = "ghcr.io/tensorlink-ai/cascade-laneb-base@sha256:c2237e529b49c7f4d4db2514b4b662fd4446b57017731fb41f23223c402e100c"
+params = { context = 4096, batch_size = 64 }
+
+[lane_b_arch.base_model.files]
+"config.json" = "5fab5218412fe4c3bc729e439eac351f3d587a855cd0f614411a0b990f59a818"
+"model.safetensors" = "a99ca9fd8fa07d3ad629a41cd4b462db98ba8142e3514820bb35621f3c1a580a"
+
+# Owner 2026-12-21 (NOT armed here): a pinned trained Cascade MoE Base - 69.02M
+# checkpoint (deploy/presets/cascade-moe-v2-7m.toml) replaces the lane D king as
+# lane B's geometry base, parameter-cap base, wall reference and vacant-slot bar;
+# no re-check against the lane D king (docs/LANE_B_V2.md "Pinned reference").
+# ONE source: repo + revision (public Hub), or key (lane D vault bucket prefix).
+# LIVE on the main validator since 2026-12-22 (rel1222a): the 69.02M reference
+# trained on u164's corpus (seed 824229856147703689, 23,842 steps, uncooled),
+# stored in the private lane D vault bucket. reference_digest f9f797cb91f7...
+# The template stays unarmed; uncomment to arm (these are the live values):
+# [lane_b_arch.reference]
+# label = "Cascade MoE Base - 69.02M"
+# key = "lane-b-arch/reference/69.02m-u164-r824229856147703689-leg1-uncooled"
+# config_sha256 = "d7c3edc63e8cfbe41023c778f847cc095b90f3f1b79c389c60e62bbcccfa4d67"
+# weights_sha256 = "9443f53be7b95fb916a8cdba604e101ef9dce47de189278d0301b2f2d0542ad9"

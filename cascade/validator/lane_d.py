@@ -18,14 +18,20 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    the §1.3 verdicts of
    :func:`~cascade.validator.lane_d_forward.eligible_windows` admit for
    ``max(T_E, T_K)`` (both clocks after the bound, mirror lag, forecast
-   products, present in S0, no backfill), excluding windows the entry was
-   already judged on, capped at
+   products, present in S0, no backfill), windows the entry was already
+   judged on included (owner 2026-12-01: the cut-off alone decides), capped at
    ``max_source_share`` with a drop seeded by the boundary, frozen at the
    floors (``min_windows``, ``min_clusters``). An unfrozen entry stays
-   ``pending_floor``; nothing resets at an era boundary (T18). A cohort is
-   the frozen members, judged on the intersection of their frozen sets that
-   is eligible for ``max(T over cohort ∪ king)`` and has forecasts; the
-   latest-T members are deferred until that intersection meets the floors.
+   ``pending_floor``; nothing resets at an era boundary (T18). Each frozen
+   member is its own cohort (owner 2026-12-01), in reveal order, judged on
+   its frozen set eligible for ``max(T_E, T_K)`` with forecasts (consecutive
+   members with the same candidate set share one); a member whose draw
+   misses the floors is deferred alone.
+   With ``min_unseen_window_share`` below 1 (owner 2026-11-30: "like lane
+   A, with at least some guaranteed unseen data") those are the cohort's
+   UNSEEN windows and the draw fills the rest of the judged set with SEEN
+   windows of the newest snapshot (:func:`_seen_set`), at least that share
+   of the judged set staying unseen.
    Each judged window is scored, and its report row taken, from ONE
    snapshot: the earliest loaded one admitting it for that bound (RV4); the
    report names it (``windows[].snapshot_sha256``, ``pool.snapshots``).
@@ -73,7 +79,20 @@ validator. Unarmed (``not cfg.active(boundary)``) it returns
    a re-gate is then a typed ``bench_hold`` skip). FAIL CLOSED: with no ``bench``
    or no ``boundary_block_hash`` (the legacy call) every candidate is
    ``bench_hold``: never crowned, lost or charged. The report carries the
-   ``gate`` record whenever the gate ran; a crowned report always has one;
+   ``gate`` record whenever the gate ran; a crowned report always has one.
+   Held first (owner 2026-12-01): a held candidate was scored on an earlier
+   settlement's set, so its LCB is never ranked against this settlement's
+   clears. The held candidates are swept and decided first (the earliest
+   hold, then the best LCB); when one passes it is crowned and every new
+   clear is not swept (``bench_hold`` in ``gate.results``) and re-queued
+   unjudged and uncharged (``pending``/``pending_floor``, as a hold whose
+   KING_D changed), judged afresh against the new king. Only when no held
+   candidate passes are the new clears gated and ranked. Held defers duels
+   (owner 2026-12-01, "we don't need that"): a settlement with a held
+   candidate duels no new entry at all; the queue's selection is skipped
+   ``pending_floor`` (unjudged, uncharged, no forecast asked) and duelled at
+   the next settlement against whoever is king then, so a held-only
+   settlement is the gate alone (no cohort, row or verdict);
 6. writes the signed ``lane-d-report/1`` (W7a: the schema file
    ``schemas/lane_d_report_1.json``; every entry considered and not judged is
    a typed skip, court slots that burn name a ``burn_reason``; ``pool.snapshots``
@@ -148,6 +167,7 @@ validator package's import path.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -165,13 +185,16 @@ from ..eval.lane_d_scorer import (
     SCORING_METHOD,
     effective_context,
     score_window,
+    target_has_scale,
 )
 from ..shared.lane_d_horizons import bands_on, cell_class
+from .lane_d_aug import aug_mode
 from .lane_d_bench import paired_gate, sweep_record_text
 from .lane_d_draw import draw_band_windows, draw_windows, freq_class
-from .lane_d_forward import eligible_windows, window_horizon
+from .lane_d_forward import eligible_windows, seen_on, seen_pick_ids, window_horizon
 from .lane_d_frozen import advance_frozen_set
 from .lane_d_gate import gate_record
+from .lane_d_guard import GUARD_EXTENSION, guard_on, merge_into_gate
 from .lane_d_house import check_house
 from .lane_d_queue import select_queue
 from .lane_d_report import (
@@ -208,6 +231,7 @@ POOL_SCHEMA = "pool_d/1"
 CLOCKS_FILE = "clk.npz"
 # W-IMG (plan rev6.24 (e)): the eval host code identity a settlement ran on
 EVAL_IMAGE_EXTENSION = "eval_image"
+PUBLIC_KEEP_EXTENSION = "public_keep"   # == lane_d_public.PUBLIC_KEEP_EXTENSION
 OPEN_STATUSES = ("pending", "hold")
 
 
@@ -328,8 +352,6 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     region slice (:func:`~cascade.shared.lane_d_horizons.band_slots`) and its
     history every point before the cut (embargo-held points included: only
     the target must be unseen). Arrays are views of one per-series array."""
-    from ..shared.lane_d_horizons import band_slots
-
     hist_a = np.asarray(hist[sid], dtype=np.float64)
     tgt_a = np.asarray(tgt[sid], dtype=np.float64)
     if clk is not None and sid in clk.files:
@@ -341,10 +363,20 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     if not ts.size or ts.size != seen.size or hist_a.shape[:-1] != tgt_a.shape[:-1]:
         return []
     full = np.concatenate([hist_a, tgt_a], axis=-1)
+    return _band_cands(_base_window(s, sid, d), sid, full, ts, seen, bands,
+                       max_horizon=max_horizon, slots=slots, history_length=history_length)
+
+
+def _band_cands(base: dict, sid: str, full, ts, seen, bands, *, max_horizon: int,
+                slots: int, history_length: int) -> list[dict]:
+    """The band candidates of one series (or one live panel) whose stored
+    points are ``full`` (``(L,)`` or ``(C, L)``) and whose region clocks
+    ``ts`` / ``seen`` are the tail of it."""
+    from ..shared.lane_d_horizons import band_slots
+
     if ts.size > full.shape[-1]:
         return []
     g = full.shape[-1] - ts.size
-    base = _base_window(s, sid, d)
     out = []
     for band, h, start in band_slots(ts, base["freq"], bands, slots=slots,
                                      max_horizon=max_horizon):
@@ -357,8 +389,57 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     return out
 
 
+def _panel_windows(gid: str, members: list[dict], d: Path, hist, tgt, clk, bands, *,
+                   horizon: int, max_horizon: int, slots: int,
+                   history_length: int) -> list[dict] | None:
+    """Owner 2026-12-12 (``[lane_d] live_multichannel``): one live panel's
+    windows as ``(C, L)`` windows (:mod:`cascade.shared.lane_d_panels`), or
+    ``None`` when its channels do not align (they then load as today's
+    per-channel univariate windows)."""
+    from ..shared.lane_d_panels import merge_clocks, merge_frontier, panel_record, stack_right
+
+    sids = [str(m["series_id"]) for m in members]
+    if any(x not in hist.files or x not in tgt.files for x in sids):
+        return None
+    hs = [np.asarray(hist[x], dtype=np.float64) for x in sids]
+    ts_ = [np.asarray(tgt[x], dtype=np.float64) for x in sids]
+    if any(a.ndim != 1 or a.size < 1 for a in hs) or any(t.ndim != 1 for t in ts_):
+        return None
+    if len({t.size for t in ts_}) != 1:
+        return None
+    try:
+        fronts = [_parse_frontier(m.get("frontier"), x, d) for m, x in zip(members, sids,
+                                                                            strict=True)]
+    except ValueError:
+        return None
+    rec = panel_record(gid, members, merge_frontier(fronts))
+    base = _base_window(rec, gid, d)
+    if not bands:
+        tgt_s = np.stack(ts_)
+        return [{"window_id": window_id(gid, rec["target_ts"], horizon), **base,
+                 "target_ts": rec["target_ts"], "first_seen_ts": rec["first_seen_ts"],
+                 "end_ts": rec["end_ts"], "history": stack_right(hs), "target": tgt_s}]
+    clocks = []
+    for m, x in zip(members, sids, strict=True):
+        if clk is not None and x in clk.files:
+            c = np.asarray(clk[x], dtype=np.int64)
+            if c.ndim != 2 or c.shape[0] != 2:
+                return None
+            clocks.append((c[0], c[1]))
+        else:
+            clocks.append((m.get("target_ts") or [], m.get("first_seen_ts") or []))
+    merged = merge_clocks(clocks)
+    if merged is None:
+        return None
+    full = stack_right([np.concatenate([a, t]) for a, t in zip(hs, ts_, strict=True)])
+    if merged[0].size > full.shape[-1]:
+        return None
+    return _band_cands(base, gid, full, merged[0], merged[1], bands, max_horizon=max_horizon,
+                       slots=slots, history_length=history_length)
+
+
 def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
-              slots: int = 1) -> dict:
+              slots: int = 1, multichannel: bool = False) -> dict:
     """One ``pool_d/1`` snapshot: ``{"snapshot", "sha256", "feeds",
     "first_seen_roots", "windows": [...]}`` with each window's history,
     target, both clocks, cluster, feed, frequency and frontier (``None`` when
@@ -368,7 +449,14 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
     ``bands`` (owner 2026-11-27; ``None`` = the fixed ``horizon`` rule, byte
     for byte): each series yields its per-band candidates
     (:func:`_band_windows`), every window carrying its ``h`` and ``band``.
-    A pre-band snapshot loads too: its region is its stored target."""
+    A pre-band snapshot loads too: its region is its stored target.
+
+    ``multichannel`` (owner 2026-12-12, ``[lane_d] live_multichannel``;
+    ``False`` = today's per-channel windows, byte for byte): the channels of
+    a multichannel panel load as ONE ``(C, L)`` window per target
+    (:mod:`cascade.shared.lane_d_panels`; a panel whose channels do not
+    align keeps its per-channel windows). The snapshot and its sha256 are
+    unchanged: the grouping is the loader's."""
     d = Path(pool_dir)
     meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
     if meta.get("schema") != POOL_SCHEMA:
@@ -382,8 +470,29 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
     try:
         # incident-ok: IR010 the pool_d loader itself; its callers are checked
         with np.load(d / "hist.npz") as hist, np.load(d / "tgt.npz") as tgt:
-            for s in meta.get("series", []):
+            series = meta.get("series", [])
+            # owner 2026-12-12: {first member id: panel windows}; the other
+            # members of a grouped panel are skipped
+            panel_at: dict[str, list[dict]] = {}
+            grouped: set[str] = set()
+            if multichannel:
+                from ..shared.lane_d_panels import panel_candidates
+
+                for gid, members in panel_candidates(series):
+                    pw = _panel_windows(
+                        gid, members, d, hist, tgt, clk, tuple(bands) if bands else (),
+                        horizon=int(horizon), max_horizon=int(max_horizon), slots=int(slots),
+                        history_length=int(meta.get("history_length") or 16384))
+                    if pw is None:
+                        continue
+                    ids = [str(m["series_id"]) for m in members]
+                    panel_at[min(ids)] = pw
+                    grouped.update(ids)
+            for s in series:
                 sid = str(s["series_id"])
+                if sid in grouped:
+                    windows += panel_at.get(sid, [])
+                    continue
                 if sid not in hist.files or sid not in tgt.files:
                     continue
                 if bands:
@@ -413,15 +522,18 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
 
 def load_pool_for(pool_dir, cfg) -> dict:
     """:func:`load_pool` under ``[lane_d]`` ``cfg``: the band rule when
-    ``horizon_bands`` is non-empty, else the fixed ``horizon``."""
+    ``horizon_bands`` is non-empty, else the fixed ``horizon``; live panels
+    grouped into ``(C, L)`` windows when ``live_multichannel`` is on."""
     from ..shared.lane_d_horizons import bands_on
 
+    multi = bool(getattr(cfg, "live_multichannel", False))
     if not bands_on(cfg):
         # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
-        return load_pool(pool_dir, int(cfg.horizon))
+        return load_pool(pool_dir, int(cfg.horizon), multichannel=multi)
     # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
     return load_pool(pool_dir, int(cfg.horizon), tuple(cfg.horizon_bands),
-                     max_horizon=int(cfg.max_horizon), slots=int(cfg.band_slots))
+                     max_horizon=int(cfg.max_horizon), slots=int(cfg.band_slots),
+                     multichannel=multi)
 
 
 # ── statistic ───────────────────────────────────────────────────────────────
@@ -467,8 +579,10 @@ def judge_cohort(king: tuple, members: list[tuple], *, clusters: list, cfg, seed
     ``"<frequency class>|<band>"`` label; ``public["cells"]`` the public
     windows'. Given, each result also carries ``cells``, the point gain per
     ``"<half>|<class>|<band>"`` (an optional report extra). The statistic
-    itself is unchanged: the draws balance the cells to equal counts, so the
-    unweighted mean already weights every cell equally."""
+    itself is unchanged: each half is the unweighted mean of its judged
+    windows (owner 2026-11-30: no balance by cell on either half; the live
+    cells keep what the draw gave them, the public half what its size rule
+    keeps)."""
     bar = float(cfg.d_margin) if bar is None else float(bar)
     floor = float(cfg.window_ratio_floor)
     w = float(cfg.public_weight)
@@ -586,6 +700,13 @@ def _king_reveal_ts(state: dict, digest: str) -> int | None:
 # ── the §1.3b gate (W5e) ────────────────────────────────────────────────────
 
 
+# Owner 2026-12-01 ("we don't need that"): the typed skip of a new entry a
+# settlement with a held gate candidate does not duel (deferred to the next
+# settlement, unjudged and uncharged). An existing reason: the released
+# satellite checkers accept it.
+HELD_DEFER_REASON = "pending_floor"
+
+
 def _held_candidates(state: dict) -> list[str]:
     """The open entries holding a first clear the gate could not decide
     (``gate_hold``, a ``bench_hold``). They are re-gated without a new duel.
@@ -610,9 +731,132 @@ def _keeps_hold(rec: dict, state: dict) -> bool:
     return True
 
 
+# Dry run 2026-12-29 (#1155 pre-enforce): while the disguise retro replay is
+# pending (lane_d_disguise.pending: ``enforce`` and the retro not yet applied)
+# KING_D may still be swapped for the replay's survivor, so a settlement duels
+# NOBODY against the king it may depose and crowns nothing:
+#
+# * a held clear (``gate_hold``, judged under the OLD rule against the old
+#   king) is dropped back to the queue, unjudged and uncharged (``pending`` /
+#   ``pending_floor``), and judged afresh under the disguise rule against the
+#   survivor at the next settlement (the safer of the two options: it never
+#   crowns on an old-rule clear, it never re-gates without a disguised duel);
+# * the queue's selection and the house challenger wait ``pending_floor``
+#   (the held-defer path of owner 2026-12-01), never charged a loss against a
+#   deposed king.
+#
+# The retro then applies (lane_d_disguise.apply) with no crown in the way.
+RETRO_DEFER_KEY = "retro_defer"         # the judge request / phase flag
+RETRO_DEFERRED_KEY = "retro_deferred"   # the judged record's acknowledgement
+
+
+def retro_defers(state: dict, cfg) -> bool:
+    """Does a settlement from ``state`` defer every duel for the pending
+    disguise retro (the comment above)? Box side only: the eval host gets the
+    flag in the judge request (the disguise knobs are main-only)."""
+    from .lane_d_disguise import pending
+
+    return bool(pending(state, cfg))
+
+
+def _drop_holds(state: dict, house_rec: dict | None) -> list[str]:
+    """Drop every held clear back to the queue, unjudged and uncharged (the
+    retro deferral above); returns the dropped digests (the house as its
+    digest)."""
+    out = []
+    recs = [(dg, rec) for dg, rec in sorted(state["entries"].items())]
+    if house_rec is not None:
+        recs.append((str(state["house"]["digest"]), house_rec))
+    for dg, rec in recs:
+        if rec["status"] in OPEN_STATUSES and rec.get("gate_hold"):
+            rec.pop("gate_hold")
+            rec.update(status="pending", reason=HELD_DEFER_REASON, confirm=None,
+                       frozen_set=None)
+            out.append(dg)
+    return out
+
+
+def held_gate_digests(state: dict, cfg, boundary: int) -> list[str]:
+    """Owner 2026-12-01 (timing only): the digests a settlement at
+    ``boundary`` would re-gate as held (:func:`_held_candidates` and the held
+    house entry), read from ``state`` WITHOUT changing it. The box uses it
+    to start their bench sweep ahead of the scoring phase
+    (:meth:`~cascade.validator.lane_d_bench.SweepSession.prefetch`); the
+    settlement still decides its candidates itself, so a digest named here
+    and not gated costs a sweep, never a different record. Nothing while the
+    disguise retro is pending (:func:`retro_defers`: the holds are dropped)."""
+    if _closing(cfg, boundary) or retro_defers(state, cfg):
+        return []
+    king = state["king"]["digest"]
+
+    def held(rec) -> bool:
+        hold = rec.get("gate_hold") if isinstance(rec, dict) else None
+        return (rec["status"] in OPEN_STATUSES and bool(hold)
+                and hold["king_d"] == king)
+
+    out = [dg for dg, rec in sorted(state["entries"].items()) if held(rec)]
+    house_rec = state.get(HOUSE_ENTRY_KEY) if state["king"].get("house") else None
+    if house_rec is not None and held(house_rec):
+        out.append(str(state["house"]["digest"]))
+    return out
+
+
+def judged_digests(*, cfg, boundary: int, boundary_ts, state: dict, house: dict,
+                   entries: list[dict], uid_of: dict, armed: dict | None) -> dict | None:
+    """Owner 2026-12-01 ("it doesn't need live and public benchmark again"):
+    which digests a settlement at ``boundary`` duels, decided BEFORE any
+    forecast is asked, so the eval host forecasts those and nothing else.
+
+    Runs the settlement's own selection (:func:`_choose`: registration, the
+    held gate candidates, the queue, the armed context and the judging
+    start) on a deep copy of ``state`` after the settlement's own
+    :func:`~cascade.validator.lane_d_state.migrate_confirm_pending` and
+    :func:`~cascade.validator.lane_d_state.refresh_house`; ``state`` is
+    never changed. No forecast exists yet, so no member is a
+    ``checkpoint_fault`` here: the duelled set is a superset of what the
+    settlement duels (a member it closes on its forecasts was forecast, as
+    before), never a subset.
+
+    Returns ``{"duel": [digest...], "king_d": digest}``: the duelled miner
+    members plus the house challenger when its cohort runs, and the KING_D
+    the cohorts are judged against (a duel needs its forecasts too).
+    ``duel`` empty: nobody is duelled (only held candidates re-gate, from
+    the bench), so no live forecast is read. ``None`` when lane D does not
+    settle at ``boundary`` or it is already settled (the caller then asks
+    as before)."""
+    if not cfg.active(boundary) or int(state["boundary"]) >= int(boundary):
+        return None
+    st = copy.deepcopy(state)
+    migrate_confirm_pending(st)
+    refresh_house(st, check_house(dict(house)))
+    armed_fields = None if armed is None else check_armed(armed, cfg)
+    sel = _choose(st, cfg, int(boundary), boundary_ts, copy.deepcopy(list(entries)),
+                  dict(uid_of), armed_fields, lambda _dg: False,
+                  retro_defer=retro_defers(st, cfg))
+    duel = list(sel["chosen"])
+    # the house challenger's cohort runs under exactly _judge_pools' condition
+    if sel["house_open"] and not sel["house_held"] and not st["king"].get("house"):
+        duel.append(sel["hd"])
+    return {"duel": sorted(set(duel)), "king_d": str(st["king"]["digest"])}
+
+
 def _ranked(cands: list[dict]) -> list[dict]:
     """Max-T order: highest LCB first, then the earlier reveal, then digest."""
     return sorted(cands, key=lambda c: (-c["lcb"], c["reveal_ts"], c["digest"]))
+
+
+def _held_ranked(cands: list[dict]) -> list[dict]:
+    """Held candidates in crown order (owner 2026-12-01): the earliest hold
+    first (holds from one settlement share its eval set), then max-T."""
+    return sorted(cands, key=lambda c: (int(c["held_from"]["boundary"]), -c["lcb"],
+                                        c["reveal_ts"], c["digest"]))
+
+
+def _held_crowns(cands: list[dict], outcomes: dict[str, str]) -> bool:
+    """Owner 2026-12-01 (lane D order = reveal order): does a held candidate
+    pass the gate? Then it is decided before, and crowned instead of, every
+    clear first made at this settlement (scored on a different eval set)."""
+    return any(c.get("held") and outcomes.get(c["digest"]) == "pass" for c in cands)
 
 
 def _gate_result(res: dict, digest: str) -> dict:
@@ -656,8 +900,8 @@ def _save_bench_rows(state_path, texts: dict[str, str]) -> None:
 
 def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
               block_hash: str | None, sentinel: str | None, bench,
-              texts: dict[str, str] | None = None
-              ) -> tuple[dict | None, dict[str, str]]:
+              texts: dict[str, str] | None = None, guard: dict | None = None,
+              aug: dict | None = None) -> tuple[dict | None, dict[str, str]]:
     """``(gate record, {digest: outcome})`` for this settlement's crowning
     candidates. No candidate: ``(None, {})`` and no host call. No ``bench``
     or no ``block_hash``: the §1.3b gate cannot run, so every candidate is
@@ -666,7 +910,22 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     sweep with KING_D and the house in ``bench``'s session (the drawn suite,
     plus the sentinel suite when one is given) decided by
     :func:`paired_gate`. A host sweep that raises is that candidate's
-    ``bench_hold`` (infrastructure, never the miner's fault)."""
+    ``bench_hold`` (infrastructure, never the miner's fault). Held first
+    (owner 2026-12-01): the held candidates are swept first; when one passes
+    the new clears are not swept (``bench_hold``: undecided, re-queued by
+    :func:`settle_lane_d`). Results stay in max-T order.
+
+    ``guard`` (owner 2026-12-07, :mod:`.lane_d_guard`): the eval pool guard
+    record the eval host returned, ``None`` where none was computed (the
+    in-process path). Given, each decided result's LCBs fold in the guard's
+    (:func:`~.lane_d_guard.merge_into_gate`); a candidate the guard could
+    not judge is ``bench_hold`` (infrastructure: held, never crowned).
+
+    ``aug`` (owner 2026-12-26, only under ``aug_guard_mode = "enforce"``;
+    :func:`~.lane_d_aug_guard.enforce_folds`): per fresh clear, ``{}`` (the
+    augmentation guard passes it), ``{"folded": ...}`` (folded in as the
+    eval pool guard's) or ``None`` (``bench_hold``). ``None`` (off, shadow)
+    changes nothing."""
     if not cands:
         return None, {}
     if bench is None or block_hash is None:
@@ -676,10 +935,17 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
     suites = [suite] if sentinel is None else [suite, str(sentinel)]
     king_d, house_d = str(state["king"]["digest"]), str(state["house"]["digest"])
     seed = f"lane-d/1:gate:{int(boundary)}:{record['block_hash']}"
-    results, outcomes = [], {}
-    for c in _ranked(cands):
+    by_dg, outcomes = {}, {}
+    held = _held_ranked([c for c in cands if c.get("held")])
+    fresh = _ranked([c for c in cands if not c.get("held")])
+    for c in [*held, *fresh]:
         dg = c["digest"]
         bound = None
+        if not c.get("held") and _held_crowns(held, outcomes):
+            # A held candidate crowns: this new clear is not decided here.
+            outcomes[dg] = "bench_hold"
+            by_dg[dg] = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            continue
         try:
             cand_rec, king_rec, house_rec = bench.paired(dg, king_d, house_d, suites=suites)
         except Exception:  # any host failure is infrastructure: hold, never crown
@@ -698,15 +964,128 @@ def _run_gate(cands: list[dict], state: dict, cfg, boundary: int,
                 bound[role] = digest
                 if texts is not None:
                     texts[digest] = text
-        outcomes[dg] = str(res["outcome"])
         result = _gate_result(res, dg)
+        if guard is not None and result["outcome"] in ("pass", "gate_regression"):
+            g = (guard.get("results") or {}).get(dg)
+            if g is None:
+                result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            else:
+                result = merge_into_gate(result, g, float(cfg.tau_public))
+        if aug is not None and dg in aug and result["outcome"] in ("pass", "gate_regression"):
+            a = aug[dg]
+            if a is None:
+                result = _gate_result({"outcome": "bench_hold", "session": bench.session_id}, dg)
+            elif a:
+                result = merge_into_gate(result, a, float(cfg.tau_public))
+        outcomes[dg] = str(result["outcome"])
         if bound is not None:
             result["rows"] = bound
         if "held_from" in c:
             # RV7 B2: a held candidate (no verdict here) names its hold.
             result["held_from"] = dict(c["held_from"])
-        results.append(result)
-    return {**record, "results": results}, outcomes
+        by_dg[dg] = result
+    return {**record, "results": [by_dg[c["digest"]] for c in _ranked(cands)]}, outcomes
+
+
+def _integrity_on(cfg) -> bool:
+    if getattr(cfg, "integrity", None) is None:
+        return False                             # no table: not even an import
+    from ..shared.crown_integrity import of
+
+    return of(cfg).on()
+
+
+INTEGRITY_BLOCK_FOLD = {"folded": {"crps": -1.0, "mase": -1.0}}
+
+
+def _merge_folds(aug: dict | None, folds: dict) -> dict:
+    """The aug guard's folds and crown integrity's, per digest: a hold
+    (``None``) wins, else the elementwise minimum."""
+    out = dict(aug or {})
+    for dg, f in folds.items():
+        prev = out.get(dg, {})
+        if f is None or (dg in out and prev is None):
+            out[dg] = None
+        elif not prev:
+            out[dg] = f
+        else:
+            out[dg] = {"folded": {m: min(float(prev["folded"][m]), float(f["folded"][m]))
+                                  for m in ("crps", "mase")}}
+    return out
+
+
+def _integrity_folds(cfg, state, candidates, judged, pub, public_scores, crown_bar, boundary,
+                     block_hash, state_path) -> tuple[dict, dict[str, int], set[str]]:
+    """Owner 2027-01-01: crown integrity's gate folds for this settlement's
+    fresh clears: ``({digest: None (hold) | block fold}, {digest: hold
+    count}``; the records are written beside the state and logged. An
+    enforced mechanism that could not be computed is inconclusive (the
+    failure table), never a pass; the ``inconclusive_cap``-th inconclusive
+    of an entry is a block (a conclusive no-crown)."""
+    from ..shared import crown_integrity as CI
+    from . import lane_d_disguise as disguise
+
+    ic = CI.of(cfg)
+    folds: dict = {}
+    # a held clear an integrity block marked (the gate could not sign it then)
+    for c in candidates:
+        if c.get("held") and (state["entries"].get(c["digest"]) or {}).get("integrity_block"):
+            folds[c["digest"]] = dict(INTEGRITY_BLOCK_FOLD)
+    fresh = [c for c in candidates if not c.get("held") and not c.get("house")]
+    if not fresh:
+        return folds, {}, set()
+    try:
+        guard = None
+        if ic.real_guard_mode != "off":
+            # owner 2027-01-01: the #1166 real-data guard, enforced here
+            from .lane_d_real_guard import real_guard_records
+
+            guard = real_guard_records(judged=judged, dpub=pub,
+                                       dis_in=(public_scores or {}).get("disguise"),
+                                       public_scores=public_scores, cfg=cfg,
+                                       king_d=str(state["king"]["digest"]),
+                                       block_hash=block_hash, boundary=int(boundary))
+        from .lane_d_integrity import integrity_assessments, write_integrity_record
+
+        recs = integrity_assessments(
+            judged=judged, dpub=pub, dis_in=(public_scores or {}).get("disguise"), cfg=cfg,
+            crown_bar=float(crown_bar), boundary=int(boundary), block_hash=str(block_hash),
+            digests=[c["digest"] for c in fresh], real_guard=guard)
+    except Exception as e:  # noqa: BLE001 — compute_failure
+        recs = {c["digest"]: {"error": f"{type(e).__name__}: {e}"[:200]} for c in fresh}
+    enforced = any(ic.mode_at(m, int(boundary)) == "enforce" for m in CI.MECHANISMS)
+    requeue: dict[str, int] = {}
+    blocked: set[str] = set()
+    for c in fresh:
+        dg = c["digest"]
+        r = recs.get(dg) or {"error": "not assessed"}
+        act = r.get("action") if not r.get("error") else (
+            CI.INCONCLUSIVE if enforced else CI.PASS)
+        if act == CI.CONFIRM:                      # unresolved: never a pass
+            act = CI.INCONCLUSIVE
+        applied = ""
+        if act == CI.INCONCLUSIVE:
+            n = int((state["entries"].get(dg) or {}).get("integrity_holds") or 0) + 1
+            if n > int(ic.inconclusive_cap):
+                act = CI.BLOCK
+                applied = f"inconclusive cap {ic.inconclusive_cap} reached: block"
+            else:
+                folds[dg] = None
+                requeue[dg] = n
+                applied = f"inconclusive {n}/{ic.inconclusive_cap}: held + re-queued"
+        if act == CI.BLOCK:
+            folds[dg] = dict(INTEGRITY_BLOCK_FOLD)
+            blocked.add(dg)
+            applied = applied or "block: gate_regression"
+        r["applied"] = applied or "pass"
+        disguise.log.warning("lane_d_integrity boundary=%s digest=%s applied=%s %s",
+                             boundary, dg[:16], r["applied"],
+                             CI.summary_line(r) if not r.get("error") else
+                             f"error={r['error']}")
+    from .lane_d_integrity import write_integrity_record
+
+    write_integrity_record(state_path, int(boundary), recs)
+    return folds, requeue, blocked
 
 
 def _adopted_gate(cands: list[dict], persisted: dict, where) -> tuple[dict | None, dict[str, str]]:
@@ -783,10 +1162,12 @@ def _pick_channels(pools: list[dict], block_hash: str | None, max_channels: int 
 
 
 def _target_usable(w: dict, horizon: int) -> bool:
-    """The stored target is a finite, non-zero ``(horizon,)`` vector."""
+    """The stored target is a finite ``(horizon,)`` vector with scale
+    (:func:`~cascade.eval.lane_d_scorer.target_has_scale`: not all zero, and
+    not all float32 denormals either, owner 2026-12-28)."""
     t = w["target"]
     return (t.shape == (horizon,) and bool(np.isfinite(t).all())
-            and float(np.abs(t).sum()) > 0.0)
+            and float(np.abs(t).sum()) > 0.0 and bool(target_has_scale(t)[0]))
 
 
 def _forecast_ok(fc: dict | None, wid: str, horizon: int) -> bool | None:
@@ -812,12 +1193,13 @@ def _fc_ok(fc: dict | None, wid: str, h: int, picks: dict) -> bool | None:
 
 def _usable(w: dict, h: int) -> bool:
     """:func:`_target_usable`, and for a
-    ``(k, h)`` target (F2): finite, with at least one channel of scale."""
+    ``(k, h)`` target (F2): finite, with at least one channel of scale
+    (:func:`~cascade.eval.lane_d_scorer.target_has_scale`)."""
     t = w["target"]
     if np.ndim(t) != 2:
         return _target_usable(w, h)
     return (t.shape[1] == h and bool(np.isfinite(t).all())
-            and float(np.abs(t).sum()) > 0.0)
+            and float(np.abs(t).sum()) > 0.0 and bool(target_has_scale(t).any()))
 
 
 def _pool_window_ids(pools: list[dict]) -> set[str]:
@@ -868,8 +1250,9 @@ def _cohort_set(pools: list[dict], members: list[str], bars: list[str], king_ts:
     ``max(T over cohort ∪ king)``, each window in the version of its earliest
     admitting snapshot (:func:`_admitted_versions`), with a usable target, a
     usable forecast from every bar the cohort is judged against (KING_D, plus
-    the house when a miner holds KING_D) and from every member, and no window
-    a member was already judged on; plus the §1.3 refusal counts.
+    the house when a miner holds KING_D) and from every member (a window a
+    member was judged on before stays in: owner 2026-12-01, the cut-off alone
+    decides); plus the §1.3 refusal counts.
 
     ``pinned`` maps a window an earlier cohort of this settlement already
     judged to its snapshot's sha256. The report carries one row per window,
@@ -892,11 +1275,60 @@ def _cohort_set(pools: list[dict], members: list[str], bars: list[str], king_ts:
         if not _usable(w, h) or any(
                 _fc_ok(forecasts.get(b), wid, h, picks) is not True for b in bars):
             continue
-        if any(wid in recs[m]["used_windows"]
-               or _fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
+        # owner 2026-12-01 ("miners should be able to use the same windows;
+        # it should be driven by cut-off"): a window a member was judged on
+        # before (against any king) stays eligible; only the cut-off rule
+        # (its T and KING_D's) decides.
+        if any(_fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
             continue
         out.append((w, pool, v))
     return out, refused
+
+
+def _seen_set(pools: list[dict], members: list[str], bars: list[str], king_ts: int,
+              recs: dict[str, dict], forecasts: dict, cfg, pinned: dict[str, str],
+              picks: dict | None, unseen: list[tuple[dict, dict, object]]
+              ) -> list[tuple[dict, dict, object]]:
+    """The cohort's SEEN candidates (owner 2026-11-30; empty unless
+    ``min_unseen_window_share`` is below 1 under the band rule): the windows
+    of the NEWEST snapshot picked one per series
+    (:func:`~cascade.validator.lane_d_forward.seen_pick_ids`) whose verdict
+    for ``max(T over cohort ∪ king)`` is ``seen`` (not provably unseen, but
+    from a listed feed with recorded clocks, not a forecast product), with a
+    usable target and a usable forecast from every bar and member (a window
+    a member was judged on before included, owner 2026-12-01). A window any
+    snapshot admits as unseen for that bound is never a seen candidate, nor
+    one a cohort of this settlement judged from another snapshot."""
+    if not seen_on(cfg) or not pools:
+        return []
+    pool = pools[-1]
+    t_entry = max(int(recs[m]["reveal_ts"]) for m in members)
+    admitted, _ = _admitted_versions(pools, t_entry, int(king_ts), cfg)
+    verdicts = list(eligible_windows(pool, t_entry=t_entry, t_king=int(king_ts), cfg=cfg))
+    keep = seen_pick_ids(pool, {w["window_id"] for w, v in zip(
+        pool["windows"], verdicts, strict=True) if v.seen and "band" in w})
+    picks = picks or {}
+    taken = {w["window_id"] for w, _, _ in unseen}
+    out = []
+    for w, v in zip(pool["windows"], verdicts, strict=True):
+        wid = w["window_id"]
+        if not wid or not v.seen or wid not in keep or wid in admitted or wid in taken \
+                or "band" not in w:
+            continue
+        if wid in pinned and pinned[wid] != pool["sha256"]:
+            continue
+        h = window_horizon(w, cfg)
+        if not _usable(w, h) or any(
+                _fc_ok(forecasts.get(b), wid, h, picks) is not True for b in bars):
+            continue
+        # owner 2026-12-01 ("miners should be able to use the same windows;
+        # it should be driven by cut-off"): a window a member was judged on
+        # before (against any king) stays eligible; only the cut-off rule
+        # (its T and KING_D's) decides.
+        if any(_fc_ok(forecasts.get(m), wid, h, picks) is not True for m in members):
+            continue
+        out.append((w, pool, v))
+    return sorted(out, key=lambda x: x[0]["window_id"])
 
 
 def _draw_cells(picked: list[tuple[dict, dict, object]], cfg) -> list[dict]:
@@ -933,12 +1365,14 @@ def _draw_cells(picked: list[tuple[dict, dict, object]], cfg) -> list[dict]:
 
 
 def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
-           budget: int) -> tuple[list[tuple[dict, dict, object]], dict | None, bool]:
+           budget: int, seen: list[tuple[dict, dict, object]] | tuple = ()
+           ) -> tuple[list[tuple[dict, dict, object]], dict | None, bool]:
     """W5j: ``(judged windows, draw result, meets floors)`` of one cohort.
     With ``block_hash`` the judged windows are the seeded per-bin draw over
     the eligible set within ``budget``; without it (the legacy call, which
     can never crown: W5e fails it closed) the whole eligible set is judged
-    up to ``budget``, as before W5j."""
+    up to ``budget``, as before W5j. ``seen`` (:func:`_seen_set`) joins the
+    band draw only, as its seen candidates."""
     if block_hash is None:
         ws = picked[:max(0, int(budget))]
         return ws, None, _meets_floors([w for w, _, _ in ws], cfg)
@@ -946,9 +1380,10 @@ def _drawn(picked: list[tuple[dict, dict, object]], cfg, block_hash: str | None,
     # the band rule); windows without a band (a miner's own series in the
     # preview) keep the fixed-horizon draw
     if bands_on(cfg) and all("band" in w for w, _, _ in picked):
-        d = draw_band_windows([_band_cand(w, v) for w, _, v in picked],
+        both = [*picked, *seen]
+        d = draw_band_windows([_band_cand(w, v) for w, _, v in both],
                               boundary_block_hash=str(block_hash), cfg=cfg, budget=int(budget))
-        by_id = {w["window_id"]: (w, pool, v) for w, pool, v in picked}
+        by_id = {w["window_id"]: (w, pool, v) for w, pool, v in both}
         return [by_id[x["window_id"]] for x in d["windows"]], d, bool(d["meets_floors"])
     d = draw_windows(_draw_cells(picked, cfg), boundary_block_hash=str(block_hash), cfg=cfg,
                      budget=int(budget))
@@ -962,7 +1397,9 @@ def _band_cand(w: dict, v) -> dict:
     return {"window_id": w["window_id"], "series_id": str(w["series_id"]),
             "source": str(w["source"]), "freq": str(w.get("freq") or ""),
             "band": str(w["band"]), "h": int(w["h"]), "t0": int(w["target_ts"][0]),
-            "t1": int(w["target_ts"][-1]), "embargo_window": bool(v.embargo_window)}
+            "t1": int(w["target_ts"][-1]), "embargo_window": bool(v.embargo_window),
+            # owner 2026-11-30: present on a seen candidate only
+            **({"seen": True} if getattr(v, "seen", False) else {})}
 
 
 def _window_embargo_fields(w: dict, v, h: int) -> dict:
@@ -979,10 +1416,261 @@ def _window_embargo_fields(w: dict, v, h: int) -> dict:
     band = {"band": str(w["band"])} if w.get("band") is not None else {}
     return {**band, "freq": freq, "embargo_hours": e,
             "min_release_ts": int(min(w["first_seen_ts"])) + int(round(3600.0 * e)),
+            # owner 2026-11-30: a seen window keeps the released record (no
+            # validator but the main one updates): its rule by e, and
+            # ``embargo_window`` False. It is told apart by its signed
+            # clocks (:func:`~cascade.validator.lane_d_forward.seen_window`).
             "rule": "embargo" if e > 0.0 else "embargo0",
             "embargo_window": bool(v.embargo_window),
             "timeframe": freq, "bin": "forward", "kind": "forward",
             "freq_class": freq_class(freq), "h": int(h), "origin": int(w["target_ts"][0])}
+
+
+# Owner 2026-12-03 ("they should be corrected ... not same eval windows";
+# "the submission period should take precedence: if they are in the same
+# settlement submission period (3 hour window) they are held until they have
+# enough windows"): miner entries revealed in the same settlement period are
+# ONE cohort on the windows they all share, held together until that overlap
+# meets the floors. Lane D settlements fall on multiples of 900 blocks
+# (12 s blocks: 3 h) since block 9136800.
+SETTLEMENT_PERIOD_BLOCKS = 900
+SETTLEMENT_PERIOD_SECONDS = 3 * 3600
+
+
+def submission_period(rec: dict) -> int:
+    """The settlement period an entry was revealed in: ``(B_n, B_n+1]`` by
+    reveal block (``reveal_ts`` in 3 h steps when a record has no block)."""
+    if rec.get("reveal_block") is not None:
+        return (int(rec["reveal_block"]) - 1) // SETTLEMENT_PERIOD_BLOCKS
+    return (int(rec["reveal_ts"]) - 1) // SETTLEMENT_PERIOD_SECONDS
+
+
+def _cohort_plan(jobs: list, *, king_ts_of, pools: list[dict], forecasts: dict, cfg, picks: dict,
+                 block_hash, cap_seed: str, pub_ready, pinned: dict[str, str],
+                 windows_out: dict, floored=frozenset()):
+    """The cohorts of one settlement and their draws, in order (owner
+    2026-12-01: "it shouldn't reset the window, it should only be from when
+    they submitted"; "miners should be able to use the same windows; it
+    should be driven by cut-off"). Score-free, so the floor pre-pass and the
+    judge run the same rule.
+
+    ``jobs``: ``(king digest, stage, [member], {member: record}, is_house)``,
+    one per miner member in reveal order, then the house challenger. Yields
+    ``("skip", digest, reason, record)`` and ``("cohort", king digest, stage,
+    members, records, is_house, bars, king_ts, eligible, refused, seen,
+    picked, draw)``. Each miner member is judged on the windows eligible
+    from its own cut-off (``max(T_E, T_K)``), whatever any other member or an
+    earlier duel used. Owner 2026-12-03: miner members revealed in the same
+    settlement period (:func:`submission_period`, same KING_D and stage) are
+    ONE cohort and one draw on the windows they all share (the intersection
+    of their frozen sets: eligible for every member's cut-off), so the max-T
+    band corrects across them; the group is held together (every member
+    ``pending_floor``) until that overlap meets the floors. Consecutive
+    members of different periods whose candidate sets coincide (record for
+    record) still share one cohort and one draw. The draws share
+    ``max_windows_per_settlement``, earliest reveal first; a member whose
+    draw misses the floors waits ``pending_floor`` alone. Each cohort's
+    picked windows enter ``pinned`` / ``windows_out`` before it is yielded
+    (a later cohort skips a window an earlier one judged under another
+    record: the report holds one per window).
+
+    ``floored``: miner members the floor pre-pass found below the floors (no
+    forecast was asked for them): each is skipped ``pending_floor`` where its
+    own draw would have failed, the report unchanged."""
+    jobs = list(jobs)
+    advanced: set[str] = set()
+    # members whose frozen set reopened after a short draw (once each)
+    reopened: set[str] = set()
+    while jobs:
+        kd, stage, members, recs, is_house = jobs.pop(0)
+        members = list(members)
+        if not is_house and len(members) == 1:
+            period = submission_period(recs[members[0]])
+            rest = []
+            for job in jobs:
+                jkd, jstage, jms, jrecs, jhouse = job
+                if not jhouse and jkd == kd and jstage == stage and len(jms) == 1 \
+                        and submission_period(jrecs[jms[0]]) == period:
+                    members.append(jms[0])
+                    recs = {**recs, jms[0]: jrecs[jms[0]]}
+                else:
+                    rest.append(job)
+            jobs[:] = rest
+        group = len(members) > 1
+        king_ts = king_ts_of(kd)
+        # DEC-CA-0076 (owner 2026-11-24): KING_D is the only bar. At genesis
+        # it is the house; after the first miner crown the house is no
+        # second bar (W5c change 3 retired).
+        bars = [kd]
+        # with every member below the floors no bar was forecast either
+        # (nothing is scored); the floors still run
+        only_floored = king_ts is not None and all(m in floored for m in members)
+        if king_ts is None or (not only_floored and any(
+                forecasts.get(b) is None or not pub_ready(b) for b in bars)):
+            for m in members:
+                yield ("skip", m, "king_unscored", recs[m])
+            continue
+        # A member without a public score set (never asked of the eval host)
+        # cannot be judged on the combined rule: it waits (fail closed). A
+        # floored member was not asked: the floors below skip it.
+        unscored = [m for m in members if m not in floored and not pub_ready(m)]
+        if group and unscored:
+            # the group is judged together or not at all
+            for m in members:
+                yield ("skip", m, "king_unscored" if m in unscored else "pending_floor", recs[m])
+            continue
+        for m in unscored:
+            yield ("skip", m, "king_unscored", recs[m])
+            members.remove(m)
+        if not members:
+            continue
+        members = sorted(members, key=lambda m: (recs[m]["reveal_ts"], m))
+        frozen = []
+        for m in members:
+            rec = recs[m]
+            if m not in advanced:
+                rec["frozen_set"] = _advance_member(rec, pools, int(king_ts), cfg, cap_seed)
+                advanced.add(m)
+            if rec["frozen_set"]["frozen"] and m not in floored:
+                frozen.append(m)
+        if group and len(frozen) < len(members):
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
+            continue
+        for m in members:
+            if m not in frozen:
+                yield ("skip", m, "pending_floor", recs[m])
+        members = frozen
+        if not members:
+            continue
+        # W5j: the judged windows are the cohort's seeded per-bin draw over
+        # its eligible set, within what is left of the settlement's
+        # max_windows_per_settlement (earlier cohorts, i.e. earlier reveals,
+        # draw first); a draw below the floors (or short of the minimum fresh
+        # share, or out of budget) leaves the member pending.
+        budget = int(cfg.max_windows_per_settlement) - len(windows_out)
+
+        def cands_of(ms, recs, bars=bars, king_ts=king_ts):
+            el, why = _cohort_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned,
+                                  picks)
+            # owner 2026-11-30: the seen candidates the draw fills the set with
+            sc = _seen_set(pools, ms, bars, king_ts, recs, forecasts, cfg, pinned, picks, el)
+            return (_same_record(el, windows_out, cfg, picks), why,
+                    _same_record(sc, windows_out, cfg, picks))
+
+        eligible, refused, seen_c = cands_of(members, recs)
+        # The next members in reveal order whose candidate set is this one,
+        # window for window and record for record, join this cohort: one
+        # draw serves them all (the draw each would get alone), so they share
+        # the window budget instead of each spending it.
+        while not is_house and not group and jobs and not jobs[0][4] and jobs[0][0] == kd \
+                and len(jobs[0][2]) == 1 \
+                and not any(submission_period(jobs[0][3][jobs[0][2][0]])
+                            == submission_period(j[3][j[2][0]])
+                            for j in jobs[1:] if not j[4] and len(j[2]) == 1):
+            nm = jobs[0][2][0]
+            nrec = jobs[0][3][nm]
+            if nm in floored or not pub_ready(nm):
+                break
+            if nm not in advanced:
+                nrec["frozen_set"] = _advance_member(nrec, pools, int(king_ts), cfg, cap_seed)
+                advanced.add(nm)
+            if not nrec["frozen_set"]["frozen"]:
+                break
+            n_el, _, n_sc = cands_of([nm], {**recs, nm: nrec})
+            if _cand_key(n_el, cfg, picks) != _cand_key(eligible, cfg, picks) \
+                    or _cand_key(n_sc, cfg, picks) != _cand_key(seen_c, cfg, picks):
+                break
+            jobs.pop(0)
+            recs = {**recs, nm: nrec}
+            members.append(nm)
+            eligible, refused, seen_c = cands_of(members, recs)
+        picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        if group and not ok and any(m not in reopened for m in members):
+            # the group's overlap misses the floors: each member's frozen set
+            # reopens once (as for a lone member) and the group redraws jointly
+            for m in members:
+                if m not in reopened:
+                    reopened.add(m)
+                    recs[m]["frozen_set"] = _advance_member(recs[m], pools, int(king_ts), cfg,
+                                                            cap_seed, reopen=True)
+            eligible, refused, seen_c = cands_of(members, recs)
+            picked, drawn, ok = _drawn(eligible, cfg, block_hash, budget, seen_c)
+        if group and not ok:
+            # held together until the overlap meets the floors
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
+            continue
+        if not ok and budget >= int(cfg.min_windows) \
+                and any(m not in reopened for m in members):
+            # A frozen set whose draw misses the floors (or the fresh share)
+            # would miss them at every settlement: it reopens now (its
+            # windows as its union, plus what the loaded pools admit, then
+            # the freeze test with this settlement's seed) and each member
+            # is redrawn once, alone, in reveal order. Not on a budget
+            # shortfall: that is this settlement's spend, not the set.
+            requeue = []
+            for m in members:
+                if m in reopened:
+                    yield ("skip", m, "pending_floor", recs[m])
+                    continue
+                reopened.add(m)
+                recs[m]["frozen_set"] = _advance_member(recs[m], pools, int(king_ts), cfg,
+                                                        cap_seed, reopen=True)
+                requeue.append((kd, stage, [m], {**recs, m: recs[m]}, is_house))
+            jobs[:0] = requeue
+            continue
+        if not ok:
+            # The members share one candidate set, so each alone gets this
+            # same draw: every one waits, in reveal order.
+            for m in members:
+                yield ("skip", m, "pending_floor", recs[m])
+            continue
+        for w, src_pool, v in picked:
+            pinned[w["window_id"]] = str(src_pool["sha256"])
+            windows_out[w["window_id"]] = _window_record(w, src_pool, v, cfg, picks)
+        yield ("cohort", kd, stage, members, recs, is_house, bars, king_ts, eligible, refused,
+               seen_c, picked, drawn)
+
+
+def _window_record(w: dict, src_pool: dict, v, cfg, picks: dict) -> dict:
+    """The report's ``windows[]`` record of one judged window, as the
+    cohort that judges it (its snapshot and its §1.3 verdict at the cohort's
+    bound) writes it."""
+    lag = (src_pool["feeds"].get(w["feed"]) or {}).get("mirror_lag_hours")
+    rec = {"window_id": w["window_id"], "source": w["source"], "feed": w["feed"],
+           "min_target_ts": int(min(w["target_ts"])),
+           "min_first_seen_ts": int(min(w["first_seen_ts"])),
+           "mirror_lag_hours": None if lag is None else float(lag),
+           # The snapshot whose version of the window was scored.
+           "snapshot_sha256": str(src_pool["sha256"]),
+           # rev6.10 (a) / rev6.12 (W7a): the effective embargo, the release
+           # time and the rule it was admitted under, the fresh / embargo
+           # class, and the W5j draw cell.
+           **_window_embargo_fields(w, v, window_horizon(w, cfg))}
+    if w["window_id"] in picks:
+        # rev6.18 A4 (F2, W7a): a multichannel window's channel pick (absent
+        # on a univariate window).
+        rec.update(channel_record(picks[w["window_id"]]))
+    return rec
+
+
+def _cand_key(cands: list[tuple[dict, dict, object]], cfg, picks: dict | None) -> list:
+    """A candidate list as the sorted ``windows[]`` records it would judge."""
+    picks = picks or {}
+    return sorted(json.dumps(_window_record(*c, cfg, picks), sort_keys=True) for c in cands)
+
+
+def _same_record(cands: list[tuple[dict, dict, object]], windows_out: dict, cfg,
+                 picks: dict | None) -> list[tuple[dict, dict, object]]:
+    """``cands`` without the windows an earlier cohort of this settlement
+    judged under a different ``windows[]`` record (owner 2026-12-01: the
+    per-member cohorts have different bounds, so a window's fresh / embargo
+    class can differ between them; the report carries one record per window
+    and every checker re-derives the class at each cohort's bound)."""
+    picks = picks or {}
+    return [c for c in cands if c[0]["window_id"] not in windows_out
+            or windows_out[c[0]["window_id"]] == _window_record(*c, cfg, picks)]
 
 
 def _subscore(scores, idx: list[int]) -> dict:
@@ -997,7 +1685,8 @@ def _subscore(scores, idx: list[int]) -> dict:
     return {"n": len(idx), "geomean": math.sqrt(math.exp(lc) * math.exp(lm))}
 
 
-def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str) -> dict:
+def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str,
+                    reopen: bool = False) -> dict:
     """Advance one entry's ``frozen_set`` against a king revealed at
     ``king_ts``. The record carries the bound it was built for
     (``t_max = max(T_E, T_K)``): a not-yet-judged set built for another bound
@@ -1008,7 +1697,7 @@ def _advance_member(rec: dict, pools: list[dict], king_ts: int, cfg, seed: str) 
     if prog is not None and int(prog.get("t_max", -1)) != t_max:
         prog = None
     prog = advance_frozen_set(prog, pools, t_entry=int(rec["reveal_ts"]), t_king=int(king_ts),
-                              cfg=cfg, seed=seed, exclude=rec["used_windows"])
+                              cfg=cfg, seed=seed, reopen=reopen)
     prog["t_max"] = t_max
     return prog
 
@@ -1019,19 +1708,28 @@ def _meets_floors(ws: list[dict], cfg) -> bool:
 
 
 def _court(state: dict, cfg, uid_of: dict) -> list[dict]:
+    from .lane_d_disguise import BURN_LABEL, burned
+
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): a king whose crown fell in the
+    # retro replay burns its slot while it sits in the court, labelled as the
+    # released court derivation labels a uid-less miner slot (the true reason
+    # is extensions["disguise_retro"])
+    gone = burned(state)
     k = state["king"]
     slots = [{"digest": k["digest"], "hotkey": None if k.get("house") else k["hotkey"]}]
     slots += [{"digest": p["digest"], "hotkey": p["hotkey"]}
               for p in state["prior_kings"][:int(cfg.reward_prior_kings)]]
     for s in slots:
         uid = uid_of.get(s["hotkey"]) if s["hotkey"] is not None else None
+        if s["hotkey"] is not None and s["digest"] in gone:
+            uid = None                                  # -> "deregistered" (BURN_LABEL)
         s["uid"] = None if uid is None else int(uid)
         # Invariant 11: a burning slot names why. The house holding KING_D
         # burns (D21); a court member without a UID burns (B8).
         if s["uid"] is not None:
             s["burn_reason"] = None
         else:
-            s["burn_reason"] = "house_king" if s["hotkey"] is None else "deregistered"
+            s["burn_reason"] = "house_king" if s["hotkey"] is None else BURN_LABEL
     return slots
 
 
@@ -1138,8 +1836,11 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     mase}]}}, "dropped": {source: [{window_id, reason}]}}`` (the inputs
     source's; every digest of ``digests`` — the settlement's forecasts — has
     a score set). The kept windows are the drawn ones minus the dropped
-    ones, in ``window_id`` order; a digest's scores must name exactly them
-    (else ``public_mismatch``, the eval host's fault). Its values are checked
+    ones, cut to the size rule's judged set
+    (:func:`~cascade.validator.lane_d_public.keep_public`; the windows it
+    leaves out join the drops), in ``window_id`` order; a digest's scores
+    must name exactly them, the left-out ones aside (else
+    ``public_mismatch``, the eval host's fault). Its values are checked
     per digest by :func:`_public_arrays` (a non-finite score is the
     checkpoint's)."""
     if float(cfg.public_weight) <= 0.0:
@@ -1148,7 +1849,14 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
         raise LaneDPublicError("public_missing", "public_weight > 0 needs the public indexes, "
                                "the eval host's public scores and the boundary block hash")
     from ..eval.lane_d_public_index import PUBLIC_SOURCES
-    from .lane_d_public import DROP_REASONS, balance_public, public_record
+    from . import lane_d_public
+    from .lane_d_public import (
+        DROP_REASONS,
+        draw_series,
+        keep_public,
+        keep_record,
+        public_record,
+    )
 
     if sorted(public_indexes) != sorted(PUBLIC_SOURCES):
         raise LaneDPublicError("public_sources", f"indexes for {sorted(public_indexes)}, not "
@@ -1178,29 +1886,37 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
                      "freq": str(w["freq"]), **({"band": w["band"]} if "band" in w else {})}
                     for w in kept]
     windows.sort(key=lambda w: w["window_id"])
-    balanced: set[str] = set()
-    cells = None
-    if bands_on(cfg):
-        # owner 2026-11-27: equal counts per (frequency class, band) cell; the
-        # windows left out are recorded as drops (the deployed checker's kept
-        # set = drawn minus dropped, so it scores exactly these windows)
-        windows, gone = balance_public(windows, boundary_block_hash=str(block_hash),
-                                       min_cell=int(cfg.min_cell_windows))
-        if not windows:
-            raise LaneDPublicError("public_empty", "no public (frequency class, band) cell "
-                                   f"holds min_cell_windows={cfg.min_cell_windows}")
-        balanced = {x["window_id"] for x in gone}
-        src_of = {x["window_id"]: x["window_id"].split(":", 1)[0] for x in gone}
-        for x in gone:
-            dropped[src_of[x["window_id"]]].append(dict(x))
-        for src in dropped:
-            dropped[src].sort(key=lambda x: x["window_id"])
-        cells = [f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
+    # owner 2026-11-30: the judged set is exactly PUBLIC_KEEP_TOTAL of the
+    # surviving windows, split between the sources by their number of series
+    # and picked by the block hash (it replaces the 2026-11-27 equal-count
+    # cell balance on this half). The windows left out are recorded as drops
+    # (the deployed checker's kept set = drawn minus dropped, so it scores
+    # exactly these windows); an eval host that already applied the rule
+    # sends scores for the kept windows only, an older one for every
+    # surviving window (the extra rows are skipped by id).
+    series = draw_series(draws)
+    if series is None:
+        raise LaneDPublicError("public_missing", "a public draw carries no series count")
+    total = int(lane_d_public.PUBLIC_KEEP_TOTAL)
+    windows, gone = keep_public(windows, boundary_block_hash=str(block_hash), series=series,
+                                total=total)
+    if not windows:
+        raise LaneDPublicError("public_empty", "no public window is kept")
+    balanced = {x["window_id"] for x in gone}
+    for x in gone:
+        dropped[x["window_id"].split(":", 1)[0]].append(dict(x))
+    for src in dropped:
+        dropped[src].sort(key=lambda x: x["window_id"])
+    keep = keep_record(boundary_block_hash=str(block_hash), series=series, kept=windows,
+                       total=total)
+    # the per-cell breakdown of a verdict (never a weight)
+    cells = ([f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
+             if bands_on(cfg) else None)
     missing = sorted(dg for dg in digests if dg not in scores_in)
     if missing:
         raise LaneDPublicError("public_mismatch", f"no public scores for {missing[:3]}")
     return {"draws": draws, "dropped": dropped, "windows": windows, "scores": scores_in,
-            "record": public_record, "balanced": balanced, "cells": cells,
+            "record": public_record, "balanced": balanced, "cells": cells, "keep": keep,
             "_pos": {w["window_id"]: i for i, w in enumerate(windows)}}
 
 
@@ -1330,43 +2046,22 @@ def check_armed(armed, cfg) -> dict:
             "armed_evidence": json.loads(json.dumps(ev, allow_nan=False))}
 
 
-def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
-                 armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
-                 pools: list[dict], pub, crown_bar: float) -> dict:
-    """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
-    step that reads a ``pool_d`` window (the channel pick, the forecast
-    checks, the frozen sets, the cohort draws, the per-window scores), from
-    the registration through the last cohort's verdicts. Mutates ``state``
-    and returns the judged record (plain JSON types only, :func:`remote_judge`
-    carries it): ``state``, ``skipped``, ``held``, ``house_held``, ``seed``,
-    ``rows``, ``windows_out``, ``cohorts``, ``verdicts``, ``draws``,
-    ``candidates``, ``pub_scored`` and ``pool_rec``.
-
-    The validator box runs it in-process only on budget-sized pools
-    (:data:`~cascade.validator.lane_d_inputs.BOX_POOL_BUDGET_BYTES`); the lane D
-    eval host runs it for the live settlement
-    (:func:`cascade.eval.lane_d_settle.serve_settle`), where the pools and
-    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged."""
-    pub_arr: dict[str, object] = {}
-
-    def pub_of(dg: str):
-        if pub is None:
-            return True
-        if dg not in pub_arr:
-            pub_arr[dg] = _public_arrays(pub, dg)
-        return pub_arr[dg]
-
-    # rev6.18 A4 (F2): multichannel windows reduced to their scored channels
-    # (a no-op on a univariate pool).
-    picks = _pick_channels(pools, boundary_block_hash, max_channels)
-    pool = pools[-1]
-    pool_ids = _pool_window_ids(pools)
-    # owner 2026-11-27: each pool window's own horizon (the fixed one off bands)
-    pool_h = {w["window_id"]: window_horizon(w, cfg) for p in pools for w in p["windows"]
-              if w["window_id"]}
-    seed = f"lane-d/1:{boundary}:{pool['sha256']}"
-    # T18e: the max_source_share drop is seeded by the settlement alone.
-    cap_seed = f"lane-d/1:cap:{boundary}"
+def _choose(state: dict, cfg, boundary: int, boundary_ts, entries: list[dict], uid_of: dict,
+            armed_fields, faulty, retro_defer: bool = False) -> dict:
+    """The selection step of :func:`_judge_pools`: registration, the held gate
+    candidates, the queue, the forecast checks (``faulty(digest)``: the
+    member's forecasts are malformed on a pool window or its public half is
+    not finite), the armed context and the judging start. Mutates ``state``
+    and returns ``skipped``, ``held``, ``house_held``, ``chosen`` (the miner
+    members duelled), ``house_open``, ``house_rec`` and ``hd``. With a held
+    gate candidate ``chosen`` is empty and the house challenger closed for
+    the settlement: the queue's selection waits ``pending_floor`` (held
+    defers duels, owner 2026-12-01).
+    :func:`judged_digests` runs it on a copy of the state, before any
+    forecast exists, to know which digests the settlement duels (owner
+    2026-12-01). ``retro_defer`` (:func:`retro_defers`, dry run 2026-12-29):
+    every held clear is dropped back to the queue and nothing is duelled
+    (every selected member and the house challenger wait ``pending_floor``)."""
     # Every entry considered and not judged is a typed skip, including the
     # entries voided this settlement (invariant 11).
     skipped = _register(state, entries, cfg, uid_of)
@@ -1404,6 +2099,11 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         chosen = []
         house_open = False
     else:
+        if retro_defer:
+            # the pending disguise retro (retro_defers): the held old-rule
+            # clears go back to the queue, uncharged (the queue's selection
+            # below then defers them with everyone else)
+            _drop_holds(state, house_rec)
         # A held gate candidate is re-gated, never re-duelled (W5e).
         held = _held_candidates(state)
         # W5h (lane_d_queue): the reveal-delay close, the coldkey re-check
@@ -1411,13 +2111,17 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         chosen, queued = select_queue(state, cfg, boundary, entries, frozenset(held))
         skipped += queued
         house_held = house_open and _keeps_hold(house_rec, state)
+    # Owner 2026-12-01 ("we don't need that"): with a held gate candidate
+    # this settlement duels NO new entry (held first: none could crown). The
+    # queue's selection is deferred, unjudged and uncharged, to the next
+    # settlement (``pending`` / ``pending_floor``, a reason the released
+    # checkers accept): no forecast check, no frozen set, no cohort.
+    defer = bool(held) or house_held or bool(retro_defer)
 
     # A member whose forecasts are malformed on any pool window is the miner's fault
     # (the house's own: its entry closes, fail closed).
     for dg in list(chosen):
-        fc = forecasts.get(dg)
-        if (fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
-                                   for wid in sorted(pool_ids))) or pub_of(dg) is False:
+        if not defer and faulty(dg):
             state["entries"][dg]["status"] = "closed"
             skip(dg, "checkpoint_fault")
             chosen.remove(dg)
@@ -1447,23 +2151,111 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
         if why is not None:
             skip(hd, why, house_rec)
             house_open = False
-    if house_open and not house_held:
-        fc = forecasts.get(hd)
-        if (fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
-                                   for wid in sorted(pool_ids))) or pub_of(hd) is False:
-            house_rec["status"] = "closed"
-            skip(hd, "checkpoint_fault", house_rec)
+    if defer:
+        for dg in chosen:
+            skip(dg, HELD_DEFER_REASON)
+        chosen = []
+        if house_open and not house_held:
+            skip(hd, HELD_DEFER_REASON, house_rec)
             house_open = False
+    if house_open and not house_held and faulty(hd):
+        house_rec["status"] = "closed"
+        skip(hd, "checkpoint_fault", house_rec)
+        house_open = False
+    return {"skipped": skipped, "held": held, "house_held": house_held, "chosen": chosen,
+            "house_open": house_open, "house_rec": house_rec, "hd": hd,
+            "retro_defer": bool(retro_defer)}
+
+
+def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_channels,
+                 armed_fields, state: dict, entries: list[dict], uid_of: dict, forecasts,
+                 pools: list[dict], pub, crown_bar: float,
+                 floor_forecasts: dict | None = None, retro_defer: bool = False) -> dict:
+    """The pool phase of :func:`settle_lane_d` (W-OFFBOX, 2026-11-28): every
+    step that reads a ``pool_d`` window (the channel pick, the forecast
+    checks, the frozen sets, the cohort draws, the per-window scores), from
+    the registration through the last cohort's verdicts. Mutates ``state``
+    and returns the judged record (plain JSON types only, :func:`remote_judge`
+    carries it): ``state``, ``skipped``, ``held``, ``house_held``, ``seed``,
+    ``rows``, ``windows_out``, ``cohorts``, ``verdicts``, ``draws``,
+    ``candidates``, ``pub_scored`` and ``pool_rec``.
+
+    The validator box runs it in-process only on budget-sized pools
+    (:data:`~cascade.validator.lane_d_inputs.BOX_POOL_BUDGET_BYTES`); the lane D
+    eval host runs it for the live settlement
+    (:func:`cascade.eval.lane_d_settle.serve_settle`), where the pools and
+    the forecasts already are. The code is the pre-W-OFFBOX body, unchanged."""
+    pub_arr: dict[str, object] = {}
+
+    def pub_of(dg: str):
+        if pub is None:
+            return True
+        if dg not in pub_arr:
+            pub_arr[dg] = _public_arrays(pub, dg)
+        return pub_arr[dg]
+
+    # owner review 2026-12-29 (the duel rule): under disguise enforce the
+    # verdict's public rows are ENCODED; the guards read the real scores
+    guard_pub = pub.get("_real_view") if isinstance(pub, dict) and pub.get("_real_view") \
+        else pub
+    guard_arr: dict[str, object] = {}
+
+    def guard_pub_of(dg: str):
+        if guard_pub is pub:
+            return pub_of(dg)
+        if dg not in guard_arr:
+            guard_arr[dg] = _public_arrays(guard_pub, dg)
+        return guard_arr[dg]
+
+    # rev6.18 A4 (F2): multichannel windows reduced to their scored channels
+    # (a no-op on a univariate pool).
+    picks = _pick_channels(pools, boundary_block_hash, max_channels)
+    pool = pools[-1]
+    pool_ids = _pool_window_ids(pools)
+    # owner 2026-11-27: each pool window's own horizon (the fixed one off bands)
+    pool_h = {w["window_id"]: window_horizon(w, cfg) for p in pools for w in p["windows"]
+              if w["window_id"]}
+    seed = f"lane-d/1:{boundary}:{pool['sha256']}"
+    # T18e: the max_source_share drop is seeded by the settlement alone.
+    cap_seed = f"lane-d/1:cap:{boundary}"
+
+    def faulty(dg: str) -> bool:
+        fc = forecasts.get(dg)
+        return bool((fc is not None and any(_fc_ok(fc, wid, pool_h[wid], picks) is False
+                                            for wid in sorted(pool_ids)))
+                    or pub_of(dg) is False)
+
+    sel = _choose(state, cfg, boundary, boundary_ts, entries, uid_of, armed_fields, faulty,
+                  retro_defer=retro_defer)
+    skipped, held, house_held = sel["skipped"], sel["held"], sel["house_held"]
+    chosen, house_open, house_rec, hd = (sel["chosen"], sel["house_open"], sel["house_rec"],
+                                         sel["hd"])
+
+    def skip(dg: str, reason: str, rec: dict | None = None) -> None:
+        (state["entries"][dg] if rec is None else rec)["reason"] = reason
+        if rec is not None and rec is house_rec:
+            # The house entry is not a listed entry: its reason is kept in
+            # state, never a typed ``skipped`` record (which names entries).
+            return
+        skipped.append({"digest": dg, "reason": reason})
 
     # rev6.11 (b): every member is judged at its first (and only) verdict
-    # against the current KING_D: one miner cohort, then the house challenger
+    # against the current KING_D: the miner cohorts, then the house challenger
     # in its own cohort against KING_D (§2 item 2): the house is never its own
     # second bar.
+    #
+    # owner 2026-12-01 ("it shouldn't reset the window, it should only be
+    # from when they submitted"): each miner member is its own cohort, judged
+    # in reveal order (earliest T first) on the windows eligible from ITS OWN
+    # T, never on a joint set cut to the latest member's T. A member below
+    # its floors (or out of what is left of max_windows_per_settlement)
+    # waits ``pending_floor`` alone; no other member's set shrinks for it.
+    # Consecutive members whose own-T candidate sets coincide share one
+    # cohort (one draw, one budget share; see the look-ahead below).
     kd0 = str(state["king"]["digest"])
     jobs = []
-    if chosen:
-        jobs.append((kd0, "first", list(chosen),
-                     {m: state["entries"][m] for m in chosen}, False))
+    for m in sorted(chosen, key=lambda d: (int(state["entries"][d]["reveal_ts"]), d)):
+        jobs.append((kd0, "first", [m], {m: state["entries"][m]}, False))
     if house_open and not house_held and not state["king"].get("house"):
         jobs.append((kd0, "first", [hd], {hd: house_rec}, True))
 
@@ -1478,54 +2270,20 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
     candidates: list[dict] = []
     # rev6.18 A3 (F4): every digest scored on the public half (report rows).
     pub_scored: set[str] = set()
-    for kd, stage, members, recs, is_house in jobs:
-        king_ts = _king_reveal_ts(state, kd)
-        # DEC-CA-0076 (owner 2026-11-24): KING_D is the only bar. At genesis
-        # it is the house; after the first miner crown the house is no
-        # second bar (W5c change 3 retired).
-        bars = [kd]
-        if king_ts is None or any(forecasts.get(b) is None or not _pub_ready(pub_of(b))
-                                  for b in bars):
-            for m in members:
-                skip(m, "king_unscored", recs[m])
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): the floor reference's rows on
+    # every cohort's windows (record only; never a report row)
+    floor_rows: list[dict] = []
+    for step in _cohort_plan(jobs, king_ts_of=lambda kd: _king_reveal_ts(state, kd),
+                             pools=pools, forecasts=forecasts, cfg=cfg, picks=picks,
+                             block_hash=boundary_block_hash, cap_seed=cap_seed,
+                             pub_ready=lambda dg: _pub_ready(pub_of(dg)), pinned=pinned,
+                             windows_out=windows_out):
+        if step[0] == "skip":
+            _, m, why, rec = step
+            skip(m, why, rec)
             continue
-        # A member without a public score set (never asked of the eval host)
-        # cannot be judged on the combined rule: it waits (fail closed).
-        for m in [m for m in members if not _pub_ready(pub_of(m))]:
-            skip(m, "king_unscored", recs[m])
-            members.remove(m)
-        if not members:
-            continue
-        members = sorted(members, key=lambda m: (recs[m]["reveal_ts"], m))
-        frozen = []
-        for m in members:
-            rec = recs[m]
-            rec["frozen_set"] = _advance_member(rec, pools, int(king_ts), cfg, cap_seed)
-            if rec["frozen_set"]["frozen"]:
-                frozen.append(m)
-            else:
-                skip(m, "pending_floor", rec)
-        members = frozen
-        if not members:
-            continue
-        # W5j: the judged windows are the cohort's seeded per-bin draw over
-        # its eligible set, within what is left of the settlement's
-        # max_windows_per_settlement; a draw below the floors (or short of
-        # the minimum fresh share, or out of budget) leaves the latest-T
-        # member pending.
-        budget = int(cfg.max_windows_per_settlement) - len(windows_out)
-        eligible, refused = _cohort_set(pools, members, bars, king_ts, recs, forecasts, cfg,
-                                        pinned, picks)
-        picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget)
-        while members and not ok:
-            m = members.pop()
-            skip(m, "pending_floor", recs[m])
-            if members:
-                eligible, refused = _cohort_set(pools, members, bars, king_ts, recs,
-                                                forecasts, cfg, pinned, picks)
-                picked, drawn, ok = _drawn(eligible, cfg, boundary_block_hash, budget)
-        if not members:
-            continue
+        (_, kd, stage, members, recs, is_house, bars, king_ts, eligible, refused, seen_c,
+         picked, drawn) = step
         ws = [w for w, _, _ in picked]
         scores = {}
         scored = [*bars, *members]
@@ -1533,27 +2291,23 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             pairs = [score_window(forecasts[dg][w["window_id"]], w["target"], w["history"],
                                   w["seasonal_period"]) for w in ws]
             scores[dg] = (np.asarray([p[0] for p in pairs]), np.asarray([p[1] for p in pairs]))
-        for i, (w, src_pool, v) in enumerate(picked):
-            lag = (src_pool["feeds"].get(w["feed"]) or {}).get("mirror_lag_hours")
-            pinned[w["window_id"]] = str(src_pool["sha256"])
-            windows_out[w["window_id"]] = {
-                "window_id": w["window_id"], "source": w["source"], "feed": w["feed"],
-                "min_target_ts": int(min(w["target_ts"])),
-                "min_first_seen_ts": int(min(w["first_seen_ts"])),
-                "mirror_lag_hours": None if lag is None else float(lag),
-                # The snapshot whose version of the window was scored.
-                "snapshot_sha256": str(src_pool["sha256"]),
-                # rev6.10 (a) / rev6.12 (W7a): the effective embargo, the
-                # release time and the rule it was admitted under, the
-                # fresh / embargo class, and the W5j draw cell.
-                **_window_embargo_fields(w, v, window_horizon(w, cfg))}
-            if w["window_id"] in picks:
-                # rev6.18 A4 (F2, W7a): a multichannel window's channel
-                # pick (absent on a univariate window).
-                windows_out[w["window_id"]].update(channel_record(picks[w["window_id"]]))
+        for i, (w, _src_pool, _v) in enumerate(picked):
+            # (``pinned`` / ``windows_out`` already hold it: _cohort_plan)
             for dg in scored:
                 rows.append({"window_id": w["window_id"], "digest": dg, "cohort": len(cohorts),
                              "crps": float(scores[dg][0][i]), "mase": float(scores[dg][1][i])})
+        for fdg, ffc in sorted((floor_forecasts or {}).items()):
+            for w in ws:
+                try:
+                    c_, m_ = score_window(ffc[w["window_id"]], w["target"], w["history"],
+                                          w["seasonal_period"])
+                    c_, m_ = float(c_), float(m_)
+                except Exception:  # noqa: BLE001 — a diagnostic: recorded non-finite
+                    c_ = m_ = float("nan")
+                floor_rows.append({"window_id": w["window_id"], "digest": fdg,
+                                   "cohort": len(cohorts),
+                                   "crps": c_ if math.isfinite(c_) else None,
+                                   "mase": m_ if math.isfinite(m_) else None})
         clusters = [w["source"] for w in ws]
         pub_m = None if pub is None else [pub_of(m) for m in members]
         # owner 2026-11-27: the (frequency class, band) cell of each window
@@ -1594,18 +2348,20 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                   "window_ids": [w["window_id"] for w in ws], "set_sha256": set_sha,
                   "first_seen_roots": [], "refused": refused,
                   # rev6.12 (b): the fresh / embargo split of the judged set.
+                  # owner 2026-11-30: ``fresh_windows`` is every judged window
+                  # that is not an embargo window, the seen ones included (the
+                  # released report format, which no other validator updates).
                   "fresh_windows": sum(1 for _, _, v in picked if not v.embargo_window),
                   "embargo_windows": sum(1 for _, _, v in picked if v.embargo_window)}
         if len(bars) > 1:
             # Present only with a house bar (absent, not null, when the
             # house holds KING_D: one bar, today's shape).
             cohort["house_digest"] = hd
-        if drawn is not None and "cells" in drawn:
-            # owner 2026-11-27 (optional extras): the judged windows per
-            # (frequency class, band) cell, equal by construction, and the
-            # cells left out below min_cell_windows.
-            cohort["cells"] = dict(drawn["cells"])
-            cohort["cells_dropped"] = dict(drawn["cells_dropped"])
+        # owner 2026-11-30: the live cells keep what they drew (no cut to
+        # equal counts), so the cohort carries no ``cells`` /
+        # ``cells_dropped``: a checker released before this reads a cohort
+        # ``cells`` as equal counts and would refuse unequal ones. The judged
+        # count per cell is each verdict's ``cells`` (``n``).
         cohorts.append(cohort)
         if drawn is not None:
             # quota: the windows the draw kept per "<timeframe>|<bin>" cell
@@ -1616,9 +2372,9 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                 # band draw: the signed per-"<timeframe>|<bin>" record stays the
                 # pre-band shape (every band of a freq is its "forward" bin), so
                 # the deployed checker binds it unchanged; the per-cell counts
-                # are the cohort's ``cells``.
+                # are the verdicts' ``cells``.
                 capacity = {}
-                for w, _, _ in eligible:
+                for w, _, _ in [*eligible, *seen_c]:
                     k = f"{str(w.get('freq') or '')}|forward"
                     capacity[k] = capacity.get(k, 0) + 1
             kept: dict[str, int] = {k: 0 for k in capacity}
@@ -1629,7 +2385,8 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
                           "capacity": capacity,
                           # the candidate set the draw ran over
                           "candidates_sha256": hashlib.sha256("\n".join(sorted(
-                              w["window_id"] for w, _, _ in eligible)).encode()).hexdigest()})
+                              w["window_id"] for w, _, _ in [*eligible, *seen_c]
+                          )).encode()).hexdigest()})
         fresh_idx = [i for i, (_, _, v) in enumerate(picked) if not v.embargo_window]
         emb_idx = [i for i, (_, _, v) in enumerate(picked) if v.embargo_window]
         for m, r in zip(members, res, strict=True):
@@ -1655,7 +2412,11 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
             "house_held": bool(house_held), "seed": seed, "rows": rows,
             "windows_out": windows_out, "cohorts": cohorts, "verdicts": verdicts,
             "draws": draws, "candidates": candidates, "pub_scored": sorted(pub_scored),
-            "pool_rec": _pool_record(pools, windows_out)}
+            "pool_rec": _pool_record(pools, windows_out),
+            **({"floor_rows": floor_rows} if floor_forecasts is not None else {}),
+            # dry run 2026-12-29: the retro deferral, acknowledged (the box
+            # refuses a reply without it, e.g. from a pre-fix eval host)
+            **({RETRO_DEFERRED_KEY: True} if retro_defer else {})}
 
 
 # ── W-OFFBOX (2026-11-28): the pool phase as a JSON request / record ────────
@@ -1668,6 +2429,9 @@ def _judge_pools(*, cfg, boundary: int, boundary_ts, boundary_block_hash, max_ch
 JUDGE_REQUEST_SCHEMA = "lane-d-judge-request/1"
 JUDGE_RECORD_KEYS = ("state", "skipped", "held", "house_held", "seed", "rows", "windows_out",
                      "cohorts", "verdicts", "draws", "candidates", "pub_scored", "pool_rec")
+# owner 2026-12-28 ~23:40: the floor reference's live rows (lane_d_disguise);
+# optional, present only when the request asked for them
+JUDGE_RECORD_OPTIONAL = ("floor_rows", RETRO_DEFERRED_KEY)
 
 
 def plain_json(obj, where: str = "$"):
@@ -1692,12 +2456,57 @@ def plain_json(obj, where: str = "$"):
     raise TypeError(f"{where}: {type(obj).__name__} is not plain JSON")
 
 
+# Weight-side ``[lane_d]`` knobs the judge never reads: left out of the judge
+# request, so an eval host on a release without them still parses it.
+_JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite_estimate_s",
+                                # owner 2026-12-26: the box-side augmentation guard
+                                # (lane_d_aug_guard); the judge never reads it
+                                "aug_guard_mode", "aug_windows", "aug_families",
+                                "aug_credit_div", "aug_min_windows",
+                                # owner 2026-12-28: the adaptive guard (box side,
+                                # lane_d_aug_adaptive; shadow only)
+                                "aug_adaptive_mode", "aug_private_dir", "aug_adaptive_draw",
+                                "aug_adaptive_windows", "aug_heldback_size", "aug_reserve_size",
+                                "aug_entry_edge_move", "aug_entry_stability",
+                                "aug_entry_min_cuts", "aug_entry_min_full_cuts",
+                                "aug_learned_rise", "aug_broken_retention",
+                                "aug_broken_settlements", "aug_gaming_alert",
+                                "aug_honest_panel",
+                                # owner 2026-12-28 ~23:40: the disguised public half
+                                # (lane_d_disguise; the box hands the judge a ready
+                                # public half, so the judge never reads them)
+                                "disguise_mode", "disguise_windows_per_family",
+                                "disguise_min_per_family", "disguise_families",
+                                "disguise_floor_reference", "disguise_floor_live",
+                                # owner 2026-12-29 ~13:00: the duel rule (box side)
+                                "disguise_margin", "disguise_hidden_k",
+                                # owner 2026-12-31: the public family draw (box side)
+                                "disguise_public_k",
+                                # owner 2026-12-31 / 2027-01-01: the stratified
+                                # hidden draw (box side; the categories are private)
+                                "disguise_hidden_strata",
+                                # owner 2027-01-01: crown integrity (box side)
+                                "integrity",
+                                "disguise_retro_seeds", "disguise_retro_shadow_every",
+                                "disguise_retro_max_attempts", "disguise_retro_chunk_groups",
+                                "disguise_retro_step_seconds",
+                                # owner 2026-12-31: the real-data guard (box side,
+                                # shadow only; the judge never reads it)
+                                "disguise_real_guard", "disguise_real_guard_k",
+                                "disguise_real_guard_tau",
+                                "disguise_retro_max_boundaries"})
+
+
 def lane_d_config_record(cfg) -> dict:
     """The ``[lane_d]`` config as plain JSON (:func:`lane_d_config_from_record`
-    inverts it exactly)."""
+    inverts it exactly), without the weight-side knobs
+    (:data:`_JUDGE_SKIP_FIELDS`, the release default on the other side)."""
     import dataclasses
 
-    return plain_json(dataclasses.asdict(cfg), "lane_d")
+    rec = dataclasses.asdict(cfg)
+    for k in _JUDGE_SKIP_FIELDS:
+        rec.pop(k, None)
+    return plain_json(rec, "lane_d")
 
 
 def _tuples(v):
@@ -1711,7 +2520,8 @@ def lane_d_config_from_record(rec: dict):
 
     from ..shared.config.lane_d import LaneDConfig
 
-    names = {f.name: f for f in dataclasses.fields(LaneDConfig)}
+    names = {f.name: f for f in dataclasses.fields(LaneDConfig)
+             if f.name not in _JUDGE_SKIP_FIELDS}
     if not isinstance(rec, dict) or set(rec) != set(names):
         raise ValueError("lane D judge request: the [lane_d] record names other fields")
     kw = {k: (_tuples(v) if isinstance(v, list) else v) for k, v in rec.items()}
@@ -1726,7 +2536,8 @@ def _pub_record(pub: dict | None) -> dict | None:
         return None
     return plain_json({"draws": pub["draws"], "dropped": pub["dropped"],
                        "windows": pub["windows"], "scores": pub["scores"],
-                       "balanced": sorted(pub.get("balanced") or ()), "cells": pub.get("cells")},
+                       "balanced": sorted(pub.get("balanced") or ()), "cells": pub.get("cells"),
+                       "keep": pub.get("keep")},
                       "pub")
 
 
@@ -1753,7 +2564,10 @@ def judge_request(phase: dict) -> dict:
             "entries": plain_json(phase["entries"], "entries"),
             "uid_of": plain_json(phase["uid_of"], "uid_of"),
             "pub": _pub_record(phase["pub"]),
-            "crown_bar": float(phase["crown_bar"])}
+            "crown_bar": float(phase["crown_bar"]),
+            # dry run 2026-12-29 (retro_defers): only when set, so every other
+            # request is byte for byte the pre-fix one
+            **({RETRO_DEFER_KEY: True} if phase.get(RETRO_DEFER_KEY) else {})}
 
 
 def judge_phase_of(request: dict) -> dict:
@@ -1767,27 +2581,46 @@ def judge_phase_of(request: dict) -> dict:
             "max_channels": request["max_channels"], "armed_fields": request["armed_fields"],
             "state": request["state"], "entries": request["entries"],
             "uid_of": request["uid_of"], "pub": _pub_from_record(request["pub"]),
-            "crown_bar": float(request["crown_bar"])}
+            "crown_bar": float(request["crown_bar"]),
+            **({RETRO_DEFER_KEY: True} if request.get(RETRO_DEFER_KEY) is True else {})}
 
 
 def judged_record(judged: dict) -> dict:
     """:func:`_judge_pools`'s return value as plain JSON (what the eval host
     sends back)."""
-    return plain_json({k: judged[k] for k in JUDGE_RECORD_KEYS}, "judged")
+    keys = [*JUDGE_RECORD_KEYS, *(k for k in JUDGE_RECORD_OPTIONAL if k in judged)]
+    return plain_json({k: judged[k] for k in keys}, "judged")
 
 
 def remote_judge(pool_phase, phase: dict) -> dict:
     """:func:`_judge_pools` on the lane D eval host: ``pool_phase(request)``
     returns the judged record (:func:`judged_record`), checked for its keys
     and types here (its binding to the pinned snapshots is the caller's,
-    :class:`~cascade.validator.lane_d_inputs.LaneDInputsSource`)."""
-    got = pool_phase(judge_request(phase))
-    if not isinstance(got, dict) or set(got) != set(JUDGE_RECORD_KEYS):
+    :class:`~cascade.validator.lane_d_inputs.LaneDInputsSource`).
+
+    Memory (2026-12-26, the step's ``box_budget_exceeded``): the prior state
+    (177 MB of JSON, ~265 MB parsed) moves into the request: ``phase`` lets
+    go of it here, and the SSH transport
+    (:meth:`~cascade.validator.lane_d_inputs.SSHEvalHost.settle`) drops the
+    request's copy once it is spooled to the host, so the prior and the
+    posterior state the reply carries are never parsed side by side on the
+    box. Nothing reads the prior state after this call (the posterior comes
+    back)."""
+    request = judge_request(phase)
+    phase.pop("state", None)
+    got = pool_phase(request)
+    del request
+    if not isinstance(got, dict) or not (set(JUDGE_RECORD_KEYS) <= set(got)
+                                         <= set(JUDGE_RECORD_KEYS) | set(JUDGE_RECORD_OPTIONAL)):
         raise ValueError("lane D judged record: not the judge keys "
                          f"({sorted(got) if isinstance(got, dict) else type(got).__name__})")
     want = {"state": dict, "skipped": list, "held": list, "house_held": bool, "seed": str,
             "rows": list, "windows_out": dict, "cohorts": list, "verdicts": list,
             "draws": list, "candidates": list, "pub_scored": list, "pool_rec": dict}
+    if "floor_rows" in got:
+        want["floor_rows"] = list
+    if RETRO_DEFERRED_KEY in got:
+        want[RETRO_DEFERRED_KEY] = bool
     bad = sorted(k for k, t in want.items() if not isinstance(got[k], t))
     if bad:
         raise ValueError(f"lane D judged record: malformed {bad}")
@@ -1919,6 +2752,32 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # scores before anything else is read or written (fail closed).
     pub = _public_half(cfg, public_indexes, public_scores, boundary_block_hash,
                        int(cfg.horizon), sorted(forecasts))
+    from . import lane_d_disguise as disguise
+
+    # re-audit N5 (2026-12-29): the rule cannot be signed (the EFFECTIVE crown
+    # bar / clamp is not the rule's, or the hidden draw is missing): HOLD, i.e.
+    # duel nobody (the retro deferral's path, uncharged) and sign a normal
+    # no-duel report, so KING_D's court keeps being paid; alerted. Never a
+    # refused settlement (an abandoned boundary burns lane D)
+    disguise_hold = disguise.hold_problem(
+        cfg, int(state.get(KING_TENURE_KEY, 0)),
+        public_scores.get("disguise") if isinstance(public_scores, dict) else None) \
+        if pub is not None else None
+    if disguise_hold:
+        disguise.log.error("lane_d_disguise_hold settlement %d: %s (nothing duelled; the "
+                           "court is paid as it stands)", boundary, disguise_hold)
+    if pub is not None and disguise.enforced(cfg) and not disguise_hold:
+        # owner 2026-12-28 ~23:40: the public half IS the disguised copies
+        # (signed as the public rows; a released checker re-derives the same
+        # verdicts). Missing copies: infrastructure, refused before any write.
+        pub = disguise.disguised_pub(
+            pub, public_scores.get("disguise") if isinstance(public_scores, dict) else None,
+            cfg=cfg, block_hash=str(boundary_block_hash), digests=sorted(forecasts),
+            # owner review 2026-12-29: a bar's unscored copy is the bar's loss;
+            # re-audit 2 (M5): the cohort's REAL bars, KING_D only (lane D
+            # cohorts' bars = [KING_D], DEC-CA-0076), so the house as a
+            # challenger never moves another pair's unit
+            bars=(str(state["king"]["digest"]),))
     pub_arr: dict[str, object] = {}
 
     def pub_of(dg: str):
@@ -1927,6 +2786,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         if dg not in pub_arr:
             pub_arr[dg] = _public_arrays(pub, dg)
         return pub_arr[dg]
+
+    # owner review 2026-12-29 (the duel rule): under disguise enforce the
+    # verdict's public rows are ENCODED; the guards read the real scores
+    guard_pub = pub.get("_real_view") if isinstance(pub, dict) and pub.get("_real_view") \
+        else pub
+    guard_arr: dict[str, object] = {}
+
+    def guard_pub_of(dg: str):
+        if guard_pub is pub:
+            return pub_of(dg)
+        if dg not in guard_arr:
+            guard_arr[dg] = _public_arrays(guard_pub, dg)
+        return guard_arr[dg]
 
     # A report file without its state: a crash between the two writes. RV7
     # B1: recovery ADOPTS it, never re-sweeps the bench. It is parsed
@@ -1951,10 +2823,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # a state written before rev6.23: 0.
     tenure = int(state.get(KING_TENURE_KEY, 0))
     crown_bar = cfg.crown_bar(tenure)
+    # dry run 2026-12-29: the pending disguise retro defers every duel
+    # (retro_defers; decided on the prior state, so a recovery re-derives it)
+    retro_defer = retro_defers(state, cfg) or bool(disguise_hold)
     phase = {"cfg": cfg, "boundary": boundary, "boundary_ts": boundary_ts,
              "boundary_block_hash": boundary_block_hash, "max_channels": max_channels,
              "armed_fields": armed_fields, "state": state, "entries": entries,
-             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar}
+             "uid_of": uid_of, "pub": pub, "crown_bar": crown_bar,
+             **({RETRO_DEFER_KEY: True} if retro_defer else {})}
+    guard = None
     if pool_phase is None:
         # The in-process reference path (tests, tools): the pools load here.
         # The validator runs it only under the box pool budget
@@ -1965,9 +2842,26 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                 pool_dir, prior_pool_dirs, cfg), **phase)
     else:
         # W-OFFBOX (2026-11-28): the pools, windows, forecasts and scores stay
-        # on the lane D eval host; the box gets the judged record back.
+        # on the lane D eval host; the box gets the judged record back. The
+        # prior state's only reference is ``phase`` (remote_judge hands it to
+        # the request, 2026-12-26 memory): nothing below reads the prior.
+        state = None
         judged = remote_judge(pool_phase, phase)
         state = judged["state"]
+        # owner 2026-12-07: the eval pool guard the eval host computed with
+        # the judged record (lane_d_guard); required when the guard is on.
+        guard = getattr(pool_phase, "guard", None)
+        if guard is None and guard_on(cfg):
+            guard = {"windows": 0, "feeds": 0, "results": {}, "error": "no guard in the reply"}
+    if retro_defer and judged.get(RETRO_DEFERRED_KEY) is not True:
+        # a pre-fix eval host ignored the deferral: it may have duelled the
+        # king the retro deposes (infrastructure: refused before any write)
+        raise LaneDPublicError("public_missing", "the eval host did not defer the duels of "
+                                                 "a settlement with the disguise retro pending")
+    if retro_defer:
+        disguise.log.warning("lane_d_retro_defer settlement %d: disguise retro pending, "
+                             "nothing duelled or crowned (%d typed skip(s))", boundary,
+                             len(judged["skipped"]))
     skipped = judged["skipped"]
     held, house_held = judged["held"], judged["house_held"]
     seed, rows, windows_out = judged["seed"], judged["rows"], judged["windows_out"]
@@ -2004,20 +2898,83 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                                          "lcb": float(hold["lcb"]),
                                          "king_d": str(hold["king_d"])}})
     bench_texts: dict[str, str] = {}
+    # owner 2026-12-26: the augmentation guard (lane_d_aug_guard). Off: not
+    # called. Shadow: logged and written beside the state, nothing else.
+    # Enforce: its folds join the gate (below).
+    aug_folds = None
+    if persisted is None and aug_mode(cfg) != "off":
+        from .lane_d_aug_guard import settlement_folds
+
+        aug_folds = settlement_folds(cfg=cfg, boundary=boundary,
+                                     block_hash=boundary_block_hash, judged=judged,
+                                     pub=guard_pub, pub_of=guard_pub_of,
+                                     public_scores=public_scores,
+                                     crown_bar=crown_bar, king_d=str(king_before["digest"]),
+                                     house=hd, candidates=candidates, state_path=state_path)
+    # owner 2026-12-28: the adaptive augmentation guard (lane_d_aug_adaptive).
+    # Shadow only: its record and pool file are written beside the state;
+    # nothing it returns reaches the gate, a verdict or the report.
+    if persisted is None and getattr(cfg, "aug_adaptive_mode", "off") != "off":
+        from .lane_d_aug_adaptive import settlement_adaptive
+
+        settlement_adaptive(cfg=cfg, boundary=boundary, block_hash=boundary_block_hash,
+                            judged=judged, pub=guard_pub, pub_of=guard_pub_of,
+                            public_scores=public_scores,
+                            king_d=str(king_before["digest"]), house=hd, state_path=state_path)
+    # owner 2026-12-28 ~23:40 (lane_d_disguise): shadow: the would-be verdicts,
+    # the Timestral floor diagnostic and the retro chain replay are logged and
+    # written beside the state, nothing else; enforce: the retro run record
+    # is begun / evaluated here and applied before the court is built.
+    disguise.settlement_step(cfg=cfg, state=state, boundary=boundary,
+                             block_hash=boundary_block_hash, judged=judged, pub=pub,
+                             public_scores=public_scores, crown_bar=crown_bar,
+                             king_d=str(king_before["digest"]), state_path=state_path,
+                             persisted=persisted)
+    # owner 2027-01-01 (crown integrity, cascade/shared/crown_integrity.py):
+    # an ENFORCED block joins the gate as a folded regression (a signed judged
+    # loss), an inconclusive / unconfirmable clear a bench_hold with the entry
+    # re-queued unjudged (judged afresh next settlement): the states the frozen
+    # satellite checkers accept. Shadow: recorded and logged only.
+    integ_requeue: dict[str, int] = {}
+    integ_blocked: set[str] = set()
+    if persisted is None and disguise.enforced(cfg) and _integrity_on(cfg):
+        folds, integ_requeue, integ_blocked = _integrity_folds(
+            cfg, state, candidates, judged, pub, public_scores, crown_bar, boundary,
+            boundary_block_hash, state_path)
+        if folds:
+            aug_folds = _merge_folds(aug_folds, folds)
     if persisted is None:
         gate, gate_outcomes = _run_gate(candidates, state, cfg, boundary, boundary_block_hash,
-                                        sentinel, bench, bench_texts)
+                                        sentinel, bench, bench_texts, guard=guard,
+                                        aug=aug_folds)
     else:
         # Recovery: the outcomes the persisted, verified report recorded.
         gate, gate_outcomes = _adopted_gate(candidates, persisted, rp)
     by_verdict = {v["digest"]: v for v in verdicts}
+    held_crowns = _held_crowns(candidates, gate_outcomes)
     passing = []
     for c in candidates:
         dg, outcome = c["digest"], gate_outcomes[c["digest"]]
         rec = house_rec if c["house"] else state["entries"][dg]
+        if held_crowns and not c.get("held") and outcome in ("pass", "bench_hold"):
+            # Owner 2026-12-01: a held candidate crowns, so this settlement's
+            # clear (another eval set) is re-queued unjudged and uncharged,
+            # like a hold whose KING_D changed: judged afresh against the new
+            # king (its windows stay used; its verdict stays ``cleared``).
+            rec.pop("gate_hold", None)
+            rec.update(status="pending", reason="pending_floor", confirm=None, frozen_set=None)
+            continue
         if outcome == "pass":
             rec.pop("gate_hold", None)
             passing.append(c)
+            continue
+        if outcome == "bench_hold" and dg in integ_requeue and not c.get("held"):
+            # owner 2027-01-01 (crown integrity): inconclusive / unconfirmable:
+            # never crowned, lost or charged; re-queued unjudged, judged afresh
+            # (a new draw) next settlement; counted toward inconclusive_cap
+            rec.pop("gate_hold", None)
+            rec.update(status="pending", reason="pending_floor", confirm=None, frozen_set=None,
+                       integrity_holds=int(integ_requeue[dg]))
             continue
         if outcome == "bench_hold":
             # Infrastructure, never the miner's fault: never crowned, lost or
@@ -2038,6 +2995,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                     "lcb": c["lcb"], "set_sha256": c["set_sha256"]}), "holds": holds}
                 rec["status"] = "hold"
             reason = "bench_hold"
+            if dg in integ_blocked and rec.get("status") == "hold":
+                # owner 2027-01-01: an integrity block the gate could not sign
+                # (no bench) stays a block at the hold's re-gate
+                rec["integrity_block"] = True
         else:
             rec.pop("gate_hold", None)
             # gate_regression is a judged loss; checkpoint_fault the miner's fault.
@@ -2054,7 +3015,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
 
     new_king = None
     if passing:
-        best = _ranked(passing)[0]
+        best = (_held_ranked(passing) if held_crowns else _ranked(passing))[0]
         old = state["king"]
         if not old.get("house"):
             state["prior_kings"] = [_king_record(old)] + state["prior_kings"]
@@ -2080,6 +3041,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # rev6.23: a crown (a miner, or the house retaking) restarts the tenure;
     # the next settlement is the new KING_D's first after its crowning.
     state[KING_TENURE_KEY] = 1 if passing else tenure + 1
+    # owner 2026-12-28 ~23:40: the retro replay's outcome, applied once
+    # (lane_d_disguise.apply: the surviving king, the burned court slots)
+    disguise.apply(state, boundary=boundary, crowned=bool(passing),
+                   reward_prior_kings=int(cfg.reward_prior_kings))
     court = _court(state, cfg, uid_of)
     pay = {"share": float(cfg.share), "court_uids": [s["uid"] for s in court]}
     pool_rec = judged["pool_rec"]
@@ -2088,6 +3053,8 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # here and the report's two root lists agree.
     for c in cohorts:
         c["first_seen_roots"] = list(pool_rec["first_seen_roots"])
+    guard_ext = (plain_json(guard, "guard") if guard is not None else None) \
+        if persisted is None else (persisted.get("extensions") or {}).get(GUARD_EXTENSION)
     report = {
         "schema": REPORT_SCHEMA, "boundary": boundary, "scoring_method": SCORING_METHOD,
         "params": _params(cfg), "seed": seed,
@@ -2112,6 +3079,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # RV7 B1: the state this settlement ran from, under the signature, so
         # recovery can check a persisted report against the state as loaded.
         "extensions": {PRIOR_STATE_EXTENSION: prior_sha,
+                       # owner 2026-12-07: the eval pool guard's numbers
+                       # (never consensus; the gate's signed LCBs carry its
+                       # effect). Recovery keeps the persisted record.
+                       **({GUARD_EXTENSION: guard_ext} if guard_ext is not None else {}),
                        # W7c: the one settlement that migrated a legacy
                        # confirm_pending state (never consensus).
                        **({CONFIRM_MIGRATION_EXTENSION: {"tag": CONFIRM_MIGRATION_TAG,
@@ -2120,7 +3091,19 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        # W-IMG: the eval image the forecasts ran on (logged)
                        **({EVAL_IMAGE_EXTENSION: {k: str(v) for k, v in
                                                   sorted(dict(eval_identity).items())}}
-                          if eval_identity else {})},
+                          if eval_identity else {}),
+                       # owner 2026-11-30: the public half's size rule as
+                       # applied (logged; the judged set is the signed
+                       # drawn-minus-dropped window list)
+                       **({PUBLIC_KEEP_EXTENSION: dict(pub["keep"])}
+                          if pub is not None and pub.get("keep") else {}),
+                       # owner 2026-12-28 ~23:40 (enforce only): the disguised
+                       # public half as applied, and the retro run record (the
+                       # true reason of a burned slot); never consensus
+                       **({disguise.EXTENSION: disguise.extension_record(pub, cfg)}
+                          if pub is not None and pub.get("_copies") is not None else {}),
+                       **({disguise.RETRO_EXTENSION: disguise.extension(state)}
+                          if disguise.record(state) is not None else {})},
     }
     if bands_on(cfg):
         # owner 2026-11-27: the per-window horizon rule, signed (an optional
@@ -2290,5 +3273,5 @@ def absent_settlement(*, cfg, boundary: int, state_path, house: dict, reason: st
                            receipt=receipt)
 
 
-__all__ = ["LaneDSettlement", "absent_settlement", "judge_cohort", "load_pool",
-           "settle_lane_d", "window_id"]
+__all__ = ["HELD_DEFER_REASON", "LaneDSettlement", "absent_settlement", "held_gate_digests",
+           "judge_cohort", "load_pool", "settle_lane_d", "window_id"]

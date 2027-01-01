@@ -275,9 +275,12 @@ def _model_for_contract_inner(contract):
     if str(getattr(contract, "base_arch", "") or "") == "cascade_pyramid":
         import torch
 
+        from ..shared.lane_b_levers import model_contract
         from ..trainer.pyramid_model import CascadeMoEConfig, CascadeMoEModel
 
-        cfg = CascadeMoEConfig.from_contract(contract)
+        # a lane B leg contract's context lever is a training window, not a
+        # weight shape: the leg's checkpoint is the 4096 model (2026-11-30)
+        cfg = CascadeMoEConfig.from_contract(model_contract(contract))
         with torch.device("meta"):
             return CascadeMoEModel(cfg), "moe", cfg.to_dict()
     if str(getattr(contract, "base_arch", "") or "") == "cascade_moe":

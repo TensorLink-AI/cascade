@@ -657,6 +657,14 @@ class RoundReceipt:
     # inside the signed body so satellites burn only lane D's share on an
     # absent settlement. None on every unarmed receipt (bytes unchanged).
     lane_d: dict | None = None
+    # Owner 2026-12-01 ("miners only stop getting paid when someone beats
+    # them"; drop-when-default): the earlier settlement boundary whose
+    # published lane D court this vector paid because the settlement's own
+    # lane D report was not yet known (``[lane_d] court_carry_max_settlements``
+    # bounds it). 0 = the settlement's own court, or none (every receipt
+    # before this rule; bytes unchanged). The audit reads the lane D record at
+    # this boundary instead of the settlement's.
+    lane_d_court_boundary: int = 0
     receipt_version: int = RECEIPT_VERSION
     signature: str | None = None             # validator-hotkey signature over canonical_body
 
@@ -743,6 +751,8 @@ class RoundReceipt:
             body["sentinel"] = json.loads(json.dumps(self.sentinel, sort_keys=True))
         if self.lane_d is not None:
             body["lane_d"] = json.loads(json.dumps(self.lane_d, sort_keys=True))
+        if self.lane_d_court_boundary:
+            body["lane_d_court_boundary"] = int(self.lane_d_court_boundary)
         return json.dumps(
             body, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
@@ -801,6 +811,7 @@ def build_receipt(
     bench_report: dict | None = None,
     sentinel: dict | None = None,
     lane_d: dict | None = None,
+    lane_d_court_boundary: int | None = None,
 ) -> RoundReceipt:
     """Assemble a receipt from live-loop objects (``seeds`` is a ``RoundSeeds``).
 
@@ -850,7 +861,18 @@ def build_receipt(
         bench_report=None if bench_report is None else dict(bench_report),
         sentinel=None if sentinel is None else dict(sentinel),
         lane_d=None if lane_d is None else dict(lane_d),
+        lane_d_court_boundary=int(lane_d_court_boundary or 0),
     )
+
+
+def _lane_d_court_boundary_of(raw) -> int:
+    """``lane_d_court_boundary`` of a received receipt: a block >= 0 (absent
+    = 0). Anything else raises ``ValueError`` (a schema problem)."""
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise ValueError(f"lane_d_court_boundary must be a block >= 0; got {raw!r}")
+    return int(raw)
 
 
 def dump_receipt(receipt: RoundReceipt) -> str:
@@ -1046,6 +1068,7 @@ def _receipt_from_obj(obj: dict) -> RoundReceipt:
                       else None),
         sentinel=(dict(obj["sentinel"]) if isinstance(obj.get("sentinel"), dict) else None),
         lane_d=(dict(obj["lane_d"]) if isinstance(obj.get("lane_d"), dict) else None),
+        lane_d_court_boundary=_lane_d_court_boundary_of(obj.get("lane_d_court_boundary")),
         receipt_version=version,
         signature=obj.get("signature"),
     )

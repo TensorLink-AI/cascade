@@ -15,7 +15,15 @@ A funded lane B entry may declare the expert rows its leg trains (WB14,
 * **sentinel targets** (WB18, §12b.5 LB5, D35) — a suite-target entry on the
   era's sentinel waits, uncharged, as ``deferred: sentinel_target``, in at
   most ``sentinel_max_defer_eras`` distinct eras; after that it is judged on
-  its target regardless.
+  its target regardless;
+* **GPU waits** (2026-11-30) — an entry whose last attempt found no
+  capacity for its miner-chosen GPU type (no fallback) is planned AFTER the
+  other entries of a tick, so it cannot hold targets or rows that an entry
+  able to rent now needs; among the waiting ones the least recently tried
+  goes first (``wait_order``: last attempt stamp, then claim order), so two
+  waiting entries sharing a target take turns instead of the senior
+  starving the junior every tick; it starts the first tick it is the only
+  claim left on its targets/rows.
 
 Torch-free: the driver calls it under its lock with plain data.
 """
@@ -47,6 +55,50 @@ def row_cells(rows) -> set[tuple[int, int]]:
 def claim_key(reveal_block: int, hotkey: str) -> tuple[int, str]:
     """Seniority of a claim: earliest reveal, then the lower hotkey."""
     return int(reveal_block), str(hotkey)
+
+
+NO_CAPACITY = "no_capacity"
+
+
+def waits_for_gpu(entry) -> bool:
+    """Whether a funded entry is waiting for its miner-chosen GPU type: it
+    chose one (``gpu``), allowed no fallback, and its last attempt was
+    requeued ``no_capacity``. Such a leg is dispatched, finds no pod and
+    requeues seconds later, every tick; planned first it would reserve its
+    targets and rows for that whole tick and block every later claim on them
+    (lane B head-of-line block, 2026-11-30: a 4xA100 entry with ~1000
+    capacity requeues held ``transport`` against an 8xH100 entry that could
+    rent). The driver plans these entries last (``LaneBDriver.tick``)."""
+    return (bool(str(getattr(entry, "gpu", "") or ""))
+            and not bool(getattr(entry, "gpu_allow_fallback", False))
+            and str(getattr(entry, "last_error_class", "") or "") == NO_CAPACITY)
+
+
+def last_tried(entry) -> float:
+    """When a funded entry was last tried: ``phase_at``, which every requeue
+    re-stamps (``FundedQueue.requeue`` forces the ``queued`` phase) and which
+    a queued entry's ``touch`` / rows-held deferral does NOT move (unlike
+    ``last_active``); ``last_active`` / ``funded_at`` for pre-field files."""
+    for name in ("phase_at", "last_active", "funded_at"):
+        try:
+            v = float(getattr(entry, name, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v:
+            return v
+    return 0.0
+
+
+def wait_order(funded: dict, waiting) -> tuple[str, ...]:
+    """The GPU-waiting hotkeys in planning order: least recently tried first
+    (``last_tried``), then claim order (``claim_key``) as the tie-break.
+    Every waiting entry gets a turn: the one just tried and requeued
+    ``no_capacity`` goes behind the others (2026-11-30 follow-up: a 4xA100
+    senior that can never rent took ``transport`` every tick and the 8xH100
+    junior waiting behind it was never tried). One or zero waiting entries:
+    the order is trivially the claim order of before."""
+    return tuple(sorted(waiting, key=lambda hk: (
+        last_tried(funded[hk]), claim_key(funded[hk].reveal_block, hk))))
 
 
 @dataclass(frozen=True)

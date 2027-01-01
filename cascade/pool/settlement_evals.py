@@ -136,7 +136,7 @@ def report_precheck(report: Mapping, *, cut: int) -> str | None:
     return None
 
 
-def build_request(report: Mapping, *, cut: int, now: int, history_cap: int) -> dict:
+def build_request(report: Mapping, *, cut: int, now: int, history_cap: int | None) -> dict:
     """The eval host's build request of one report's judged windows."""
     from ..eval.settlement_eval_build import HISTORY_CAP, REQUEST_SCHEMA, parse_window_id
 
@@ -450,7 +450,7 @@ def _laned_entry(base_url: str):
 
 def publish_laned(*, client, bucket: str, base_url: str, reports_dir: Path, state: Mapping,
                   state_mtime: int, embargo_hours: float, host, stage: Path, now: int,
-                  slack_hours: float = DEFAULT_LANED_SLACK_HOURS, history_cap: int = 16384,
+                  slack_hours: float = DEFAULT_LANED_SLACK_HOURS, history_cap: int | None = None,
                   max_per_run: int = 2, dry_run: bool = False,
                   log: Callable[[str], None] = print) -> dict:
     """One lane D pass: plan, build each candidate on the host, verify,
@@ -831,7 +831,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--laned-state", type=Path, default=None, help="lane_d_state.json")
     p.add_argument("--laned-inputs", type=Path, default=None, help="the --lane-d-inputs file")
     p.add_argument("--laned-slack-hours", type=float, default=DEFAULT_LANED_SLACK_HOURS)
-    p.add_argument("--history-cap", type=int, default=16384)
+    p.add_argument("--history-cap", type=int, default=None,
+                   help="most history points published per window (default: 131072, the "
+                        "longest scorer context, so the set carries what the judge used)")
     p.add_argument("--lane-c-state", type=Path, default=None,
                    help="the validator's lane C state (validator_state.db.lane_c.json)")
     p.add_argument("--mkt-slack-hours", type=float, default=DEFAULT_MKT_SLACK_HOURS)

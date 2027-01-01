@@ -119,6 +119,21 @@ def _copy_hashed(src, dst) -> tuple[str, int]:
     return h.hexdigest(), n
 
 
+class _Window:
+    """A read-only view of a file object's next ``length`` bytes (None = to EOF)."""
+
+    def __init__(self, f, length: int | None):
+        self._f, self._left = f, (None if length is None else max(int(length), 0))
+
+    def read(self, n: int = -1) -> bytes:
+        if self._left is None:
+            return self._f.read(n)
+        want = self._left if n is None or n < 0 else min(n, self._left)
+        data = self._f.read(want)
+        self._left -= len(data)
+        return data
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp")
@@ -236,17 +251,50 @@ class FsPoolStore:
             raise ObjectNotFound(f"fs_get_missing: {key}")
         return src.read_bytes()
 
-    def put_file_sha(self, key: str, path: Path | str) -> dict:
-        """Stream ``path`` into the store; ``{"sha256", "size", "parts"}``."""
+    def put_file_sha(self, key: str, path: Path | str, *, offset: int = 0,
+                     length: int | None = None) -> dict:
+        """Stream ``path`` (bytes ``[offset, offset + length)``, default to
+        EOF) into the store; ``{"sha256", "size", "parts"}``."""
         dest = self._path(key)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f".{dest.name}.tmp")
         with open(path, "rb") as src, open(tmp, "wb") as out:
-            sha, n = _copy_hashed(src, out)
+            src.seek(int(offset))
+            sha, n = _copy_hashed(_Window(src, length), out)
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, dest)
         return {"sha256": sha, "size": n, "parts": 0}
+
+    def put_bytes_if_absent(self, key: str, data: bytes) -> bool:
+        """Create ``key`` only if it does not exist (atomic ``link``); False
+        when it already exists (nothing written)."""
+        dest = self._path(key)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.excl.tmp")
+        with open(tmp, "wb") as f:
+            f.write(bytes(data))
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, dest)
+        except FileExistsError:
+            return False
+        finally:
+            tmp.unlink(missing_ok=True)
+        return True
+
+    def delete(self, key: str) -> None:
+        self._path(key).unlink(missing_ok=True)
+
+    def list_keys(self, prefix: str) -> list[str]:
+        """Every key under ``prefix`` (a ``/``-ended directory prefix)."""
+        base = self._path(prefix)
+        if not base.is_dir():
+            return []
+        root = self.root
+        return sorted(p.relative_to(root).as_posix() for p in base.rglob("*")
+                      if p.is_file() and not p.name.startswith("."))
 
     def get_file_sha(self, key: str, path: Path | str) -> dict:
         """Stream an object into ``path``; ``{"sha256", "size"}``."""
@@ -343,17 +391,23 @@ class HippiusPoolStore:
                 raise ObjectNotFound(f"s3_head_missing: {key}") from e
             raise StorageError(f"s3_head_failed: {key}: {e}") from e
 
-    def put_file_sha(self, key: str, path: Path | str) -> dict:
-        """Upload ``path`` streamed; ``{"sha256", "size", "parts"}`` of exactly
-        the bytes sent. Up to ``MULTIPART_CHUNK_BYTES``: one PUT. Above: an
-        explicit multipart upload (:func:`multipart_part_size`), one part in
-        memory at a time; any failure aborts the upload, so no orphaned parts
-        are left behind and the previous object stays in place."""
+    def put_file_sha(self, key: str, path: Path | str, *, offset: int = 0,
+                     length: int | None = None) -> dict:
+        """Upload ``path`` (bytes ``[offset, offset + length)``, default to
+        EOF) streamed; ``{"sha256", "size", "parts"}`` of exactly the bytes
+        sent. Up to ``MULTIPART_CHUNK_BYTES``: one PUT. Above: an explicit
+        multipart upload (:func:`multipart_part_size`), one part in memory at
+        a time; any failure aborts the upload, so no orphaned parts are left
+        behind and the previous object stays in place."""
         c = self.client()
         path = Path(path)
-        size = path.stat().st_size
+        offset = int(offset)
+        avail = max(path.stat().st_size - offset, 0)
+        size = avail if length is None else min(int(length), avail)
         if size <= MULTIPART_CHUNK_BYTES:
-            data = path.read_bytes()
+            with open(path, "rb") as f:
+                f.seek(offset)
+                data = f.read(size)
             try:
                 c.put_object(Bucket=self.cfg.bucket, Key=key, Body=data,
                              ContentType="application/octet-stream")
@@ -372,8 +426,10 @@ class HippiusPoolStore:
         parts: list[dict] = []
         try:
             with open(path, "rb") as f:
+                f.seek(offset)
                 while True:
-                    data = f.read(part_size)
+                    # whole file: read to EOF, so a file that grew is caught
+                    data = f.read(part_size if length is None else min(part_size, size - n))
                     if not data:
                         break
                     if len(parts) >= MAX_MULTIPART_PARTS:
@@ -402,6 +458,63 @@ class HippiusPoolStore:
             raise StorageError(f"s3_put_failed: {key}: multipart aborted after "
                                f"{len(parts)} part(s): {e}") from e
         return {"sha256": h.hexdigest(), "size": n, "parts": len(parts)}
+
+    def put_bytes_if_absent(self, key: str, data: bytes) -> bool:
+        """Create ``key`` only if it does not exist: ``PutObject`` with
+        ``If-None-Match: *`` after a ``HeadObject`` (a store that ignores the
+        header still refuses a key that exists before the PUT). False when
+        the key exists (412 / 409 / found by the HEAD); nothing written."""
+        if self._exists(key):
+            return False
+        c = self.client()
+        try:
+            c.put_object(Bucket=self.cfg.bucket, Key=key, Body=bytes(data),
+                         ContentType="application/octet-stream", IfNoneMatch="*")
+        except Exception as e:  # noqa: BLE001
+            resp = getattr(e, "response", None)
+            err = resp if isinstance(resp, dict) else {}
+            code = str(err.get("Error", {}).get("Code", ""))
+            status = err.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if code in {"PreconditionFailed", "ConditionalRequestConflict"} \
+                    or status in (409, 412):
+                return False
+            if code in {"NotImplemented", "InvalidArgument", "InvalidRequest"} \
+                    or status == 501:
+                # a store without conditional writes: the HeadObject above
+                # and the caller's read-back are the guard
+                log.warning("s3_if_none_match_unsupported key=%s: %s", key, e)
+                self.put_bytes(key, data)
+                return True
+            raise StorageError(f"s3_put_failed: {key}: {e}") from e
+        return True
+
+    def _exists(self, key: str) -> bool:
+        try:
+            self.object_size(key)
+        except ObjectNotFound:
+            return False
+        return True
+
+    def delete(self, key: str) -> None:
+        c = self.client()
+        try:
+            c.delete_object(Bucket=self.cfg.bucket, Key=key)
+        except Exception as e:  # noqa: BLE001
+            if self._missing(e):
+                return
+            raise StorageError(f"s3_delete_failed: {key}: {e}") from e
+
+    def list_keys(self, prefix: str) -> list[str]:
+        """Every key under ``prefix`` (``ListObjectsV2``, paginated)."""
+        c = self.client()
+        out: list[str] = []
+        try:
+            for page in c.get_paginator("list_objects_v2").paginate(
+                    Bucket=self.cfg.bucket, Prefix=prefix):
+                out.extend(str(o["Key"]) for o in page.get("Contents") or [])
+        except Exception as e:  # noqa: BLE001
+            raise StorageError(f"s3_list_failed: {prefix}: {e}") from e
+        return sorted(out)
 
     def get_file_sha(self, key: str, path: Path | str) -> dict:
         """Stream an object into ``path`` (never held in memory);

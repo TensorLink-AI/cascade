@@ -31,9 +31,22 @@ DEFAULT_EVAL_HOST = ""                          # unset until the S4 bring-up (D
 DEFAULT_QUEUE_MAX_INFLIGHT = 1                  # one launch eval host (24 GB class)
 DEFAULT_QUEUE_MAX_PENDING = 64                  # advisory; consensus caps stay in [lane_d]
 DEFAULT_QUEUE_POLL_SECONDS = 60
+# Owner 2026-12-01: lane D king weights go to the Hippius Hub only. The names
+# a king MAY go to are cascade.lane_d.publish.MIRRORS (kept equal by test).
+KING_MIRROR_NAMES = ("hub", "r2", "hf")
+DEFAULT_KING_MIRRORS = ("hub",)
+# Owner 2026-12-26: the validator's X25519 entry PUBLIC key (64 hex; "" = not
+# configured, and then the intakes take no new upload). Every lane B / lane D
+# file a miner uploads is sealed to it (cascade.shared.entry_crypt); the
+# private half stays in $CASCADE_ENTRY_KEY_FILE on the box. Named *_pubkey,
+# not *_key: it is public, and *_key is refused as secret-shaped.
+DEFAULT_ENTRY_PUBKEY = ""
+# Main-only emergency knob: the intakes also take a PLAINTEXT new upload.
+DEFAULT_ALLOW_PLAINTEXT_UPLOADS = False
 
 KEYS = ("vault_bucket", "vault_prefix", "pool_d_bucket", "pool_d_prefix", "eval_host",
-        "queue_max_inflight", "queue_max_pending", "queue_poll_seconds")
+        "queue_max_inflight", "queue_max_pending", "queue_poll_seconds", "king_mirrors",
+        "entry_pubkey", "allow_plaintext_uploads")
 
 # [storage] buckets other services share or publish from; the private lane D
 # buckets are never one of them (§1.2 / §13: private code once leaked through
@@ -57,7 +70,13 @@ class LaneDOpsConfig:
     that runs lane D forecasts (``""`` = none configured). ``queue_max_inflight``:
     forecast jobs in flight on the eval host. ``queue_max_pending``: the intake's
     backpressure cap on pending entries (advisory). ``queue_poll_seconds``: the
-    ready-queue poll interval."""
+    ready-queue poll interval. ``king_mirrors``: the public mirrors a crowned
+    king's weights are published to (and read back, checked and taken down
+    from), a non-empty subset of ``hub`` / ``r2`` / ``hf`` held in that order;
+    default the Hippius Hub only (owner 2026-12-01). ``entry_pubkey``: the
+    entry public key every miner upload is sealed to (``""`` = none: the
+    intakes refuse new uploads). ``allow_plaintext_uploads``: the intakes
+    also take an unsealed new upload (emergency only; default false)."""
 
     vault_bucket: str = DEFAULT_VAULT_BUCKET
     vault_prefix: str = DEFAULT_VAULT_PREFIX
@@ -67,6 +86,9 @@ class LaneDOpsConfig:
     queue_max_inflight: int = DEFAULT_QUEUE_MAX_INFLIGHT
     queue_max_pending: int = DEFAULT_QUEUE_MAX_PENDING
     queue_poll_seconds: int = DEFAULT_QUEUE_POLL_SECONDS
+    king_mirrors: tuple[str, ...] = DEFAULT_KING_MIRRORS
+    entry_pubkey: str = DEFAULT_ENTRY_PUBKEY
+    allow_plaintext_uploads: bool = DEFAULT_ALLOW_PLAINTEXT_UPLOADS
 
 
 def _is_secret_name(key: object) -> bool:
@@ -103,6 +125,27 @@ def _positive_int(key: str, v: object) -> int:
     return v
 
 
+def _king_mirrors(v: object) -> tuple[str, ...]:
+    if (not isinstance(v, list | tuple) or not v or not all(isinstance(n, str) for n in v)
+            or len(set(v)) != len(v) or any(n not in KING_MIRROR_NAMES for n in v)):
+        raise ValueError(f"[{TABLE}] king_mirrors must be a non-empty list of unique names "
+                         f"from {list(KING_MIRROR_NAMES)}; got {v!r}")
+    return tuple(n for n in KING_MIRROR_NAMES if n in v)
+
+
+def _pubkey(v: object) -> str:
+    if not isinstance(v, str) or (v and not re.fullmatch(r"[0-9a-f]{64}", v)):
+        raise ValueError(f"[{TABLE}] entry_pubkey must be \"\" or 64 lowercase hex characters "
+                         f"(an X25519 public key); got {v!r}")
+    return v
+
+
+def _bool(key: str, v: object) -> bool:
+    if not isinstance(v, bool):
+        raise ValueError(f"[{TABLE}] {key} must be true or false; got {v!r}")
+    return v
+
+
 def parse_lane_d_ops(table: dict | None, storage: dict | None = None) -> LaneDOpsConfig:
     """Parse a ``[lane_d_ops]`` table (None/absent = the defaults), checking its
     buckets against the ``[storage]`` table's shared buckets."""
@@ -132,6 +175,10 @@ def parse_lane_d_ops(table: dict | None, storage: dict | None = None) -> LaneDOp
             "queue_max_pending", table.get("queue_max_pending", DEFAULT_QUEUE_MAX_PENDING)),
         queue_poll_seconds=_positive_int(
             "queue_poll_seconds", table.get("queue_poll_seconds", DEFAULT_QUEUE_POLL_SECONDS)),
+        king_mirrors=_king_mirrors(table.get("king_mirrors", list(DEFAULT_KING_MIRRORS))),
+        entry_pubkey=_pubkey(table.get("entry_pubkey", DEFAULT_ENTRY_PUBKEY)),
+        allow_plaintext_uploads=_bool("allow_plaintext_uploads", table.get(
+            "allow_plaintext_uploads", DEFAULT_ALLOW_PLAINTEXT_UPLOADS)),
     )
     if out.pool_d_bucket == out.vault_bucket:
         raise ValueError(f"[{TABLE}] pool_d_bucket must differ from vault_bucket "

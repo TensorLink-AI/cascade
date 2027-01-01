@@ -53,7 +53,12 @@ import numpy as np
 REQUEST_SCHEMA = "lane-d-evals-build-request/1"
 REPLY_SCHEMA = "lane-d-evals-build-reply/1"
 NPZ_NAME = "windows.npz"
-HISTORY_CAP = 16384
+# W6-S8 (amended 2026-11-29): the published set carries the history the judge
+# used, so the cap is the longest scorer context.
+HISTORY_CAP = 131072
+# A snapshot written before ``metadata.history_length`` existed (the loader's
+# own fallback, ``cascade.validator.lane_d``).
+LEGACY_HISTORY_LENGTH = 16384
 CLOCKS_FILE = "clk.npz"
 _SNAPSHOT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}")
 _STR_COLS = ("window_id", "series_id", "snapshot", "source", "feed", "freq", "band")
@@ -232,7 +237,7 @@ def _build(ws: list[dict], root: Path, out: Path, *, cut: int, now: int, cap: in
                 raise BuildError("snapshot_digest_mismatch", f"{snap}: {got} not {sorted(want)}")
             meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
             series = {str(s["series_id"]): s for s in meta.get("series") or []}
-            hist_len = int(meta.get("history_length") or HISTORY_CAP)
+            hist_len = int(meta.get("history_length") or LEGACY_HISTORY_LENGTH)
             clk = np.load(d / CLOCKS_FILE) if isinstance(meta.get("clocks"), dict) else None
             try:
                 with np.load(d / "hist.npz") as hz, np.load(d / "tgt.npz") as tz:

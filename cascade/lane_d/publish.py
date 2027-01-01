@@ -1,10 +1,17 @@
 """Lane D king publication (LANE_D_PLAN §11.1, W13).
 
-A crowned lane D king leaves the private vault for three public mirrors (the
-Hippius Hub, the R2 public bucket and the HF dataset
-:data:`HF_MIRROR_REPO`), is listed in the signed
+A crowned lane D king leaves the private vault for its public mirrors, is
+listed in the signed
 ``champions/lane_d/index.json`` and gets repo cards
 ``champions/lane_d/<digest>/{PROVENANCE.json, MODEL_CARD.md}``.
+
+Which mirrors (owner 2026-12-01): ``[lane_d_ops] king_mirrors``, a subset of
+:data:`MIRRORS` (the Hippius Hub, the R2 public bucket and the HF dataset
+:data:`HF_MIRROR_REPO`), default :data:`DEFAULT_KING_MIRRORS` = the Hub only.
+Publication, the read-back, the one-digest check, the takedown and the cards
+use that set and nothing else: with the Hub only, nothing touches R2 or HF and
+no check asks for them. The signed index entry names no mirror (its schema is
+unchanged by the set).
 
 Immutability (rev6.4 §1.2): Hippius offers no write-once storage mode, so
 nothing here asks a mirror for one and nothing published claims one. A
@@ -16,15 +23,24 @@ king's bytes are pinned by
   hash to the digest in the path and every file to its manifest sha256, so an
   overwrite in place, even a consistent rewrite of weights and manifest,
   reads as ``digest_mismatch``;
-* the signed digest in the index, and the three independent mirrors.
+* the signed digest in the index (and any further mirror configured).
 
 A mirror client is any object with ``put(key, data)``, ``get(key)`` (raises
 ``KeyError`` when absent), ``list(prefix)`` (sorted keys), ``size(key)`` and
-``delete(key)``. ``put`` takes a key and bytes and nothing else.
+``delete(key)``. ``put`` takes a key and bytes and nothing else. A client (and
+the vault) may also offer two optional streaming methods, and the production
+ones do: ``put_file(key, path)`` stores the local file ``path`` and
+``get_to(key, fileobj)`` writes the object to ``fileobj.write`` in chunks
+(``KeyError`` when absent). Publication and every re-hash use them when they
+are there, so a checkpoint is never held in memory: it goes from the vault to
+a spool directory on disk, one file at a time and hashed as it streams, from
+there to each mirror, and each read-back is hashed chunk by chunk
+(:data:`cascade.lane_d.storage.STREAM_CHUNK_BYTES`). A client without them is
+given and asked for whole files as bytes (test fakes, small local copies).
 
-Takedown (rev5, B13): a licence or rights claim removes the Hub and HF copies
-(:func:`takedown`); the vault, the R2 copy, the digest and the verdict record
-stay, and the re-signed index marks the king ``takedown``.
+Takedown (rev5, B13): a licence or rights claim removes the configured Hub
+and HF copies (:func:`takedown`); the vault, any R2 copy, the digest and the
+verdict record stay, and the re-signed index marks the king ``takedown``.
 
 Torch-free: stdlib plus the lane D intake helpers and the sr25519 verifier.
 """
@@ -37,9 +53,13 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 
+from . import storage as _storage
 from .intake import (
     MANIFEST_OBJECT,
     VAULT_PREFIX,
@@ -48,7 +68,10 @@ from .intake import (
     manifest_digest,
 )
 
+# Every mirror a king MAY be published to; ``[lane_d_ops] king_mirrors``
+# picks the ones it is (owner 2026-12-01: the Hippius Hub only by default).
 MIRRORS = ("hub", "r2", "hf")
+DEFAULT_KING_MIRRORS = ("hub",)
 HF_MIRROR_REPO = "tensorlink-dev/cascade-lane-d-kings"
 # Mirror key layout: ``<KINGS_PREFIX>/<digest>/<file>``.
 KINGS_PREFIX = "lane-d-kings"
@@ -63,14 +86,23 @@ KING_FIELDS = ("hotkey", "context", "digest", "crown_block", "lcb", "gate", "sen
 # B13: the claims a takedown answers, and the mirrors it unpublishes.
 TAKEDOWN_REASONS = ("licence", "rights")
 TAKEDOWN_MIRRORS = ("hub", "hf")
+_MIRROR_WORDS = {"hub": "the Hippius Hub", "r2": "the R2 public mirror",
+                 "hf": f"the Hugging Face dataset `{HF_MIRROR_REPO}`"}
+_MIRROR_SHORT = {"hub": "Hub", "r2": "R2", "hf": "HF"}
 
 OK, MISSING, DIGEST_MISMATCH = "ok", "missing", "digest_mismatch"
+
+# The spool of one publication: ``<spool dir>/laned-king-spool-*``, removed
+# when the king is done or refused. The disk under it must hold the king's
+# files, one mirror read-back and this much more.
+SPOOL_PREFIX = "laned-king-spool-"
+SPOOL_MARGIN_BYTES = 1 << 30
 
 PUBLISH_CODES = (
     "mirror_missing", "mirror_digest_mismatch", "vault_digest_mismatch",
     "index_field_missing", "index_field_invalid", "index_duplicate_digest",
     "index_signature_invalid", "unknown_king", "takedown_reason_invalid",
-    "takedown_incomplete",
+    "takedown_incomplete", "spool_disk_low",
 )
 
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
@@ -88,9 +120,52 @@ class PublishError(ValueError):
         self.detail = detail
 
 
+# An OCI distribution repository name: lowercase path components only. The
+# Hippius registry (Harbor) answers 401 "un-recognized request" for ANY call on
+# a name with an uppercase letter (live 2026-12-01: the first king publish
+# failed on ``cascade/laned-king-c4096-5HpKLEju/manifests/main``), so a king's
+# repo carries the lowercased hotkey prefix.
+OCI_REPO_RE = re.compile(r"^[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+                         r"(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)+$")
+
+
 def hub_repo(ns: str, context: int, hotkey: str) -> str:
-    """§11.1: the public Hub repository of a king."""
-    return f"{ns}/laned-king-c{int(context)}-{str(hotkey)[:8]}"
+    """§11.1: the public Hub repository of a king,
+    ``{ns}/laned-king-c{context}-{hotkey8}`` with ``hotkey8`` the LOWERCASED
+    first 8 characters of the ss58 hotkey (an OCI repository name is lowercase).
+    ``ValueError`` when the result is still not a valid OCI repository name."""
+    repo = f"{ns}/laned-king-c{int(context)}-{str(hotkey)[:8].lower()}"
+    if not OCI_REPO_RE.match(repo):
+        raise ValueError(f"{repo!r} is not a valid OCI repository name (lowercase "
+                         f"[a-z0-9] components separated by '.', '_', '__' or '-')")
+    return repo
+
+
+def king_mirror_names(names=None) -> tuple[str, ...]:
+    """The mirrors kings are published to, in :data:`MIRRORS` order: ``names``
+    (``[lane_d_ops] king_mirrors``), or :data:`DEFAULT_KING_MIRRORS` when
+    ``None``. A non-empty list of unique names from :data:`MIRRORS`, else
+    ``ValueError``."""
+    if names is None:
+        return DEFAULT_KING_MIRRORS
+    if isinstance(names, str) or not isinstance(names, list | tuple):
+        raise ValueError(f"king mirrors must be a list of names from {list(MIRRORS)}; "
+                         f"got {names!r}")
+    got = list(names)
+    if not got or len(set(got)) != len(got) or any(n not in MIRRORS for n in got):
+        raise ValueError(f"king mirrors must be a non-empty list of unique names from "
+                         f"{list(MIRRORS)}; got {got!r}")
+    return tuple(n for n in MIRRORS if n in got)
+
+
+def takedown_mirror_names(names=None) -> tuple[str, ...]:
+    """The configured mirrors a takedown unpublishes (those of
+    :data:`TAKEDOWN_MIRRORS`; an R2 copy stays)."""
+    return tuple(n for n in king_mirror_names(names) if n in TAKEDOWN_MIRRORS)
+
+
+def _spoken(parts: list[str]) -> str:
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
 
 
 def mirror_prefix(digest: str) -> str:
@@ -100,49 +175,158 @@ def mirror_prefix(digest: str) -> str:
     return f"{KINGS_PREFIX}/{digest}/"
 
 
-def _sha256(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
 def canonical_json(obj) -> bytes:
     """``sort_keys``, compact separators, ASCII, no NaN (``ValueError``)."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
                       allow_nan=False).encode("utf-8")
 
 
+@dataclass(frozen=True)
+class EntryLayout:
+    """How one lane's vault entry and its public mirror keys are laid out, so
+    the spool / stream / read-back machinery here serves more than lane D
+    (lane B kings, :mod:`cascade.laneb_arch.king_publish`, owner 2026-12-26).
+
+    ``vault_prefix(hotkey, digest)`` is the entry's private vault prefix
+    (``IntakeError`` on a bad identity), ``manifest_object`` the manifest's
+    file name in it, ``digest_of(manifest)`` the content digest of a parsed
+    manifest, ``size_field`` the per-file size key of ``manifest["files"]``
+    and ``kings_prefix`` the first component of every public mirror key
+    (``<kings_prefix>/<digest>/<file>``). :data:`LANE_D_LAYOUT` is lane D's,
+    the default everywhere."""
+
+    vault_prefix: Callable[[str, str], str]
+    manifest_object: str
+    digest_of: Callable[[Mapping], str]
+    size_field: str
+    kings_prefix: str
+
+    def mirror_prefix(self, digest: str) -> str:
+        """The mirror prefix of one king (trailing ``/``)."""
+        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+            raise PublishError("index_field_invalid",
+                               f"digest {digest!r} is not 64 lowercase hex")
+        return f"{self.kings_prefix}/{digest}/"
+
+
+LANE_D_LAYOUT = EntryLayout(vault_prefix=entry_prefix, manifest_object=MANIFEST_OBJECT,
+                            digest_of=manifest_digest, size_field="size",
+                            kings_prefix=KINGS_PREFIX)
+
+
 # ── the vault entry and its re-hash ──────────────────────────────────────────
 
 
-def _vault_files(vault, hotkey: str, digest: str) -> tuple[bytes, dict, dict[str, bytes]]:
-    """``(manifest bytes, manifest, {name: bytes})`` of a vault entry whose
-    manifest hashes to ``digest`` and whose every file hashes to its manifest
-    sha256 and size; ``PublishError("vault_digest_mismatch")`` otherwise."""
+class _Overrun(Exception):
+    """A stream longer than the size its manifest lists."""
+
+
+class _Hashed:
+    """A write-only sink: the sha256 and size of what passes through,
+    forwarded to ``out`` when given. More than ``limit`` bytes is
+    :class:`_Overrun` (a file is never read past its manifest size)."""
+
+    def __init__(self, limit: int, out=None, size_field: str = "size"):
+        self._sha = hashlib.sha256()
+        self._size_field = size_field
+        self._limit = int(limit)
+        self._out = out
+        self.size = 0
+
+    def write(self, chunk) -> int:
+        self.size += len(chunk)
+        if self.size > self._limit:
+            raise _Overrun
+        self._sha.update(chunk)
+        if self._out is not None:
+            self._out.write(chunk)
+        return len(chunk)
+
+    def matches(self, meta: Mapping) -> bool:
+        return (self._sha.hexdigest() == str(meta["sha256"])
+                and self.size == int(meta[self._size_field]))
+
+
+def _read_into(client, key: str, sink) -> None:
+    """Object ``key`` into ``sink.write``: chunk by chunk when the client
+    streams (``get_to``), else its whole ``get``. ``KeyError`` when absent."""
+    get_to = getattr(client, "get_to", None)
+    if callable(get_to):
+        get_to(key, sink)
+    else:
+        sink.write(bytes(client.get(key)))
+
+
+def _put_spooled(client, key: str, path: Path, size: int) -> None:
+    """The spooled file ``path`` to ``key``: read from disk by the client
+    (``put_file``) when it is larger than one chunk and the client streams,
+    else one ``put`` of its bytes."""
+    put_file = getattr(client, "put_file", None)
+    if callable(put_file) and size > _storage.STREAM_CHUNK_BYTES:
+        put_file(key, path)
+    else:
+        client.put(key, path.read_bytes())
+
+
+def spool_bytes_needed(manifest: Mapping, layout: EntryLayout = LANE_D_LAYOUT) -> int:
+    """Free disk the spool of this entry needs: every file, the largest one
+    once more (a mirror read-back that downloads to disk) and
+    :data:`SPOOL_MARGIN_BYTES`."""
+    sizes = [int(meta[layout.size_field]) for meta in manifest["files"].values()]
+    return sum(sizes) + max(sizes, default=0) + SPOOL_MARGIN_BYTES
+
+
+def _vault_files(vault, hotkey: str, digest: str, spool: Path | None = None,
+                 layout: EntryLayout = LANE_D_LAYOUT) -> tuple[bytes, dict, dict[str, Path]]:
+    """``(manifest bytes, manifest, {name: spooled path})`` of a vault entry
+    whose manifest hashes to ``digest`` and whose every file hashes to its
+    manifest sha256 and size; ``PublishError("vault_digest_mismatch")``
+    otherwise. Each file is hashed as it streams, one at a time. With
+    ``spool`` (a directory) it is also written there, after a check that the
+    disk has room (``spool_disk_low``, no file fetched); without it nothing
+    is kept and the paths are empty."""
+    mobj = layout.manifest_object
     try:
-        prefix = entry_prefix(hotkey, digest)
+        prefix = layout.vault_prefix(hotkey, digest)
     except IntakeError as e:
         raise PublishError("vault_digest_mismatch", str(e)) from None
     try:
-        raw = bytes(vault.get(prefix + MANIFEST_OBJECT))
+        raw = bytes(vault.get(prefix + mobj))
         manifest = json.loads(raw.decode("utf-8"))
-        if manifest_digest(manifest) != digest:
+        if layout.digest_of(manifest) != digest:
             raise PublishError("vault_digest_mismatch",
-                               f"{prefix}{MANIFEST_OBJECT} does not hash to {digest}")
+                               f"{prefix}{mobj} does not hash to {digest}")
     except KeyError:
-        raise PublishError("vault_digest_mismatch", f"no {prefix}{MANIFEST_OBJECT}") from None
+        raise PublishError("vault_digest_mismatch", f"no {prefix}{mobj}") from None
     except (UnicodeDecodeError, ValueError) as e:
         if isinstance(e, PublishError):
             raise
         raise PublishError("vault_digest_mismatch", f"unreadable manifest: {e}") from None
-    files: dict[str, bytes] = {}
-    for name, meta in sorted(manifest["files"].items()):
+    if spool is not None:
+        need, free = spool_bytes_needed(manifest, layout), shutil.disk_usage(spool).free
+        if free < need:
+            raise PublishError("spool_disk_low",
+                               f"{spool} has {free} bytes free, king {digest} needs {need} "
+                               f"(its files, one read-back and {SPOOL_MARGIN_BYTES} spare)")
+    paths: dict[str, Path] = {}
+    for i, (name, meta) in enumerate(sorted(manifest["files"].items())):
         try:
-            data = bytes(vault.get(prefix + name))
+            if spool is None:
+                sink = _Hashed(meta[layout.size_field], size_field=layout.size_field)
+                _read_into(vault, prefix + name, sink)
+            else:
+                paths[name] = spool / f"{i:04d}"
+                with open(paths[name], "wb") as out:
+                    sink = _Hashed(meta[layout.size_field], out, layout.size_field)
+                    _read_into(vault, prefix + name, sink)
         except KeyError:
             raise PublishError("vault_digest_mismatch", f"no {prefix}{name}") from None
-        if _sha256(data) != str(meta["sha256"]) or len(data) != int(meta["size"]):
+        except _Overrun:
+            raise PublishError("vault_digest_mismatch",
+                               f"{prefix}{name} fails its re-hash") from None
+        if not sink.matches(meta):
             raise PublishError("vault_digest_mismatch", f"{prefix}{name} fails its re-hash")
-        files[name] = data
-    return raw, manifest, files
+    return raw, manifest, paths
 
 
 def _vault_hotkey(vault, digest: str) -> str | None:
@@ -157,63 +341,93 @@ def _vault_hotkey(vault, digest: str) -> str | None:
 # ── mirrors ──────────────────────────────────────────────────────────────────
 
 
-def _verify_one(digest: str, mirror) -> str:
-    """One mirror's verdict on ``digest``, re-read and re-hashed now."""
-    prefix = mirror_prefix(digest)
+def _verify_one(digest: str, mirror, layout: EntryLayout = LANE_D_LAYOUT) -> str:
+    """One mirror's verdict on ``digest``, re-read and re-hashed now (each
+    file chunk by chunk when the mirror streams)."""
+    prefix = layout.mirror_prefix(digest)
     try:
-        raw = bytes(mirror.get(prefix + MANIFEST_OBJECT))
+        raw = bytes(mirror.get(prefix + layout.manifest_object))
     except KeyError:
         return MISSING
     try:
         manifest = json.loads(raw.decode("utf-8"))
-        if manifest_digest(manifest) != digest:
+        if layout.digest_of(manifest) != digest:
             return DIGEST_MISMATCH
         files = manifest["files"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError):
         return DIGEST_MISMATCH
     for name, meta in sorted(files.items()):
+        sink = _Hashed(meta[layout.size_field], size_field=layout.size_field)
         try:
-            data = bytes(mirror.get(prefix + name))
+            _read_into(mirror, prefix + name, sink)
         except KeyError:
             return MISSING
-        if _sha256(data) != str(meta["sha256"]) or len(data) != int(meta["size"]):
+        except _Overrun:
+            return DIGEST_MISMATCH
+        if not sink.matches(meta):
             return DIGEST_MISMATCH
     return OK
 
 
-def verify_mirrors(digest: str, mirrors: Mapping) -> dict[str, str]:
+def verify_mirrors(digest: str, mirrors: Mapping,
+                   layout: EntryLayout = LANE_D_LAYOUT) -> dict[str, str]:
     """``name -> "ok" | "missing" | "digest_mismatch"`` for every given
     mirror, re-reading and re-hashing the bytes on each call."""
-    return {name: _verify_one(digest, client) for name, client in mirrors.items()}
+    return {name: _verify_one(digest, client, layout) for name, client in mirrors.items()}
 
 
 def publish_king(*, hotkey: str, digest: str, vault, mirrors: Mapping,
-                 alert: Callable[[dict], object]) -> dict:
-    """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the Hub, R2 and
-    HF mirrors under ``lane-d-kings/<digest>/`` and read every mirror back.
+                 alert: Callable[[dict], object],
+                 spool_dir: str | os.PathLike | None = None,
+                 king_mirrors=None, layout: EntryLayout = LANE_D_LAYOUT) -> dict:
+    """Copy the vault entry ``lane-d/<hotkey>/<digest>/`` to the king mirrors
+    (``king_mirrors``, :func:`king_mirror_names`: the Hub only by default)
+    under ``lane-d-kings/<digest>/`` and read each of them back. A client in
+    ``mirrors`` outside that set is never called.
 
     The vault entry is re-hashed first (``vault_digest_mismatch``, alerted,
-    nothing written); all three mirrors are required (``mirror_missing``,
+    nothing written); every king mirror is required (``mirror_missing``,
     nothing written); a mirror that reads back other bytes is alerted and
     refused (``mirror_digest_mismatch``). A mirror that already holds the
-    king intact is not rewritten. The vault is only read."""
-    absent = [name for name in MIRRORS if name not in mirrors]
+    king intact is not rewritten. The vault is only read.
+
+    The entry is spooled to a fresh ``laned-king-spool-*`` directory under
+    ``spool_dir`` (default: the system temp directory) and sent to the mirrors
+    from there; that directory is removed before this returns or raises. A
+    disk without room for it is refused first (``spool_disk_low``, nothing
+    fetched, nothing written). ``layout`` (:class:`EntryLayout`, default lane
+    D's) names the vault prefix, manifest and mirror keys."""
+    names = king_mirror_names(king_mirrors)
+    absent = [name for name in names if name not in mirrors]
     if absent:
-        raise PublishError("mirror_missing", f"publishing needs every mirror; missing {absent}")
+        raise PublishError("mirror_missing",
+                           f"publishing needs every king mirror {list(names)}; missing {absent}")
+    spool = Path(tempfile.mkdtemp(prefix=SPOOL_PREFIX, dir=spool_dir))
     try:
-        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest)
+        return _publish_spooled(hotkey, digest, vault, {n: mirrors[n] for n in names}, alert,
+                                spool, layout)
+    finally:
+        shutil.rmtree(spool, ignore_errors=True)
+
+
+def _publish_spooled(hotkey: str, digest: str, vault, mirrors: Mapping,
+                     alert: Callable[[dict], object], spool: Path,
+                     layout: EntryLayout = LANE_D_LAYOUT) -> dict:
+    try:
+        raw_manifest, manifest, files = _vault_files(vault, hotkey, digest, spool, layout)
     except PublishError as e:
-        alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
+        if e.code == "vault_digest_mismatch":
+            alert({"code": e.code, "digest": digest, "hotkey": hotkey, "detail": e.detail})
         raise
-    prefix = mirror_prefix(digest)
-    for name in MIRRORS:
-        client = mirrors[name]
-        if _verify_one(digest, client) == OK:
+    prefix = layout.mirror_prefix(digest)
+    for client in mirrors.values():
+        if _verify_one(digest, client, layout) == OK:
             continue
         for fname in sorted(files):
-            client.put(prefix + fname, files[fname])
-        client.put(prefix + MANIFEST_OBJECT, raw_manifest)
-    verdicts = {name: _verify_one(digest, mirrors[name]) for name in MIRRORS}
+            _put_spooled(client, prefix + fname, files[fname],
+                         int(manifest["files"][fname][layout.size_field]))
+        client.put(prefix + layout.manifest_object, raw_manifest)
+    verdicts = {name: _verify_one(digest, client, layout) for name, client in mirrors.items()}
     bad = [name for name, v in verdicts.items() if v != OK]
     for name in bad:
         alert({"code": "mirror_digest_mismatch", "mirror": name, "digest": digest,
@@ -352,10 +566,12 @@ def publish_index(index: Mapping, store, signer_ss58: str) -> str:
 # ── repo cards (laned-king-sync.yml) ─────────────────────────────────────────
 
 
-def provenance(king: Mapping) -> dict:
-    """``PROVENANCE.json`` of one index entry."""
+def provenance(king: Mapping, king_mirrors=None) -> dict:
+    """``PROVENANCE.json`` of one index entry (``hf_repo`` only when the HF
+    dataset is a king mirror)."""
     out = {f: copy.deepcopy(king[f]) for f in KING_FIELDS}
-    out["hf_repo"] = HF_MIRROR_REPO
+    if "hf" in king_mirror_names(king_mirrors):
+        out["hf_repo"] = HF_MIRROR_REPO
     out["mirror_path"] = mirror_prefix(king["digest"])
     if "takedown" in king:
         out["takedown"] = copy.deepcopy(king["takedown"])
@@ -365,8 +581,12 @@ def provenance(king: Mapping) -> dict:
     return out
 
 
-def model_card(king: Mapping) -> str:
-    """``MODEL_CARD.md`` of one index entry."""
+def model_card(king: Mapping, king_mirrors=None) -> str:
+    """``MODEL_CARD.md`` of one index entry, naming the king mirrors only."""
+    names = king_mirror_names(king_mirrors)
+    where = _spoken([_MIRROR_WORDS[n] for n in names])
+    down = [_MIRROR_SHORT[n] for n in takedown_mirror_names(names)]
+    gone = f" from the {_spoken(down)} mirror{'s' if len(down) > 1 else ''}" if down else ""
     digest = king["digest"]
     sentinel = king["sentinel"]
     lines = [
@@ -383,8 +603,7 @@ def model_card(king: Mapping) -> str:
         "## Where the weights are",
         "",
         f"The checkpoint is not in git. Its files are published under `{mirror_prefix(digest)}`"
-        f" on the Hippius Hub, the R2 public mirror and the Hugging Face dataset "
-        f"`{HF_MIRROR_REPO}`.",
+        f" on {where}.",
         "",
         "## Checking a copy",
         "",
@@ -399,7 +618,7 @@ def model_card(king: Mapping) -> str:
         lines += [
             "## Takedown",
             "",
-            f"Unpublished from the Hub and HF mirrors at block {td['block']} after a "
+            f"Unpublished{gone} at block {td['block']} after a "
             f"{td['reason']} claim. The digest and the verdict record stay in the signed index.",
             "",
         ]
@@ -416,12 +635,14 @@ def _write_if_changed(path: Path, data: bytes) -> bool:
     return True
 
 
-def sync_cards(repo_root, index, signer_ss58: str) -> list[Path]:
+def sync_cards(repo_root, index, signer_ss58: str, king_mirrors=None) -> list[Path]:
     """Write the signed index and every king's cards under
     ``<repo_root>/champions/lane_d/``; returns the paths written (files whose
     bytes changed). ``index is None`` (lane D unarmed, nothing published)
     writes nothing. An index that does not verify under ``signer_ss58`` is
-    refused (``index_signature_invalid``) before anything is written."""
+    refused (``index_signature_invalid``) before anything is written. The
+    cards name the ``king_mirrors`` (:func:`king_mirror_names`)."""
+    names = king_mirror_names(king_mirrors)
     if index is None:
         return []
     if not verify_index(index, signer_ss58):
@@ -430,19 +651,23 @@ def sync_cards(repo_root, index, signer_ss58: str) -> list[Path]:
     planned: list[tuple[Path, bytes]] = [(root / "index.json", index_bytes(index))]
     for king in index["kings"]:
         d = root / king["digest"]
-        planned.append((d / PROVENANCE_FILE, index_bytes(provenance(king))))
-        planned.append((d / MODEL_CARD_FILE, model_card(king).encode("utf-8")))
+        planned.append((d / PROVENANCE_FILE, index_bytes(provenance(king, names))))
+        planned.append((d / MODEL_CARD_FILE, model_card(king, names).encode("utf-8")))
     return [path for path, data in planned if _write_if_changed(path, data)]
 
 
 # ── one digest, one identity ─────────────────────────────────────────────────
 
 
-def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
-    """§11.1: the report's crowned digest, the index, the vault and the
-    mirrors must agree. Read-only (vault and mirror ``get``/``list`` only).
+def check_one_digest(*, index, report, vault, mirrors: Mapping,
+                     king_mirrors=None) -> list[str]:
+    """§11.1: the report's crowned digest, the index, the vault and the king
+    mirrors (``king_mirrors``, :func:`king_mirror_names`; a client in
+    ``mirrors`` outside the set is not read) must agree. Read-only (vault and mirror ``get``/``list`` only,
+    ``get_to`` where offered: files are hashed as they stream, none is kept).
     Returns problem codes; ``[]`` means everything agrees. The report's
     signature is the caller's check (``verify_report``)."""
+    names = king_mirror_names(king_mirrors)
     crowned = report.get("crowned") if isinstance(report, Mapping) else None
     if crowned is None:
         return ["report_no_crown"]
@@ -455,7 +680,7 @@ def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
     elif entry.get("crown_block") != report.get("boundary"):
         problems.append("crown_block_mismatch")
     if not isinstance(crowned, str) or not _DIGEST_RE.fullmatch(crowned):
-        return [*problems, "vault_digest_mismatch", *(f"{m}_{MISSING}" for m in MIRRORS)]
+        return [*problems, "vault_digest_mismatch", *(f"{m}_{MISSING}" for m in names)]
     hotkey = entry.get("hotkey") if entry is not None else _vault_hotkey(vault, crowned)
     try:
         if not isinstance(hotkey, str):
@@ -464,7 +689,7 @@ def check_one_digest(*, index, report, vault, mirrors: Mapping) -> list[str]:
     except PublishError:
         problems.append("vault_digest_mismatch")
     taken_down = entry is not None and isinstance(entry.get("takedown"), Mapping)
-    for name in MIRRORS:
+    for name in names:
         client = mirrors.get(name)
         verdict = _verify_one(crowned, client) if client is not None else MISSING
         if verdict == MISSING and taken_down and name in TAKEDOWN_MIRRORS:
@@ -561,13 +786,21 @@ def king_entry(report: Mapping, *, licence: str, sentinel: Mapping) -> dict:
 # ── takedown (rev5, B13) ─────────────────────────────────────────────────────
 
 
-def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, signer) -> dict:
-    """Unpublish a king from the Hub and HF mirrors after a licence or rights
-    claim and return the re-signed index whose entry gains
-    ``"takedown": {"reason", "block"}``. The vault, the R2 copy and every
-    §11.1 field stay. The input index is verified under ``signer`` first and
+def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, signer,
+             king_mirrors=None) -> dict:
+    """Unpublish a king from the configured Hub and HF mirrors
+    (:func:`takedown_mirror_names` of ``king_mirrors``: the Hub only by
+    default) after a licence or rights claim and return the re-signed index
+    whose entry gains ``"takedown": {"reason", "block"}``. The vault, any R2
+    copy and every §11.1 field stay; a client in ``mirrors`` outside the set
+    is never called. The input index is verified under ``signer`` first and
     never mutated; an unknown digest is refused (``unknown_king``) before any
     mirror changes."""
+    names = takedown_mirror_names(king_mirrors)
+    if not names:
+        raise PublishError("takedown_incomplete",
+                           f"no takedown mirror among the king mirrors "
+                           f"{list(king_mirror_names(king_mirrors))}")
     if not reason:
         raise ValueError("takedown needs a reason ('licence' or 'rights')")
     if reason not in TAKEDOWN_REASONS:
@@ -583,25 +816,27 @@ def takedown(index, *, digest: str, reason: str, block: int, mirrors: Mapping, s
     entry = next((k for k in kings if k["digest"] == digest), None)
     if entry is None:
         raise PublishError("unknown_king", f"{digest!r} is not in the index")
-    absent = [name for name in TAKEDOWN_MIRRORS if name not in mirrors]
+    absent = [name for name in names if name not in mirrors]
     if absent:
         raise PublishError("mirror_missing", f"takedown needs the {absent} mirror(s)")
     prefix = mirror_prefix(digest)
-    for name in TAKEDOWN_MIRRORS:
+    for name in names:
         client = mirrors[name]
         for k in client.list(prefix):
             client.delete(k)
-    left = {name: mirrors[name].list(prefix) for name in TAKEDOWN_MIRRORS}
+    left = {name: mirrors[name].list(prefix) for name in names}
     if any(left.values()):
         raise PublishError("takedown_incomplete", f"objects remain under {prefix}: {left}")
     entry["takedown"] = {"reason": reason, "block": block}
     return build_index(kings, signer)
 
 
-__all__ = ["HF_MIRROR_REPO", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
+__all__ = ["DEFAULT_KING_MIRRORS", "EntryLayout", "HF_MIRROR_REPO", "LANE_D_LAYOUT", "INDEX_KEY", "INDEX_SCHEMA", "KINGS_PREFIX", "KING_FIELDS",
            "MIRRORS", "PUBLISH_CODES", "PUBLISH_REQUESTS_DIR", "PUBLISH_REQUEST_SCHEMA",
-           "PublishError", "SENTINEL_NOT_ARMED", "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS",
-           "build_index", "check_one_digest", "hub_repo", "index_body", "index_bytes",
-           "king_entry", "mirror_prefix", "model_card", "provenance", "publish_index",
-           "publish_king", "publish_request", "publish_request_path", "sentinel_entry",
-           "sync_cards", "takedown", "verify_index", "verify_mirrors"]
+           "PublishError", "SENTINEL_NOT_ARMED", "SPOOL_MARGIN_BYTES", "SPOOL_PREFIX",
+           "TAKEDOWN_MIRRORS", "TAKEDOWN_REASONS", "build_index", "check_one_digest",
+           "hub_repo", "index_body", "index_bytes", "king_entry", "king_mirror_names",
+           "mirror_prefix",
+           "model_card", "provenance", "publish_index", "publish_king", "publish_request",
+           "publish_request_path", "sentinel_entry", "spool_bytes_needed", "sync_cards",
+           "takedown", "takedown_mirror_names", "verify_index", "verify_mirrors"]

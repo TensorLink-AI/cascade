@@ -152,7 +152,7 @@ each window from its history. A wrapper that kept RNG state would give
 schedule-dependent numbers with more than one worker.
 
 No dataset cache is added. GIFT-Eval/BOOM data is already memory-mapped HF
-arrow on local disk. A pickled cache of the built, univariate-ized entries
+arrow on local disk. A pickled cache of the built entries
 would add a second serialisation path (dtype, `pandas.Period` starts) that
 could change numbers. A paired sweep already builds each dataset once per
 pass. TIME's checkpoint-independent Seasonal-Naive metrics stay cached
@@ -279,15 +279,51 @@ Both `GIFT_EVAL` and `BOOM` env vars must point at the respective downloaded
 benchmark data (gift-eval layout); each suite `skip`s cleanly when unset.
 
 **FEV** uses its task and rolling-window API, with the scoring implementation in
-`fev_metrics.py`. It records univariate task CRPS/MASE and an in-suite
-Seasonal-Naive baseline; multivariate-target tasks are explicitly skipped.
+`fev_metrics.py`. It records task CRPS/MASE and an in-suite Seasonal-Naive
+baseline. Multi-target tasks are scored (bench method `observed_mask/3`, below)
+with fev's own multi-target rule: each target column pooled on its own, then the
+mean over columns. Under an older method (an audit re-sweep of an old report)
+they are skipped with stage `scope`, as they were.
 Its headline uses a baseline-normalized geometric mean, while signed per-task
 rows retain the inputs needed by the public guards. It is separate from the
 three-suite shifted-geomean description below.
 Reports explicitly label this `cascade-fev/1` adaptation. It is **not the full
-official FEV leaderboard protocol**: covariates are unused and multivariate
-targets remain outside its declared scope. Changing that scoring contract is
-a coordinated rule change, not a performance optimization.
+official FEV leaderboard protocol**: covariates are unused, and cascade pools
+each column over all windows where fev averages per window. Changing that
+scoring contract is a coordinated rule change, not a performance optimization.
+
+### Multivariate series (bench method `observed_mask/3`)
+
+Owner 2026-11-30: "proper multivariate scoring". Every report carries its
+`bench_method`; `observed_mask/3` is the default. Under it a multivariate
+series is forecast **jointly**: all its channels go to the model together as one
+`(C, L)` history on the model's variate axis, as the model is trained
+(`[generator] max_channels = 32`) and as lane D scores a `(C, L)` window
+(`multivariate.py`, `ObservedMaskWrapper.forecast_quantiles_joint` in
+`cascade/eval/pad_mask.py`). Each channel keeps its own observed mask and
+scaler. A univariate series is forecast exactly as before.
+
+| suite | multivariate series | scored by |
+|---|---|---|
+| GIFT-Eval | built with `to_univariate=False` (one `(V, T)` entry per series), one joint forecast per series | gluonts `evaluate_model`, `axis=None`: every (series, variate, step) with a seasonal error per (series, variate) |
+| BOOM | as GIFT-Eval | as GIFT-Eval |
+| TIME | each instance's `(V, L)` context, one joint forecast | timebench's own scorer on the `(N, q, V, H)` array |
+| FEV | each item's target columns as one `(D, L)` history, one joint forecast | per target column pooled WQL / MASE, then the mean over columns (fev 0.10.0 `metrics.py`: "per target dim, then averaged across dims") |
+
+With `axis=None` the gluonts metrics pool the same (series, variate, step)
+terms the univariate split pooled, so the vendored Seasonal-Naive baselines
+still normalise GIFT-Eval / BOOM; only the model's forecasts change.
+
+**Above 32 channels** a series is cut into `ceil(V / 32)` contiguous groups of
+near-equal size in channel index order (33 → 17 + 16, 100 → 4 × 25). Each group
+is one joint forecast; every variate is forecast and scored, in its original
+order. A checkpoint without a joint head (not `cascade_pyramid`) forecasts each
+variate on its own (logged once).
+
+Older methods (`observed_mask/2`, `/1`, `impute/0`) keep their suite behaviour:
+the univariate split for GIFT-Eval / BOOM, per-variate TIME forecasts and FEV
+scope skips, so `cascade-audit bench --reproduce` re-sweeps an old report the
+way it was swept. Rows of two methods never pair in a gate.
 
 ### Aggregation (the headline number)
 

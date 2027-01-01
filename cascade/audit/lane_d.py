@@ -102,7 +102,23 @@ from pathlib import Path
 import numpy as np
 
 from ..eval.bootstrap import clamped_log_ratios, log_gain, parts_maxt_lcbs
-from ..shared.lane_d_horizons import band_slots, bands_for, bands_on, cell_class
+from ..shared.disguise import encoded_rows_problems
+from ..shared.lane_d_horizons import (
+    band_slots,
+    bands_for,
+    bands_on,
+    cell_class,
+    seen_on,
+    signed_seen,
+    signed_seen_ids,
+)
+from ..shared.lane_d_panels import (
+    merge_clocks,
+    merge_frontier,
+    panel_candidates,
+    panel_record,
+    stack_right,
+)
 from .checks import CheckResult, _fail, _ok, _warn
 
 NAME = "lane_d"
@@ -381,6 +397,8 @@ def _cohort_problems(report: dict, cfg, cohort: dict, rows_by: dict, windows: di
             continue
         # rev6.10 (a) / rev6.12 (a), every cadence: eligible at the feed bound
         # b - e with the window's signed effective embargo e.
+        if (int(idx), wid) in signed_seen_ids(report, cfg):
+            continue        # owner 2026-11-30: a seen window claims no bound
         e = 3600.0 * float(w["embargo_hours"]) if _finite(w.get("embargo_hours")) else None
         if e is None or not (int(w["min_target_ts"]) > bound - e
                              and int(w["min_first_seen_ts"]) + e > bound):
@@ -918,10 +936,15 @@ def _clock_problems(report: dict, cfg, windows: dict) -> list[str]:
     out = []
     lim = float(cfg.max_mirror_lag_hours)
     named = [report["king_before"], report["house"]]
+    seen_ids = signed_seen_ids(report, cfg)
     for c in report.get("cohorts") or []:
         idx = c["index"]
         for wid in c["window_ids"]:
             lag = windows[wid].get("mirror_lag_hours")
+            if (int(idx), wid) in seen_ids:                   # the limit is an unseen rule
+                if lag is not None and not _finite(lag):
+                    out.append(f"cohort {idx}: window {wid} mirror_lag_hours {lag!r}")
+                continue
             if lag is not None and not (_finite(lag) and float(lag) <= lim):
                 out.append(f"cohort {idx}: window {wid} mirror_lag_hours {lag!r} > "
                            f"max_mirror_lag_hours {lim}")
@@ -970,12 +993,17 @@ def _embargo_problems(report: dict, cfg, windows: dict, rows_by: dict) -> list[s
     out: list[str] = []
     cap, h = float(cfg.embargo_hours), int(cfg.horizon)
     margin = 3600.0 * float(cfg.forward_margin_hours)
+    seen_ids = signed_seen_ids(report, cfg)
+    seen_any = {x for _, x in seen_ids}
     for wid, w in windows.items():
         e = w.get("embargo_hours")
         if not _finite(e) or isinstance(e, bool) or float(e) < 0 or float(e) > cap:
             out.append(f"window {wid}: embargo_hours {e!r} is not in [0, {cap}]")
             continue
         e = float(e)
+        if wid in seen_any and w.get("embargo_window") is not False:
+            out.append(f"window {wid}: a seen window with embargo_window "
+                       f"{w.get('embargo_window')!r}")
         if w.get("rule") != ("embargo" if e > 0 else "embargo0"):
             out.append(f"window {wid}: rule {w.get('rule')!r} for e = {e}")
         if not isinstance(w.get("min_release_ts"), int) or isinstance(w.get("min_release_ts"), bool):
@@ -998,22 +1026,34 @@ def _embargo_problems(report: dict, cfg, windows: dict, rows_by: dict) -> list[s
         idx, wids = c["index"], [x for x in c["window_ids"] if x in windows]
         judged.update(wids)
         bound = float(int(c["t_max"])) + margin
-        n_emb = 0
+        n_emb = n_seen = 0
         flag = {}
         for wid in wids:
             w = windows[wid]
+            if (int(idx), wid) in seen_ids:
+                # owner 2026-11-30: seen by its signed clocks; signed as not
+                # an embargo window and counted with the fresh ones (the
+                # released report format)
+                flag[wid] = False
+                n_seen += 1
+                continue
             fresh = int(w["min_target_ts"]) > bound and int(w["min_first_seen_ts"]) > bound
             flag[wid] = not fresh
             if w.get("embargo_window") is fresh:
                 out.append(f"cohort {idx}: window {wid} embargo_window "
                            f"{w.get('embargo_window')!r}; re-derived {not fresh}")
             n_emb += 0 if fresh else 1
+        n_un = len(wids) - n_seen
         if c.get("embargo_windows") != n_emb or c.get("fresh_windows") != len(wids) - n_emb:
             out.append(f"cohort {idx}: fresh/embargo {c.get('fresh_windows')!r}/"
                        f"{c.get('embargo_windows')!r}; re-derived {len(wids) - n_emb}/{n_emb}")
         if wids and (len(wids) - n_emb) < share * len(wids):
             out.append(f"cohort {idx}: fresh_share_short: {len(wids) - n_emb} fresh of "
                        f"{len(wids)} < {share}")
+        unseen_share = float(getattr(cfg, "min_unseen_window_share", 1.0))
+        if n_seen and n_un < unseen_share * len(wids):
+            out.append(f"cohort {idx}: unseen_share_short: {n_un} unseen of "
+                       f"{len(wids)} < {unseen_share}")
         for v in report.get("verdicts") or []:
             if int(v["cohort"]) != int(idx):
                 continue
@@ -1073,19 +1113,20 @@ def _draw_problems(report: dict, cfg, windows: dict) -> list[str]:
                 out.append(f"draw cohort {c['index']}: quota {k} {quota.get(k)!r} is not its "
                            f"{count.get(k, 0)} judged windows (capacity {capacity.get(k)!r})")
         if "cells" in c:
-            # owner 2026-11-27: equal weight per (frequency class, band) cell
-            # = equal judged counts, each at least min_cell_windows.
+            # A cohort's ``cells`` (a report signed before 2026-11-30, when
+            # the live cells were cut to equal counts) are its judged windows
+            # per (frequency class, band) cell. Since then the cells keep what
+            # they drew and a cohort carries no ``cells``; one that does is
+            # still bound to its judged set.
             got: dict[str, int] = {}
             for x in c["window_ids"]:
                 w = windows.get(x)
                 if w is not None:
                     k = f"{cell_class(w.get('freq'))}|{w.get('band')}"
                     got[k] = got.get(k, 0) + 1
-            n = set(got.values())
-            if got != c["cells"] or len(n) > 1 or (bands_on(cfg) and n and min(n) < int(
-                    cfg.min_cell_windows)):
-                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not equal judged "
-                           f"counts >= min_cell_windows (re-derived {got!r})")
+            if got != c["cells"]:
+                out.append(f"cohort {c['index']}: cells {c['cells']!r} are not its judged "
+                           f"windows per cell (re-derived {got!r})")
     return out
 
 
@@ -1199,6 +1240,12 @@ def _feed_embargo(feed: dict, cfg) -> float | None:
     if isinstance(v, bool) or not _finite(v) or float(v) < 0:
         return None
     return min(float(v), float(cfg.embargo_hours))
+
+
+# owner 2026-11-30: the rules a SEEN window may fail (it is not provably
+# unseen); a missing clock, an unlisted feed or a forecast product never is.
+SEEN_REFUSALS = frozenset({"over_lag", "before_margin", "publish_ahead", "late_mirror",
+                           "absent_from_s0", "backfill"})
 
 
 def window_refusal(series: dict, feeds: dict, bound: float, cfg) -> str | None:
@@ -1318,7 +1365,13 @@ def _snapshot_channels_problem(z, s: dict, w: dict) -> str | None:
     univariate is not a C ≥ 2 series."""
     sid = str(s["series_id"])
     try:
-        hist = np.asarray(z[sid], dtype=np.float64)
+        if s.get("channel_series"):
+            # owner 2026-12-12 ([lane_d] live_multichannel): a live panel's
+            # (C, L) history is its channels' common span, right-aligned
+            hist = stack_right([np.asarray(z[x], dtype=np.float64)
+                                for x in s["channel_series"]])
+        else:
+            hist = np.asarray(z[sid], dtype=np.float64)
     except (OSError, KeyError, ValueError) as e:
         return f"window {w['window_id']}: history unreadable ({type(e).__name__})"
     multi = hist.ndim == 2 and hist.shape[0] > 1
@@ -1391,6 +1444,62 @@ def _band_records(d: Path, meta: dict, cfg) -> dict:
     return out
 
 
+def _panel_records(d: Path, meta: dict, cfg) -> dict:
+    """Owner 2026-12-12 (``[lane_d] live_multichannel``): ``{window_id:
+    panel record}`` of a snapshot's live panels judged as one ``(C, L)``
+    window (:mod:`cascade.shared.lane_d_panels`): the fixed-horizon window
+    and, under the band rule, each band candidate over the panel's merged
+    region clocks. A panel whose clocks do not align has no record (the
+    loader keeps it per channel)."""
+    out: dict = {}
+    series = [s for s in meta.get("series") or [] if isinstance(s, dict)]
+    cands = panel_candidates(series)
+    if not cands:
+        return out
+    h = int(cfg.horizon)
+    rec = meta.get("clocks")
+    clk = None
+    if bands_on(cfg) and isinstance(rec, dict) and (d / str(rec.get("file"))).is_file():
+        if hashlib.sha256((d / str(rec["file"])).read_bytes()).hexdigest() != rec.get("sha256"):
+            return out
+        clk = np.load(d / str(rec["file"]))
+    try:
+        for gid, members in cands:
+            fronts = [m.get("frontier") if isinstance(m.get("frontier"), list) else None
+                      for m in members]
+            try:
+                p = panel_record(gid, members, merge_frontier(fronts))
+            except (TypeError, ValueError):
+                continue
+            if p["frontier"] is None:
+                p["frontier"] = []
+            out[f"{gid}:{int(p['target_ts'][0])}:h{h}"] = p
+            if not bands_on(cfg):
+                continue
+            clocks = []
+            for m in members:
+                x = str(m["series_id"])
+                if clk is not None and x in clk.files:
+                    c = clk[x]
+                    clocks.append((c[0], c[1]))
+                else:
+                    clocks.append((m.get("target_ts") or [], m.get("first_seen_ts") or []))
+            merged = merge_clocks(clocks)
+            if merged is None:
+                continue
+            ts, seen = [int(t) for t in merged[0]], [int(t) for t in merged[1]]
+            for _band, hb, start in band_slots(ts, p.get("freq"), cfg.horizon_bands,
+                                               slots=int(cfg.band_slots),
+                                               max_horizon=int(cfg.max_horizon)):
+                t, f = ts[start:start + hb], seen[start:start + hb]
+                out[f"{gid}:{int(t[0])}:h{hb}"] = {**p, "target_ts": t, "first_seen_ts": f,
+                                                   "end_ts": t[-1], "h": hb}
+    finally:
+        if clk is not None:
+            clk.close()
+    return out
+
+
 def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None:
     """README rules 12-14 against the provided snapshot directories."""
     metas: dict[str, object] = {}
@@ -1437,6 +1546,8 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
                 by_id[f"{sid}:{int(ts[0])}:h{h}"] = s
         if bands_on(cfg):
             by_id.update(_band_records(dirs[sha], meta, cfg))
+        if getattr(cfg, "live_multichannel", False):
+            by_id.update(_panel_records(dirs[sha], meta, cfg))
         why = _snapshot_windows_channels(dirs[sha], judged[sha], by_id)
         if why is not None:
             return why
@@ -1446,7 +1557,13 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
             if s is None:
                 return f"window {wid} is not a series of snapshot {sha[:12]}"
             why = window_refusal(s, feeds, bound, cfg)
-            if why is not None:
+            seen = seen_on(cfg) and signed_seen(
+                w["min_target_ts"], w["min_first_seen_ts"], w["embargo_hours"],
+                w.get("mirror_lag_hours"), bound, cfg.max_mirror_lag_hours)
+            if seen and why not in SEEN_REFUSALS:
+                return (f"window {wid} is signed as seen but its snapshot at bound {bound} "
+                        f"says {why or 'unseen'}")
+            if why is not None and not seen:
                 return f"window {wid} is refused on its snapshot at bound {bound}: {why}"
             # rev6.10 (a): the snapshot's pinned e is at most the config's, a
             # publish-ahead series (a point seen before its data time) is
@@ -1456,7 +1573,7 @@ def _snapshot_problem(report: dict, cfg, pool_dirs, windows: dict) -> str | None
                 return (f"window {wid}: its feed pins embargo_hours {pinned!r} above "
                         f"[lane_d] embargo_hours {cfg.embargo_hours}")
             e = _feed_embargo(feeds[_feed_key(s)], cfg)
-            if e > 0.0 and any(float(t) > float(f) for t, f in zip(s["target_ts"],
+            if not seen and e > 0.0 and any(float(t) > float(f) for t, f in zip(s["target_ts"],
                                                                   s["first_seen_ts"],
                                                                   strict=False)):
                 return (f"window {wid}: a publish-ahead series (a point first seen before its "
@@ -1499,6 +1616,14 @@ PUBLIC_PINS = {
 }
 PUBLIC_N_WINDOWS = 5000
 PUBLIC_MIN_HISTORY = 128
+# Owner 2026-11-30: the public half judges exactly 5000 of the windows that
+# survive the data rules, split between the sources by their number of
+# series; the windows left out are drops with reason ``public_cell_balance``
+# and the rule is recorded under ``extensions.public_keep``.
+PUBLIC_KEEP_EXTENSION = "public_keep"
+PUBLIC_KEEP_SCHEMA = "lane-d-public-keep/1"
+PUBLIC_KEEP_TOTAL = 5000
+PUBLIC_KEEP_DROP = "public_cell_balance"
 
 
 def _pub_canon(obj) -> bytes:
@@ -1711,12 +1836,104 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
-        if got["windows"] != s["windows"]:
+        # owner 2026-12-28 ~23:40 (disguise enforce): the disguised copies
+        # "aug|<parent>|<family>" ride the draw's window list; the draw is the
+        # rest (the report validator binds each copy to a drawn parent)
+        drawn = [w for w in s["windows"] if not str(w["window_id"]).startswith("aug|")]
+        if got["windows"] != drawn:
             mine = {w["window_id"] for w in got["windows"]}
-            theirs = {w["window_id"] for w in s["windows"]}
+            theirs = {w["window_id"] for w in drawn}
             diff = sorted(mine ^ theirs)[:3] or ["(same ids, other fields)"]
             out.append(f"public {src}: the drawn windows are not the re-derived draw "
                        f"(first differences {diff})")
+    return out
+
+
+def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL) -> dict:
+    """``total`` split between the sources in proportion to their number of
+    series (largest remainder, ties by source name)."""
+    whole = sum(series.values())
+    quota = {k: total * v // whole for k, v in series.items()}
+    left = total - sum(quota.values())
+    for k in sorted(series, key=lambda k: (-(total * series[k] % whole), k))[:left]:
+        quota[k] += 1
+    return dict(sorted(quota.items()))
+
+
+def public_rekeep(alive: dict, *, block_hash: str, series: dict,
+                  total: int = PUBLIC_KEEP_TOTAL) -> set:
+    """The judged public windows, re-derived: ``alive`` is ``{source: [window
+    id]}`` of the drawn windows that survive the data rules. Each source keeps
+    its quota by ``sha256(<block hash>:lane_d_public:keep:<window id>)``; a
+    short source is filled from the other sources' next windows in the same
+    order."""
+    seed = f"{block_hash}:{PUBLIC_SEED_TAG}:keep"
+
+    def rank(wid: str) -> tuple[str, str]:
+        return hashlib.sha256(f"{seed}:{wid}".encode()).hexdigest(), wid
+
+    quota = public_keep_quotas(series, total)
+    keep: set = set()
+    spare: list = []
+    for src in sorted(alive):
+        ranked = sorted(alive[src], key=rank)
+        keep.update(ranked[:quota[src]])
+        spare += ranked[quota[src]:]
+    short = total - len(keep)
+    if short > 0:
+        keep.update(sorted(spare, key=rank)[:short])
+    return keep
+
+
+def _public_keep_problems(report: dict, public_indexes) -> list[str]:
+    """``ld_draw`` for the public half's size rule (owner 2026-11-30). A
+    report that records the rule (``extensions.public_keep``) must have left
+    out exactly the windows the rule leaves out: the judged set is re-derived
+    from the drawn windows, the data drops, the block hash and the recorded
+    series counts, which with ``public_indexes`` must be the index's. A
+    report without the record predates the rule (the cell balance of
+    2026-11-27) and is not checked here."""
+    if "public" not in report:
+        return []
+    rec = (report.get("extensions") or {}).get(PUBLIC_KEEP_EXTENSION)
+    if rec is None:
+        return []
+    sources = report["public"]["sources"]
+    names = sorted(str(s["source"]) for s in sources)
+    bh = _public_block_hash(report)
+    series = rec.get("series") if isinstance(rec, dict) else None
+    if (not isinstance(rec, dict) or rec.get("schema") != PUBLIC_KEEP_SCHEMA
+            or rec.get("total") != PUBLIC_KEEP_TOTAL or bh is None
+            or rec.get("seed") != f"{bh}:{PUBLIC_SEED_TAG}:keep"
+            or not isinstance(series, dict) or sorted(series) != names
+            or any(type(v) is not int or v < 0 for v in series.values())
+            or sum(series.values()) < 1):
+        return [f"public keep: the record is not the {PUBLIC_KEEP_SCHEMA} rule (total "
+                f"{PUBLIC_KEEP_TOTAL}, seed <boundary_block_hash>:{PUBLIC_SEED_TAG}:keep, "
+                f"series for {names})"]
+    out = []
+    alive, left = {}, {}
+    for s in sources:
+        src = str(s["source"])
+        data = {d["window_id"] for d in s["dropped"] if d["reason"] != PUBLIC_KEEP_DROP}
+        left[src] = {d["window_id"] for d in s["dropped"] if d["reason"] == PUBLIC_KEEP_DROP}
+        alive[src] = [w["window_id"] for w in s["windows"] if w["window_id"] not in data]
+        if public_indexes is not None and src in public_indexes:
+            try:
+                m = json.loads((Path(public_indexes[src]) / "manifest.json")
+                               .read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue      # ld_public_index names it
+            if m.get("index_sha256") == s["index_sha256"] and m.get("n_series") != series[src]:
+                out.append(f"public keep: {src} has {m.get('n_series')} series in the index, "
+                           f"the record says {series[src]}")
+    keep = public_rekeep(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL)
+    for src in names:
+        want = set(alive[src]) - keep
+        if left[src] != want:
+            diff = sorted(left[src] ^ want)[:3]
+            out.append(f"public keep: {src} leaves out {len(left[src])} windows, the rule "
+                       f"{len(want)} (first differences {diff})")
     return out
 
 
@@ -1825,6 +2042,10 @@ REFUSAL_CODES: dict[str, str] = {
     "ld_snapshot": ALERT,
     "ld_public_index": ALERT,
     "ld_bench": ALERT,
+    # owner 2026-12-29 ~13:00 (the duel rule): an enforce report's encoded
+    # public rows are not its signed real scores encoded (ours only; the
+    # verdict is re-derived from the rows themselves under ld_cohort)
+    "ld_disguise": ALERT,
     # rev6.18 B5/B7 (F5): the signed host's environment is not qualified at
     # the boundary (not one of the four pay-stopping checks).
     "ld_host": ALERT,
@@ -2016,7 +2237,11 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         # index (``public_indexes``) and the block hash; the pinned revision
         # and the index / file-list hashes. Both alert class.
         alert("ld_public_index", lambda: _public_index_problems(report, public_indexes))
+        alert("ld_disguise", lambda: encoded_rows_problems(report))
         alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes))
+        # owner 2026-11-30: the public half's judged set (exactly 5000, split
+        # by series count), re-derived when the report records the rule.
+        alert("ld_draw", lambda: _public_keep_problems(report, public_indexes))
         # The §1.3b gate decides every crowning candidate; the crowning and
         # the paid court follow from it.
         crown, problems = _crown_problems(report, cfg, boundary, confirms, entries)

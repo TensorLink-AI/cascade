@@ -13,6 +13,11 @@ the recorded numbers, so a hand-edited ``evidence/t7.json`` fails. Since RV3
 it also refuses a row that did not exercise its variant (``input_len`` must
 equal the variant, ``history_min`` must reach it) and a row whose memory is
 not the variant's own CUDA peak (``peak_mem_source``).
+
+There is no host rule (plan D11 rev6.18, T7 rev6.6): every variant, 4k to
+128k, is measured on the eval host that scores lane D. A row records its
+``host`` and ``gpu`` (non-empty strings); no host NAME decides which variant
+a row may certify, and ``fits`` comes only from the numbers and the budget.
 """
 
 from __future__ import annotations
@@ -45,7 +50,6 @@ SEASONAL_PERIOD = 24
 # T7 evidence (schema laned_t7/1).
 T7_SCHEMA = "laned_t7/1"
 WP = "W5d"
-S8_HOST = "valeval-laned"              # 96 GB, rented only at S8 for 32k-128k
 PINNED_TORCH = "2.4.1+cu124"           # the reproducibility contract
 SETTLEMENT_BLOCKS = 900
 BLOCK_SECONDS = 12.0
@@ -238,12 +242,6 @@ def _row_problems(i: int, row: object) -> list[str]:
         return out
     if row["fits"] is not fits(row):
         out.append(f"rows[{i}].fits: recorded {row['fits']!r}, the numbers give {fits(row)}")
-    if v <= 16384 and row["host"] == S8_HOST:
-        out.append(f"rows[{i}].host: variant {v} must be measured on the launch eval host, "
-                   f"not {S8_HOST}")
-    if v > 16384 and row["host"] != S8_HOST:
-        out.append(f"rows[{i}].host: variant {v} is an S8 variant, measured on {S8_HOST}, "
-                   f"got {row['host']!r}")
     return out
 
 

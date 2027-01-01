@@ -427,6 +427,10 @@ def append_alpha_row(path, row: AlphaRow) -> None:
 
 RETRY_STATUSES = (429, 500, 502, 503, 504)
 RETRY_ATTEMPTS = 6                  # 1 + 2 + 4 + 8 + 16 s of backoff (plus Retry-After)
+# A training leg's snapshot fetch (2026-12-13 05:37: a lane C make-good died on
+# one Hyperliquid 429 after the ~31 s budget above, pod torn down). The leg has
+# hours of wall, so it waits out a rate limit: 1+2+...+32 then 60 s x 6 ≈ 7 min.
+LEG_RETRY_ATTEMPTS = 13
 
 
 def with_backoff(fn, *, attempts: int = RETRY_ATTEMPTS, sleep=None):
@@ -451,7 +455,8 @@ def with_backoff(fn, *, attempts: int = RETRY_ATTEMPTS, sleep=None):
     raise AssertionError("unreachable")
 
 
-def http_post_json(url: str, body: dict, *, timeout: float = 30.0):  # pragma: no cover — network
+def http_post_json(url: str, body: dict, *, timeout: float = 30.0,
+                   attempts: int = RETRY_ATTEMPTS):  # pragma: no cover — network
     import urllib.request
 
     def _once():
@@ -460,22 +465,23 @@ def http_post_json(url: str, body: dict, *, timeout: float = 30.0):  # pragma: n
         with urllib.request.urlopen(req, timeout=timeout) as r:  # noqa: S310 — fixed https URLs
             return json.loads(r.read().decode("utf-8"))
 
-    return with_backoff(_once)
+    return with_backoff(_once, attempts=attempts)
 
 
-def http_get_json(url: str, *, timeout: float = 30.0):  # pragma: no cover — network
+def http_get_json(url: str, *, timeout: float = 30.0,
+                  attempts: int = RETRY_ATTEMPTS):  # pragma: no cover — network
     import urllib.request
 
     def _once():
         with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 — fixed https URLs
             return json.loads(r.read().decode("utf-8"))
 
-    return with_backoff(_once)
+    return with_backoff(_once, attempts=attempts)
 
 
 __all__ = [
     "AlphaRow", "BINANCE_KLINES_URL", "FIELDS", "FeedError", "HL_INFO_URL",
-    "HL_INTERVAL_MINUTES", "alpha_netuid",
+    "HL_INTERVAL_MINUTES", "LEG_RETRY_ATTEMPTS", "alpha_netuid",
     "alpha_on_grid", "append_alpha_row", "bars_on_grid", "binance_klines_url", "binance_symbol",
     "cross_check", "fetch_binance_klines", "fetch_hl_candles", "fetch_hl_funding",
     "funding_on_grid", "hl_candle_request", "hl_coin", "hl_funding_request", "http_get_json",

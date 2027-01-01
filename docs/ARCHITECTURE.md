@@ -65,7 +65,7 @@ one commitment, so replacing it can supersede another lane's queued entry.
 | A | `miner/cli.py` → `funding/intake.py` → `FundedQueue` | Settlement, private-pool comparison and applicable public benchmark gate |
 | B | `miner/lane_b.py` → lane-B intake/queue → `trainer/lane_b_driver.py` | Target qualification, then warm-start merge acceptance when enabled |
 | C | `miner/lane_c.py` → lane-C intake/queue → `trainer/lane_c_driver.py` | Forward judging, deferral or pending confirmation, then confirmed slot decision |
-| D | `miner/lane_d.py` → `lane_d/service.py` (`cascade-laned-intake`) → private vault | Miner-trained weights; forward-only judging by the main validator (built, unarmed; [lane D flow](#lane-d-open-weights-flow)) |
+| D | `miner/lane_d.py` → `lane_d/service.py` (`cascade-laned-intake`) → private vault | Miner-trained weights; judged by the main validator on unseen live windows and public windows ([lane D flow](#lane-d-open-weights-flow)) |
 
 Paths in this map are relative to `cascade/`. Publication and funding are
 explicit actions. The lane-specific CLI workflow and output contract are in
@@ -316,8 +316,9 @@ satellites and the audit: replay the signed report (no pool, no weights, no torc
   `lane_d_state.json` (`cascade/validator/lane_d_state.py`) before the state
   that binds it. The receipt binds the prior and posterior state digests and
   the report digest.
-- Crowned kings are published to the Hub, R2 and HF mirrors and listed in
-  the signed `champions/lane_d/index.json`.
+- Crowned kings are published to the Hippius Hub (`[lane_d_ops]
+  king_mirrors`, default Hub only) and listed in the signed
+  `champions/lane_d/index.json`.
 
 ## The controlled-experiment invariant
 

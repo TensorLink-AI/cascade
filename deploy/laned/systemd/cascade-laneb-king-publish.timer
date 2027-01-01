@@ -1,0 +1,14 @@
+# TEMPLATE: lane B king publication every 30 min. A crown lands at a
+# settlement boundary; the job is a no-op (one local read of the lane B state
+# and the index) until a new king is crowned or the sitting king changes.
+
+[Unit]
+Description=cascade lane B king publication, every 30 min
+
+[Timer]
+OnBootSec=20min
+OnUnitActiveSec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

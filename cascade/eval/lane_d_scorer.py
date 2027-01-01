@@ -23,6 +23,18 @@
   input length, horizon, patch size and :data:`MAX_FORWARD_TOKENS`. The
   pinned wrapper's edge-pad is never used, so a 4k model and a declared-128k
   copy of it score identically on windows with ≤ 4096 history (T7).
+* **Missing values are masked, never refused (owner 2026-12-01: "it's meant
+  to mask NaN").** A non-finite history point (NaN / ±inf) is filled with
+  :data:`~cascade.eval.pad_mask.FILL_VALUE` and marked UNOBSERVED in the
+  point mask the pyramid already takes for the horizon: the scaler
+  (``causal_standardize``) counts observed points only and the stem reads
+  ``values * (1 - mask)``. A patch whose points are more than half missing
+  is unobserved as a whole. It is the GluonTS observed-mask rule of the
+  public bench and the lane A / B scoring paths, one implementation
+  (:func:`cascade.eval.pad_mask.observed_context`, via
+  :func:`observed_rows`). An all-finite input is bit-identical to before (the
+  same mask). A window with no finite point in its model input is a
+  ``ValueError`` before anything loads, like a history shorter than a patch.
 * **Context is scorer-side.** The model is built from the checkpoint's own
   ``config.json`` with ``context_length`` set to the declared context; the
   weights fit any context (non-persistent positional buffers).
@@ -53,6 +65,22 @@ from .mase import mase as mase_one
 SCORING_LEVELS: tuple[float, ...] = tuple(float(q) for q in DEFAULT_QUANTILE_LEVELS)
 MEDIAN_INDEX = SCORING_LEVELS.index(0.5)
 SCORING_METHOD = "quantile_head"
+# Owner 2026-12-28 ("Fix it"): a target row (a univariate target, or one
+# channel of a ``(C, h)`` target) is ZERO-TARGET when its mean ``|y|`` over
+# its observed points is at most float32's smallest normal magnitude
+# (``np.finfo(np.float32).tiny`` = 1.1754944e-38). Lane D's data are float32
+# (pool_d npz, the public parquet mirrors), so such a row holds only zeros and
+# float32 denormals: an underflow artefact, not a measured scale. Its
+# ``Σ|y|`` is no denominator (rmisc WADI channel 79: Σ|y| = 3.4e-38 over 608
+# points put every model's CRPS at 1e34-1e36), so it gets the exact-zero
+# treatment: masked from the CRPS half of a multichannel window, and a window
+# with no row of scale is unscorable (``ValueError``, dropped by the window
+# rules: ``public_no_scale``, the live ``_usable``). The bound is absolute on
+# purpose: a rule relative to the window's other channels would break the
+# per-channel scale invariance (a channel in 1e-9 units next to one in 1e9 is
+# a real channel), and a univariate window has no other channel. An exactly
+# zero (or never observed) row is zero-target as before (``0 > 0`` is false).
+ZERO_TARGET_SCALE = float(np.finfo(np.float32).tiny)
 
 # Every context the scorer builds a model at: the trained 4096 (128 patches)
 # and its 2×…32× extensions. ``[lane_d] contexts`` (rev6.6: all six from
@@ -334,6 +362,26 @@ def _load_model(checkpoint_dir: Path, context: int, device: str):
     return pm, cfg, model.to(device)
 
 
+def observed_rows(rows, patch_size: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(values, observed)`` of ``(B, L)`` / ``(B, C, L)`` histories (``L`` a
+    patch multiple, the model input): ``values`` float64 with every non-finite
+    point set to :data:`~cascade.eval.pad_mask.FILL_VALUE`, ``observed`` bool,
+    False on a non-finite point and on every point of a patch more than half
+    missing (:func:`cascade.eval.pad_mask.observed_context` per row; no
+    padding here, the input is real history). Numpy only. An all-finite input
+    gives its own values and an all-True mask."""
+    from .pad_mask import observed_context
+
+    a = np.asarray(rows, dtype=np.float64)
+    if a.ndim not in (2, 3):
+        raise ValueError(f"observed_rows takes (B, L) or (B, C, L), got {a.shape}")
+    flat = a.reshape(-1, a.shape[-1])
+    if np.isfinite(flat).all():
+        return a.copy(), np.ones(a.shape, dtype=bool)
+    values, observed, _ = observed_context(list(flat), int(a.shape[-1]), int(patch_size))
+    return values.reshape(a.shape), observed.reshape(a.shape)
+
+
 def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.ndarray:
     """``(B, L)`` univariate or ``(B, C, L)`` multichannel float64 histories
     (L a patch multiple) → ``(B, horizon, Q21)`` resp. ``(B, C, horizon,
@@ -342,7 +390,9 @@ def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.
     are one joint forecast (the model's variate axis); each channel is
     standardized on its own, as in training. ``(B, L)`` is exactly the
     ``C = 1`` case, so a univariate batch runs the same arithmetic as before
-    F2 (rev6.18 A4: bit-identical)."""
+    F2 (rev6.18 A4: bit-identical). Unobserved history points
+    (:func:`observed_rows`) are masked as the horizon is: in the scaler and
+    in the model's patch mask."""
     import torch
 
     ps = int(cfg.patch_size)
@@ -350,11 +400,12 @@ def _forward(pm, cfg, model, rows: np.ndarray, horizon: int, device: str) -> np.
     uni = rows.ndim == 2
     b, c, length = (rows.shape[0], 1, rows.shape[1]) if uni else rows.shape
     count = (int(horizon) + ps - 1) // ps
-    context = torch.as_tensor(rows, dtype=torch.float64, device=device)
-    context = context[:, None] if uni else context
+    values, observed = observed_rows(rows, ps)
+    context = torch.as_tensor(values, dtype=torch.float64, device=device)
+    seen = torch.as_tensor(observed, dtype=torch.bool, device=device)
+    context, seen = (context[:, None], seen[:, None]) if uni else (context, seen)
     x = torch.cat([context, context.new_zeros(b, c, count * ps)], -1)
-    mask = torch.zeros_like(x, dtype=torch.bool)
-    mask[..., length:] = True
+    mask = torch.cat([~seen, seen.new_ones(b, c, count * ps)], -1)
     flat = x.reshape(b * c, -1)
     z, loc, scale = pm.causal_standardize(flat, mask.reshape_as(flat))
     z = z.masked_fill(mask.reshape_as(flat), 0).float().reshape(b, c, -1, ps)
@@ -404,8 +455,10 @@ def _as_window(hist, i: int) -> np.ndarray:
         row = a.reshape(-1)
     else:
         raise ValueError(f"window {i}: history shape {a.shape} is neither (L,) nor (C, L)")
-    if not np.isfinite(row).all():
-        raise ValueError(f"window {i}: non-finite history")
+    # Missing points are masked (observed_rows), never refused; a window
+    # with nothing observed at all cannot be forecast.
+    if not np.isfinite(row).any():
+        raise ValueError(f"window {i}: no finite history point")
     return row
 
 
@@ -443,9 +496,10 @@ def forecast_quantiles(checkpoint_dir: str | os.PathLike, histories, *, context:
     window's model input is its last :func:`batch_plan` length points plus
     ``ceil(h/32)`` masked horizon patches, one batch per length, run in
     micro-batches of :func:`forward_batch_size` windows (``max_tokens``
-    patch tokens per forward; #785). Raises
-    ``ValueError`` on a history shorter than one patch, a non-finite history
-    or a non-finite forecast."""
+    patch tokens per forward; #785). A non-finite history point is masked
+    (:func:`observed_rows`). Raises ``ValueError`` on a history shorter than
+    one patch, a window with no finite point in its model input, or a
+    non-finite forecast."""
     ctx = declared_context(context, SCORER_CONTEXTS if contexts is None else contexts)
     h = _checked_horizon(horizon)
     tokens = _as_int(max_tokens, "max_tokens")
@@ -467,6 +521,12 @@ def forecast_quantiles(checkpoint_dir: str | os.PathLike, histories, *, context:
         members = [i for i, k in enumerate(n_ch) if k == c]
         sub = batch_plan([rows[i].shape[-1] for i in members], context=ctx, patch_size=ps)
         plans[c] = {length: [members[j] for j in idx] for length, idx in sub.items()}
+    for plan in plans.values():
+        for length, idx in plan.items():
+            for i in idx:
+                if not np.isfinite(rows[i][..., -length:]).any():
+                    raise ValueError(f"window {i}: no finite point in its last {length} "
+                                     f"history points")
     offsets = np.concatenate([[0], np.cumsum(n_ch)]).astype(np.int64)
 
     import torch
@@ -490,21 +550,35 @@ def forecast_quantiles(checkpoint_dir: str | os.PathLike, histories, *, context:
     return out
 
 
+def target_has_scale(target) -> np.ndarray:
+    """Per target row (``(1,)`` for an ``(h,)`` target, ``(C,)`` for a
+    ``(C, h)`` one): True when the row has scale, i.e. its ``Σ|y|`` over the
+    observed (finite) points exceeds ``n_observed * ZERO_TARGET_SCALE``
+    (:data:`ZERO_TARGET_SCALE`). The one zero-target rule of every lane D
+    scorer and window filter."""
+    y = np.asarray(target, dtype=np.float64)
+    y2 = y.reshape(1, -1) if y.ndim < 2 else y
+    seen = np.isfinite(y2)
+    total = np.where(seen, np.abs(y2), 0.0).sum(axis=-1)
+    return total > seen.sum(axis=-1) * ZERO_TARGET_SCALE
+
+
 def score_window(q: np.ndarray, target: np.ndarray, history: np.ndarray,
                  seasonal_period: int) -> tuple[float, float]:
     """``(crps, mase)`` of one ``(horizon, 9)`` forecast: ``crps`` is the
     window's weighted quantile loss over the grid (``2·mean_q pinball /
     Σ|y|``), ``mase`` scores the 0.5 quantile. ``ValueError`` when the
-    forecast is malformed or the target has no scale (``Σ|y| = 0``).
+    forecast is malformed or the target has no scale (``Σ|y| = 0``, or a
+    zero-target row by :func:`target_has_scale`: owner 2026-12-28).
 
     rev6.18 A4 (F2, DEC-CA-0041): a ``(C, horizon, 9)`` forecast of a
     ``(C, horizon)`` target with a ``(C, L)`` history (C ≥ 2) is ONE
     per-window score: each channel's ``crps`` and ``mase`` as above, then
     the arithmetic mean over channels; ``crps`` averages only the channels
-    with ``Σ|y_c| > 0`` (zero-target channels are masked from the quantile
-    half, as lane A's ``wql_per_window`` does), ``mase`` averages every
-    channel. ``ValueError`` when no channel has scale. A 2-D call never
-    touches the univariate path, which is unchanged."""
+    with scale (:func:`target_has_scale`; zero-target channels are masked
+    from the quantile half, as lane A's ``wql_per_window`` masks
+    ``Σ|y_c| = 0``), ``mase`` averages every channel. ``ValueError`` when no
+    channel has scale. A 2-D call never touches the univariate path."""
     q = np.asarray(q, dtype=np.float64)
     if q.ndim == 3:
         return _score_multichannel(q, target, history, seasonal_period)
@@ -512,7 +586,7 @@ def score_window(q: np.ndarray, target: np.ndarray, history: np.ndarray,
     if q.shape != (y.size, len(SCORING_LEVELS)) or not np.isfinite(q).all():
         raise ValueError(f"forecast shape {q.shape} / finiteness invalid for horizon {y.size}")
     qloss, abs_t = pinball_components(q.T[:, None, :], y[None, :], SCORING_LEVELS)
-    if not float(abs_t[0]) > 0.0:
+    if not (float(abs_t[0]) > 0.0 and bool(target_has_scale(y)[0])):
         raise ValueError("target has no scale")
     crps = float(2.0 * qloss[0].mean() / float(abs_t[0]))
     m = float(mase_one(q[:, MEDIAN_INDEX], y, np.asarray(history, dtype=np.float64).reshape(-1),
@@ -522,8 +596,6 @@ def score_window(q: np.ndarray, target: np.ndarray, history: np.ndarray,
 
 def _score_multichannel(q: np.ndarray, target, history, seasonal_period: int
                         ) -> tuple[float, float]:
-    from .crps import wql_per_window
-
     y = np.asarray(target, dtype=np.float64)
     hist = np.asarray(history, dtype=np.float64)
     c = q.shape[0]
@@ -533,10 +605,14 @@ def _score_multichannel(q: np.ndarray, target, history, seasonal_period: int
                          f"{hist.shape} invalid")
     # (num_q, C, H) quantiles against the (C, H) target: one row per channel.
     qloss, abs_t = pinball_components(np.transpose(q, (2, 0, 1)), y, SCORING_LEVELS)
-    wql, valid = wql_per_window(qloss, abs_t)
+    # lane A's wql_per_window arithmetic on the channels with scale (bit for
+    # bit the pre-2026-12-28 score wherever no channel is near-zero); a
+    # zero-target channel's ratio is never formed (its Σ|y| may be denormal).
+    valid = (np.abs(abs_t) > 0.0) & target_has_scale(y)
     if not bool(valid.any()):
         raise ValueError("target has no scale")
-    crps = float(wql[valid].mean())
+    wql = 2.0 * qloss[valid].mean(axis=1) / np.abs(abs_t[valid])
+    crps = float(wql.mean())
     sp = max(1, int(seasonal_period))
     m = float(np.mean([float(mase_one(q[k, :, MEDIAN_INDEX], y[k], hist[k], sp))
                        for k in range(c)]))
@@ -544,6 +620,7 @@ def _score_multichannel(q: np.ndarray, target, history, seasonal_period: int
 
 
 __all__ = ["MAX_FORWARD_TOKENS", "MAX_HORIZON", "MEDIAN_INDEX", "SCORER_CONTEXTS",
-           "SCORING_LEVELS", "SCORING_METHOD", "batch_plan", "declared_context",
+           "SCORING_LEVELS", "SCORING_METHOD", "ZERO_TARGET_SCALE", "batch_plan",
+           "declared_context",
            "forecast_quantiles", "forecast_rows", "forward_batch_size", "level_indices",
-           "score_window", "usable_length"]
+           "observed_rows", "score_window", "target_has_scale", "usable_length"]

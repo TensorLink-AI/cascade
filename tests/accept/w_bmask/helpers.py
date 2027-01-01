@@ -68,3 +68,25 @@ def series(n_points: int, seed: int, level: float = 20.0):
     rng = np.random.default_rng(seed)
     t = np.arange(n_points, dtype=np.float64)
     return level + 3.0 * np.sin(2 * np.pi * t / 24) + rng.normal(0, 0.5, n_points)
+
+
+SIDECAR_PKG = "w_bmask_cb"
+
+
+def load_sidecar(module: str):
+    """A sidecar module (``"multivariate"``, ``"suites.fev_bench"``, ...)
+    imported as part of a stand-in package whose ``__init__`` files never run
+    (the real ones import every suite, and the predictor imports gluonts,
+    which the core repo's environment does not install). Relative imports
+    resolve to the sidecar's own files; nothing here imports torch."""
+    import importlib
+    import types
+
+    rel = module.replace(".", "/") + ".py"
+    assert (SIDECAR / rel).is_file(), f"benchmarks/cascade_benchmark/{rel} is missing"
+    for name, path in ((SIDECAR_PKG, SIDECAR), (f"{SIDECAR_PKG}.suites", SIDECAR / "suites")):
+        if name not in sys.modules:
+            pkg = types.ModuleType(name)
+            pkg.__path__ = [str(path)]
+            sys.modules[name] = pkg
+    return importlib.import_module(f"{SIDECAR_PKG}.{module}")

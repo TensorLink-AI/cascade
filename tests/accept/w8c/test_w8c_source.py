@@ -100,8 +100,19 @@ def test_eval_host_forecasts_every_needed_digest_on_every_pinned_window(tmp_path
 
 def test_house_comes_from_the_signed_pointer_only(tmp_path):
     """A new signed pointer after B1 is the house at B2; the state's house
-    (KING_D since genesis) is still forecast next to it."""
+    (KING_D since genesis) is still needed next to it. Owner 2026-12-01: the
+    needed digests are the settlement's context map (the bench host's
+    ``set_contexts``); only the duelled ones are forecast."""
     rig = h.Rig(tmp_path)
+
+    class ContextBench(h.w8b.BenchHost):
+        contexts: dict = {}
+
+        def set_contexts(self, contexts):
+            self.contexts = dict(contexts)
+
+    rig.bench_host = ContextBench(rig.fx["house"]["digest"])
+    rig.source = rig.build()
     rig.step()(h.B1)
     new_house = {"digest": h.w7a.text_digest("w8c new house"),
                  "reveal_ts": int(rig.fx["house"]["reveal_ts"]) + 100}
@@ -110,10 +121,10 @@ def test_house_comes_from_the_signed_pointer_only(tmp_path):
     rig.eval_host.calls.clear()
     got = rig.source(h.B2)
     assert dict(got.house) == new_house
-    assert new_house["digest"] in rig.eval_host.digests(), "the new house is forecast"
-    assert rig.fx["house"]["digest"] in rig.eval_host.digests(), \
-        "KING_D (the state's house) is still forecast"
-    assert rig.fx["x"] in rig.eval_host.digests(), "X (open, confirm_pending) is forecast"
+    needed = rig.bench_host.contexts
+    assert new_house["digest"] in needed, "the new house is needed"
+    assert rig.fx["house"]["digest"] in needed, "KING_D (the state's house) is still needed"
+    assert rig.fx["x"] in needed, "X (open, confirm_pending) is needed"
 
 
 def test_prior_pinned_snapshots_are_prior_pool_dirs(tmp_path):

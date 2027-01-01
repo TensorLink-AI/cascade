@@ -421,7 +421,7 @@ class LaneBPodRunner:
                  quantile_head: bool, quantile_batch: int, pad_mask: bool = False) -> list:
         """The pod's :func:`validator.evaluator.evaluate_checkpoint` of
         ``pointer`` on ``windows`` (device: :func:`pod_device`), decoded to
-        the same ``WindowScore`` list. ``pad_mask`` (``[eval]
+        the same ``WindowScore`` list. ``pad_mask`` (``[lane_b]`` / ``[eval]
         pad_mask_from_block``) rides in the payload only when set, so a
         pre-rule judge's payload is byte-identical (the pod runs this
         release's :func:`code_bundle`, never its own code)."""

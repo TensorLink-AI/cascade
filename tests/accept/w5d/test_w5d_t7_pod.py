@@ -10,7 +10,10 @@ box-side ``ops_jobs evidence`` job installs.
 * the document parses with the scorer's own ``armed_record`` and passes the
   evidence job's pod check;
 * only a CUDA run is pod evidence (``--device cpu`` writes ``source:
-  "local"``, which the evidence job refuses).
+  "local"``, which the evidence job refuses);
+* 32k–128k are measured by the same command on the same host as 4k–16k
+  (plan D11 rev6.18, T7 rev6.6): ``--host`` is recorded, never checked
+  against a name.
 
 The scorer is replaced by a recording fake of ``measure_variant`` /
 ``short_window_check`` built on the real ``variant_row`` (no torch, no
@@ -98,6 +101,33 @@ def test_the_document_arms_through_the_scorer_and_the_evidence_job(tmp_path):
     one_k = doc["window_sweep"]["16384"][0]
     assert one_k["n_windows"] == 1000 and one_k["fits"] is True, (
         "the 1000-window run alone would have armed it: only the 5000 row gates")
+
+
+def test_long_variants_are_measured_on_the_same_host(tmp_path):
+    """``--variants`` up to 131072 with an ordinary ``--host`` name: every row
+    is taken, records that host, and gates through the scorer's own reader."""
+    from cascade.eval.lane_d_scorer import armed_record
+
+    everything = (4096, 8192, 16384, 32768, 65536, 131072)
+    kit = FakeKit(mem_per_window_gb=0.0003)      # 131072 at 5000 windows: 48 GB < 80 GB
+    args = _args(tmp_path, "--variants", ",".join(map(str, everything)))
+    try:
+        doc = pod().run(args, measure=kit.measure, short=kit.short, torch_version="2.4.1+cu124")
+    except ValueError as e:
+        raise AssertionError(f"32k–128k on host {args.host!r} were refused: {e}") from e
+    assert sorted(kit.calls) == sorted((v, n, 131072) for v in everything for n in (1000, 5000))
+    assert doc["source"] == "pod" and doc["armed"] == list(everything)
+    assert [(r["variant"], r["host"], r["n_windows"]) for r in doc["rows"]] == [
+        (v, "eval-1", 5000) for v in everything]
+    rec = armed_record(everything, readiness=None, t7=json.dumps(doc).encode(),
+                       min_long_series=0)
+    assert all(v["t7_fits"] for v in rec["evidence"]["variants"])
+
+    tight = FakeKit(mem_per_window_gb=0.0006)    # 131072: 96 GB > 80 GB; 65536: 48 GB fits
+    doc = pod().run(args, measure=tight.measure, short=tight.short,
+                    torch_version="2.4.1+cu124")
+    assert doc["armed"] == [4096, 8192, 16384, 32768, 65536]
+    assert {r["variant"]: r["fits"] for r in doc["rows"]}[131072] is False
 
 
 def test_main_writes_the_document_atomically(tmp_path, monkeypatch, capsys):

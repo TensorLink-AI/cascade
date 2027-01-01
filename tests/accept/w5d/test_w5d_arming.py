@@ -9,7 +9,9 @@ is ARMED at a settlement only when both gates pass:
    ``GATE_MIN_SOURCES`` (20) sources can use it (the W1/R16 per-rung counts,
    a ``laned_readiness/1`` document);
 2. T7: its wall time and memory fit the settlement budget on the eval host
-   (a ``laned_t7/1`` pod document, ``fits`` recomputed, never trusted).
+   that scores lane D (a ``laned_t7/1`` pod document, ``fits`` recomputed,
+   never trusted). Every variant, 4k to 128k, is measured there (plan D11
+   rev6.18, T7 rev6.6); no host name is part of either gate.
 
 ``armed_record`` is a pure function of the pinned document BYTES (their
 sha256s are the evidence the signed report carries); ``effective_context``
@@ -53,10 +55,17 @@ def _readiness(counts: dict[int, tuple[int, int]]) -> dict:
 READY_ALL = {c: (4633, 42) for c in ALL_CONTEXTS}
 
 
+EVAL_HOST = "valpriv-4090"                # the one host that scores lane D
+# An unofficial probe of the long variants on that host (RTX 4090, 24 GB;
+# 5000 windows, 10 models): wall seconds, with a ~9.5 GB peak each.
+LONG_WALL = {32768: 776.0, 65536: 1551.0, 131072: 3470.0}
+LONG_MEM = 9.5
+
+
 def _row(variant: int, *, wall_s: float = 1200.0, mem: float = 10.0,
-         source: str = "cuda_max_allocated") -> dict:
+         source: str = "cuda_max_allocated", host: str = EVAL_HOST) -> dict:
     fits = wall_s <= BUDGET["wall_s"] and mem <= BUDGET["mem_gb"]
-    return {"host": "valeval-laned" if variant > 16384 else "valpriv-4090",
+    return {"host": host,
             "gpu": "RTX 4090", "variant": variant, "input_len": variant,
             "history_min": variant, "history_max": variant + 64, "wall_s": wall_s,
             "peak_mem_gb": mem, "peak_mem_source": source, "budget": dict(BUDGET),
@@ -81,6 +90,33 @@ def _record(readiness=READY_ALL, t7=T7_ALL, contexts=ALL_CONTEXTS, mls=MIN_LONG_
     rb = None if readiness is None else _bytes(_readiness(readiness))
     tb = None if t7 is None else _bytes(t7)
     return s.armed_record(contexts, readiness=rb, t7=tb, min_long_series=mls)
+
+
+def _kit_t7(variants, *, host: str = EVAL_HOST, wall: dict | None = None,
+            mem: dict | None = None) -> dict:
+    """A pod document from the real T7 kit (``variant_row`` + ``build_evidence``),
+    every row measured on ``host``. A refusal by the kit is an assertion that
+    carries its reason."""
+    import cascade.eval.lane_d_t7 as kit
+
+    wall = {4096: 610.0, 8192: 1490.0, 16384: 4310.0, **LONG_WALL, **(wall or {})}
+    mem = {4096: 3.1, 8192: 7.4, 16384: 19.8, **dict.fromkeys(LONG_WALL, LONG_MEM), **(mem or {})}
+    try:
+        rows = [kit.variant_row(host=host, gpu="NVIDIA GeForce RTX 4090", variant=v,
+                                input_len=v, history_min=v, history_max=v + 64,
+                                wall_s=wall[v], peak_mem_gb=mem[v],
+                                peak_mem_source=kit.CUDA_PEAK_MEM_SOURCE,
+                                budget=kit.settlement_budget(BUDGET["mem_gb"]), n_models=10,
+                                n_windows=5000)
+                for v in variants]
+        return kit.build_evidence(
+            rows, short_window={"base_context": 4096, "declared_context": 131072,
+                                "n_windows": 5000, "max_abs_diff": 0.0},
+            tool={"git_sha": "1" * 39 + "2", "git_dirty": False},
+            torch_version="2.4.1+cu124", source="pod")
+    except ValueError as e:
+        raise AssertionError(f"the T7 kit refused variants {list(variants)} measured on "
+                             f"host {host!r}: {e}") from e
 
 
 # ── constants and the record's shape ─────────────────────────────────────────
@@ -169,6 +205,68 @@ def test_a_variant_without_a_rung_or_a_t7_row_is_not_armed():
     assert v[65536]["series"] == 0 and v[65536]["sources"] == 0 and not v[65536]["armed"]
     assert v[131072]["t7_fits"] is False and not v[131072]["armed"]
     assert rec["armed_contexts"] == [4096, 8192, 16384, 32768]
+
+
+# ── 32k–128k on the eval host that scores lane D (D11 rev6.18, T7 rev6.6) ────
+
+
+@pytest.mark.parametrize("host", [EVAL_HOST, "eval-1", "valeval-laned"])
+def test_a_long_variant_measured_on_the_scoring_host_arms(host):
+    """32768 arms when readiness has at least ``min_long_series`` series and
+    the T7 document, built by the real kit on the same host as 4k–16k, has a
+    fitting 32768 row. The host's name is not an input."""
+    counts = dict.fromkeys((4096, 8192, 16384), (4633, 42))
+    counts[32768] = (MIN_LONG_SERIES, MIN_SOURCES)
+    doc = _kit_t7((4096, 8192, 16384, 32768), host=host)
+    assert doc["source"] == "pod" and doc["armed"] == [4096, 8192, 16384, 32768]
+    assert {r["host"] for r in doc["rows"]} == {host}
+    rec = _record(readiness=counts, t7=doc)
+    v = {x["context"]: x for x in rec["evidence"]["variants"]}
+    assert v[32768] == {"context": 32768, "series": MIN_LONG_SERIES, "sources": MIN_SOURCES,
+                        "t7_fits": True, "armed": True}
+    assert rec["armed_contexts"] == [4096, 8192, 16384, 32768]
+    assert not v[65536]["t7_fits"] and not v[131072]["t7_fits"]
+
+
+def test_every_long_variant_arms_from_one_host_document():
+    doc = _kit_t7(ALL_CONTEXTS)
+    rec = _record(t7=doc)
+    assert rec["armed_contexts"] == list(ALL_CONTEXTS)
+    assert all(v["t7_fits"] for v in rec["evidence"]["variants"])
+
+
+def test_a_long_variant_without_a_t7_row_does_not_arm():
+    """Readiness alone never arms: with no 32768 row in the T7 document the
+    variant stays unarmed, and an entry declaring it is scored at 16384."""
+    s = _s()
+    doc = _kit_t7((4096, 8192, 16384))
+    rec = _record(t7=doc)                      # READY_ALL: every rung has the series
+    v = {x["context"]: x for x in rec["evidence"]["variants"]}
+    assert v[32768]["series"] >= MIN_LONG_SERIES and v[32768]["sources"] >= MIN_SOURCES
+    assert v[32768]["t7_fits"] is False and v[32768]["armed"] is False
+    assert rec["armed_contexts"] == [4096, 8192, 16384]
+    assert s.effective_context(32768, rec["armed_contexts"]) == 16384
+
+
+@pytest.mark.parametrize(("wall", "mem"), [({32768: 5400.5}, None), (None, {32768: 24.5})],
+                         ids=["wall", "memory"])
+def test_a_long_variant_over_budget_on_the_scoring_host_does_not_arm(wall, mem):
+    doc = _kit_t7((4096, 8192, 16384, 32768), wall=wall, mem=mem)
+    assert {r["variant"]: r["fits"] for r in doc["rows"]}[32768] is False
+    assert 32768 not in doc["armed"]
+    rec = _record(t7=doc)
+    v = {x["context"]: x for x in rec["evidence"]["variants"]}[32768]
+    assert v["t7_fits"] is False and v["armed"] is False
+    assert rec["armed_contexts"] == [4096, 8192, 16384]
+
+
+def test_a_long_variant_below_min_long_series_does_not_arm_on_a_fitting_row():
+    counts = dict(READY_ALL)
+    counts[32768] = (MIN_LONG_SERIES - 1, MIN_SOURCES)
+    rec = _record(readiness=counts, t7=_kit_t7(ALL_CONTEXTS))
+    v = {x["context"]: x for x in rec["evidence"]["variants"]}[32768]
+    assert v["t7_fits"] is True and v["armed"] is False
+    assert rec["armed_contexts"] == [4096, 8192, 16384, 65536, 131072]
 
 
 def test_t7_from_ci_or_process_rss_never_arms():

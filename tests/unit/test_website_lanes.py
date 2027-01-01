@@ -86,7 +86,7 @@ def test_lane_c_page_ladder_and_split(tmp_path):
     q = _html(els, "lc-queue")
     assert "H100" in q and "queued <b>2</b>" in q
     split = _html(els, "v2-split")
-    assert "lane C" in split                     # lane-C pay is never shown as burn
+    assert "market fine-tuning" in split         # lane-C pay is never shown as burn
 
 
 @pytest.mark.skipif(NODE is None, reason="node not installed")
@@ -95,7 +95,7 @@ def test_lane_c_off_reads_not_live(tmp_path):
     els = _render("index.html", fx, "testnet.casdesub.net", CALLS, tmp_path)
     assert "not live" in _html(els, "lc-status") and "not live" in _html(els, "lc-targets")
     assert els["la-ladder-wrap"]["hidden"]       # no DEC-CA-0055 record ⇒ no panel
-    assert "lane C" not in _html(els, "v2-split")
+    assert "market fine-tuning" not in _html(els, "v2-split")
     els = _render("index.html", {}, "dashboard.casdesub.net", CALLS, tmp_path)
     assert "not published" in _html(els, "lc-status")
 

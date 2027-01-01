@@ -15,7 +15,8 @@ configuration and signed records win. Protocol rationale is in
 | [MINER_LANE_C_MARKETCAST.md](MINER_LANE_C_MARKETCAST.md) | Lane C brief: the MarketCast fine-tune competition. |
 | [MARKETCAST.md](MARKETCAST.md) | MarketCast step by step: the recipe, gates and verdicts. |
 | [MINER_LANE_D.md](MINER_LANE_D.md) | Lane D brief: open weights. |
-| [LANE_D.md](LANE_D.md) | Lane D in full: forward-only windows, KING_D, the `cascade lane-d` CLI. |
+| [LANE_D.md](LANE_D.md) | Lane D in full: live and public windows, KING_D, the `cascade lane-d` CLI. |
+| [LANE_B_V2.md](LANE_B_V2.md) | Lane B v2 (Track A, `arch`): the judge pod, its images, the combined verdict, deploy and arming (OFF by default). |
 | [INTERFACE.md](INTERFACE.md) | The generator contract (`generate()`, channels, groups, sandbox rules). |
 | [MODEL.md](MODEL.md) | The model the generators train: Cascade MoE Base sizes and recipe. |
 | [DEMO_LOCAL_ITERATE.md](DEMO_LOCAL_ITERATE.md) | An offline loop on the small 17.58M preset and a retired eval pool. |

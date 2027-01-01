@@ -6,11 +6,25 @@ key raises ``KeyError``. :class:`FilesystemStorage` is the adapter CI and the
 walking skeleton use; the private ``cascade-lane-d-vault`` bucket adapter
 (W3a) implements the same four methods.
 
+King publication moves whole checkpoints, so a storage may also offer the two
+optional streaming methods ``put_file(key, path)`` (store the local file
+``path``) and ``get_to(key, fileobj)`` (write the object to ``fileobj`` in
+chunks, ``KeyError`` when absent); :func:`copy_stream` is the one chunked copy
+they share and :data:`STREAM_CHUNK_BYTES` the most it holds in memory.
+
 :func:`fetch_presigned` is the eval pod's only way to read the vault
 (§1.2: presigned GETs only, never a credential on a pod): one size-capped,
 sha256-checked GET of a presigned URL, with no ``Authorization`` header and
 no credential read from the environment. :func:`fetch_presigned_bytes` is the
 same capped GET into memory for small objects of unknown hash (the manifest).
+
+Sealed entries (owner 2026-12-26, :mod:`cascade.shared.entry_crypt`): a miner's
+uploaded files are ciphertext in the vault. The box-side adapters decrypt on
+read (``get`` / ``get_to``: an object with the envelope magic is opened with
+the box's entry key, any other object is passed through unchanged), so every
+reader re-hashes PLAINTEXT against its manifest as before; ``head_bytes``
+reads an object's first stored bytes (its header). On a pod,
+:func:`fetch_presigned` takes the one per-file key the grant carries.
 """
 
 from __future__ import annotations
@@ -24,10 +38,13 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 # FetchError codes (they equal the matching lane D ingest codes).
-FETCH_CODES = ("oversize", "size_mismatch", "digest_mismatch", "fetch_failed")
+FETCH_CODES = ("oversize", "size_mismatch", "digest_mismatch", "fetch_failed", "decrypt_failed")
 # Seconds any single connect/read may block before the GET fails.
 FETCH_TIMEOUT_S = 120.0
 _CHUNK = 1 << 20
+# Bytes per read when a vault or mirror object is streamed: the most a king
+# publication step holds of a checkpoint at once.
+STREAM_CHUNK_BYTES = 8 << 20
 _SCHEMES = ("http", "https")
 
 
@@ -51,6 +68,36 @@ class LaneDStorage(abc.ABC):
         """The object's size in bytes; ``KeyError`` when absent."""
 
 
+def copy_stream(src, dst) -> int:
+    """Copy the binary stream ``src`` into ``dst.write`` in reads of at most
+    :data:`STREAM_CHUNK_BYTES`; returns the bytes copied."""
+    total = 0
+    while True:
+        chunk = src.read(STREAM_CHUNK_BYTES)
+        if not chunk:
+            return total
+        dst.write(chunk)
+        total += len(chunk)
+
+
+def unsealed_get(raw: bytes, entry_key=None) -> bytes:
+    """A stored object's plaintext (passed through when it is not sealed)."""
+    from ..shared.entry_crypt import unseal_bytes
+
+    return unseal_bytes(raw, entry_key)
+
+
+def unsealed_copy(src, fileobj, entry_key=None) -> int:
+    """:func:`copy_stream` through an :class:`~cascade.shared.entry_crypt.
+    UnsealingWriter` (sealed objects decrypted, others passed through)."""
+    from ..shared.entry_crypt import UnsealingWriter
+
+    w = UnsealingWriter(fileobj, entry_key)
+    n = copy_stream(src, w)
+    w.close()
+    return n
+
+
 def check_key(key: str) -> str:
     """A key is a relative ``/``-path with no empty, ``.`` or ``..`` part."""
     if not isinstance(key, str) or not key:
@@ -62,10 +109,13 @@ def check_key(key: str) -> str:
 
 
 class FilesystemStorage(LaneDStorage):
-    """Objects as files under ``root`` (one file per key)."""
+    """Objects as files under ``root`` (one file per key). Reads decrypt a
+    sealed object with ``entry_key`` (an EntryKey; None = the box key from
+    ``$CASCADE_ENTRY_KEY_FILE``, read only when a sealed object is met)."""
 
-    def __init__(self, root: str | os.PathLike):
+    def __init__(self, root: str | os.PathLike, entry_key=None):
         self.root = Path(root)
+        self.entry_key = entry_key
 
     def _path(self, key: str) -> Path:
         return self.root.joinpath(*PurePosixPath(check_key(key)).parts)
@@ -81,7 +131,15 @@ class FilesystemStorage(LaneDStorage):
         p = self._path(key)
         if not p.is_file():
             raise KeyError(key)
-        return p.read_bytes()
+        return unsealed_get(p.read_bytes(), self.entry_key)
+
+    def head_bytes(self, key: str, n: int) -> bytes:
+        """The object's first ``n`` STORED bytes (never decrypted)."""
+        p = self._path(key)
+        if not p.is_file():
+            raise KeyError(key)
+        with open(p, "rb") as f:
+            return f.read(int(n))
 
     def list(self, prefix: str) -> list[str]:
         if not self.root.is_dir():
@@ -100,6 +158,23 @@ class FilesystemStorage(LaneDStorage):
         if not p.is_file():
             raise KeyError(key)
         return p.stat().st_size
+
+    def put_file(self, key: str, path: str | os.PathLike) -> None:
+        """``put`` from the local file ``path``, copied in chunks."""
+        p = self._path(key)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.part-{os.getpid()}")
+        with open(path, "rb") as src, open(tmp, "wb") as dst:
+            copy_stream(src, dst)
+        os.replace(tmp, p)
+
+    def get_to(self, key: str, fileobj) -> None:
+        """``get`` written to ``fileobj`` in chunks; ``KeyError`` when absent."""
+        p = self._path(key)
+        if not p.is_file():
+            raise KeyError(key)
+        with open(p, "rb") as src:
+            unsealed_copy(src, fileobj, self.entry_key)
 
 
 class FetchError(RuntimeError):
@@ -181,11 +256,29 @@ def _check_hex(sha256: str) -> str:
     return s
 
 
+class _Plain:
+    """Hashes and counts the plaintext a sealed fetch writes."""
+
+    def __init__(self, f) -> None:
+        self.f, self.h, self.n = f, hashlib.sha256(), 0
+
+    def write(self, b) -> int:
+        self.h.update(b)
+        self.n += len(b)
+        return self.f.write(b)
+
+
 def fetch_presigned(url: str, dest: str | os.PathLike, *, sha256: str, size: int,
-                    timeout_s: float = FETCH_TIMEOUT_S) -> Path:
+                    timeout_s: float = FETCH_TIMEOUT_S, file_key: bytes | None = None) -> Path:
     """Stream one presigned GET to ``dest`` (parents created); the body must
     be exactly ``size`` bytes hashing to ``sha256``. Raises :class:`FetchError`
-    and then leaves neither ``dest`` nor a partial file behind."""
+    and then leaves neither ``dest`` nor a partial file behind.
+
+    ``file_key`` (a sealed entry's per-file key from the grant): the object
+    is the sealed file, at most ``sealed_size(size)`` bytes, decrypted while
+    it streams; ``size`` / ``sha256`` are then the PLAINTEXT's, and a bad
+    tag, a truncation or an object that is not sealed is ``decrypt_failed``.
+    The key is never logged or written anywhere."""
     want = _check_hex(sha256)
     size = int(size)
     if size < 0:
@@ -194,8 +287,21 @@ def fetch_presigned(url: str, dest: str | os.PathLike, *, sha256: str, size: int
     target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(f".{target.name}.part-{os.getpid()}")
     try:
-        with open(part, "wb") as f:
-            got_sha, got = _stream(url, f.write, max_size=size, timeout_s=timeout_s)
+        if file_key is not None:
+            from ..shared.entry_crypt import EntryCryptError, UnsealingWriter, sealed_size
+
+            with open(part, "wb") as f:
+                plain = _Plain(f)
+                w = UnsealingWriter(plain, bytes(file_key), passthrough=False)
+                try:
+                    _stream(url, w.write, max_size=sealed_size(size), timeout_s=timeout_s)
+                    w.close()
+                except EntryCryptError as e:
+                    raise FetchError("decrypt_failed", f"{_redact(url)}: {e.code}") from None
+            got_sha, got = plain.h.hexdigest(), plain.n
+        else:
+            with open(part, "wb") as f:
+                got_sha, got = _stream(url, f.write, max_size=size, timeout_s=timeout_s)
         if got != size:
             raise FetchError("size_mismatch", f"{got} bytes != {size}")
         if got_sha != want:
@@ -216,4 +322,5 @@ def fetch_presigned_bytes(url: str, *, max_size: int, timeout_s: float = FETCH_T
 
 
 __all__ = ["FETCH_CODES", "FETCH_TIMEOUT_S", "FetchError", "FilesystemStorage", "LaneDStorage",
-           "check_key", "fetch_presigned", "fetch_presigned_bytes"]
+           "STREAM_CHUNK_BYTES", "check_key", "copy_stream", "fetch_presigned",
+           "fetch_presigned_bytes", "unsealed_copy", "unsealed_get"]

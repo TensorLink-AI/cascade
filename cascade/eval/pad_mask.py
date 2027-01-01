@@ -421,6 +421,42 @@ class ObservedMaskWrapper:
     def forecast_quantiles(self, history, horizon):
         return self.forecast_quantiles_batch([history], horizon)
 
+    def forecast_quantiles_joint(self, windows, horizon):
+        """``(B, C, horizon, Q)`` quantiles of ``B`` multichannel ``(C, L)``
+        windows (one ``C`` per call), each forecast JOINTLY: its C channels are
+        one model input on the variate axis, as in training and as lane D
+        scores a ``(C, L)`` window (``lane_d_scorer._forward``). Each channel
+        gets its own observed mask, scaler and leading-pad keys, exactly as
+        :meth:`forecast_quantiles_batch` builds them for a 1-D history; ``C =
+        1`` is that method's arithmetic. The sidecar's ``observed_mask/3``
+        (multivariate benchmarks) calls this; the scoring paths never do."""
+        import torch
+
+        if int(horizon) < 1:
+            raise ValueError("horizon must be positive")
+        ws = [np.asarray(w, dtype=np.float64) for w in windows]
+        if not ws:
+            return np.empty((0, 0, int(horizon), self.cfg.num_quantiles), dtype=np.float64)
+        c = int(ws[0].shape[0]) if ws[0].ndim == 2 else -1
+        if c < 1 or any(w.ndim != 2 or int(w.shape[0]) != c for w in ws):
+            raise ValueError("forecast_quantiles_joint takes (C, L) windows with one C per call; "
+                             f"got shapes {[tuple(w.shape) for w in ws]}")
+        rows = [row for w in ws for row in w]
+        b = len(ws)
+        with torch.no_grad():
+            context, observed = self._prep(rows)
+            pad = torch.as_tensor(leading_pad_points(rows, self.cfg.context_length),
+                                  device=self.device)
+            length = context.shape[-1]
+            params, loc, scale = self._parameters(context.reshape(b, c, length),
+                                                  observed.reshape(b, c, length), int(horizon),
+                                                  pad=pad.reshape(b, c, length))
+            q = self.m.quantiles(params) * scale[..., None, None] + loc[..., None, None]
+        if not torch.isfinite(q).all():
+            raise FloatingPointError("non-finite pyramid quantiles")
+        out = q.reshape(b, c, -1, self.cfg.num_quantiles)[:, :, :int(horizon)]
+        return out.cpu().numpy().astype(np.float64)
+
     def forecast_joint(self, history, horizon, num_samples):
         import torch
 

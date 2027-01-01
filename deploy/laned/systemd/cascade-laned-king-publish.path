@@ -1,7 +1,10 @@
 # TEMPLATE: start cascade-laned-king-publish.service when the validator's
 # settlement step writes a publish request (a crowning settled). The path is
-# the default LANED_STATE dir + lane_d_publish_requests (systemd path units
-# take no environment file: edit it with LANED_STATE).
+# the default LANED_STATE dir + lane_d_publish_requests. systemd path units
+# take no environment file: when LANED_STATE is not the default, PathChanged
+# must be edited to dirname(LANED_STATE)/lane_d_publish_requests. The
+# cascade-laned-king-check job (--path-unit) fails while the installed copy of
+# this unit watches any other folder.
 
 [Unit]
 Description=cascade lane D king publication on a new crowning

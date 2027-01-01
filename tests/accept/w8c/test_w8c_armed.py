@@ -39,6 +39,26 @@ def _ctx(rig) -> dict:
     return {c["digest"]: c["context"] for c in rig.eval_host.calls}
 
 
+class _ContextBench(h.w8b.BenchHost):
+    """W8b's bench pod recording the settlement's context map
+    (``set_contexts``: every needed digest at its effective context, the
+    gate's sweep contexts). Owner 2026-12-01: a digest nobody duels is in the
+    map but not forecast."""
+
+    contexts: dict | None = None
+
+    def set_contexts(self, contexts):
+        self.contexts = dict(contexts)
+
+
+def _mapped(rig) -> _ContextBench:
+    """Give ``rig`` a :class:`_ContextBench`; returns it (read its
+    ``contexts`` after a settlement)."""
+    rig.bench_host = _ContextBench(rig.fx["house"]["digest"])
+    rig.source = rig.build()
+    return rig.bench_host
+
+
 # ── the record ──────────────────────────────────────────────────────────────
 
 
@@ -150,12 +170,15 @@ def test_no_armed_variant_at_or_below_the_declared_context_is_not_forecast(tmp_p
     fx = h.w8b.fixture(tmp_path)
     rig = h.Rig(tmp_path, fx=fx, entries=[dict(fx["entry"], context=4096)])
     rig.readiness.data = h.readiness_doc(armed=(8192, 16384))
+    bench = _mapped(rig)
     got = rig.source(h.B1)
     assert got.armed["armed_contexts"] == [8192, 16384]
     ctx = _ctx(rig)
     assert fx["x"] not in ctx, \
         f"declared 4096, armed (8192, 16384): the entry is not forecast (got {ctx.get(fx['x'])})"
-    assert ctx[fx["house"]["digest"]] == 8192, "the house keeps its rule: the lowest armed"
+    assert fx["x"] not in bench.contexts
+    assert bench.contexts[fx["house"]["digest"]] == 8192, \
+        "the house keeps its rule: the lowest armed"
     assert [e["context"] for e in got.entries] == [4096], \
         "the entry is still listed with its declared context (settle_lane_d skips it)"
     assert fx["x"] not in got.forecasts
@@ -183,19 +206,21 @@ def test_open_entries_and_king_d_follow_the_armed_set(tmp_path):
     its declared context; the settlement skips it ``context_below_armed``).
     At B3 with 4096 armed again X runs at 4096."""
     rig = h.Rig(tmp_path)
+    bench = _mapped(rig)
     rig.step()(h.B1)
     assert int(json.loads(rig.state_path.read_text(encoding="utf-8"))
                ["entries"][rig.fx["x"]]["context"]) == 4096
     rig.readiness.data = h.readiness_doc(armed=(8192,))
     rig.eval_host.calls.clear()
     rig.source(h.B2)
-    ctx = _ctx(rig)
+    ctx = bench.contexts
     assert ctx[rig.fx["house"]["digest"]] == 8192
     assert rig.fx["x"] not in ctx, f"X (declared 4096) runs at {ctx.get(rig.fx['x'])}"
+    assert rig.fx["x"] not in _ctx(rig), "X (declared 4096) is not forecast"
     rig.readiness.data = h.readiness_doc(armed=(4096, 8192))
     rig.eval_host.calls.clear()
     rig.source(h.B3)
-    assert _ctx(rig)[rig.fx["x"]] == 4096
+    assert bench.contexts[rig.fx["x"]] == 4096
 
 
 def test_eval_host_is_told_the_armed_set_before_any_forecast(tmp_path):

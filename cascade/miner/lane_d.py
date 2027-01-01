@@ -15,7 +15,10 @@ D14) and the repo's own ``model.py`` / ``forecast_wrapper.py`` bytes.
   with your hotkey (``POST /v1/lane-d/submit``), then upload every file
   straight to the vault through the grants the intake returns, on the one
   upload path ``decisions/STORAGE-LANE-D.md`` chose. Nothing transits the
-  operator's box; no grant is ever printed or logged. Commits nothing.
+  operator's box; no grant is ever printed or logged. Commits nothing. Every
+  file is first encrypted to the validator's entry key (``[lane_d_ops]
+  entry_pubkey``, :mod:`cascade.miner.entry_key`; owner 2026-12-26): the vault
+  holds ciphertext only, and the digest stays over your plaintext files.
 * ``ready <intake> --digest D --context C --licence L --attest`` — attest the
   open licence (B13, ``POST /v1/lane-d/ready``), then commit the returned
   ``commit_payload`` on chain with an immediate reveal (D43:
@@ -26,6 +29,16 @@ D14) and the repo's own ``model.py`` / ``forecast_wrapper.py`` bytes.
   local checkpoint offline with the validators' own lane D code (draw,
   ``score_window``, ``judge_cohort``, the crown bar); directional, submits
   nothing (``cascade.miner.lane_d_preview``, loaded at call time).
+* ``example --out DIR [--candidate CKPT --context C]`` — download the public
+  example round (real evaluation windows with the king's score on each,
+  every file checked against a pinned sha256) and judge a checkpoint on it
+  by the settlement rule; needs no king checkpoint, submits nothing
+  (``cascade.miner.lane_d_example``, loaded at call time).
+* ``pull-king [--digest D] [--out DIR]`` — download the current lane D king
+  (or a prior one) from the Hippius registry, anonymously, after verifying
+  the signed ``champions/lane_d/index.json`` against ``[manifest]
+  validator_hotkey`` and every file against the signed digest; read-only
+  (``cascade.miner.lane_d_pull_king``, loaded at call time).
 
 No flag takes a credential or a URL to a grant (§1.2). The hotkey signs; the
 coldkey is never opened. The lane D intake and ingest helpers are loaded at
@@ -121,12 +134,19 @@ def _chain_args(p: argparse.ArgumentParser) -> None:
 
 LANE_D_EPILOG = """\
 examples (one dedicated hotkey; BF16 weights; MIT is the only licence):
-  cascade lane-d test ./trained-ckpt --king ./king --context 16384 --pool-dir ./pool_d --device cuda
+  cascade lane-d example-round --out ./example-round --candidate ./trained-ckpt --context 4096 --device cuda
+  cascade lane-d pull-king --out ./king
+  cascade lane-d test ./trained-ckpt --king ./king --king-context 16384 --context 16384 --pool-dir ./pool_d --device cuda
   cascade lane-d export ./trained-ckpt --out ./entry
   cascade lane-d verify ./entry
   cascade lane-d submit https://submissions.cascadesub.net ./entry --context 16384 --wallet-name W --wallet-hotkey H
   cascade lane-d ready https://submissions.cascadesub.net --digest D --context 16384 --licence MIT --attest --wallet-name W --wallet-hotkey H
   cascade lane-d status https://submissions.cascadesub.net --hotkey SS58
+longer contexts: --context takes any [lane_d] contexts value (up to 131072), e.g.
+  cascade lane-d submit https://submissions.cascadesub.net ./entry --context 32768 --wallet-name W --wallet-hotkey H
+  cascade lane-d test ./trained-ckpt --king ./king --context 32768 --armed-contexts 4096,8192,16384 --pool-dir ./pool_d
+  An entry is scored at the highest ARMED context at or below the one it declares, so a
+  32768 entry is scored at 16384 until 32768 arms (each signed report lists `armed_contexts`).
 rules: `cascade rules d` prints the live [lane_d] values (contexts, bar, caps);
 guide: docs/MINER_LANE_D.md (competition brief), docs/LANE_D.md (mechanics)."""
 
@@ -185,6 +205,12 @@ def add_lane_d(sub: argparse._SubParsersAction) -> None:
     # `lane-d test`: the offline preview, loaded at call time (W9 invariant 12:
     # it imports the validators' lane D scoring code).
     importlib.import_module("cascade.miner.lane_d_preview").add_lane_d_test(lsub)
+    # `lane-d example-round`: the public example round (download, verify, score),
+    # loaded at call time for the same reason.
+    importlib.import_module("cascade.miner.lane_d_example").add_lane_d_example(lsub)
+    # `lane-d pull-king`: the current (or a prior) king from the Hippius
+    # registry, checked against the signed index; loaded at call time too.
+    importlib.import_module("cascade.miner.lane_d_pull_king").add_lane_d_pull_king(lsub)
 
 
 def _run(args: argparse.Namespace, body) -> int:
@@ -267,10 +293,12 @@ def transport_ok(url: str) -> bool:
     return scheme == "https" or (scheme == "http" and _loopback(url))
 
 
-def check_grants(grants, manifest_files: dict) -> dict[str, list[dict]]:
+def check_grants(grants, manifest_files: dict,
+                 sizes: dict[str, int] | None = None) -> dict[str, list[dict]]:
     """The submit answer's grants, checked before any byte is sent: exactly
     the manifest's files; each file's PUTs cover ``[0, size)`` contiguously
-    in order; every URL https (or http to loopback). Returns
+    in order (``sizes``: the sealed sizes the upload sends; default the
+    manifest's); every URL https (or http to loopback). Returns
     ``{name: [request, ...]}``."""
     files = grants.get("files") if isinstance(grants, dict) else None
     if not isinstance(files, dict) or set(files) != set(manifest_files):
@@ -278,7 +306,7 @@ def check_grants(grants, manifest_files: dict) -> dict[str, list[dict]]:
                                          "files; nothing uploaded")
     plan: dict[str, list[dict]] = {}
     for name in sorted(manifest_files):
-        size = int(manifest_files[name]["size"])
+        size = int(sizes[name] if sizes is not None else manifest_files[name]["size"])
         reqs = files[name].get("requests") if isinstance(files[name], dict) else None
         if not isinstance(reqs, list):
             raise LaneDFailure("bad_grants", f"{name}: the grant has no request list; "
@@ -401,6 +429,18 @@ def upload(directory: Path, plan: dict[str, list[dict]]) -> int:
                     body.close()
             sent += r["length"]
     return sent
+
+
+def check_sealed_answer(answer: dict, public: bytes, sealed_sizes: dict) -> None:
+    """The intake took the upload as sealed to OUR pinned key, at the sizes
+    we send (else nothing is uploaded)."""
+    crypt = importlib.import_module("cascade.shared.entry_crypt")
+    sealed = answer.get("sealed") if isinstance(answer, dict) else None
+    if not isinstance(sealed, dict) or sealed.get("key_id") != crypt.key_id(public) \
+            or sealed.get("files") != dict(sealed_sizes):
+        raise LaneDFailure("sealed_upload_not_granted",
+                           "the intake did not grant an encrypted upload to the pinned entry "
+                           "key; nothing uploaded (update the CLI: `git pull`)")
 
 
 # ── signing ──────────────────────────────────────────────────────────────────
@@ -572,19 +612,51 @@ def _submit(args, out) -> int:
     body = helpers.canonical_manifest(manifest)
     digest = helpers.manifest_digest(manifest)
     chosen = _service().UPLOAD_PATH
+    entry_key = importlib.import_module("cascade.miner.entry_key")
+    crypt = importlib.import_module("cascade.shared.entry_crypt")
+    try:
+        public = entry_key.pinned_public_key_or_none(cfg)
+    except entry_key.EntryKeyFailure as f:
+        raise LaneDFailure(f.code, f.message, f.exit_code) from None
     hotkey = _hotkey(_chain_client(cfg, args))
-    headers = {**signed_headers("submit", hotkey, digest, context, body),
-               "X-Upload-Path": chosen}
-    answer = intake_call(base + SUBMIT_ROUTE, method="POST", headers=headers, body=body)
-    if answer.get("upload_path") != chosen:
-        raise LaneDFailure("upload_path_not_offered",
-                           f"the intake answered for upload path "
-                           f"{str(answer.get('upload_path'))[:40]!r}; this CLI uploads only "
-                           f"{chosen!r} (decisions/STORAGE-LANE-D.md); nothing uploaded")
-    plan = check_grants(answer.get("grants"), manifest["files"])
-    sent = upload(d, plan)
+    if public is None:
+        # no key pinned yet (before the switch-over): a plaintext upload
+        headers = {**signed_headers("submit", hotkey, digest, context, body),
+                   "X-Upload-Path": chosen}
+        answer = intake_call(base + SUBMIT_ROUTE, method="POST", headers=headers, body=body)
+        if answer.get("upload_path") != chosen:
+            raise LaneDFailure("upload_path_not_offered",
+                               f"the intake answered for upload path "
+                               f"{str(answer.get('upload_path'))[:40]!r}; this CLI uploads only "
+                               f"{chosen!r} (decisions/STORAGE-LANE-D.md); nothing uploaded")
+        plan = check_grants(answer.get("grants"), manifest["files"])
+        sent = upload(d, plan)
+        out.result(digest=digest, hotkey=hotkey.ss58_address, context=context,
+                   upload_path=chosen, uploaded_bytes=sent, encrypted_to=None)
+        out.info(f"uploaded {sent} bytes (unencrypted: this chain.toml pins no entry key yet) "
+                 f"for entry {digest}; next, attest the licence and commit:\n"
+                 f"  cascade lane-d ready {base} --digest {digest} --context {context} "
+                 "--licence MIT --attest ...")
+        return OK
+    # owner 2026-12-26: every file is sealed to the validator's entry key
+    # before a byte leaves this machine (staged beside the entry, removed after)
+    staging, sealed_sizes = entry_key.seal_entry(d, manifest["files"], public)
+    try:
+        headers = {**signed_headers("submit", hotkey, digest, context, body),
+                   "X-Upload-Path": chosen, crypt.UPLOAD_HEADER: crypt.header_value(public)}
+        answer = intake_call(base + SUBMIT_ROUTE, method="POST", headers=headers, body=body)
+        if answer.get("upload_path") != chosen:
+            raise LaneDFailure("upload_path_not_offered",
+                               f"the intake answered for upload path "
+                               f"{str(answer.get('upload_path'))[:40]!r}; this CLI uploads only "
+                               f"{chosen!r} (decisions/STORAGE-LANE-D.md); nothing uploaded")
+        check_sealed_answer(answer, public, sealed_sizes)
+        plan = check_grants(answer.get("grants"), manifest["files"], sizes=sealed_sizes)
+        sent = upload(staging, plan)
+    finally:
+        entry_key.drop_staging(staging)
     out.result(digest=digest, hotkey=hotkey.ss58_address, context=context,
-               upload_path=chosen, uploaded_bytes=sent)
+               upload_path=chosen, uploaded_bytes=sent, encrypted_to=crypt.key_id(public))
     out.info(f"uploaded {sent} bytes for entry {digest}; next, attest the licence and commit:\n"
              f"  cascade lane-d ready {base} --digest {digest} --context {context} "
              "--licence MIT --attest ...")

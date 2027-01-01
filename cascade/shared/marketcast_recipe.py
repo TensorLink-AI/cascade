@@ -32,7 +32,14 @@ Recipe keys (all required at the top level):
 * ``optimizer``         ``lr`` (0, max_lr], ``schedule``, ``warmup_fraction``
                         [0, 0.2], ``steps`` [1, max_steps], ``batch``
                         [1, max_batch], ``weight_decay`` [0, 1], ``clip`` (0, 10],
-                        optional ``ema_decay`` 0 or [0.9, 1);
+                        optional ``ema_decay`` 0 or [0.9, 1), optional
+                        ``accum_steps`` 1..16 (default 1: each optimizer step
+                        accumulates that many independently drawn batches —
+                        each its own suite / horizon — before one clip + step),
+                        optional ``decay_to`` "zero" (default) | "base"
+                        (decoupled weight decay pulls the trained weights
+                        toward the leg's starting weights instead of 0; LoRA
+                        adapters still decay to 0);
 * ``trainable``         ``scope`` full | last_n_blocks (+ ``n_blocks`` 1..12) |
                         frozen_embeddings | lora (+ ``lora_rank`` 1..max_lora_rank);
 * ``synthetic_fraction`` [0, max_synthetic_fraction]; at 1 (pure synthetic) ``data.assets``
@@ -60,15 +67,29 @@ from .config.lane_c import RECIPE_SCHEDULES, check_target
 from .config.marketcast import TIMESTRAL_BLOCKS, TIMESTRAL_PATCH, TRAINABLE_SCOPES
 
 MARKETCAST_RECIPE_FILE = "marketcast.json"
+# DEC-CA-0069: an optional root train.py — the miner's training hooks, run
+# only in the sealed train-hook child (cascade.trainer.train_hook). The file
+# itself is the opt-in (no marketcast.json key); every hook is optional.
+TRAIN_HOOK_FILE = "train.py"
+TRAIN_HOOK_FUNCTIONS = ("param_groups", "optimizer", "mask", "forward", "loss", "on_step",
+                        "on_end")
+TRAIN_HOOK_MAX_BYTES = 256 * 1024
 TOP_KEYS = ("target", "data", "context_length", "horizon_mix", "covariates", "augmentations",
             "objective", "optimizer", "trainable", "synthetic_fraction", "leg_hours", "init",
-            "synthetic_channels")
-TOP_REQUIRED = TOP_KEYS[:-3]
+            "synthetic_channels", "eval_context")
+TOP_REQUIRED = TOP_KEYS[:-4]
 DATA_KEYS = ("assets", "class_weights", "frequencies", "start", "end")
 OBJECTIVE_KEYS = ("suite_weights", "quantile_weights", "coverage_penalty")
 OPTIMIZER_KEYS = ("lr", "schedule", "warmup_fraction", "steps", "batch", "weight_decay", "clip",
-                  "ema_decay")
-OPTIMIZER_REQUIRED = OPTIMIZER_KEYS[:-1]
+                  "ema_decay", "accum_steps", "decay_to")
+OPTIMIZER_REQUIRED = OPTIMIZER_KEYS[:-3]
+MAX_ACCUM_STEPS = 16
+DECAY_TARGETS = ("zero", "base")
+# recipe fields whose default value is left out of every recipe record
+# (digest, marketcast_meta.json, round files): recipes that do not use them
+# keep their bytes
+RECIPE_OMIT_DEFAULTS = {"synthetic_channels": (), "eval_context": (), "accum_steps": 1,
+                        "decay_to": "zero"}
 AUG_KEYS = ("name", "p", "params")
 TRAINABLE_KEYS = ("scope", "n_blocks", "lora_rank")
 MAX_AUGMENTATIONS = 8
@@ -113,6 +134,31 @@ class MarketCastRecipe:
     # the row names of each generator (C, L) array: "target" first, then past
     # covariates and "time"; () = rows are separate target series
     synthetic_channels: tuple[str, ...] = ()
+    # owner 2026-12-11: the fine-tune's OWN eval context per bar frequency
+    # (``{"4h": 1024, ...}``, each in [TIMESTRAL_PATCH, [marketcast]
+    # eval_context_length]). The validator feeds this fine-tune only the
+    # last n points of each window at that bar (and its covariate rows
+    # alike); windows, the base and every satellite check stay at the full
+    # eval_context_length. () = the full context everywhere.
+    eval_context: tuple[tuple[str, int], ...] = ()
+    # owner 2026-12-12: optimizer steps accumulate this many sampler batches
+    accum_steps: int = 1
+    # owner 2026-12-12: decoupled weight decay toward "zero" or the leg's
+    # starting weights ("base")
+    decay_to: str = "zero"
+
+
+def recipe_record(recipe: MarketCastRecipe) -> dict:
+    """The recipe as a plain dict for records (digest, meta, round files):
+    :data:`RECIPE_OMIT_DEFAULTS` fields at their default (or empty) are left
+    out, so a recipe that does not use them keeps its bytes."""
+    from dataclasses import asdict
+
+    d = asdict(recipe)
+    for k, dv in RECIPE_OMIT_DEFAULTS.items():
+        if k in d and (not d[k] or d[k] == dv):
+            d.pop(k)
+    return d
 
 
 def _obj(v: Any, where: str, keys: tuple[str, ...], required: tuple[str, ...]) -> dict:
@@ -308,6 +354,11 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
     if ema != 0.0 and not 0.9 <= ema < 1.0:
         raise ValueError(f"marketcast recipe optimizer.ema_decay {ema} must be 0 (off) or "
                          "in [0.9, 1)")
+    accum = _i(op.get("accum_steps", 1), "optimizer.accum_steps", 1, MAX_ACCUM_STEPS)
+    decay_to = op.get("decay_to", "zero")
+    if decay_to not in DECAY_TARGETS:
+        raise ValueError(f"marketcast recipe optimizer.decay_to {decay_to!r} must be one of "
+                         f"{DECAY_TARGETS}")
 
     tr = _obj(top["trainable"], "trainable", TRAINABLE_KEYS, ("scope",))
     scope = tr["scope"]
@@ -341,6 +392,7 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
                         ("target", "time", *(c for c in covs if c in PAST_COVARIATES)))
         if not chans or chans[0] != "target":
             raise ValueError('marketcast recipe synthetic_channels must start with "target"')
+    ectx = _eval_context(top.get("eval_context"), cfg)
     leg_hours = 0.0
     if top.get("leg_hours") is not None:
         leg_hours = _f(top["leg_hours"], "leg_hours", 0.0, float(cfg.max_leg_hours),
@@ -355,8 +407,42 @@ def parse_marketcast_recipe(obj: Any, cfg: Any, *, target: str | None = None,
         lr=lr, schedule=str(sched), warmup_fraction=wf, steps=steps, batch=batch,
         weight_decay=wd, clip=clip, ema_decay=ema, scope=str(scope), n_blocks=n_blocks,
         lora_rank=lora_rank, synthetic_fraction=syn, leg_hours=leg_hours, init=init,
-        synthetic_channels=chans,
+        synthetic_channels=chans, eval_context=ectx, accum_steps=accum, decay_to=str(decay_to),
     )
+
+
+def _eval_context(v: Any, cfg: Any) -> tuple[tuple[str, int], ...]:
+    """The recipe's ``eval_context`` (``None`` / ``{}`` = none), sorted."""
+    if v is None:
+        return ()
+    if not isinstance(v, dict):
+        raise ValueError("marketcast recipe eval_context must be an object {frequency: steps}")
+    freqs = tuple(sorted({f for fs in cfg.frequencies_map.values() for f in fs}))
+    bad = sorted(k for k in v if k not in freqs)
+    if bad:
+        raise ValueError(f"marketcast recipe eval_context frequencies {bad} are not enabled "
+                         f"(enabled {list(freqs)})")
+    hi = int(getattr(cfg, "eval_context_length", 0) or 0)
+    return tuple(sorted((str(k), _i(n, f"eval_context.{k}", int(TIMESTRAL_PATCH), hi))
+                        for k, n in v.items()))
+
+
+def eval_context_map(meta: Any, cfg: Any) -> dict[int, int]:
+    """``{bar minutes: steps}`` a fine-tune's ``marketcast_meta.json``
+    declares (its recipe's ``eval_context``); ``{}`` for none. Raises
+    ``ValueError`` for a malformed one (the miner's fault)."""
+    from .config.marketcast import duration_minutes
+
+    rec = meta.get("recipe") if isinstance(meta, dict) else None
+    raw = rec.get("eval_context") if isinstance(rec, dict) else None
+    if raw in (None, [], {}, ()):
+        return {}
+    pairs = raw.items() if isinstance(raw, dict) else raw
+    try:
+        d = {str(k): n for k, n in pairs}
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"marketcast_meta.json eval_context is malformed: {raw!r}") from e
+    return {duration_minutes(k): n for k, n in _eval_context(d, cfg)}
 
 
 # ── the fine-tune's marketcast_meta.json (harvest + validator, one rule) ────
@@ -388,6 +474,10 @@ def meta_problem(meta: Any, cfg: Any, *, size: int | None = None) -> str:
     if not t.startswith("mkt:") or t.split(":", 1)[1] not in tuple(
             getattr(cfg, "target_names", cfg.suites)):
         return f"marketcast_meta.json target {t!r} is not an enabled MarketCast suite"
+    try:
+        eval_context_map(meta, cfg)
+    except ValueError as e:
+        return str(e)
     return covariates_problem(meta["covariates"], cfg)
 
 
@@ -407,5 +497,59 @@ def covariates_problem(names: Any, cfg: Any) -> str:
     return ""
 
 
-__all__ = ["MARKETCAST_RECIPE_FILE", "META_MAX_BYTES", "MarketCastRecipe", "covariates_problem",
-           "meta_problem", "parse_marketcast_recipe"]
+def train_py_problem(source: bytes | str) -> str:
+    """Why a recipe tree's ``train.py`` is refused ("" = fine), checked
+    statically (parsed with :mod:`ast`, NEVER executed): at most
+    :data:`TRAIN_HOOK_MAX_BYTES`, UTF-8, it must parse, and it must define at
+    least one of the DEC-CA-0069 hooks (:data:`TRAIN_HOOK_FUNCTIONS`) at
+    module level — a ``train.py`` that defines none would be silently
+    ignored, so it is refused instead."""
+    import ast
+
+    raw = source.encode("utf-8") if isinstance(source, str) else bytes(source)
+    if len(raw) > TRAIN_HOOK_MAX_BYTES:
+        return f"{TRAIN_HOOK_FILE} is {len(raw)} bytes > {TRAIN_HOOK_MAX_BYTES}"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"{TRAIN_HOOK_FILE} is not UTF-8"
+    try:
+        tree = ast.parse(text, filename=TRAIN_HOOK_FILE)
+    except (SyntaxError, ValueError) as e:
+        return f"{TRAIN_HOOK_FILE} does not parse: {e}"
+    names = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for n in tree.body:
+        if isinstance(n, ast.Assign):
+            names.update(t.id for t in n.targets if isinstance(t, ast.Name))
+    if not names & set(TRAIN_HOOK_FUNCTIONS):
+        return (f"{TRAIN_HOOK_FILE} defines none of the train hooks "
+                f"{list(TRAIN_HOOK_FUNCTIONS)} at module level")
+    return ""
+
+
+def _tuplify(v: Any) -> Any:
+    return tuple(_tuplify(x) for x in v) if isinstance(v, list) else v
+
+
+def dataclass_to_json(obj: Any) -> str:
+    """A frozen config / recipe dataclass of plain values and (nested)
+    tuples as JSON — the pickle-free way the trusted parent hands the
+    train-hook child its exact :class:`MarketCastRecipe` and
+    ``MarketCastConfig`` (:func:`dataclass_from_json` rebuilds it equal)."""
+    from dataclasses import asdict
+
+    return json.dumps(asdict(obj), sort_keys=True)
+
+
+def dataclass_from_json(cls: Any, text: str) -> Any:
+    d = json.loads(text)
+    if not isinstance(d, dict):
+        raise ValueError(f"{cls.__name__}: not a JSON object")
+    return cls(**{k: _tuplify(v) for k, v in d.items()})
+
+
+__all__ = ["DECAY_TARGETS", "MARKETCAST_RECIPE_FILE", "MAX_ACCUM_STEPS", "META_MAX_BYTES",
+           "MarketCastRecipe", "RECIPE_OMIT_DEFAULTS", "TRAIN_HOOK_FILE",
+           "TRAIN_HOOK_FUNCTIONS", "TRAIN_HOOK_MAX_BYTES", "covariates_problem",
+           "dataclass_from_json", "dataclass_to_json", "eval_context_map",
+           "meta_problem", "parse_marketcast_recipe", "recipe_record", "train_py_problem"]

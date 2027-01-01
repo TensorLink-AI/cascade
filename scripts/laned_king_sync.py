@@ -8,7 +8,8 @@ It reads the public signed index (``champions/lane_d/index.json`` in the
 hotkey (``[manifest] validator_hotkey``) and writes
 ``champions/lane_d/index.json`` plus ``champions/lane_d/<digest>/
 {PROVENANCE.json, MODEL_CARD.md}`` through
-:func:`cascade.lane_d.publish.sync_cards`. No weights land in git, and the
+:func:`cascade.lane_d.publish.sync_cards`. The cards name the mirrors of
+``[lane_d_ops] king_mirrors`` (default: the Hippius Hub only). No weights land in git, and the
 script holds no storage or HF credential: the index is public-read.
 
 Nothing published yet (HTTP 404: lane D unarmed or no king crowned) is a
@@ -95,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         url = index_url(cfg)
+        from cascade.shared.config.lane_d_ops import lane_d_ops_config
+
+        mirrors = lane_d_ops_config(cfg).king_mirrors
     except ValueError as e:
         print(f"laned-king-sync: {e}", file=sys.stderr)
         return 2
@@ -107,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"laned-king-sync: no lane D index published at {url}; nothing to sync")
         return 0
     try:
-        written = sync_cards(args.repo_root, index, signer)
+        written = sync_cards(args.repo_root, index, signer, king_mirrors=mirrors)
     except PublishError as e:
         print(f"laned-king-sync: refused: {e}", file=sys.stderr)
         return 1

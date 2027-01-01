@@ -3,8 +3,8 @@ name: laned-king-sync
 # Copies the signed lane D index (champions/lane_d/index.json) into the repo
 # and writes one card pair per king: champions/lane_d/<digest>/
 # {PROVENANCE.json, MODEL_CARD.md} (LANE_D_PLAN §11.1, W13). No weights in
-# git: the checkpoints live on the Hippius Hub, the R2 public mirror and the
-# HF dataset tensorlink-dev/cascade-lane-d-kings.
+# git: the checkpoints live on the mirrors of [lane_d_ops] king_mirrors (owner
+# 2026-12-01: the Hippius Hub only by default).
 #
 # scripts/laned_king_sync.py reads the public index, verifies it under the
 # pinned [manifest] validator_hotkey and writes through

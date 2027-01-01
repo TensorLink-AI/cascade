@@ -822,6 +822,11 @@ max_leg_seconds          = 4500    # TESTNET-FAST (2026-11-24): 54000 (1 h x 1.2
 guard_factor             = 1.25
 tau_anchor_public        = 0.0
 tau_anchor_domain        = 0.0
+# Owner 2026-12-01 (trainer-only, release-only): lane B funded legs' own
+# worker image + its code fingerprint, both or neither; absent = the epoch
+# image. See chain.toml [lane_b] pod_image for the full rule.
+# pod_image                = ""
+# worker_code_fingerprint  = ""
 
 
 [lane_c]
@@ -974,6 +979,10 @@ eval_host          = ""                               # set on the deployment (t
 queue_max_inflight = 1                                # forecast jobs in flight on the eval host
 queue_max_pending  = 64                               # intake backpressure (advisory)
 queue_poll_seconds = 60                               # ready-queue poll interval
+# Owner 2026-12-26: lane B / lane D uploads are sealed to this X25519 PUBLIC key
+# (cascade/shared/entry_crypt.py); "" = none: the intakes take no new upload.
+entry_pubkey            = ""                          # TESTNET: its own key, set on the deployment
+allow_plaintext_uploads = false                       # main-only emergency knob
 
 # ── Lane D: open weights (LANE_D_PLAN §1, §14.2; DEC-CA-0062) — SHIPPED OFF ──
 # from_block = 0: never active, no digest/receipt/weight moves (invariant 1).
@@ -1074,6 +1083,7 @@ eval_context_length = 32768                     # owner 2026-11-21: UP TO 32k co
 # horizon drawn from the embargo by the round block's hash (as chain.toml).
 embargo_eval_days  = 14                         # TESTNET-FAST (2026-11-24): 28 (floor: the 7-day 4hx42 / 1dx7 paths need a span >= 2 x 7 d)
 backtest_windows_per_cell = 4                   # TESTNET-FAST (2026-11-24): 48
+backtest_pick      = "draw"                     # "draw" | "newest" (owner 2026-11-29, as chain.toml)
 # A 1 h wait leaves no forward span (300 x 12 s - start_margin < 2 x 1 h), so the
 # testnet verdict is embargo-draw only; forward scoring returns with a wait of
 # >= 600 blocks and start_margin_seconds = 0 (1mx60).

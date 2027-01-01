@@ -44,15 +44,18 @@ def _obs():
 
 def test_method_is_bumped_and_v1_stays_reproducible():
     obs = load_observed()
-    assert obs.METHOD == "observed_mask/2"
-    assert set(obs.METHODS) == {"observed_mask/2", "observed_mask/1", "impute/0"}
+    # observed_mask/3 (multivariate, owner 2026-11-30) keeps observed_mask/2
+    # reproducible exactly as /2 kept /1
+    assert obs.METHOD == "observed_mask/3"
+    assert set(obs.METHODS) == {"observed_mask/3", "observed_mask/2", "observed_mask/1",
+                                "impute/0"}
     from cascade.eval import benchmarks as B
 
-    assert B.BENCH_METHOD == "observed_mask/2"
+    assert B.BENCH_METHOD == "observed_mask/3"
     assert set(B.BENCH_METHODS) == set(obs.METHODS)
     assert B.bench_method_arg("observed_mask/1") == ["--bench-method", "observed_mask/1"]
     cli = (SIDECAR / "cli.py").read_text()
-    assert '"observed_mask/2", "observed_mask/1", "impute/0"' in cli
+    assert '"observed_mask/3", "observed_mask/2", "observed_mask/1", "impute/0"' in cli
 
 
 def test_padding_mask_is_leading_padding_only_never_gaps_or_missing():

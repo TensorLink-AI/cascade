@@ -37,6 +37,9 @@ PLAN_TABLE = {
     "ld_public_index": "alert", "ld_bench": "alert",
     # rev6.18 B5/B7 (F5): the signed scoring host (not a pay-stopping check).
     "ld_host": "alert",
+    # owner 2026-12-29 ~13:00 (the duel rule): our own decode of the encoded
+    # public rows (the verdict itself is re-derived under ld_cohort)
+    "ld_disguise": "alert",
 }
 
 

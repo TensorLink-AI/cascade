@@ -18,7 +18,8 @@ box (validator, trainer, intake) OOM-killed the validator at 04:39 and 05:41,
   1. loads each pin from its own copy `<eval_pool_root>/<snapshot>/` and
      re-hashes it against the pin;
   2. cuts the windows with the box's own function (`pinned_windows`);
-  3. forecasts every needed digest with the box's own function
+  3. forecasts every digest the settlement duels (owner 2026-12-01, see
+     below) with the box's own function
      (`forecast_windows`) on its prefetch cache, with the same history cut,
      grant and contract as a `forecast` request;
   4. runs the pool phase of `settle_lane_d` (`lane_d._judge_pools`, the
@@ -85,3 +86,19 @@ digest's presigned GET grant. The host refuses a pin it does not hold
 (`pool_digest_mismatch`). `HOST_MODULES["settle"]` is `forecast`'s.
 
 No chain, storage, pod, torch or real key is used in these tests.
+
+## Only the duelled digests are forecast (owner 2026-12-01)
+
+Settlement 9624600 spent 30+ min on the eval host forecasting seven
+checkpoints, public then live, most of them never judged. The inputs source
+now runs the settlement's own selection first (`lane_d.judged_digests`: the
+same `_choose` step `_judge_pools` runs, on a copy of the state) and asks the
+eval host for the queue's duelled members plus KING_D (and the house
+challenger when its cohort runs). A held gate candidate, a lost or closed
+entry, an entry before its judging start or below the armed contexts is not
+forecast; with nobody duelled no live forecast is asked and the gate still
+runs. The public half keeps KING_D (its reply carries the read-time drops the
+signed public record names). The bench host's context map stays the whole
+need. `test_w_offbox_judged_only` checks the asks and that the report, state
+and published bytes equal asking every needed digest, in-process and
+offloaded, on a fixture with a held, a lost and a before-delay entry.

@@ -11,6 +11,12 @@ step, in order:
    thread's client);
 3. with W-S1 armed for the boundary's era, the era-start block hash and the
    era's sentinel drawn from it;
+3a. owner 2026-12-01 (timing only): when the boundary has held gate
+   candidates and a bench host, their gate sweep (with KING_D and the house)
+   starts on a background thread in the boundary's bench session, beside
+   the eval host's scoring; the gate in 6 adopts those rows only where the
+   suites and contexts match (``SweepSession.prefetch``), so the signed
+   report is the sequential one, byte for byte;
 4. the last published lane D receipt (``RECEIPT_LATEST_KEY``), which binds
    the local state (``expect_prior_sha256``, W7c);
 5. the settlement inputs (``inputs(boundary)``: pool snapshots, revealed
@@ -25,7 +31,15 @@ step, in order:
    (``lane_d_publish_requests/<boundary>.json``, with the sentinel record):
    the king-publish ops job copies the king to the mirrors and re-signs the
    index; nothing heavy runs here and a failure never withholds pay;
-10. ``status/lane_d.json`` (W17, which embeds the W-S3 sentinel board).
+10. ``status/lane_d.json`` (W17, which embeds the W-S3 sentinel board, and
+    the stored full public bench of KING_D and the prior kings);
+11. with a ``king_bench`` wired (the main validator), a miner KING_D without
+    a stored full bench is handed to
+    :meth:`~cascade.validator.lane_d_king_bench.KingBench.schedule`: one
+    display-only sweep of its next missing public suite (gift, boom, time,
+    fev; one per settlement, each stored at once) on its own thread, ending
+    an hour before the next boundary; never gating, never pay, never in the
+    signed report, retried at the next settlement after a failure.
 
 FAIL CLOSED: any unreadable input in 2-6 raises :class:`LaneDWiringError`
 before anything is written, published or swept; the W19 worker retries the
@@ -70,6 +84,7 @@ from .lane_d import (
     bench_rows_dir,
     settle_lane_d,
 )
+from .lane_d_king_bench import attach_benches, load_benches
 from .lane_d_report import canonical_json
 from .lane_d_sentinel import sweep_and_publish
 from .lane_d_state import (
@@ -222,6 +237,28 @@ def _court_uids(report: Mapping) -> list[int | None]:
     return [s["uid"] for s in report["pay"]["court"]]
 
 
+def _own_retro_swap(pay, report: Mapping, b: int) -> bool:
+    """Owner 2026-12-28 ~23:40 (:mod:`.lane_d_disguise`): the main validator's
+    OWN swap report (the retro chain replay put the surviving king on the
+    throne) fails a released checker's crown rule (``ld_crown``) by design.
+    Its signature and every check before the crown rule passed (the checks
+    stop at the first burn), and the signed ``extensions["disguise_retro"]``
+    records the swap at exactly this boundary: follow it, so a restart at
+    that boundary does not burn lane D on the main too."""
+    from .lane_d_disguise import RETRO_EXTENSION, RETRO_SCHEMA_PREFIX
+
+    if pay.court is None or pay.transient or pay.code != "lane_d_report_unverified" \
+            or not str(pay.detail).startswith("ld_crown"):
+        return False
+    ext = (report.get("extensions") or {}).get(RETRO_EXTENSION)
+    ok = isinstance(ext, Mapping) and str(ext.get("schema") or "").startswith(
+        RETRO_SCHEMA_PREFIX)
+    swap = ext.get("swap") if ok else None
+    return (isinstance(swap, Mapping) and ext.get("applied_at") == int(b)
+            and (report.get("king_after") or {}).get("digest") == swap.get("to")
+            and (report.get("king_before") or {}).get("digest") == swap.get("from"))
+
+
 class LaneDStep:
     """The production lane D step (see the module docstring). ``step(boundary)``
     runs one settlement tick; :meth:`court_for` is the weight fold's only
@@ -231,8 +268,13 @@ class LaneDStep:
                  chain_factory: Callable[[], Any], store: Any,
                  inputs: Callable[[int], LaneDInputs] | None = None,
                  bench: Callable[[int], Any] | None = None,
-                 cfg_at: Callable[[int], Any] | None = None):
+                 cfg_at: Callable[[int], Any] | None = None,
+                 king_bench: Any = None):
         self.cfg = cfg
+        # owner 2026-12-01: the display-only full public bench of a new king
+        self._king_bench = king_bench
+        self._status_lock = threading.Lock()
+        self._last_status: dict | None = None
         # containment (owner 2026-11-24): the config in force at a boundary
         # (the adopted overlay's), so an overlay-armed lane D settles; None =
         # the startup config (direct construction)
@@ -249,6 +291,9 @@ class LaneDStep:
         self._courts: dict[int, list[int | None]] = {}
         self._genesis: dict[int, bool] = {}
         self._lock = threading.Lock()
+        # owner 2026-12-01: the held gate candidates' bench sweep started at
+        # the step's start, [boundary, session, thread, used] (None: none)
+        self._prefetch: list | None = None
 
     # ── the weight fold's read ──────────────────────────────────────────────
 
@@ -256,10 +301,11 @@ class LaneDStep:
         """The court uids of the settlement this step PUBLISHED (or followed)
         at EXACTLY ``boundary`` (``None`` when there is none: lane D's share
         burns). Exact, never the latest one at or before ``boundary``: the
-        audit (``cascade.audit.checks.lane_d_pay``) pays only a record at the
-        settlement's own boundary, and a restarted node, a satellite and CI
-        hold no older court, so a carried-forward court would fork a running
-        node from them. Memory only; never raises."""
+        weight fold carries an older court itself, only within ``[lane_d]
+        court_carry_max_settlements`` and named in the receipt's
+        ``lane_d_court_boundary`` (owner 2026-12-01), which the audit
+        (``cascade.audit.checks.lane_d_pay``) reads. Memory only; never
+        raises."""
         try:
             b = int(boundary)
             with self._lock:
@@ -352,6 +398,84 @@ class LaneDStep:
             log.warning("lane D settlement %d: bench host unavailable (%s); a crowning "
                         "candidate is held", boundary, e)
             return None
+
+    def _start_gate_prefetch(self, boundary: int, block_hash: str,
+                             sentinel: str | None) -> Any:
+        """Owner 2026-12-01 (timing only): at the step's start, sweep the
+        boundary's held gate candidates (and KING_D and the house) on the
+        bench host on a background thread while the eval host scores. Returns
+        the boundary's bench session doing it (the one the settlement then
+        gates with), or ``None``: no bench, no plan (no held candidate,
+        :meth:`~cascade.validator.lane_d_inputs.LaneDInputsSource.
+        gate_prefetch`), the king's full bench or an earlier prefetch still
+        on the host, or any failure; the gate then sweeps as before. Same
+        session id, suite draw, sentinel and contexts as the gate, and the
+        gate adopts a prefetched digest only when they match
+        (:meth:`~cascade.validator.lane_d_bench.SweepSession.prefetch`), so
+        the signed report is byte-identical either way."""
+        b = int(boundary)
+        pending = self._prefetch
+        if pending is not None:
+            pb, session, thread, used = pending
+            if pb == b and not used:
+                return session          # a retried tick: the same sweep, never a second
+            if thread.is_alive():
+                log.info("lane_d_gate_prefetch settlement %d: skipped (the settlement %d "
+                         "prefetch is still on the bench host)", b, pb)
+                return None
+            self._prefetch = None
+        plan_of = getattr(self._inputs, "gate_prefetch", None)
+        if self._bench is None or not callable(plan_of):
+            return None
+        kb = self._king_bench
+        try:
+            if kb is not None and getattr(kb, "running", None):
+                log.info("lane_d_gate_prefetch settlement %d: skipped (the king's full bench "
+                         "is on the bench host)", b)
+                return None
+            plan = plan_of(b)
+            if not plan or not plan.get("digests"):
+                return None
+            session = self._bench(b)
+            if session is None or not callable(getattr(session, "prefetch", None)):
+                return None
+            from .lane_d_gate import gate_record
+
+            suite = gate_record(self.cfg.lane_d, b, block_hash, sentinel=sentinel)["suite"]
+            suites = (suite,) if sentinel is None else (suite, str(sentinel))
+            digests = tuple(plan["digests"])
+            contexts = dict(plan["contexts"])
+        except Exception as e:  # noqa: BLE001 — timing only: the gate sweeps as before
+            log.warning("lane_d_gate_prefetch settlement %d: not started (%s: %s)", b,
+                        type(e).__name__, e)
+            return None
+
+        def run() -> None:
+            try:
+                kept = session.prefetch(digests, suites, contexts=contexts)
+                log.info("lane_d_gate_prefetch settlement %d: swept %d digest(s) ahead of the "
+                         "gate", b, len(kept))
+            except Exception as e:  # noqa: BLE001 — the gate sweeps them itself
+                log.warning("lane_d_gate_prefetch_failed settlement %d: %s: %s; the gate sweeps "
+                            "in order", b, type(e).__name__, e)
+
+        thread = threading.Thread(target=run, name="lane-d-gate-prefetch", daemon=True)
+        try:
+            thread.start()
+        except Exception as e:  # noqa: BLE001
+            log.warning("lane_d_gate_prefetch settlement %d: could not start (%s)", b, e)
+            return None
+        log.info("lane_d_gate_prefetch settlement %d: started (%d digest(s) incl. KING_D and "
+                 "the house, suites %s)", b, len(digests), list(suites))
+        self._prefetch = [b, session, thread, False]
+        return session
+
+    def _await_prefetch(self) -> None:
+        """Wait for a running prefetch to leave the bench host (one sweep on
+        it at a time); its own SSH timeout bounds the wait."""
+        pending = self._prefetch
+        if pending is not None:
+            pending[2].join()
 
     def _local_state(self, house: Mapping) -> dict:
         try:
@@ -507,9 +631,55 @@ class LaneDStep:
             doc = build_lane_d_status(self.cfg, state=state, report=s.report,
                                       block=int(boundary), era_block=era,
                                       era_block_hash=era_hash, store=self.store)
-            publish_lane_d_status(self.store, doc)
+            if doc is not None:
+                kings = [doc["king"]["digest"]] + [p["digest"] for p in doc["prior_kings"]]
+                attach_benches(doc, load_benches(self.state_path.parent, kings))
+            with self._status_lock:
+                publish_lane_d_status(self.store, doc)
+                self._last_status = doc
         except Exception as e:  # noqa: BLE001 — status never gates pay
             log.warning("lane D settlement %d: status/lane_d.json not published (%s)",
+                        boundary, e)
+
+    def _republish_bench(self, bench: Mapping) -> None:
+        """A finished king bench into the last published status (the king
+        unchanged since). Display only; never raises."""
+        try:
+            with self._status_lock:
+                doc = self._last_status
+                if doc is None or doc["king"].get("house") \
+                        or doc["king"]["digest"] != bench.get("digest"):
+                    return
+                doc = json.loads(json.dumps(doc))
+                attach_benches(doc, {str(bench["digest"]): dict(bench)})
+                publish_lane_d_status(self.store, doc)
+                self._last_status = doc
+        except Exception as e:  # noqa: BLE001 — status never gates pay
+            log.warning("lane D: king bench not republished in status/lane_d.json (%s)", e)
+
+    def _schedule_king_bench(self, boundary: int, inp: LaneDInputs) -> None:
+        """Step 11 (module docstring): after the settlement is published.
+        Never raises, never waits for the sweep."""
+        kb = self._king_bench
+        if kb is None:
+            return
+        try:
+            king = load_state(self.state_path, dict(inp.house))["king"]
+            if king.get("house"):
+                return
+            ts = getattr(inp, "boundary_ts", None)
+            if ts is None:
+                log.info("lane_d_king_bench_deferred settlement %d: no boundary timestamp",
+                         boundary)
+                return
+            from ..shared.config import BLOCK_SECONDS, effective_epoch_blocks
+
+            grid = int(effective_epoch_blocks(self.cfg.round, int(boundary)))
+            deadline = float(ts) + grid * BLOCK_SECONDS - float(kb.guard_s)
+            kb.schedule(digest=str(king["digest"]), boundary=int(boundary),
+                        deadline_ts=deadline, on_done=self._republish_bench)
+        except Exception as e:  # noqa: BLE001 — display only, never the settlement
+            log.warning("lane_d_king_bench_failed settlement %d: not scheduled (%s)",
                         boundary, e)
 
     def _catch_up(self, settled: int, inp: LaneDInputs, latest: dict | None) -> dict:
@@ -588,6 +758,10 @@ class LaneDStep:
                 return None
         if not self.cfg.lane_d.active(b):
             return None
+        # owner 2026-12-26: no private checkpoint on a rented host outlives
+        # the settlement that used it (start: a crash's leftovers; finally:
+        # this settlement's, success or failure)
+        self._purge_private(b, "start")
         try:
             return self._produce(b)
         except LaneDWiringError as e:
@@ -606,6 +780,21 @@ class LaneDStep:
                             "A/B/C unchanged). A lost state is restored from a backup "
                             "bound to the last published posterior (restore_state).", b, e)
             raise
+        finally:
+            self._purge_private(b, "end")
+
+    def _purge_private(self, boundary: int, phase: str) -> None:
+        """The inputs source's :meth:`~cascade.validator.lane_d_inputs.
+        LaneDInputsSource.purge_private` (no source or none: nothing). Never
+        raises."""
+        purge = getattr(self._inputs, "purge_private", None)
+        if not callable(purge):
+            return
+        try:
+            purge(int(boundary), phase=phase)
+        except Exception as e:  # noqa: BLE001 — a purge never fails the settlement
+            log.warning("lane_d_private_purge_failed settlement %d phase=%s: %s: %s",
+                        boundary, phase, type(e).__name__, e)
 
     def load_published(self, boundary: int) -> bool:
         """The weight fold's catch-up read (2026-11-28): when this process
@@ -673,10 +862,14 @@ class LaneDStep:
         except Exception as e:  # noqa: BLE001 — following never raises
             log.warning("lane D settlement %d: published settlement unreadable (%s)", b, e)
             return False
-        if not pay.paid:
+        if not pay.paid and not _own_retro_swap(pay, report, b):
             log.warning("lane D settlement %d: the published settlement does not verify "
                         "(%s); not followed", b, pay.why or pay.transient)
             return False
+        if not pay.paid:
+            log.warning("lane D settlement %d: followed our own retro chain swap report (%s: "
+                        "released satellites burn lane D for this settlement only)", b,
+                        pay.why)
         self._set_court(b, report)
         log.warning("lane D settlement %d: court taken from the signed published settlement "
                     "(not settled by this node)", b)
@@ -699,6 +892,9 @@ class LaneDStep:
             except (TypeError, ValueError) as e:
                 raise LaneDWiringError("settle_refused",
                                        f"era {era}: no sentinel draw ({e})") from e
+        # owner 2026-12-01: the held candidates' gate sweep runs while the
+        # eval host scores (timing only; see _start_gate_prefetch).
+        ahead = self._start_gate_prefetch(b, block_hash, sentinel)
         latest = self._latest_receipt()
         inp = self._read_inputs(b)
         picked_with = getattr(inp, "channel_block_hash", None)
@@ -709,17 +905,20 @@ class LaneDStep:
                                    f"settlement {b}: the inputs picked channels by block hash "
                                    f"{str(picked_with)[:18]}, not the boundary's")
         state = self._local_state(inp.house)
-        settled = int(state["boundary"])
+        settled, has_report = int(state["boundary"]), "last_report" in state
+        # 2026-12-26 (memory): settle_lane_d loads the state itself; this
+        # check's copy (~265 MB parsed at 177 MB of JSON) is not held beside it.
+        del state
         latest_b = None if latest is None else int(latest["boundary"])
         if latest_b is not None and latest_b > b:
             cause = LaneDStateError("stale_boundary", f"lane D is published through "
                                     f"{latest_b}; got {b}")
             raise LaneDWiringError("settle_refused", str(cause)) from cause
-        if (0 < settled < b and "last_report" in state
+        if (0 < settled < b and has_report
                 and (latest_b is None or settled > latest_b)):
             latest = self._catch_up(settled, inp, latest)
             latest_b = settled
-        if settled == b and "last_report" in state:
+        if settled == b and has_report:
             # A re-call at a settled boundary: nothing re-scored, no bench.
             published = latest_b == b
             s = self._settle(b, inp,
@@ -738,7 +937,12 @@ class LaneDStep:
             self._request_publication(b, s, None)
             self._publish_status(b, s, inp.house, era=era, era_hash=era_hash)
             return s
-        session = self._bench_session(b)
+        if ahead is not None:
+            session = ahead
+            self._prefetch[3] = True        # used: a retry never reuses its rows
+        else:
+            self._await_prefetch()          # a stale prefetch leaves the host first
+            session = self._bench_session(b)
         s = self._settle(b, inp,
                          expect=None if latest is None else latest["posterior_state_sha256"],
                          block_hash=block_hash, sentinel=sentinel, bench=session)
@@ -748,6 +952,9 @@ class LaneDStep:
         self._publish(b, s)
         self._request_publication(b, s, record)
         self._publish_status(b, s, inp.house, era=era, era_hash=era_hash)
+        self._await_prefetch()              # never beside the king's full bench
+        self._prefetch = None
+        self._schedule_king_bench(b, inp)
         return s
 
 
@@ -756,7 +963,7 @@ def build_lane_d_step(cfg: Any, *, state_dir: str | Path, signer: Any,
                       inputs: Callable[[int], LaneDInputs] | None = None,
                       bench: Callable[[int], Any] | None = None,
                       cfg_at: Callable[[int], Any] | None = None,
-                      always: bool = False) -> LaneDStep | None:
+                      always: bool = False, king_bench: Any = None) -> LaneDStep | None:
     """The lane D step for ``cfg`` (the full ``ChainConfig``), or ``None``
     while ``[lane_d] from_block = 0`` (nothing is built, read or called).
     ``always`` (containment, owner 2026-11-24; the validator passes it with
@@ -765,11 +972,15 @@ def build_lane_d_step(cfg: Any, *, state_dir: str | Path, signer: Any,
     unarmed — until an adopted overlay arms lane D.
     ``chain_factory()`` builds the step's own read-only chain reader
     (``block_hash(block) -> str``) on the step's thread, at its first armed
-    call; ``store`` is the bucket the report, receipt and status go to."""
+    call; ``store`` is the bucket the report, receipt and status go to.
+    ``king_bench`` (main validator only) is the display-only
+    :class:`~cascade.validator.lane_d_king_bench.KingBench` (``None``: no
+    king bench)."""
     if not always and int(getattr(getattr(cfg, "lane_d", None), "from_block", 0) or 0) <= 0:
         return None
     return LaneDStep(cfg, state_dir=state_dir, signer=signer, chain_factory=chain_factory,
-                     store=store, inputs=inputs, bench=bench, cfg_at=cfg_at)
+                     store=store, inputs=inputs, bench=bench, cfg_at=cfg_at,
+                     king_bench=king_bench)
 
 
 __all__ = ["RECEIPT_LATEST_KEY", "WIRING_ERROR_CODES", "LaneDInputs", "LaneDStep",

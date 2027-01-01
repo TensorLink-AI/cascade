@@ -107,33 +107,43 @@ def _binds(settlement, legacy: dict, path) -> None:
     verify_receipt(rec, report=settlement.report, state=json.loads(path.read_bytes()))
 
 
+def _judged_afresh(report: dict, chain: Chain, x: str, king: str) -> None:
+    """The migrated entry's only verdict is a fresh one at b2, against the
+    KING_D of b2, on a set that may hold its first-clear windows (owner
+    2026-12-01: the cut-off alone decides); any crown comes from it."""
+    mine = [v for v in report.get("verdicts") or [] if v.get("digest") == x]
+    assert len(mine) == 1, "the migrated entry is not judged afresh at b2"
+    (v,) = mine
+    assert v["king_digest"] == king and v["stage"] == "first"
+    (c,) = [c for c in report["cohorts"] if x in c["members"]]
+    assert set(_first_clear_ids(chain)) & set(c["window_ids"]), \
+        "the first-clear windows were excluded (spent)"
+    if report["crowned"] is not None:
+        assert report["crowned"] == x and v["cleared"] is True
+
+
 def test_rev611_confirm_pending_against_the_current_king_returns_to_pending_floor(tmp_path):
     """Orchestrator decision 2026-11-23: the legacy `confirm` record carries
     no first-clear LCB, so even when its king is still KING_D the entry is
-    not a crown candidate: it is `pending` / `pending_floor`, its first clear
-    discarded, its first-clear windows still used. Snapshot 2 alone is below
-    the floors, so nothing is judged, gated or crowned at the migration."""
+    not a crown candidate on it: it is re-queued, its first clear discarded,
+    its first-clear windows still recorded as used. Owner 2026-12-01 ("miners
+    should be able to use the same windows; it should be driven by cut-off"):
+    used windows are not excluded, so the entry is judged afresh at the
+    migration on everything eligible from its cut-off, the first-clear
+    windows included."""
     chain = W7cChain(tmp_path)
     path = chain.state_path("legacy")
     legacy = _legacy_state(chain, path, king_matches=True)
     x = chain.x["digest"]
     king = legacy["king"]["digest"]
-    hosts = len(chain.hosts)
 
     s2 = _settle_b2(chain, path, legacy)
-    assert s2.report["crowned"] is None, \
-        "a migrated confirm_pending entry is never crowned on its discarded first clear"
-    assert not any(h.calls for h in chain.hosts[hosts:]), \
-        "no gate runs for a migrated entry (it is not a candidate)"
-    assert not any(v.get("digest") == x for v in s2.report.get("verdicts") or []), \
-        "below the floors on fresh windows, the migrated entry is not judged at b2"
+    _judged_afresh(s2.report, chain, x, king)
     state = json.loads(path.read_bytes())
-    assert state["king"]["digest"] == king, "KING_D is unchanged by the migration"
     rec = state["entries"][x]
-    assert (rec["status"], rec["reason"]) == ("pending", "pending_floor"), \
-        (rec["status"], rec["reason"])
+    assert rec["status"] != "confirm_pending" and rec.get("confirm") is None, rec
     assert set(_first_clear_ids(chain)) <= set(rec["used_windows"]), \
-        "the windows of the discarded first clear stay used (never re-judged)"
+        "the windows of the discarded first clear stay recorded as used"
     assert "confirm_pending" not in canonical(state).decode(), \
         "no confirm_pending survives the migration"
     assert _tag_paths(s2.report), f"the signed report tags the migration ({TAG})"
@@ -150,14 +160,14 @@ def test_rev611_confirm_pending_against_another_king_returns_to_pending_floor(tm
     legacy = _legacy_state(chain, path, king_matches=False)
     x = chain.x["digest"]
 
+    king = legacy["king"]["digest"]
     s2 = _settle_b2(chain, path, legacy)
-    assert s2.report["crowned"] is None, "a first clear against another king is discarded"
+    _judged_afresh(s2.report, chain, x, king)
     state = json.loads(path.read_bytes())
     rec = state["entries"][x]
-    assert (rec["status"], rec["reason"]) == ("pending", "pending_floor"), \
-        (rec["status"], rec["reason"])
+    assert rec["status"] != "confirm_pending" and rec.get("confirm") is None, rec
     assert set(_first_clear_ids(chain)) <= set(rec["used_windows"]), \
-        "the windows of the discarded first clear stay used (never re-judged)"
+        "the windows of the discarded first clear stay recorded as used"
     assert "confirm_pending" not in canonical(state).decode()
     assert _tag_paths(s2.report), f"the signed report tags the migration ({TAG})"
     _binds(s2, legacy, path)

@@ -89,6 +89,8 @@ from .row_claims import (
     merge_holder,
     normalise_rows,
     target_load,
+    wait_order,
+    waits_for_gpu,
 )
 from .runner_generation import leg_corpus
 
@@ -343,6 +345,25 @@ def _dispatch_era(cfg, current, block: int, rec: dict | None):
     if is_dataclass(current) and not isinstance(current, type):
         return replace(current, index=index, start_block=start)
     return types.SimpleNamespace(**{**vars(current), "index": index, "start_block": start})
+
+
+def _plan_groups(waiting: frozenset) -> list:
+    """The tick's planning groups, in order: every entry not waiting for its
+    miner-chosen GPU, then the waiting ones (``row_claims.waits_for_gpu``).
+    No waiting entry = one group admitting everything (the pre-2026-11-30
+    plan, unchanged)."""
+    if not waiting:
+        return [None]
+    return [lambda sub: sub.hotkey not in waiting, lambda sub: sub.hotkey in waiting]
+
+
+def _both(eligible, group):
+    """``eligible`` narrowed to ``group`` (either may be None = admit all)."""
+    if group is None:
+        return eligible
+    if eligible is None:
+        return group
+    return lambda sub: group(sub) and eligible(sub)
 
 
 def _attach_key(leg: OpenLeg) -> str:
@@ -935,18 +956,22 @@ class LaneBDriver:
                 **({"funded_levers": dict(e.levers)} if getattr(e, "levers", None) else {})}
 
     def _start_declared(self, fq, funded: dict, declared: dict, eligible, *, block: int,
-                        era_index: int, king_pointer: str) -> tuple[list[OpenLeg], list[dict]]:
+                        era_index: int, king_pointer: str,
+                        wait_rank: tuple = ()) -> tuple[list[OpenLeg], list[dict]]:
         """Plan the declared claims FIRST, in claim order (funded entry's
         reveal block, then hotkey): each trains exactly its declared rows
         unless a holder (open leg, finished-but-unsettled leg, pending merge —
         either mode) owns one of them, in which case it is deferred: left
         pending and queued, uncharged, and reported ``rows_held``. A deferred
-        claim holds nothing. Returns ``(started, deferred rows)``. Caller
-        holds the lock."""
+        claim holds nothing. GPU-waiting claims (``wait_rank``, least
+        recently tried first) go in that order ahead of claim order. Returns
+        ``(started, deferred rows)``. Caller holds the lock."""
+        rank = {hk: i for i, hk in enumerate(wait_rank)}
         lb = self.cfg.lane_b
         subs = sorted((s for s in self.queue.pending
                        if s.hotkey in declared and (eligible is None or eligible(s))),
-                      key=lambda s: claim_key(funded[s.hotkey].reveal_block, s.hotkey))
+                      key=lambda s: (rank.get(s.hotkey, -1),
+                                     claim_key(funded[s.hotkey].reveal_block, s.hotkey)))
         busy = target_load(self.queue.open)
         started: list[OpenLeg] = []
         deferred: list[dict] = []
@@ -980,6 +1005,49 @@ class LaneBDriver:
                 busy[t] = busy.get(t, 0) + 1
             started.append(leg)
         return started, deferred
+
+    def _start_esft(self, fq, funded: dict, eligible, probes: dict, *, miner: bool,
+                    block: int, era_index: int, king_pointer: str,
+                    wait_rank: tuple = ()) -> list[OpenLeg]:
+        """Start every dispatchable ESFT entry ``eligible`` admits, FIFO, each
+        on the union of its targets' ESFT selections excluding every held
+        row. Returns the started legs. Caller holds the lock."""
+        lb = self.cfg.lane_b
+        started: list[OpenLeg] = []
+        for sub in self.queue.next_dispatchable(lb, eligible, last=wait_rank):
+            tprobes = [probes.get(t) for t in sub.declared]
+            if any(pr is None for pr in tprobes):   # dispatchable mid-tick: next tick
+                continue
+            # rows of open legs, finished-but-unsettled legs and pending
+            # merges are exclusive (two deltas summed onto one row were
+            # never judged together)
+            held = self._held_rows()
+            exclude = self.queue.owned_rows()
+            for li, r in held.items():
+                exclude.setdefault(li, set()).update(r)
+            # DEC-CA-0059: the union of every declared target's selection,
+            # each planned under the same exclusions (one target ⇒ its own)
+            sel = union_selection(pr.select(lb, exclude=exclude or None) for pr in tprobes)
+            if not any(sel.values()):
+                log.info("lane B: %s/%s has no unowned routed expert row — waits",
+                         sub.hotkey[:8], sub.domain)
+                continue
+            funding: dict = {}
+            if miner:
+                funding = self._mark_funded(fq, funded, sub, era_index, block)
+                if funding is None:
+                    continue
+            try:
+                leg = self.queue.start(sub, sel, king_pointer, era_index, exclude=exclude,
+                                       held=held, funding=funding)
+            except ValueError as err:
+                if funding:
+                    fq.requeue(sub.hotkey, error=f"lane-B rows unavailable ({err})",
+                               error_class="no_capacity", burn_attempt=False)
+                log.warning("lane B: %s/%s not started: %s", sub.hotkey[:8], sub.domain, err)
+                continue
+            started.append(leg)
+        return started
 
     def abandon(self, round_id: str) -> str:
         """The scheduler stopped waiting for ``round_id``'s settlement: from
@@ -1162,7 +1230,16 @@ class LaneBDriver:
             if declared:
                 def esft_eligible(sub: LaneBSubmission) -> bool:
                     return sub.hotkey not in declared and eligible(sub)
-            want = {t for s in self.queue.next_dispatchable(lb, esft_eligible)
+            # 2026-11-30 (head-of-line block): an entry waiting for its
+            # miner-chosen GPU (no fallback, last attempt no_capacity) is
+            # planned after every other entry, so it never holds a target or
+            # rows another entry could rent for now; it keeps its claim order
+            # among the waiting ones. Among them the least recently tried
+            # goes first (``row_claims.wait_order``), so waiting entries
+            # sharing a target take turns instead of one starving another
+            waiting = frozenset(hk for hk, e in funded.items() if waits_for_gpu(e))
+            wait_rank = wait_order(funded, waiting)
+            want = {t for s in self.queue.next_dispatchable(lb, esft_eligible, last=wait_rank)
                     for t in s.declared}
             self.save()
         self._dispatch_reattach()
@@ -1237,10 +1314,18 @@ class LaneBDriver:
                          json.dumps(self.st.gate_evidence, sort_keys=True))
             sentinel_rows = self._record_sentinel(holds, sentinel, funded, int(era_index))
             started, deferred_rows = [], []
-            if declared:
-                started, deferred_rows = self._start_declared(
-                    fq, funded, declared, eligible, block=int(block), era_index=int(era_index),
-                    king_pointer=king_pointer)
+            for group in _plan_groups(waiting):
+                g_eligible, g_esft = _both(eligible, group), _both(esft_eligible, group)
+                if declared:
+                    s_, d_ = self._start_declared(
+                        fq, funded, declared, g_eligible, block=int(block),
+                        era_index=int(era_index), king_pointer=king_pointer,
+                        wait_rank=wait_rank)
+                    started += s_
+                    deferred_rows += d_
+                started += self._start_esft(fq, funded, g_esft, probes, miner=miner,
+                                            block=int(block), era_index=int(era_index),
+                                            king_pointer=king_pointer, wait_rank=wait_rank)
             self._deferred = sentinel_rows + deferred_rows + length_rows
             if fq is not None:
                 # RV6 B4 (§12b.5 LB5): a deferral (``sentinel_target`` or
@@ -1253,39 +1338,6 @@ class LaneBDriver:
                                        if r.get("hotkey") in funded})
                 if deferred_hks:
                     fq.touch(deferred_hks)
-            for sub in self.queue.next_dispatchable(lb, esft_eligible):
-                tprobes = [probes.get(t) for t in sub.declared]
-                if any(pr is None for pr in tprobes):   # dispatchable mid-tick: next tick
-                    continue
-                # rows of open legs, finished-but-unsettled legs and pending
-                # merges are exclusive (two deltas summed onto one row were
-                # never judged together)
-                held = self._held_rows()
-                exclude = self.queue.owned_rows()
-                for li, r in held.items():
-                    exclude.setdefault(li, set()).update(r)
-                # DEC-CA-0059: the union of every declared target's selection,
-                # each planned under the same exclusions (one target ⇒ its own)
-                sel = union_selection(pr.select(lb, exclude=exclude or None) for pr in tprobes)
-                if not any(sel.values()):
-                    log.info("lane B: %s/%s has no unowned routed expert row — waits",
-                             sub.hotkey[:8], sub.domain)
-                    continue
-                funding: dict = {}
-                if miner:
-                    funding = self._mark_funded(fq, funded, sub, era_index, block)
-                    if funding is None:
-                        continue
-                try:
-                    leg = self.queue.start(sub, sel, king_pointer, era_index, exclude=exclude,
-                                           held=held, funding=funding)
-                except ValueError as err:
-                    if funding:
-                        fq.requeue(sub.hotkey, error=f"lane-B rows unavailable ({err})",
-                                   error_class="no_capacity", burn_attempt=False)
-                    log.warning("lane B: %s/%s not started: %s", sub.hotkey[:8], sub.domain, err)
-                    continue
-                started.append(leg)
             self.save()
         for leg in started:
             log.info("lane B: dispatch %s domain=%s experts/layer=%s", leg.sub.hotkey[:8],
@@ -2396,6 +2448,15 @@ class RunnerLaneBOps:
                 outer(leg, ptr, *a, failure=failure, **kw)
 
         def _run():
+            # owner 2026-12-01: this thread's leg is a lane B funded leg — with
+            # [lane_b] pod_image set it rents / code-checks / declares that
+            # image (leg_pins.leg_round, the dispatch hook); unset = no-op
+            from .leg_pins import lane_b_leg_scope
+
+            with lane_b_leg_scope(self.r):
+                return _run_leg()
+
+        def _run_leg():
             if reattach is None:
                 return _body()
             if not self.leg_pod_ledgered(leg):
@@ -2456,6 +2517,20 @@ class RunnerLaneBOps:
 
                 contract = lane_b_leg_contract(contract)
                 contract = apply_spec_levers(self.r.cfg.lane_b, contract, spec, int(block))
+                # owner 2026-12-01: [lane_b] pod_image set ⇒ the leg declares
+                # (and its pod runs) lane B's own image; unset ⇒ same object
+                from .leg_pins import lane_b_leg_contract_image
+
+                contract = lane_b_leg_contract_image(self.r.cfg, contract)
+                # 2026-11-30: a leg contract the pinned model cannot build fails
+                # on the pod every time; refuse it here, before generation and
+                # any rent (operator side: never charged, never burned)
+                from ..shared.lane_b_levers import model_contract_refusal
+
+                why = model_contract_refusal(base, contract)
+                if why is not None:
+                    raise LegFailure(f"refused before renting: {why}", miner_fault=False,
+                                     error_class="infra", burn=False)
                 label = leg_label(leg.sub.declared)   # the domain for a single target
                 gen = ResolvedGenerator(hotkey=leg.sub.hotkey, uid=leg.sub.uid,
                                         ref=leg.sub.gen_ref)
@@ -2742,10 +2817,11 @@ class RunnerLaneBOps:
         from ..shared.config import shared_ladder_quantile_batch
 
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
-        # [eval] pad_mask_from_block: the validator's rule at the same boundary
-        from ..shared.config import pad_mask_active
+        # [lane_b] pad_mask_from_block (or the network rule, [eval]
+        # pad_mask_from_block): the validator's lane B rule at the same boundary
+        from ..shared.config import lane_b_pad_mask_active
 
-        pad_mask = pad_mask_active(cfg.eval, int(block))
+        pad_mask = lane_b_pad_mask_active(cfg, int(block))
 
         def _eval(pointer: str):
             if pod is not None:                  # on the eval pod, never the box
@@ -2786,9 +2862,10 @@ class RunnerLaneBOps:
         quantile_head = bool(cfg.quantile_head_at(int(block)))
         contract = cfg.training.at_block(int(block)).primary_size
         qbatch = shared_ladder_quantile_batch(cfg.eval, int(block)) if quantile_head else 1
-        from ..shared.config import pad_mask_active
+        # the validator's lane B rule at the same acceptance block
+        from ..shared.config import lane_b_pad_mask_active
 
-        pad_mask = pad_mask_active(cfg.eval, int(block))
+        pad_mask = lane_b_pad_mask_active(cfg, int(block))
         if pod is not None:                      # on the eval pod, never the box
             return pod.evaluate(pointer, windows, num_samples=cfg.eval.num_samples,
                                 contract=contract, quantile_head=quantile_head,

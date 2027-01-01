@@ -3,7 +3,8 @@
 Both expose datasets through gift-eval's ``Dataset`` class, so scoring one
 config is identical and matches gift-eval's reference runner
 (``notebooks/naive.ipynb``): the same ``evaluate_model`` call with seasonality
-from the dataset frequency. We return the per-config MASE / MAE / CRPS; the
+from the dataset frequency. Under ``observed_mask/3`` a multivariate dataset
+is kept multivariate (:func:`build_dataset_or_reason`) and forecast jointly. We return the per-config MASE / MAE / CRPS; the
 cross-dataset aggregation (Seasonal-Naive normalized shifted-geomean) lives in
 ``cascade_benchmark.aggregate`` so it matches the official leaderboards.
 """
@@ -27,16 +28,33 @@ def describe_exception(exc: BaseException, limit: int = 300) -> str:
     return text[:limit]
 
 
-def build_dataset_or_reason(name: str, term: str, *, storage_env_var: str = "GIFT_EVAL"):
-    """Construct a gift-eval ``Dataset`` following the reference runner's
-    ``to_univariate`` rule (multivariate series split into univariate, matching
-    the leaderboard). Returns ``(dataset, "")`` or ``(None, reason)`` — the
-    reason is what the sweep records for the config it could not load, so a
-    partial sweep can never masquerade as the whole benchmark.
+def build_dataset_or_reason(name: str, term: str, *, storage_env_var: str = "GIFT_EVAL",
+                            joint: bool | None = None):
+    """Construct a gift-eval ``Dataset`` → ``(dataset, "")`` or ``(None,
+    reason)`` — the reason is what the sweep records for the config it could
+    not load, so a partial sweep can never masquerade as the whole benchmark.
+
+    ``joint`` (default: the bench method's, ``observed.joint_multivariate``):
+    under ``observed_mask/3`` the dataset is built with ``to_univariate=False``
+    so a multivariate series stays ONE ``(V, T)`` entry, forecast jointly
+    (``predictor``) and scored by gluonts' ``evaluate_model`` over all its
+    variates: label ``(N, V, h)``, a seasonal error per (series, variate),
+    ``axis=None`` = every (series, variate, step) pooled, the aggregation the
+    gift-eval library applies to a multivariate dataset. Under an older method
+    it follows the reference runner's ``to_univariate`` rule (a multivariate
+    series split into univariate ones), so old reports re-sweep unchanged.
     """
     from gift_eval.data import Dataset
 
+    from ..observed import joint_multivariate
+
+    if joint is None:
+        joint = joint_multivariate()
     try:
+        if joint:
+            ds = Dataset(name=name, term=term, to_univariate=False,
+                         storage_env_var=storage_env_var)
+            return ds, ""
         probe = Dataset(name=name, term=term, to_univariate=False, storage_env_var=storage_env_var)
         to_univariate = probe.target_dim != 1
         ds = Dataset(

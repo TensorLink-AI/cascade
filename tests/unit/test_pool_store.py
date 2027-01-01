@@ -580,3 +580,37 @@ def test_publish_packs_only_from_the_flip_block(tmp_path, monkeypatch):
     forced = _publish_capturing_build(tmp_path, monkeypatch, cfg,
                                       ["--effective-block", "3600", "--mv-pack"])
     assert forced["mv_pack"] is True
+
+
+# ── the local snapshot cache is bounded (2026-12-18: 309 dirs, box at 1.5 GB) ─
+
+
+def test_prune_snapshot_cache_keeps_the_newest_and_leaves_other_files(tmp_path):
+    from cascade.shared.hippius import prune_snapshot_cache
+
+    for b in (100, 900, 300, 700, 500):
+        (tmp_path / f"snapshot-{b}-{'a' * 12}").mkdir()
+    (tmp_path / "pool_mkt").mkdir()                    # another pool's cache: untouched
+    (tmp_path / "snapshot-notes.txt").write_text("x")  # not a snapshot dir: untouched
+    old = tmp_path / f"snapshot-100-{'a' * 12}"
+    gone = prune_snapshot_cache(tmp_path, keep=2, protect=old)
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert left == ["pool_mkt", f"snapshot-100-{'a' * 12}", f"snapshot-700-{'a' * 12}",
+                    f"snapshot-900-{'a' * 12}", "snapshot-notes.txt"]
+    assert len(gone) == 2
+    assert prune_snapshot_cache(tmp_path / "absent", keep=2) == []
+
+
+def test_fetch_prunes_only_when_asked(tmp_path, monkeypatch):
+    from cascade.shared import hippius
+
+    calls = []
+    monkeypatch.setattr(hippius, "prune_snapshot_cache", lambda d, **kw: calls.append((d, kw)))
+    monkeypatch.setattr(hippius, "tar_cid_digest", lambda data: "s")
+    monkeypatch.setattr(hippius, "unpack_tar_to_dir", lambda data, dest: dest)
+    store = type("S", (), {"get_bytes": lambda self, k: b""})()
+    meta = type("M", (), {"key": "k", "sha256": "s"})()
+    hippius.fetch_pool_snapshot(store, meta, tmp_path / "x")
+    assert calls == []
+    hippius.fetch_pool_snapshot(store, meta, tmp_path / "snapshot-1-aaaaaaaaaaaa", prune_keep=3)
+    assert calls == [(tmp_path, {"keep": 3, "protect": tmp_path / "snapshot-1-aaaaaaaaaaaa"})]

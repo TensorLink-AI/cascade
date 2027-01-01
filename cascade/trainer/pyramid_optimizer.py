@@ -36,25 +36,53 @@ class PyramidOptimizer(BatchedNorMuonAdamW):
 
     @torch.no_grad()
     def step_muon(self, lr):
+        """One NorMuon step for every owned muon param. Params whose stepped
+        matrices share a shape are stepped as ONE stack (a 3-D expert tensor
+        contributes its E matrices): one batched Newton-Schulz and one set of
+        row-variance / norm ops per shape, instead of one per param. Every
+        matrix is still orthogonalised and normalised on its own; the
+        per-param momentum and row-variance buffers keep their shapes."""
+        by_shape: dict[tuple, list] = {}
         for i, p in enumerate(self.muon_params):
             if p.grad is None or (self.muon_owner is not None and self.muon_owner[i] != self.rank):
                 continue
             grad = p.grad.mT if p.ndim == 3 else p.grad
-            view = p.mT if p.ndim == 3 else p
-            momentum = self._bufs.get(p)
-            if momentum is None:
-                momentum = self._bufs[p] = torch.zeros_like(grad)
-            momentum.lerp_(grad, 0.04)
-            update = orthogonalise(grad * 0.04 + momentum * 0.96).to(grad.dtype)
-            norm = update.norm(dim=(-2, -1), keepdim=True)
-            variance = self._row_v.get(p)
-            if variance is None:
-                variance = self._row_v[p] = torch.zeros_like(update[..., :1])
-            variance.lerp_(update.square().mean(-1, keepdim=True), 0.001)
-            update = update / (variance.sqrt() + 1e-10)
-            update = update * (norm / (update.norm(dim=(-2, -1), keepdim=True) + 1e-10))
-            update = update * max(1, grad.shape[-2] / grad.shape[-1]) ** 0.5
-            view.mul_(1 - lr * 2e-8).add_(update, alpha=-lr)
+            by_shape.setdefault((tuple(grad.shape[-2:]), grad.dtype, grad.device), []).append(p)
+        for (shape, dtype, _), ps in by_shape.items():
+            self._step_stack(ps, shape, dtype, lr)
+
+    def _step_stack(self, ps, shape, dtype, lr):
+        grads = [p.grad.mT if p.ndim == 3 else p.grad for p in ps]
+        views = [p.mT if p.ndim == 3 else p for p in ps]
+        moms = []
+        for p, g in zip(ps, grads, strict=True):
+            m = self._bufs.get(p)
+            if m is None:
+                m = self._bufs[p] = torch.zeros_like(g)
+            moms.append(m)
+        torch._foreach_lerp_(moms, grads, 0.04)
+        sizes = [g.numel() // (shape[0] * shape[1]) for g in grads]
+        stack = torch.cat([g.reshape(-1, *shape) for g in grads])
+        stack.mul_(0.04).add_(torch.cat([m.reshape(-1, *shape) for m in moms]), alpha=0.96)
+        update = orthogonalise(stack).to(dtype)
+        del stack
+        norm = update.norm(dim=(-2, -1), keepdim=True)
+        variances = []
+        for p, g in zip(ps, grads, strict=True):
+            v = self._row_v.get(p)
+            if v is None:
+                v = self._row_v[p] = torch.zeros(*g.shape[:-1], 1, device=g.device, dtype=dtype)
+            variances.append(v)
+        variance = torch.cat([v.reshape(-1, shape[0], 1) for v in variances])
+        variance.lerp_(update.square().mean(-1, keepdim=True), 0.001)
+        for t, v in zip(variances, variance.split(sizes), strict=True):
+            t.copy_(v.view_as(t))
+        update = update / (variance.sqrt() + 1e-10)
+        update = update * (norm / (update.norm(dim=(-2, -1), keepdim=True) + 1e-10))
+        update = update * max(1, shape[0] / shape[1]) ** 0.5
+        parts = [u.view_as(g) for u, g in zip(update.split(sizes), grads, strict=True)]
+        torch._foreach_mul_(views, 1 - lr * 2e-8)
+        torch._foreach_add_(views, parts, alpha=-lr)
 
 
 def assign_muon_owners(params, world: int) -> list[int]:

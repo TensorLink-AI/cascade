@@ -7,15 +7,14 @@ than the untouched model on market windows its training never saw.
 
 This page is the step-by-step path. The full rules (recipe schema, every gate,
 every number) are in [MINER.md §14](MINER.md#14-marketcast-lane-c-the-composite-mktmarket-target--dec-ca-0064);
-when they disagree, §14 and the live `chain.toml` win.
+when they disagree, §14 and the signed overlays in force win (they override
+`chain.toml`; `cascade rules` prints only the checked-in file).
 
-> **Status.** The checked-in `chain.toml` arms MarketCast at block
-> **9586800** (`[marketcast]` and `[lane_c] from_block`; about Wed 25 Nov 2026
-> 22:28 UTC; owner 2026-11-24 moved it from 9579600). Once validators and the trainer run this release you can commit
-> and fund `mkt:market`, but no leg rents (and nothing is charged) before the
-> first lane-C era starts at that block; queued entries go first. On a
-> release with `from_block = 0` every `mkt:` command is refused
-> (`marketcast_inactive`). Check the live network before spending anything.
+> **Status.** MarketCast is **live** on mainnet: it opened at block
+> **9586800** (`[marketcast]` and `[lane_c] from_block`; about 2026-11-25
+> 22:28 UTC). The only target is `mkt:market`. On a release with
+> `from_block = 0` every `mkt:` command is refused (`marketcast_inactive`).
+> Check the live network (`cascade status --json`) before spending anything.
 
 ## What you are trying to do
 
@@ -80,11 +79,11 @@ Directions, not a recipe — the field is open:
 |---|---|
 | Target | `mkt:market` — one composite slot over 7 suites (`ohlcv`, `returns`, `vol`, `high`, `low`, `range`, `liquidity`) |
 | Model you fine-tune | `mistralai/Timestral-28M@180698bbf5a50dda3516aa6419798437fb03a430` (pinned; never the lane-A king) |
-| What you submit | A tree with `marketcast.json` (+ optional `generator.py`) |
+| What you submit | A tree with `marketcast.json` (+ optional `generator.py`, + optional `train.py` once train hooks are enabled) |
 | Who pays | You pay the training pod (your provider key). The main validator pays for forecasting and scoring |
 | Leg length | Your `leg_hours` (≤ 12), default `[lane_c] leg_hours` = 1 h |
 | Training data | Public market bars the trainer fetches itself, ending ≥ 30 days before you submit |
-| Judged on | Windows drawn from the 28 days before your leg's dispatch (`embargo_eval_days`; inside the 30-day embargo no leg reads), 48 per asset, series and timeframe, ranked by the registering settlement's block hash; plus the closed `1mx60` / `5mx36` forward windows (DEC-CA-0074) |
+| Judged on | Windows drawn from the 14 days (live; 28 shipped) before your leg's dispatch (`embargo_eval_days`; inside the 30-day embargo no leg reads), 1 (live; 48 shipped) per asset, series and timeframe, ranked by the registering settlement's block hash; plus the closed `1mx60` / `5mx36` forward windows (DEC-CA-0074) |
 | Time to a verdict | The first settlement after your leg finishes (an inconclusive entry waits ≤ 13 h, `verdict_wait_blocks` = 3900) |
 | To win | Composite gain LCB ≥ 0.01 over the base, no suite / guard / baseline confidently worse, calibration gate, then a **confirmation** on fresh windows and a paired win over the current holder |
 | Reward | Lane C's share (25 % of emissions, taken from lane A), paid to the slot holder by a gain-tiered schedule |
@@ -95,7 +94,8 @@ Directions, not a recipe — the field is open:
 ### What you control
 
 Everything below is yours to choose in `marketcast.json` or at funding.
-Bounds are the shipped `[marketcast]` values; the live `chain.toml` wins.
+Bounds are the shipped `[marketcast]` values; signed overlays override `chain.toml`
+(read `cascade status --json`).
 
 | Lever | Your options |
 |---|---|
@@ -106,7 +106,7 @@ Bounds are the shipped `[marketcast]` values; the live `chain.toml` wins.
 | Context | `context_length` 32 – 32768 steps (the eval feeds up to 32768: as much of that as the bar's recorded history holds, so longer contexts pay off more as the recording grows) |
 | Inputs | `covariates` ⊆ `volume`, `funding`, `open_interest`, `spread`, `cross_asset`, `cross_eth`, `cross_equity`, `cross_gold`, `cross_fx`, `calendar`, `session`, `events` |
 | Augmentations | Up to the allowed set — `scale`, `jitter`, `crop`, `time_warp`, `mixup` — each with a probability and numeric params |
-| Loss | `objective.suite_weights`, optional `quantile_weights` (one per each of the 21 quantile knots, 1 %…99 %), `coverage_penalty` 0 – 10 |
+| Loss | `objective.suite_weights`, optional `quantile_weights` (one per each of the 21 quantile knots, 1 %…99 %), `coverage_penalty` 0 – 10; or your own loss, optimizer, masking and schedule in `train.py` (below) |
 | Optimiser | `lr` ≤ 1e-3; `cosine` / `linear` / `constant`; warmup ≤ 0.2; `steps` ≤ 100 000; `batch` ≤ 512; weight decay 0 – 1; clip ≤ 10; optional EMA |
 | What trains | `full`, `last_n_blocks` (1 – 12 of Timestral's 12 blocks), `frozen_embeddings`, or `lora` (rank ≤ 64) |
 | Synthetic data | Your own `generator.py`, mixed at `synthetic_fraction` 0 – 1 (1 = generator only); `synthetic_channels` gives its samples their own covariates and bar size |
@@ -231,6 +231,18 @@ The full schema with every key is in
   the bar size the array is used at, so 1 m and 1 h series can differ. Units and an example
   are in [§14](MINER.md#what-you-submit).
 
+- **`train.py`** (optional; off until the operator enables train hooks) — a
+  root file defining any of `param_groups(model, info)`,
+  `optimizer(groups, info)`, `mask(context, target, rng, info)`,
+  `loss(pred, target, context, info)`, `on_step(step, model, optimizer, info)`
+  and `on_end(model, info)`. Missing hooks keep the built-in behaviour. The
+  whole loop then runs in a sealed GPU child: no network, no credentials, no
+  host files, an unprivileged user, the leg's wall. The exported weights
+  must keep the base's exact structure. A `train.py` that does not parse,
+  defines none of the hooks or imports a blocked module is refused before a
+  pod is rented, and so is any `train.py` while hooks are disabled. Details:
+  [MINER.md](MINER.md#optional-trainpy-your-own-training-code-dec-ca-0069).
+
 ### 3. Check, upload, commit
 
 ```bash
@@ -300,7 +312,8 @@ cascade lane-c status https://<intake> --hotkey YOUR_SS58 --json   # the public 
 8. **Payout** (DEC-CA-0073). 100 % of the slot for `5 + 15 × clamp((LCB −
    0.01) / 0.04, 0, 1)` days (`[lane_c] full_pay_min_days` /
    `full_pay_max_days` / `full_pay_max_gain`, ramped from `[marketcast]
-   gain_margin`), rounded up to whole eras: 10 to 40 twelve-hour eras. Then
+   gain_margin`), rounded up to whole eras: 10 to 40 twelve-hour eras.
+   Live, signed overlay seq 12 sets min = max = 30 days: a flat 60 eras. Then
    the slot ends and burns unless a newer win has replaced it. There is no
    decay tail and no TTL. The win records its `full_eras`; `tier` is the
    clamped gain the duration came from. Empty slots burn.

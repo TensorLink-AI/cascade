@@ -13,7 +13,10 @@ One ``pool_d/1`` snapshot (W6b) becomes two deterministic tars:
 :func:`join_split` re-joins the two on the box into a directory that loads
 with :func:`cascade.validator.lane_d.load_pool` and hashes to the snapshot's
 pinned sha256. Both readers refuse anything but the exact members, as plain
-regular files with bare names. The tars depend only on the snapshot bytes
+regular files with bare names. The join copies ``hist.npz`` from the tar to
+disk in chunks and hashes it on the way (W6-S8: the validator box syncs every
+snapshot, and a long-history ``hist.npz`` must not be held in its memory).
+The tars depend only on the snapshot bytes
 (sorted members, zeroed mtime / owner, fixed mode), so their sha256s are
 content addresses (W6d pins them).
 """
@@ -21,12 +24,14 @@ content addresses (W6d pins them).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
+import os
 import sys
 import tarfile
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -41,6 +46,7 @@ CLOCKS_FILE = "clk.npz"
 TGT_MEMBERS_BANDS = (*TGT_MEMBERS, CLOCKS_FILE)
 HIST_SERIES_FIELDS = ("first_target_ts", "freq", "history_len", "seasonal_period", "series_id")
 SNAPSHOT_FILES = ("metadata.json", "hist.npz", "tgt.npz")
+_CHUNK = 1 << 20
 
 
 class SplitError(ValueError):
@@ -128,8 +134,11 @@ def split_pool_d(pool_dir: Path | str, out_dir: Path | str) -> SplitResult:
                        tgt_tar=tgt_tar, hist_sha256=_sha(h_raw), tgt_sha256=_sha(t_raw))
 
 
-def _read_members(tar_path: Path | str, expected: tuple[str, ...],
-                  alt: tuple[str, ...] | None = None) -> dict[str, bytes]:
+@contextlib.contextmanager
+def _open_members(tar_path: Path | str, expected: tuple[str, ...],
+                  alt: tuple[str, ...] | None = None) -> Iterator[tarfile.TarFile]:
+    """The open tar, once its members passed the checks (exactly the expected
+    names, plain regular files, bare names)."""
     try:
         tf = tarfile.open(tar_path, mode="r:")  # noqa: SIM115 — closed by the with below
     except (tarfile.TarError, OSError) as e:
@@ -143,7 +152,13 @@ def _read_members(tar_path: Path | str, expected: tuple[str, ...],
         names = sorted(m.name for m in members)
         if names != sorted(expected) and (alt is None or names != sorted(alt)):
             raise SplitError("bad_members", f"{tar_path}: members {names} != {sorted(expected)}")
-        return {m.name: tf.extractfile(m).read() for m in members}
+        yield tf
+
+
+def _read_members(tar_path: Path | str, expected: tuple[str, ...],
+                  alt: tuple[str, ...] | None = None) -> dict[str, bytes]:
+    with _open_members(tar_path, expected, alt) as tf:
+        return {m.name: tf.extractfile(m).read() for m in tf.getmembers()}
 
 
 def read_hist(hist_tar: Path | str) -> tuple[dict, dict[str, np.ndarray]]:
@@ -158,34 +173,54 @@ def read_hist(hist_tar: Path | str) -> tuple[dict, dict[str, np.ndarray]]:
 
 
 def join_split(hist_tar: Path | str, tgt_tar: Path | str, out_dir: Path | str) -> Path:
-    """Box side: re-join the two tars into a ``load_pool``-able directory."""
-    hist = _read_members(hist_tar, HIST_MEMBERS)
-    tgt = _read_members(tgt_tar, TGT_MEMBERS, TGT_MEMBERS_BANDS)
-    hm = json.loads(hist["hist_metadata.json"])
-    meta = json.loads(tgt["metadata.json"])
-    if hm.get("snapshot") != meta.get("snapshot"):
-        raise SplitError("snapshot_mismatch",
-                         f"hist {hm.get('snapshot')!r} vs tgt {meta.get('snapshot')!r}")
-    files = {"metadata.json": tgt["metadata.json"], "hist.npz": hist["hist.npz"],
-             "tgt.npz": tgt["tgt.npz"]}
-    got = _snapshot_sha(files)
-    if got != hm.get("snapshot_sha256"):
-        raise SplitError("digest_mismatch",
-                         f"joined files hash to {got}, hist metadata pins "
-                         f"{hm.get('snapshot_sha256')}")
-    clocks = meta.get("clocks")
-    if (clocks is None) != (CLOCKS_FILE not in tgt):
-        raise SplitError("bad_members", f"{tgt_tar}: {CLOCKS_FILE} present iff metadata "
-                         "names clocks")
-    if clocks is not None:
-        if _sha(tgt[CLOCKS_FILE]) != clocks.get("sha256"):
-            raise SplitError("digest_mismatch", f"{CLOCKS_FILE} does not hash to the metadata "
-                             "clocks.sha256")
-        files[CLOCKS_FILE] = tgt[CLOCKS_FILE]
+    """Box side: re-join the two tars into a ``load_pool``-able directory.
+
+    ``hist.npz`` goes from the tar to disk in 1 MiB chunks, hashed on the way;
+    only the small members (the two metadata files, targets, clocks) are held
+    in memory. A refused join leaves nothing behind."""
     dest = Path(out_dir)
-    dest.mkdir(parents=True, exist_ok=True)
-    for name, data in files.items():
-        (dest / name).write_bytes(data)
+    with _open_members(hist_tar, HIST_MEMBERS) as tf:
+        tgt = _read_members(tgt_tar, TGT_MEMBERS, TGT_MEMBERS_BANDS)
+        hm = json.loads(tf.extractfile("hist_metadata.json").read())
+        meta = json.loads(tgt["metadata.json"])
+        if hm.get("snapshot") != meta.get("snapshot"):
+            raise SplitError("snapshot_mismatch",
+                             f"hist {hm.get('snapshot')!r} vs tgt {meta.get('snapshot')!r}")
+        made = not dest.exists()
+        dest.mkdir(parents=True, exist_ok=True)
+        part = dest / "hist.npz.part"
+        try:
+            hist_sha = hashlib.sha256()
+            with tf.extractfile("hist.npz") as src, open(part, "wb") as out:
+                for chunk in iter(lambda: src.read(_CHUNK), b""):
+                    hist_sha.update(chunk)
+                    out.write(chunk)
+            shas = {"metadata.json": _sha(tgt["metadata.json"]), "hist.npz": hist_sha.hexdigest(),
+                    "tgt.npz": _sha(tgt["tgt.npz"])}
+            got = _sha("".join(shas[n] for n in SNAPSHOT_FILES).encode())
+            if got != hm.get("snapshot_sha256"):
+                raise SplitError("digest_mismatch",
+                                 f"joined files hash to {got}, hist metadata pins "
+                                 f"{hm.get('snapshot_sha256')}")
+            small = {"metadata.json": tgt["metadata.json"], "tgt.npz": tgt["tgt.npz"]}
+            clocks = meta.get("clocks")
+            if (clocks is None) != (CLOCKS_FILE not in tgt):
+                raise SplitError("bad_members", f"{tgt_tar}: {CLOCKS_FILE} present iff metadata "
+                                 "names clocks")
+            if clocks is not None:
+                if _sha(tgt[CLOCKS_FILE]) != clocks.get("sha256"):
+                    raise SplitError("digest_mismatch", f"{CLOCKS_FILE} does not hash to the "
+                                     "metadata clocks.sha256")
+                small[CLOCKS_FILE] = tgt[CLOCKS_FILE]
+            for name, data in small.items():
+                (dest / name).write_bytes(data)
+            os.replace(part, dest / "hist.npz")
+        except BaseException:
+            part.unlink(missing_ok=True)
+            if made:
+                with contextlib.suppress(OSError):
+                    dest.rmdir()
+            raise
     return dest
 
 

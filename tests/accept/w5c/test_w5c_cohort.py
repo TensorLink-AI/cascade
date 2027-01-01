@@ -1,6 +1,7 @@
-"""W5c through `settle_lane_d`: cohort formation, the intersection eligible for
-the cohort's max-T, latest-T deferral, floors after the intersection, the
-max-T comparison against KING_D, determinism (plan rev6 §1.3 Cohorts, T9).
+"""W5c through `settle_lane_d`: cohort formation (one cohort per frozen entry,
+in reveal order, owner 2026-12-01), each judged on the set eligible for its
+own T, floors per member, the max-T comparison against KING_D, determinism
+(plan rev6 §1.3 Cohorts, T9).
 
 The pool holds three §1.3 bands, a day apart:
 
@@ -8,8 +9,8 @@ The pool holds three §1.3 bands, a day apart:
 * band B (8 windows): eligible for T_A and T_B;
 * band C (24 windows): eligible for T_A, T_B and T_C.
 
-So A freezes on 40 windows, B on 32, C on 24, and the cohort {A, B, C} is
-judged on band C alone. The genesis house holds KING_D (T earlier than all).
+So A freezes on 40 windows, B on 32, C on 24, and each is judged on its own
+set (before 2026-12-01 the joint cohort {A, B, C} was judged on band C alone). The genesis house holds KING_D (T earlier than all).
 """
 
 from __future__ import annotations
@@ -100,32 +101,42 @@ def test_cohort_fixture_bands_and_frozen_sets(tmp_path):
         assert state["entries"][e["digest"]]["frozen_set"]["frozen"] is True
 
 
-# ── cohort formation + intersection for max-T ───────────────────────────────
+# ── cohort formation: one cohort per member, in reveal order ────────────────
+#
+# owner 2026-12-01 ("it shouldn't reset the window, it should only be from
+# when they submitted"): each frozen entry is its own cohort, judged on the
+# windows eligible from ITS OWN T; no joint set cut to the latest member's T.
 
 
-def test_t9_cohort_is_every_entry_frozen_this_settlement_ordered_by_t(tmp_path):
+def _cohort_of(report, e) -> dict:
+    (c,) = [c for c in report["cohorts"] if e["digest"] in c["members"]]
+    return c
+
+
+def test_t9_each_frozen_entry_is_its_own_cohort_ordered_by_t(tmp_path):
     a_band, b_band, c_band = _bands()
     A, B, C = _entries()
     s, *_ = _run(tmp_path, a_band + b_band + c_band, (A, B, C), order=(C, A, B))
-    (cohort,) = s.report["cohorts"]
-    assert cohort["members"] == [A["digest"], B["digest"], C["digest"]], \
-        "the cohort is not the frozen entries ordered by T"
-    assert cohort["t_max"] == T_C, "the cohort's T is not max(T over cohort and king)"
-    assert sorted(s.report["judged"]) == sorted(cohort["members"])
+    cohorts = sorted(s.report["cohorts"], key=lambda c: c["index"])
+    assert [c["members"] for c in cohorts] == [[A["digest"]], [B["digest"]], [C["digest"]]], \
+        "the cohorts are not one per frozen entry in T order"
+    assert [c["t_max"] for c in cohorts] == [T_A, T_B, T_C], \
+        "a cohort's T is not max(its member's T, the king's)"
+    assert sorted(s.report["judged"]) == sorted(m for c in cohorts for m in c["members"])
 
 
-def test_t9_cohort_is_judged_on_the_intersection_eligible_for_max_t(tmp_path):
+def test_t9_each_member_is_judged_on_the_set_eligible_for_its_own_t(tmp_path):
     a_band, b_band, c_band = _bands()
     A, B, C = _entries()
     s, _, h, *_ = _run(tmp_path, a_band + b_band + c_band, (A, B, C))
-    (cohort,) = s.report["cohorts"]
-    want = set(wids(c_band))
-    assert sorted(cohort["window_ids"]) == sorted(want), \
-        "windows eligible for a member's own T but not the cohort's max-T were judged"
-    assert cohort["set_sha256"] == set_sha(want)
-    for dg in (A["digest"], B["digest"], C["digest"], h["digest"]):
-        assert rows_of(s.report, dg) == want, f"{dg[:8]} not scored on the shared set"
-    assert not rows_of(s.report, A["digest"]) & set(wids(a_band + b_band))
+    for e, want in ((A, a_band + b_band + c_band), (B, b_band + c_band), (C, c_band)):
+        cohort = _cohort_of(s.report, e)
+        assert sorted(cohort["window_ids"]) == wids(want), \
+            f"{e['digest'][:8]} was not judged on the windows eligible for its own T"
+        assert cohort["set_sha256"] == set_sha(wids(want))
+        assert rows_of(s.report, e["digest"]) == set(wids(want))
+    # KING_D is scored in every cohort: on the union of the members' sets.
+    assert rows_of(s.report, h["digest"]) == set(wids(a_band + b_band + c_band))
 
 
 def test_an_unfrozen_entry_is_not_a_cohort_member(tmp_path):
@@ -133,35 +144,30 @@ def test_an_unfrozen_entry_is_not_a_cohort_member(tmp_path):
     A, B, C = _entries()
     late = entry("late", reveal_ts=T_LATE)       # no window is eligible for its T
     s, path, *_ = _run(tmp_path, a_band + b_band + c_band, (A, B, C, late))
-    (cohort,) = s.report["cohorts"]
-    assert late["digest"] not in cohort["members"]
-    assert cohort["t_max"] == T_C, "an unfrozen entry's T entered the cohort's max-T"
-    assert sorted(cohort["window_ids"]) == wids(c_band)
+    assert all(late["digest"] not in c["members"] for c in s.report["cohorts"])
+    assert max(c["t_max"] for c in s.report["cohorts"]) == T_C, \
+        "an unfrozen entry's T entered a cohort's max-T"
+    assert sorted(_cohort_of(s.report, C)["window_ids"]) == wids(c_band)
     rec = read_state(path)["entries"][late["digest"]]
     assert (rec["status"], rec["reason"]) == ("pending", "pending_floor")
     assert rec["frozen_set"]["frozen"] is False
     assert rows_of(s.report, late["digest"]) == set()
 
 
-# ── floors after the intersection: latest-T deferral ────────────────────────
+# ── floors per member: a member short of them waits alone ───────────────────
 
 
-def test_t9_latest_t_member_is_deferred_when_the_intersection_misses_the_floors(tmp_path):
+def test_t9_a_member_short_of_the_floors_waits_alone(tmp_path):
     from cascade.validator.lane_d_state import ENTRY_REASONS
 
     a_band, b_band, c_band = _bands()
     A, B, C = _entries()
     s, path, h, *_ = _run(tmp_path, a_band + b_band + c_band, (A, B, C),
                           skip={C["digest"]: _short_c(c_band)})
-    (cohort,) = s.report["cohorts"]
-    assert cohort["members"] == [A["digest"], B["digest"]], \
-        "the latest-T member was not the one deferred"
-    assert cohort["t_max"] == T_B, "the cohort's max-T was not recomputed after the deferral"
-    want = set(wids(b_band + c_band))
-    assert sorted(cohort["window_ids"]) == sorted(want)
-    assert rows_of(s.report, A["digest"]) == want
-    assert rows_of(s.report, B["digest"]) == want
-    assert rows_of(s.report, h["digest"]) == want
+    assert [c["members"] for c in s.report["cohorts"]] == [[A["digest"]], [B["digest"]]], \
+        "the member short of its floors was not the one deferred"
+    assert sorted(_cohort_of(s.report, A)["window_ids"]) == wids(a_band + b_band + c_band)
+    assert sorted(_cohort_of(s.report, B)["window_ids"]) == wids(b_band + c_band)
 
     assert rows_of(s.report, C["digest"]) == set(), "a deferred entry was judged"
     assert verdict_of(s.report, C["digest"]) is None
@@ -247,24 +253,26 @@ def test_verdicts_are_cohort_max_t_against_king_d_on_the_shared_set(tmp_path):
     a_band, b_band, c_band = _bands()
     A, B, C = _entries()
     s, _, h, _, _, cfg = _run(tmp_path, a_band + b_band + c_band, (A, B, C))
-    (cohort,) = s.report["cohorts"]
-    assert cohort["king_digest"] == h["digest"]
-    order = list(cohort["window_ids"])
+    assert len(s.report["cohorts"]) == 3
     src = {w["window_id"]: w["source"] for w in s.report["windows"]}
-    by = {(r["digest"], r["window_id"]): (r["crps"], r["mase"]) for r in s.report["rows"]}
+    for cohort in s.report["cohorts"]:
+        assert cohort["king_digest"] == h["digest"]
+        order = list(cohort["window_ids"])
+        by = {(r["digest"], r["window_id"]): (r["crps"], r["mase"]) for r in s.report["rows"]
+              if r["cohort"] == cohort["index"]}
 
-    def scores(dg):
-        pairs = [by[(dg, w)] for w in order]
-        return (np.asarray([p[0] for p in pairs]), np.asarray([p[1] for p in pairs]))
+        def scores(dg, order=order, by=by):
+            pairs = [by[(dg, w)] for w in order]
+            return (np.asarray([p[0] for p in pairs]), np.asarray([p[1] for p in pairs]))
 
-    want = judge_cohort(scores(h["digest"]), [scores(m) for m in cohort["members"]],
-                        clusters=[src[w] for w in order], cfg=cfg, seed=s.report["seed"])
-    for m, w in zip(cohort["members"], want, strict=True):
-        v = verdict_of(s.report, m)
-        assert v["king_digest"] == h["digest"] and v["cohort"] == cohort["index"]
-        assert v["lcb"] == w["lcb"] and v["gain"] == w["gain"], \
-            "a verdict is not the cohort's joint max-T result against KING_D"
-        assert v["cleared"] is w["cleared"]
+        want = judge_cohort(scores(h["digest"]), [scores(m) for m in cohort["members"]],
+                            clusters=[src[w] for w in order], cfg=cfg, seed=s.report["seed"])
+        for m, w in zip(cohort["members"], want, strict=True):
+            v = verdict_of(s.report, m)
+            assert v["king_digest"] == h["digest"] and v["cohort"] == cohort["index"]
+            assert v["lcb"] == w["lcb"] and v["gain"] == w["gain"], \
+                "a verdict is not its cohort's max-T result against KING_D"
+            assert v["cleared"] is w["cleared"]
 
 
 # ── determinism ─────────────────────────────────────────────────────────────

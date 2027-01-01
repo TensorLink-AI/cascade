@@ -29,6 +29,18 @@ def _pad_kw(pad_mask: bool) -> dict:
     return {"pad_mask": True} if pad_mask else {}
 
 
+def lane_b_pad_kw(cfg, block: int | None) -> dict:
+    """What a LANE B scoring site adds to its ``_evaluate`` call:
+    ``{"pad_mask": True}`` once the lane B rule is in force at ``block``
+    (``lane_b_pad_mask_active``: ``[lane_b] pad_mask_from_block`` or the
+    network rule), else ``{}`` — a pre-rule call is exactly the call it always
+    was. Lane A callers pass nothing and keep reading only ``[eval]
+    pad_mask_from_block``."""
+    from ..shared.config import lane_b_pad_mask_active
+
+    return _pad_kw(lane_b_pad_mask_active(cfg, block))
+
+
 def _sentinel_kw(obj: object, round_id: str, rule: str) -> dict:
     """LANE_D_PLAN §16: the settlement's sentinel keywords for the lane-A
     bench gate (``{}`` unarmed — the gate call is then byte-identical)."""
@@ -153,12 +165,15 @@ class EvaluationMixin:
         return verdict_windows(self.cfg, window_source, round_seed, block=block)
 
     def _evaluate(self, entry: TrainedEntry, windows: list[EvalWindow],
-                  training=None, *, block: int | None = None) -> list[WindowScore]:
+                  training=None, *, block: int | None = None,
+                  pad_mask: bool = False) -> list[WindowScore]:
         """Score ``entry`` on ``windows``. ``block`` is the settlement boundary
         the scoring rule is read at (``quantile_head_at``): the quantile-head
         verdict from the v2b switch era on, else the sample path — the same
         boundary the window budget is read at, so one era is never judged
-        under two rules."""
+        under two rules. ``pad_mask=True`` is passed by the LANE B sites only
+        (:func:`lane_b_pad_kw`), when the lane B rule is in force; lane A
+        never passes it."""
         if self.evaluate_fn is not None:
             return self.evaluate_fn(entry, windows)
         # Default path: fetch the checkpoint from the Hippius Hub registry and
@@ -185,10 +200,12 @@ class EvaluationMixin:
         qbatch = (shared_ladder_quantile_batch(self.cfg.eval, block)
                   if quantile_head and block is not None else 1)
         # ``[eval] pad_mask_from_block`` (CONSENSUS, release-then-activate):
-        # short histories masked, not edge-padded, from that settlement on
+        # short histories masked, not edge-padded, from that settlement on.
+        # A lane B site may already have asked for the mask (``pad_mask``:
+        # ``[lane_b] pad_mask_from_block``); the network rule only adds to it.
         from ..shared.config import pad_mask_active
 
-        pad_mask = pad_mask_active(getattr(self.cfg, "eval", None), block)
+        pad_mask = bool(pad_mask) or pad_mask_active(getattr(self.cfg, "eval", None), block)
         private_host_fn = getattr(self, "private_eval_host_fn", None)
         workers = getattr(self, "private_eval_workers", 1)
         if private_host_fn is not None:

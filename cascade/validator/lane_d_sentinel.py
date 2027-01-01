@@ -121,9 +121,16 @@ def _classify(by_role: Mapping[str, Mapping], suite: str) -> dict[str, str]:
     return {role: codes[g] for role, g in _GATE_ROLE.items() if g in codes}
 
 
-def _clean_rows(rec: Mapping, suite: str) -> dict[str, tuple[float, float]]:
-    """``{item: (crps, mase)}`` of an entry :func:`classify_suite` passed."""
-    return {row["item"]: (float(row["crps"]), float(row["mase"]))
+def _value(v) -> float | None:
+    """A metric value of a passed entry; ``None`` for a cell the gate's
+    rule excludes for every role (undefined on that window, 2026-12-28)."""
+    return float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None
+
+
+def _clean_rows(rec: Mapping, suite: str) -> dict[str, tuple[float | None, float | None]]:
+    """``{item: (crps, mase)}`` of an entry :func:`classify_suite` passed
+    (``None``: a cell undefined for every role, left out of that metric)."""
+    return {row["item"]: (_value(row["crps"]), _value(row["mase"]))
             for row in rec["suites"][suite]["rows"]}
 
 
@@ -132,14 +139,14 @@ def _model(digest: str, rec: Mapping, suite: str, code: str | None
     """``(model entry, fault reason or None)`` for one role's sweep record;
     ``code`` is the gate classification's fault code for the role."""
     fault = code
-    rows: dict[str, tuple[float, float]] = {}
+    rows: dict[str, tuple[float | None, float | None]] = {}
     if fault is None:
         rows = _clean_rows(rec, suite)
         # The sentinel's extra rule: its geomean needs logs, so a metric <= 0
         # is a fault here (the gate pairs ratios and never takes a log).
         for item in sorted(rows):
             for j, m in enumerate(METRICS):
-                if rows[item][j] <= 0.0 and fault is None:
+                if rows[item][j] is not None and rows[item][j] <= 0.0 and fault is None:
                     fault = (f"nonpositive_metric: suite {suite!r} item {item!r} "
                              f"has a non-positive {m!r}")
     if fault is not None:
@@ -148,7 +155,12 @@ def _model(digest: str, rec: Mapping, suite: str, code: str | None
     ids = sorted(rows)
     out = {"digest": digest, "status": "ok", "items": len(ids)}
     for j, m in enumerate(METRICS):
-        out[m] = _geomean([rows[i][j] for i in ids])
+        vals = [rows[i][j] for i in ids if rows[i][j] is not None]
+        if not vals:
+            return {"digest": digest, "status": "fault", "items": None,
+                    "crps": None, "mase": None}, (
+                f"missing_items: suite {suite!r} has no item with a defined {m!r}")
+        out[m] = _geomean(vals)
     return out, None
 
 

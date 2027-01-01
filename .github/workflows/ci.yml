@@ -175,12 +175,48 @@ jobs:
           uv run --frozen pytest tests/accept/w_e2e -q -o tmp_path_retention_policy=failed \
             -o tmp_path_retention_count=1 --durations=15
 
+  # Lane B v2 Track A gates (PLAN §6 rollout step 2), on a box-like install
+  # (no torch): G1 invariants, G2 the FROZEN satellite checker (890fe6d1, git
+  # archive of the release: needs full history), the full-snapshot go-live
+  # overlay verifier and the Track A unit tests. G3 (paired SE replay) has
+  # its CPU unit tests here; the measurement itself needs pod-exported scores.
+  laneb-v2-gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare isolated TLS trust for the CI job
+        run: python3 scripts/prepare_ci_tls.py "$RUNNER_TEMP/cascade-ca" >> "$GITHUB_ENV"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.4"
+          enable-cache: true
+
+      - name: Sync (frozen; chain + hippius + dev only, no torch)
+        run: uv sync --frozen --extra chain --extra hippius --extra dev
+
+      - name: Full-snapshot go-live overlay verifier
+        run: |
+          uv run --frozen python -P -m cascade.laneb_arch.overlay_snapshot \
+            --live deploy/overlays/live-seq13.mainnet.toml \
+            --draft deploy/overlays/laneb-v2-golive-DRAFT.mainnet.toml
+
+      - name: G1 + G2 (frozen 890fe6d1 check_lane_b) + Track A unit tests
+        run: |
+          uv run --frozen pytest tests/accept/laneb_v2 tests/unit/test_laneb_arch_*.py -q \
+            -o tmp_path_retention_policy=failed -o tmp_path_retention_count=1
+
   # The required status check. It aggregates `lint`, every `unit` shard and
   # the lane full cycles, and runs even when a dependency failed or was
   # cancelled, so it can never be skipped.
   test:
     if: always()
-    needs: [lint, unit, e2e-lanes]
+    needs: [lint, unit, e2e-lanes, laneb-v2-gates]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -189,9 +225,11 @@ jobs:
           LINT: ${{ needs.lint.result }}
           UNIT: ${{ needs.unit.result }}
           E2E: ${{ needs.e2e-lanes.result }}
+          LANEB: ${{ needs.laneb-v2-gates.result }}
         run: |
-          echo "lint=$LINT unit=$UNIT e2e-lanes=$E2E"
-          [ "$LINT" = "success" ] && [ "$UNIT" = "success" ] && [ "$E2E" = "success" ]
+          echo "lint=$LINT unit=$UNIT e2e-lanes=$E2E laneb-v2-gates=$LANEB"
+          [ "$LINT" = "success" ] && [ "$UNIT" = "success" ] && [ "$E2E" = "success" ] \
+            && [ "$LANEB" = "success" ]
 
   # Fork detector (2026-11-16 deploy review): replay the latest mainnet receipts
   # through THIS PR's satellite/audit code. A FAIL means the change alters what

@@ -6,11 +6,14 @@ per-task number is computed exactly like the other suites: pooled 9-level WQL
 ("CRPS") and seasonal-scaled MASE, each also scored for an in-suite
 Seasonal-Naive baseline, headline = Seasonal-Naive-normalised geometric mean.
 
-Only UNIVARIATE-target tasks are scored: the checkpoint forecasts one channel
-at a time here (as in the gluonts suites), and fev's multivariate tasks score
-the joint target. Multivariate-target tasks are recorded in ``skipped``
-(stage ``"scope"``), never dropped silently. Covariates are ignored (the
-wrapper is calendar/covariate-free).
+Multi-target tasks (``observed_mask/3``, owner 2026-11-30): every item's
+target columns are ONE ``(D, L)`` history, forecast jointly (at most 32
+channels per model input, ``multivariate.forecast_windows``), and scored with
+fev's multi-target convention: each target column pooled on its own, then the
+mean over columns (``fev_metrics.MultiTargetAccumulator``). Under an older
+bench method (an audit re-sweep) only univariate-target tasks are scored and a
+multi-target task is recorded in ``skipped`` (stage ``"scope"``), never dropped
+silently. Covariates are ignored (the wrapper is calendar/covariate-free).
 
 Setup:
 * install the optional extra: ``uv sync --project benchmarks --extra fev``
@@ -38,11 +41,14 @@ import numpy as np
 
 from ..fev_metrics import (
     QUANTILE_LEVELS,
+    MultiTargetAccumulator,
     TaskAccumulator,
     normalised_geomean,
     point_as_quantiles,
     seasonal_naive_forecast,
 )
+from ..multivariate import forecast_windows, impute_history
+from ..observed import joint_multivariate
 from ..provenance import task_id, tree_snapshot, verified_snapshot
 from ..quantiles import forecast_on_grid, quantile_indices
 from ..results import SuiteResult
@@ -67,6 +73,20 @@ def target_column(task) -> str | None:
     if isinstance(t, (list, tuple)) and len(t) == 1:
         return str(t[0])
     return None
+
+
+def target_columns(task) -> list[str]:
+    """Every target column of ``task`` (fev's ``task.target_columns``; a
+    univariate task has one)."""
+    cols = getattr(task, "target_columns", None)
+    if isinstance(cols, (list, tuple)) and cols:
+        return [str(c) for c in cols]
+    t = getattr(task, "target", None)
+    if isinstance(t, str):
+        return [t]
+    if isinstance(t, (list, tuple)) and t:
+        return [str(c) for c in t]
+    raise ValueError("fev task names no target column")
 
 
 def _windows(task):
@@ -100,10 +120,11 @@ def score_task_multi(task, wrappers: list, *, batch_size: int = 64) -> list:
     ``score_task`` makes (same chunks, same order), and a wrapper that raises
     drops out without touching the others; a failure outside the wrappers
     (window load, a target-count mismatch, the seasonal-naive pass) is
-    raised to every wrapper still running."""
-    from ..predictor import impute_history
-
+    raised to every wrapper still running. A multi-target task goes to
+    :func:`score_multi_target_task` (``observed_mask/3`` only reaches it)."""
     col = target_column(task)
+    if col is None:
+        return score_multi_target_task(task, wrappers, batch_size=batch_size)
     horizon = int(task.horizon)
     m = int(getattr(task, "seasonality", 1) or 1)
     models = [TaskAccumulator(QUANTILE_LEVELS) for _ in wrappers]
@@ -144,6 +165,85 @@ def score_task_multi(task, wrappers: list, *, batch_size: int = 64) -> list:
                         break
                     naive.add(h, y, point_as_quantiles(
                         seasonal_naive_forecast(h, y.size, m), len(QUANTILE_LEVELS)), m)
+                if not live():
+                    break
+            if not live():
+                break
+    except Exception as e:  # noqa: BLE001 — shared by every checkpoint still running
+        for k in live():
+            failed[k] = e
+    out: list = []
+    s_crps = s_mase = None
+    if live():
+        s_crps, s_mase = naive.result()
+    for k in range(len(wrappers)):
+        if failed[k] is not None:
+            out.append(failed[k])
+            continue
+        crps, mase = models[k].result()
+        out.append({"CRPS": crps, "MASE": mase, "snaive_CRPS": s_crps, "snaive_MASE": s_mase,
+                    "n_windows": n_windows, "n_series": models[k].n_series})
+    return out
+
+
+def score_multi_target_task(task, wrappers: list, *, batch_size: int = 64) -> list:
+    """:func:`score_task_multi` for a multi-target task: each item's ``D``
+    target columns are one ``(D, L)`` history, forecast JOINTLY
+    (``multivariate.forecast_windows``; a wrapper without a joint head
+    forecasts each column on its own), and scored per column then averaged
+    over columns (``fev_metrics.MultiTargetAccumulator``, fev's own
+    multi-target rule). The seasonal-naive baseline is per column, the MASE
+    scale per column's imputed history, as for a univariate task."""
+    cols = target_columns(task)
+    horizon = int(task.horizon)
+    m = int(getattr(task, "seasonality", 1) or 1)
+    models = [MultiTargetAccumulator(len(cols), QUANTILE_LEVELS) for _ in wrappers]
+    naive = MultiTargetAccumulator(len(cols), QUANTILE_LEVELS)
+    failed: list[BaseException | None] = [None] * len(wrappers)
+    n_windows = 0
+
+    def live() -> list[int]:
+        return [k for k, f in enumerate(failed) if f is None]
+
+    try:
+        for past, gt in _windows(task):
+            n_windows += 1
+            hist = [[np.asarray(h, dtype=np.float64) for h in past[c]] for c in cols]
+            truth = [[np.asarray(t, dtype=np.float64) for t in gt[c]] for c in cols]
+            n_items = len(hist[0])
+            if any(len(h) != n_items for h in hist) or any(len(t) != n_items for t in truth):
+                raise RuntimeError("window target columns hold different item counts")
+            for i in range(0, n_items, batch_size):
+                raw, chunk = [], []
+                for j in range(i, min(i + batch_size, n_items)):
+                    rows = [hist[c][j] for c in range(len(cols))]
+                    if len({r.size for r in rows}) != 1:
+                        raise RuntimeError(f"item {j}: target columns have different lengths")
+                    raw.append(np.stack(rows))
+                    chunk.append(np.stack([impute_history(r) for r in rows]))
+                qs: dict[int, list] = {}
+                for k in live():
+                    try:
+                        inputs = raw if getattr(wrappers[k], "handles_missing", False) else chunk
+                        qs[k] = forecast_windows(wrappers[k], inputs, horizon, QUANTILE_LEVELS,
+                                                 batch_size=batch_size)
+                    except Exception as e:  # noqa: BLE001 — this checkpoint only
+                        failed[k] = e
+                for j, window in enumerate(chunk):
+                    for c in range(len(cols)):
+                        y = truth[c][i + j][:horizon]
+                        h = window[c]
+                        for k in live():
+                            try:
+                                models[k].add(c, h, y, qs[k][j][c][: y.size], m)
+                            except Exception as e:  # noqa: BLE001 — this checkpoint only
+                                failed[k] = e
+                        if not live():
+                            break
+                        naive.add(c, h, y, point_as_quantiles(
+                            seasonal_naive_forecast(h, y.size, m), len(QUANTILE_LEVELS)), m)
+                    if not live():
+                        break
                 if not live():
                     break
             if not live():
@@ -262,7 +362,8 @@ def run_unit(ctx: dict, unit, checkpoints: list[str], *, num_samples: int = 100,
         for k in live:
             out[k] = abort("error", f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=3)}")
         return out
-    if target_column(task) is None:
+    if target_column(task) is None and not joint_multivariate():
+        # pre-observed_mask/3 methods: univariate-target scope (audit re-sweeps)
         for k in live:
             out[k] = {"skip": {"full": tid, "stage": "scope",
                                "reason": "multivariate target (scored univariate only)"}}

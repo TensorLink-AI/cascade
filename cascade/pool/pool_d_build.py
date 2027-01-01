@@ -3,8 +3,9 @@
 Runs on the dedicated ``pool_d`` CPU builder, never on the box. One snapshot
 holds, for every series the W6a join selected from lane A's ``pool``:
 
-* history up to ``history_length`` (16384) points plus the ``horizon`` (64)
-  target, cut from the SAME forge mirror at the snapshot's ``as_of_ts``;
+* history up to ``history_length`` (131072) points plus the ``horizon`` (64)
+  target, cut from the SAME forge mirror at the snapshot's ``as_of_ts``
+  (long history, W6-S8, below);
 * per series (per channel) the data time and the W6fs first-seen time of
   every target point (``target_ts``, ``first_seen_ts``), ``first_target_ts``
   and ``end_ts``;
@@ -31,6 +32,21 @@ together with its series (fail closed; the snapshot stays valid). The files
 (``metadata.json``, ``hist.npz``, ``tgt.npz``) are written deterministically,
 so the snapshot sha256 is a content address anyone can re-derive. Lane A's
 ``pool`` is never written or changed here.
+
+Long history (W6-S8, amended 2026-11-29). Which series a snapshot holds is
+decided exactly as before, on the newest ``MEMBERSHIP_HISTORY`` (16384)
+history points plus the target (:func:`_cut`: missing fraction, degenerate).
+A kept series is then extended backwards, inside the same freshest segment,
+up to ``history_length`` (131072) points while the stored history still
+satisfies ``max_missing_frac`` (:func:`_extend_back`); a gappy old stretch
+shortens the extension, it never drops the series, and the newest 16384 + 64
+values are the same bytes as a 16384 build's. Under horizon bands each series
+also keeps ``target_points - horizon`` more points, so the window at the
+region's earliest cut still reaches ``history_length``. ``history_len`` is the
+stored length; :func:`long_history_counts` counts, per ``[lane_d] contexts``
+value, the series and sources whose every window receives that many points
+(the per-variant arming gate's ``laned_readiness/1`` input, measured on the
+pool itself).
 
 W2e note: ``[lane_d] embargo_hours`` is read from the parsed ``[lane_d]``
 table when it carries the key, else the plan default 48 (rev6.10 (a)).
@@ -69,7 +85,12 @@ from .builder import _interp_channel, _sanitize_id
 
 POOL_D_SCHEMA = "pool_d/1"
 BUILDER_VERSION = "cascade-pool-d/1"
-HISTORY_LENGTH = 16_384
+HISTORY_LENGTH = 131_072
+# W6-S8: the keep / refuse rule reads the newest this many history points (plus
+# the target), whatever ``history_length`` stores, so the long history never
+# changes which series a snapshot holds.
+MEMBERSHIP_HISTORY = 16_384
+READINESS_SCHEMA = "laned_readiness/1"   # cascade.eval.lane_d_scorer.READINESS_SCHEMA
 # The loader's [lane_d] embargo_hours default (W2e), never a second literal.
 DEFAULT_EMBARGO_HOURS = float(LaneDConfig.embargo_hours)
 EVIDENCE_SCHEMA = "laned-evidence/w6b/1"
@@ -185,10 +206,20 @@ def write_npz(path: Path, arrays: Mapping[str, np.ndarray]) -> None:
             zf.writestr(info, buf.getvalue())
 
 
+def _file_sha256(path: Path) -> str:
+    """sha256 of a file, read in 1 MiB chunks (the box hashes each synced
+    snapshot; a long ``hist.npz`` must never be held in memory there)."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def snapshot_sha256(pool_dir: Path | str) -> str:
     """The snapshot digest :func:`cascade.validator.lane_d.load_pool` computes."""
     d = Path(pool_dir)
-    return hashlib.sha256("".join(hashlib.sha256((d / n).read_bytes()).hexdigest()
+    return hashlib.sha256("".join(_file_sha256(d / n)
                                   for n in SNAPSHOT_FILES).encode()).hexdigest()
 
 
@@ -225,11 +256,13 @@ def _channel_column(entry: Mapping, sel, sub, excluded) -> str | None:
 
 
 def _cut(values: np.ndarray, cfg: PoolDBuildConfig) -> tuple[np.ndarray, np.ndarray] | str:
-    """``(history float32, target float32)`` or a refusal reason."""
+    """The membership cut: ``(history float32, target float32)`` over the
+    newest ``min(history_length, MEMBERSHIP_HISTORY)`` history points plus the
+    target, or a refusal reason."""
     h = int(cfg.horizon)
     if values.size < h + int(cfg.min_context):
         return "too_short"
-    tail = values[-(int(cfg.history_length) + h):]
+    tail = values[-(min(int(cfg.history_length), MEMBERSHIP_HISTORY) + h):]
     target, hist = tail[-h:], tail[:-h]
     if not np.isfinite(target).all():
         return "target_gap"
@@ -239,6 +272,56 @@ def _cut(values: np.ndarray, cfg: PoolDBuildConfig) -> tuple[np.ndarray, np.ndar
     if np.ptp(filled) == 0.0 or float(np.std(filled)) < cfg.min_std:
         return "degenerate"
     return filled.astype(np.float32), target.astype(np.float32)
+
+
+def _extend_back(older: np.ndarray, kept: np.ndarray, room: int,
+                 cfg: PoolDBuildConfig) -> np.ndarray:
+    """The long history in front of the membership cut (W6-S8): at most
+    ``room`` of the ``older`` raw points (the same segment, right before the
+    cut), interpolated, float32, oldest first.
+
+    Walking back from the cut, the extension stops before the first point at
+    which the stored history (``kept``, the cut's raw history, plus the
+    extension) would have more than ``max_missing_frac`` non-finite points,
+    and it starts at a real value (never a constant-extrapolated edge). Gaps
+    inside it are linearly interpolated between their real neighbours. The
+    cut's own values are not touched."""
+    cand = np.asarray(older[-room:] if room > 0 else older[:0], dtype=np.float64)
+    if not cand.size:
+        return np.zeros(0, np.float32)
+    bad = ~np.isfinite(cand[::-1])                      # nearest the cut first
+    n_bad = int((~np.isfinite(kept)).sum()) + np.cumsum(bad)
+    over = np.flatnonzero(n_bad / (kept.size + np.arange(1, cand.size + 1))
+                          > cfg.max_missing_frac)
+    real = np.flatnonzero(~bad[:int(over[0]) if over.size else cand.size])
+    if not real.size:
+        return np.zeros(0, np.float32)
+    k = int(real[-1]) + 1
+    filled, _ = _interp_channel(np.concatenate([cand[-k:], np.asarray(kept, np.float64)]))
+    return filled[:k].astype(np.float32)
+
+
+def long_history_counts(meta: Mapping, contexts: Sequence[int]) -> list[dict]:
+    """Per context, ascending: how many series of a snapshot (and how many
+    distinct ``source`` clusters) give EVERY window that many history points.
+    A window at the region's earliest cut sees ``history_len -
+    (target_points - horizon)`` points (``history_len`` without bands)."""
+    h = int(meta["horizon"])
+    usable = [(int(s["history_len"]) - (int(s.get("target_points", h)) - h),
+               str(s.get("source") or s["series_id"])) for s in meta["series"]]
+    out = []
+    for c in sorted({int(c) for c in contexts}):
+        hit = [src for n, src in usable if n >= c]
+        out.append({"context": c, "series": len(hit), "sources": len(set(hit))})
+    return out
+
+
+def readiness_doc(meta: Mapping, contexts: Sequence[int]) -> dict:
+    """The ``laned_readiness/1`` document of one snapshot: exactly ``{"schema",
+    "rungs": [{"context", "series", "sources"}]}``, the shape the per-variant
+    arming gate reads (``cascade.eval.lane_d_scorer.armed_record``), counted
+    on the pool itself rather than on the forge mirror."""
+    return {"schema": READINESS_SCHEMA, "rungs": long_history_counts(meta, contexts)}
 
 
 def _dedupe_repeated_ts(ts: np.ndarray, seen: np.ndarray, values: np.ndarray
@@ -310,26 +393,289 @@ def _prior_frontiers(prior_dirs: Sequence[Path | str], as_of_ts: int) -> dict[st
     return {k: sorted(v) for k, v in out.items()}
 
 
+@dataclass
+class _FeedBuild:
+    """What one feed adds to a snapshot (:func:`_build_feed`)."""
+
+    refused: dict = field(default_factory=dict)
+    series: list = field(default_factory=list)
+    hist: dict = field(default_factory=dict)
+    tgt: dict = field(default_factory=dict)
+    clocks: dict = field(default_factory=dict)
+    feed_entry: dict | None = None
+    roots: set = field(default_factory=set)
+    unreadable: list = field(default_factory=list)
+    n_files: int = 0
+
+
+@dataclass(frozen=True)
+class _BuildInputs:
+    """The read-only inputs every feed of one build shares."""
+
+    forge: Path
+    entries: Mapping
+    cfg: PoolDBuildConfig
+    as_of_ts: int
+    as_of_day: dt.date
+    quarantined: frozenset
+    frontiers: Mapping
+    index: object                      # first_seen.FirstSeenFeedIndex
+    by_feed: Mapping                   # feed -> its selected series, selection order
+
+
+def _build_feed(sh: _BuildInputs, feed: str) -> _FeedBuild:
+    """Everything one feed contributes: its series (history, target, clocks,
+    metadata rows), typed refusals, ``feeds`` entry, first-seen roots and
+    unreadable partitions. Reads only the feed's own partitions and first-seen
+    records, so feeds can be built in any order or in separate processes;
+    :func:`build_pool_d` merges the results in sorted feed order."""
+    from .first_seen import _epoch_seconds, panel_json
+    from .sources.tsbench_forge import TsbenchForgeSource, resolve_frequency
+
+    entries, cfg, index = sh.entries, sh.cfg, sh.index
+    forge, as_of_ts, as_of_day = sh.forge, sh.as_of_ts, sh.as_of_day
+    quarantined, frontiers = sh.quarantined, sh.frontiers
+    pd, pq, _yaml = TsbenchForgeSource._require_deps()
+    reader = TsbenchForgeSource(forge)
+    out = _FeedBuild()
+    refused, hist, tgt, clocks, unreadable = (out.refused, out.hist, out.tgt, out.clocks,
+                                              out.unreadable)
+    sels = []
+    for sel in sh.by_feed[feed]:
+        if ".rollup_" in sel.key[1]:
+            refused[sel.pool_d_series_id] = "rollup_not_supported"
+        else:
+            sels.append(sel)
+    entry = entries.get(feed)
+    mapped = resolve_frequency(str(entry.get("frequency", ""))) if entry else None
+    if not sels:
+        return out
+    if entry is None or mapped is None:
+        refused.update({s.pool_d_series_id: "not_in_forge" for s in sels})
+        return out
+    lag = index.feed_lag([feed]).get(feed, {"mirror_lag_hours": None,
+                                            "max_lead_hours": None,
+                                            "publish_ahead": False})
+    emb = effective_embargo_hours(entry, global_hours=cfg.embargo_hours,
+                                  publish_ahead=bool(lag["publish_ahead"]))
+    if emb is None:
+        refused.update({s.pool_d_series_id: "bad_embargo" for s in sels})
+        return out
+    fp = entry.get("forecast_product", False)
+    if not isinstance(fp, bool):
+        refused.update({s.pool_d_series_id: "bad_forecast_product" for s in sels})
+        return out
+    freq, seasonal = mapped
+    files = [f for f in reader._snapshot_files(forge / "data" / feed, as_of=as_of_day)
+             if (feed, f.name) not in quarantined]
+    out.n_files += len(files)
+    df = _load_frame_logged(pd, pq, files, feed, unreadable) if files else None
+    if df is None or df.empty or "timestamp" not in df.columns:
+        refused.update({s.pool_d_series_id: "not_in_forge" for s in sels})
+        return out
+    ok, secs = _epoch_seconds(pd, df["timestamp"])
+    df = df.assign(_ts=secs)[ok]
+    panel_cols = [c for c in df.columns if c.startswith("_panel_")]
+    excluded = {"timestamp", "_ts", *panel_cols}
+    wanted = {s.key[1]: [] for s in sels}
+    for s in sels:
+        wanted[s.key[1]].append(s)
+    found: set[str] = set()
+    groups = df.groupby(panel_cols, sort=True) if panel_cols else [((), df)]
+    # Two panel rows with one base are lane A's harvest-level key_collision
+    # (pool_d_select.select_pool_d refuses them); a snapshot-mode selection
+    # cannot see it when lane A kept only one of them, so refuse it here.
+    # A replay selection never wants such a base, so its output is unchanged.
+    if panel_cols:
+        row_bases = Counter(
+            _series_base(feed, {c.removeprefix("_panel_"): str(v)
+                                for c, v in zip(panel_cols, row, strict=False)})
+            for row in df[panel_cols].drop_duplicates().dropna()
+            .itertuples(index=False, name=None))
+        for base in [b for b in wanted if row_bases[b] > 1]:
+            refused.update({s.pool_d_series_id: "key_collision" for s in wanted.pop(base)})
+            found.add(base)
+    for gkey, sub in groups:
+        key_t = gkey if isinstance(gkey, tuple) else (gkey,)
+        panel = {c.removeprefix("_panel_"): str(v)
+                 for c, v in zip(panel_cols, key_t, strict=False)}
+        base = _series_base(feed, panel)
+        if base not in wanted:
+            continue
+        found.add(base)
+        pj = panel_json(panel)
+        sub = sub.sort_values("_ts", kind="stable")
+        ts_all = sub["_ts"].to_numpy(dtype=np.int64)
+        seen_all = np.array([index.first_seen(feed, pj, int(t)) or -1 for t in ts_all],
+                            dtype=np.int64)
+        keep = seen_all >= 0
+        sub, ts_kept, seen_kept = sub[keep], ts_all[keep], seen_all[keep]
+        for sel in wanted[base]:
+            column = _channel_column(entry, sel, sub, excluded)
+            if column is None or column not in sub.columns:
+                refused[sel.pool_d_series_id] = "not_in_forge"
+                continue
+            try:
+                col_vals = sub[column].astype(float).to_numpy()
+            except (TypeError, ValueError):
+                refused[sel.pool_d_series_id] = "not_in_forge"
+                continue
+            # Event / irregular feeds (#841): exact repeated timestamps
+            # collapse to one point when every copy agrees, else the
+            # series is refused. A feed without repeats is unchanged.
+            dd = _dedupe_repeated_ts(ts_kept, seen_kept, col_vals)
+            if dd is None:
+                refused[sel.pool_d_series_id] = "duplicate_ts_conflict"
+                continue
+            ts_arr, seen_arr, col_vals = dd
+            lo, hi = reader._freshest_segment(
+                ts_arr.astype("datetime64[s]") if ts_arr.size else None, int(ts_arr.size),
+                min_len=int(cfg.horizon) + int(cfg.min_context))
+            cut = _cut(col_vals[lo:hi], cfg)
+            if isinstance(cut, str):
+                refused[sel.pool_d_series_id] = cut
+                continue
+            h_vals, t_vals = cut
+            n_used = h_vals.size + t_vals.size
+            seg_ts, seg_seen = ts_arr[lo:hi][-n_used:], seen_arr[lo:hi][-n_used:]
+            target_ts = [int(t) for t in seg_ts[-cfg.horizon:]]
+            first_seen_ts = [int(s) for s in seg_seen[-cfg.horizon:]]
+            # Per-series snapshot invariants (#841): a series that would
+            # fail validate_pool_d is refused here, typed, and the rest
+            # of the snapshot is built.
+            bad = _series_invariant_refusal(target_ts, first_seen_ts, as_of_ts)
+            if bad is not None:
+                refused[sel.pool_d_series_id] = bad
+                continue
+            sid = sel.pool_d_series_id
+            region = None
+            if cfg.horizon_bands:
+                r = region_points(freq, col_vals[lo:hi][-n_used:], n_used, cfg)
+                reg_ts = [int(t) for t in seg_ts[-r:]]
+                reg_seen = [int(x) for x in seg_seen[-r:]]
+                if r > int(cfg.horizon) and _series_invariant_refusal(
+                        reg_ts, reg_seen, as_of_ts) is not None:
+                    r = int(cfg.horizon)
+                    reg_ts, reg_seen = target_ts, first_seen_ts
+                clocks[sid] = np.asarray([reg_ts, reg_seen], dtype=np.int64)
+                region = r
+            # W6-S8: the membership cut above decided keep / refuse and
+            # the region; only now is the history extended backwards, to
+            # ``history_length`` plus the region's slack (so the window at
+            # the region's earliest cut still reaches ``history_length``).
+            seg = col_vals[lo:hi]
+            room = (int(cfg.history_length) + (region or int(cfg.horizon))
+                    - int(cfg.horizon) - h_vals.size)
+            older = _extend_back(seg[:-n_used], seg[-n_used:-t_vals.size], room, cfg)
+            if older.size:
+                h_vals = np.concatenate([older, h_vals])
+            for t in ts_arr[lo:hi][-(h_vals.size + t_vals.size):]:
+                out.roots.add(index.root_for(feed, pj, int(t)))
+            hist[sid], tgt[sid] = h_vals, t_vals
+            out.series.append({
+                "series_id": sid, "pool_series_id": sel.pool_series_id,
+                "source": sel.cluster, "feed": feed, "panel": panel,
+                "channel": int(sel.channel), "column": str(column),
+                "freq": freq, "seasonal_period": int(seasonal), "domain": sel.domain,
+                "history_len": int(h_vals.size),
+                "target_ts": target_ts,
+                "first_seen_ts": first_seen_ts,
+                "first_target_ts": target_ts[0], "end_ts": target_ts[-1],
+                "frontier": frontiers.get(sid, []),
+                **({} if region is None else {"target_points": int(region)}),
+            })
+            out.feed_entry = {
+                "mirror_lag_hours": lag["mirror_lag_hours"],
+                "max_lead_hours": lag["max_lead_hours"],
+                "publish_ahead": bool(lag["publish_ahead"]),
+                "forecast_product": fp,
+                "embargo_hours": float(emb),
+            }
+    for base, sel_list in wanted.items():
+        if base not in found:
+            refused.update({s.pool_d_series_id: "not_in_forge" for s in sel_list})
+    return out
+
+
+# The build the worker processes were forked from (set only while a parallel
+# build's pool is alive): workers read it instead of unpickling the catalog,
+# the selection and the first-seen spans once per feed.
+_SHARED: _BuildInputs | None = None
+
+
+def _feed_worker_init() -> None:
+    try:                               # one reader thread per worker, not one per core
+        import pyarrow as pa
+
+        pa.set_cpu_count(1)
+    except Exception:  # noqa: BLE001 - a tuning knob only; the output never depends on it
+        pass
+
+
+def _feed_worker(feed: str) -> _FeedBuild:
+    shared = _SHARED
+    if shared is None:
+        raise RuntimeError("pool_d feed worker started without a build")
+    return _build_feed(shared, feed)
+
+
+def _build_feeds(shared: _BuildInputs, feeds: Sequence[str], jobs: int):
+    """Yield one :class:`_FeedBuild` per feed, in the order of ``feeds``.
+
+    ``jobs <= 1`` builds in this process. Otherwise ``jobs`` forked workers
+    each build whole feeds (one feed's first-seen points in memory per
+    worker); results come back in ``feeds`` order, so the snapshot bytes do
+    not depend on ``jobs``. A worker's typed error is re-raised here; a worker
+    that dies (OOM kill) fails the build with ``feed_worker_died``."""
+    jobs = min(int(jobs), len(feeds))
+    if jobs <= 1:
+        for feed in feeds:
+            yield _build_feed(shared, feed)
+        return
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+
+    global _SHARED
+    if _SHARED is not None:
+        raise RuntimeError("a parallel pool_d build is already running in this process")
+    _SHARED = shared
+    ex = ProcessPoolExecutor(max_workers=jobs, initializer=_feed_worker_init,
+                             mp_context=multiprocessing.get_context("fork"))
+    try:
+        yield from ex.map(_feed_worker, feeds)
+    except BrokenProcessPool as e:
+        raise OSError(f"feed_worker_died: a pool_d feed worker exited ({e}); "
+                      "nothing was written. Out of memory? Retry with fewer --jobs") from e
+    finally:
+        # On an error the feeds not started yet are dropped, not built.
+        ex.shutdown(wait=True, cancel_futures=True)
+        _SHARED = None
+
+
+
 def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str,
                  as_of_ts: int, out_dir: Path | str, cfg: PoolDBuildConfig | None = None,
                  prior_dirs: Sequence[Path | str] = (), overwrite: bool = False,
                  lane_a_source: Mapping | None = None, first_seen_roots: str = "committed",
                  first_seen_cache_dir: Path | str | None = None,
-                 full_first_seen_scan: bool = False) -> PoolDSummary:
+                 full_first_seen_scan: bool = False, jobs: int = 1) -> PoolDSummary:
     """Build one ``pool_d/1`` snapshot for the W6a ``selection`` at ``as_of_ts``.
 
     ``lane_a_source`` (``{"mode", "effective_block", "sha256"}``) is recorded
     in ``metadata.json`` as ``lane_a_selection`` when given (absent = the
     pre-W-LAUNCH bytes). ``first_seen_roots`` is the W6fs root rule (module
     docstring); ``first_seen_cache_dir`` / ``full_first_seen_scan`` are the
-    W6fs incremental scan cache and its full-scan override."""
-    from .first_seen import FirstSeenLog, _epoch_seconds, panel_json
-    from .sources.tsbench_forge import TsbenchForgeSource, resolve_frequency
+    W6fs incremental scan cache and its full-scan override. ``jobs`` > 1 builds
+    feeds in that many worker processes (:func:`_build_feeds`); the snapshot
+    is byte-identical for every ``jobs``."""
+    from .first_seen import FirstSeenLog
+    from .sources.tsbench_forge import TsbenchForgeSource
 
     cfg = cfg or PoolDBuildConfig()
     as_of_ts = int(as_of_ts)
     forge = Path(forge_dir)
-    pd, pq, yaml = TsbenchForgeSource._require_deps()
+    _pd, _pq, yaml = TsbenchForgeSource._require_deps()
     catalog_bytes = (forge / "sources.yaml").read_bytes()
     entries = {str(e["id"]): e for e in (yaml.safe_load(catalog_bytes) or []) if e.get("id")}
     from .first_seen import unreadable_limit
@@ -345,7 +691,6 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
     unreadable: list[list[str]] = []
     n_files_read = 0
     frontiers = _prior_frontiers(prior_dirs, as_of_ts)
-    reader = TsbenchForgeSource(forge)
     as_of_day = dt.datetime.fromtimestamp(as_of_ts, tz=dt.UTC).date()
 
     by_feed: dict[str, list] = {}
@@ -359,151 +704,25 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
     feeds_out: dict[str, dict] = {}
     roots_used: set[str] = set()
 
-    for feed in sorted(by_feed):
-        sels = []
-        for sel in by_feed[feed]:
-            if ".rollup_" in sel.key[1]:
-                refused[sel.pool_d_series_id] = "rollup_not_supported"
-            else:
-                sels.append(sel)
-        entry = entries.get(feed)
-        mapped = resolve_frequency(str(entry.get("frequency", ""))) if entry else None
-        if not sels:
-            continue
-        if entry is None or mapped is None:
-            refused.update({s.pool_d_series_id: "not_in_forge" for s in sels})
-            continue
-        lag = index.feed_lag([feed]).get(feed, {"mirror_lag_hours": None,
-                                                "max_lead_hours": None,
-                                                "publish_ahead": False})
-        emb = effective_embargo_hours(entry, global_hours=cfg.embargo_hours,
-                                      publish_ahead=bool(lag["publish_ahead"]))
-        if emb is None:
-            refused.update({s.pool_d_series_id: "bad_embargo" for s in sels})
-            continue
-        fp = entry.get("forecast_product", False)
-        if not isinstance(fp, bool):
-            refused.update({s.pool_d_series_id: "bad_forecast_product" for s in sels})
-            continue
-        freq, seasonal = mapped
-        files = [f for f in reader._snapshot_files(forge / "data" / feed, as_of=as_of_day)
-                 if (feed, f.name) not in quarantined]
-        n_files_read += len(files)
-        df = _load_frame_logged(pd, pq, files, feed, unreadable) if files else None
-        if df is None or df.empty or "timestamp" not in df.columns:
-            refused.update({s.pool_d_series_id: "not_in_forge" for s in sels})
-            continue
-        ok, secs = _epoch_seconds(pd, df["timestamp"])
-        df = df.assign(_ts=secs)[ok]
-        panel_cols = [c for c in df.columns if c.startswith("_panel_")]
-        excluded = {"timestamp", "_ts", *panel_cols}
-        wanted = {s.key[1]: [] for s in sels}
-        for s in sels:
-            wanted[s.key[1]].append(s)
-        found: set[str] = set()
-        groups = df.groupby(panel_cols, sort=True) if panel_cols else [((), df)]
-        # Two panel rows with one base are lane A's harvest-level key_collision
-        # (pool_d_select.select_pool_d refuses them); a snapshot-mode selection
-        # cannot see it when lane A kept only one of them, so refuse it here.
-        # A replay selection never wants such a base, so its output is unchanged.
-        if panel_cols:
-            row_bases = Counter(
-                _series_base(feed, {c.removeprefix("_panel_"): str(v)
-                                    for c, v in zip(panel_cols, row, strict=False)})
-                for row in df[panel_cols].drop_duplicates().dropna()
-                .itertuples(index=False, name=None))
-            for base in [b for b in wanted if row_bases[b] > 1]:
-                refused.update({s.pool_d_series_id: "key_collision" for s in wanted.pop(base)})
-                found.add(base)
-        for gkey, sub in groups:
-            key_t = gkey if isinstance(gkey, tuple) else (gkey,)
-            panel = {c.removeprefix("_panel_"): str(v)
-                     for c, v in zip(panel_cols, key_t, strict=False)}
-            base = _series_base(feed, panel)
-            if base not in wanted:
-                continue
-            found.add(base)
-            pj = panel_json(panel)
-            sub = sub.sort_values("_ts", kind="stable")
-            ts_all = sub["_ts"].to_numpy(dtype=np.int64)
-            seen_all = np.array([index.first_seen(feed, pj, int(t)) or -1 for t in ts_all],
-                                dtype=np.int64)
-            keep = seen_all >= 0
-            sub, ts_kept, seen_kept = sub[keep], ts_all[keep], seen_all[keep]
-            for sel in wanted[base]:
-                column = _channel_column(entry, sel, sub, excluded)
-                if column is None or column not in sub.columns:
-                    refused[sel.pool_d_series_id] = "not_in_forge"
-                    continue
-                try:
-                    col_vals = sub[column].astype(float).to_numpy()
-                except (TypeError, ValueError):
-                    refused[sel.pool_d_series_id] = "not_in_forge"
-                    continue
-                # Event / irregular feeds (#841): exact repeated timestamps
-                # collapse to one point when every copy agrees, else the
-                # series is refused. A feed without repeats is unchanged.
-                dd = _dedupe_repeated_ts(ts_kept, seen_kept, col_vals)
-                if dd is None:
-                    refused[sel.pool_d_series_id] = "duplicate_ts_conflict"
-                    continue
-                ts_arr, seen_arr, col_vals = dd
-                lo, hi = reader._freshest_segment(
-                    ts_arr.astype("datetime64[s]") if ts_arr.size else None, int(ts_arr.size),
-                    min_len=int(cfg.horizon) + int(cfg.min_context))
-                cut = _cut(col_vals[lo:hi], cfg)
-                if isinstance(cut, str):
-                    refused[sel.pool_d_series_id] = cut
-                    continue
-                h_vals, t_vals = cut
-                n_used = h_vals.size + t_vals.size
-                seg_ts, seg_seen = ts_arr[lo:hi][-n_used:], seen_arr[lo:hi][-n_used:]
-                target_ts = [int(t) for t in seg_ts[-cfg.horizon:]]
-                first_seen_ts = [int(s) for s in seg_seen[-cfg.horizon:]]
-                # Per-series snapshot invariants (#841): a series that would
-                # fail validate_pool_d is refused here, typed, and the rest
-                # of the snapshot is built.
-                bad = _series_invariant_refusal(target_ts, first_seen_ts, as_of_ts)
-                if bad is not None:
-                    refused[sel.pool_d_series_id] = bad
-                    continue
-                for t in seg_ts:
-                    roots_used.add(index.root_for(feed, pj, int(t)))
-                sid = sel.pool_d_series_id
-                hist[sid], tgt[sid] = h_vals, t_vals
-                region = None
-                if cfg.horizon_bands:
-                    r = region_points(freq, col_vals[lo:hi][-n_used:], n_used, cfg)
-                    reg_ts = [int(t) for t in seg_ts[-r:]]
-                    reg_seen = [int(x) for x in seg_seen[-r:]]
-                    if r > int(cfg.horizon) and _series_invariant_refusal(
-                            reg_ts, reg_seen, as_of_ts) is not None:
-                        r = int(cfg.horizon)
-                        reg_ts, reg_seen = target_ts, first_seen_ts
-                    clocks[sid] = np.asarray([reg_ts, reg_seen], dtype=np.int64)
-                    region = r
-                series_out.append({
-                    "series_id": sid, "pool_series_id": sel.pool_series_id,
-                    "source": sel.cluster, "feed": feed, "panel": panel,
-                    "channel": int(sel.channel), "column": str(column),
-                    "freq": freq, "seasonal_period": int(seasonal), "domain": sel.domain,
-                    "history_len": int(h_vals.size),
-                    "target_ts": target_ts,
-                    "first_seen_ts": first_seen_ts,
-                    "first_target_ts": target_ts[0], "end_ts": target_ts[-1],
-                    "frontier": frontiers.get(sid, []),
-                    **({} if region is None else {"target_points": int(region)}),
-                })
-                feeds_out[feed] = {
-                    "mirror_lag_hours": lag["mirror_lag_hours"],
-                    "max_lead_hours": lag["max_lead_hours"],
-                    "publish_ahead": bool(lag["publish_ahead"]),
-                    "forecast_product": fp,
-                    "embargo_hours": float(emb),
-                }
-        for base, sel_list in wanted.items():
-            if base not in found:
-                refused.update({s.pool_d_series_id: "not_in_forge" for s in sel_list})
+    feeds = sorted(by_feed)
+    shared = _BuildInputs(forge=forge, entries=entries, cfg=cfg, as_of_ts=as_of_ts,
+                       as_of_day=as_of_day, quarantined=frozenset(quarantined),
+                       frontiers=frontiers, index=index, by_feed=by_feed)
+    t_feeds = time.monotonic()
+    # Merged in sorted feed order whatever ``jobs`` is: same dicts, same bytes.
+    for feed, got in zip(feeds, _build_feeds(shared, feeds, jobs), strict=True):
+        refused.update(got.refused)
+        series_out.extend(got.series)
+        hist.update(got.hist)
+        tgt.update(got.tgt)
+        clocks.update(got.clocks)
+        if got.feed_entry is not None:
+            feeds_out[feed] = got.feed_entry
+        roots_used.update(got.roots)
+        unreadable.extend(got.unreadable)
+        n_files_read += got.n_files
+    print(f"pool_d: {len(feeds)} feeds built in {time.monotonic() - t_feeds:.0f} s "
+          f"(jobs={max(1, min(int(jobs), len(feeds) or 1))})", file=sys.stderr, flush=True)
     index.release()
 
     limit = unreadable_limit(n_files_read, max_files=cfg.max_unreadable_files,
@@ -818,6 +1037,10 @@ def main(argv: list[str] | None = None) -> int:
                          "the loader's default chain.toml)")
     ap.add_argument("--overwrite", action="store_true")
     ap.add_argument("--evidence-out", type=Path, default=None)
+    ap.add_argument("--readiness-out", type=Path, default=None,
+                    help="write this snapshot's laned_readiness/1 document (series and "
+                         "sources per [lane_d] contexts value, counted on the pool); the "
+                         "input of `cascade.lane_d.ops_jobs evidence --readiness`")
     ap.add_argument("--max-unreadable-files", type=int, default=None,
                     help="systemic-read-failure guard (default 50)")
     ap.add_argument("--max-unreadable-frac", type=float, default=None,
@@ -838,14 +1061,20 @@ def main(argv: list[str] | None = None) -> int:
                     help="scan the whole first-seen log, read and write no cache")
     ap.add_argument("--full-first-seen-scan", action="store_true",
                     help="ignore the scan cache this run (full scan, cache rebuilt)")
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="worker processes that build feeds (default 1 = in this process); "
+                         "the snapshot bytes are the same for every value")
     args = ap.parse_args(argv)
+    if args.jobs < 1:
+        ap.error("--jobs must be at least 1")
 
     from ..shared.config import load_chain_config
 
     # [lane_d] horizon / embargo_hours always come from a chain config: the
     # named file, else the loader's default chain.toml (item 7: the builder
     # never falls back to a hard-coded embargo).
-    cfg = PoolDBuildConfig.from_lane_d(load_chain_config(args.chain_toml).lane_d)
+    lane_d_cfg = load_chain_config(args.chain_toml).lane_d
+    cfg = PoolDBuildConfig.from_lane_d(lane_d_cfg)
     guard = {k: v for k, v in (("max_unreadable_files", args.max_unreadable_files),
                                ("max_unreadable_frac", args.max_unreadable_frac))
              if v is not None}
@@ -891,7 +1120,8 @@ def main(argv: list[str] | None = None) -> int:
                                lane_a_source=lane_a_source,
                                first_seen_roots=args.first_seen_roots,
                                first_seen_cache_dir=cache_dir,
-                               full_first_seen_scan=args.full_first_seen_scan)
+                               full_first_seen_scan=args.full_first_seen_scan,
+                               jobs=args.jobs)
     except (ValueError, FileExistsError, OSError) as e:
         print(f"error: pool_d build failed: {e}", file=sys.stderr)
         return 2
@@ -899,8 +1129,14 @@ def main(argv: list[str] | None = None) -> int:
           f"feeds={summary.n_feeds} refused={len(summary.refused)}"
           + (f" quarantined={len(summary.quarantine)}" if summary.quarantine else "")
           + (f" unreadable={len(summary.unreadable)}" if summary.unreadable else ""))
+    meta = json.loads((args.out / "metadata.json").read_text(encoding="utf-8"))
+    contexts = tuple(getattr(lane_d_cfg, "contexts", ()) or ())
+    if args.readiness_out is not None:
+        args.readiness_out.parent.mkdir(parents=True, exist_ok=True)
+        args.readiness_out.write_text(
+            json.dumps(readiness_doc(meta, contexts), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
     if args.evidence_out is not None:
-        meta = json.loads((args.out / "metadata.json").read_text(encoding="utf-8"))
         doc = {
             "schema": EVIDENCE_SCHEMA, "wp": "W6b", "source": "builder",
             "generated_by": "cascade.pool.pool_d_build", "host": socket.gethostname(),
@@ -909,6 +1145,7 @@ def main(argv: list[str] | None = None) -> int:
             "n_series": summary.n_series, "n_feeds": summary.n_feeds,
             "history_length": int(cfg.history_length),
             "max_history_len": max(int(s["history_len"]) for s in meta["series"]),
+            "long_history": long_history_counts(meta, contexts),
             "problems": validate_pool_d(args.out), "lane_a_unchanged": True,
             "lane_a_pool_sha256": lane_a_pool_sha256(args.lane_a_pool),
             "catalog_sha256": meta["catalog_sha256"],
@@ -933,6 +1170,7 @@ __all__ = [
     "BUILDER_VERSION",
     "DEFAULT_EMBARGO_HOURS",
     "HISTORY_LENGTH",
+    "MEMBERSHIP_HISTORY",
     "POOL_D_SCHEMA",
     "PoolDBuildConfig",
     "PoolDSummary",
@@ -941,7 +1179,9 @@ __all__ = [
     "lane_a_pool_sha256",
     "lane_a_ref_path",
     "lane_d_embargo_hours",
+    "long_history_counts",
     "main",
+    "readiness_doc",
     "replay_lane_a",
     "snapshot_sha256",
     "validate_pool_d",

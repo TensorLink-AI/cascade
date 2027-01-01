@@ -98,6 +98,9 @@ def test_recipe_digest_is_unchanged_without_channels():
     rec = parse_marketcast_recipe(r, MC, has_generator=True)
     d = asdict(rec)
     d.pop("synthetic_channels")
+    d.pop("eval_context", None)       # 2026-12-11: absent before, dropped when empty
+    d.pop("accum_steps", None)        # 2026-12-12: absent before, dropped at the default
+    d.pop("decay_to", None)
     old = hashlib.sha256(json.dumps(d, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     assert L.recipe_digest(rec) == old
     assert L.recipe_digest(_parse()) != old

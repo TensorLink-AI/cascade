@@ -261,6 +261,9 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     ("lane_d", "max_horizon"): "the per-window horizon rule is release-only",
     ("lane_d", "band_slots"): "the per-window horizon rule is release-only",
     ("lane_d", "min_cell_windows"): "the per-window horizon rule is release-only",
+    # owner 2026-12-01: lane B's own worker image is a trainer-local pin
+    ("lane_b", "pod_image"): "a worker image pin is release-only",
+    ("lane_b", "worker_code_fingerprint"): "a worker image pin is release-only",
 }
 
 # Eval DATA keys (owner 2026-11-24: what data a lane is judged on is

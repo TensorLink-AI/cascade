@@ -176,17 +176,54 @@ def forecast_windows(forecaster: QuantileForecaster, contexts: Sequence[np.ndarr
 # ── the concrete forecaster ─────────────────────────────────────────────────
 
 
+def binary_rows(rows: np.ndarray) -> np.ndarray:
+    """``(..., R)`` bool: covariate rows whose finite values are all 0 / 1
+    (and that hold one) — Timestral's own ``is_zero_one`` test, per row."""
+    a = np.asarray(rows, dtype=np.float64)
+    fin = np.isfinite(a)
+    return fin.any(axis=-1) & ((a == 0.0) | (a == 1.0) | ~fin).all(axis=-1)
+
+
+def _has_binary_row(rows) -> bool:
+    return rows is not None and bool(np.asarray(binary_rows(rows)).any())
+
+
+def mirror_rows(rows):
+    """Covariate rows for the mirrored (``-context``) pass: negated, as
+    Timestral does, EXCEPT binary rows, kept as they are (see
+    :class:`TimestralQuantileForecaster`)."""
+    if rows is None:
+        return None
+    a = np.asarray(rows, dtype=np.float64)
+    return np.where(binary_rows(a)[..., None], a, -a)
+
+
+def _as_bhq(q) -> np.ndarray:
+    q = q.detach().cpu().numpy() if hasattr(q, "detach") else np.asarray(q)
+    return np.asarray(q, dtype=np.float64)[:, 0]              # (B, V=1, H, Q) -> (B, H, Q)
+
+
 class TimestralQuantileForecaster:
     """:class:`QuantileForecaster` over a ``timestral.TimestralForecaster``
     (``inner``). ``forecast_quantiles`` takes one series; ``forecast_batch``
     a uniform-length batch (the eval path). Returns numpy float64."""
 
     def __init__(self, inner, *, symmetric_averaging: bool = True,
-                 clip_nonnegative: bool = True) -> None:
+                 clip_nonnegative: bool = True, binary_safe_mirror: bool = True) -> None:
         self.inner = inner
         self.quantile_levels = tuple(float(q) for q in inner.quantile_levels)
         self.symmetric_averaging = bool(symmetric_averaging)
         self.clip_nonnegative = bool(clip_nonnegative)
+        # 2026-12-10 (owner): Timestral 1.0.0's clampsym mirrored pass negates
+        # EVERY covariate row (forecaster.py _negate), so a binary {0, 1}
+        # known row (session / calendar flags) becomes {0, -1}, fails the
+        # scaler's is_zero_one test (scaler.py) and is z-scored as a
+        # continuous row in half of every averaged forecast. With covariates
+        # and symmetric averaging this adapter runs both passes itself and
+        # keeps binary rows as they are in the mirror (they are not linear in
+        # the target); everything else is Timestral's own recipe step for
+        # step (reflect -Q(1-p), average, then the non-negative clamp).
+        self.binary_safe_mirror = bool(binary_safe_mirror)
 
     @classmethod
     def from_dir(cls, path: str | Path, *, device: str = "cpu",
@@ -207,14 +244,33 @@ class TimestralQuantileForecaster:
         c = np.asarray(contexts, dtype=np.float64)
         if c.ndim != 2:
             raise ValueError(f"contexts must be (B, T); got {c.shape}")
-        fc = self.inner.forecast(
-            c, int(horizon),
-            past_covariates=None if past_covariates is None else np.asarray(past_covariates),
-            known_covariates=None if future_covariates is None else np.asarray(future_covariates),
-            symmetric_averaging=self.symmetric_averaging, clip_nonnegative=self.clip_nonnegative)
-        q = fc.quantiles
-        q = q.detach().cpu().numpy() if hasattr(q, "detach") else np.asarray(q)
-        return np.asarray(q, dtype=np.float64)[:, 0]          # (B, V=1, H, Q) → (B, H, Q)
+        past = None if past_covariates is None else np.asarray(past_covariates, dtype=np.float64)
+        known = None if future_covariates is None else np.asarray(future_covariates,
+                                                                  dtype=np.float64)
+        if not (self.symmetric_averaging and self.binary_safe_mirror
+                and (_has_binary_row(past) or _has_binary_row(known))):
+            fc = self.inner.forecast(
+                c, int(horizon), past_covariates=past, known_covariates=known,
+                symmetric_averaging=self.symmetric_averaging,
+                clip_nonnegative=self.clip_nonnegative)
+            return _as_bhq(fc.quantiles)
+        levels = self.quantile_levels
+        if not all(abs(lo + hi - 1.0) < 1e-9 for lo, hi in zip(levels, reversed(levels),
+                                                                 strict=True)):
+            raise ValueError(f"symmetric averaging needs symmetric quantile levels, got {levels}")
+        q = _as_bhq(self.inner.forecast(c, int(horizon), past_covariates=past,
+                                        known_covariates=known, symmetric_averaging=False,
+                                        clip_nonnegative=False).quantiles)
+        qm = _as_bhq(self.inner.forecast(-c, int(horizon), past_covariates=mirror_rows(past),
+                                         known_covariates=mirror_rows(known),
+                                         symmetric_averaging=False,
+                                         clip_nonnegative=False).quantiles)
+        q = 0.5 * (q + (-qm)[..., ::-1])
+        if self.clip_nonnegative:
+            fin = np.isfinite(c)
+            ok = fin.any(axis=-1) & ((c >= 0) | ~fin).all(axis=-1)
+            q = np.where(ok[:, None, None], np.maximum(q, 0.0), q)
+        return q
 
     def forecast_quantiles(self, context: np.ndarray, horizon: int, *,
                            past_covariates: np.ndarray | None = None,
@@ -617,6 +673,50 @@ def forward_block(forecaster_inner, contexts, horizon: int, *, past_covariates=N
     return q.reshape(bb, v, hp * ps, -1)[:, 0, :int(horizon)]
 
 
+def _np(a):
+    if a is None:
+        return None
+    if hasattr(a, "detach"):
+        a = a.detach().cpu().numpy()
+    return np.asarray(a, dtype=np.float64)
+
+
+def eval_forward_block(forecaster_inner, contexts, horizon: int, *, past_covariates=None,
+                       known_covariates=None, symmetric_averaging: bool = True,
+                       clip_nonnegative: bool = True):
+    """The verdict's forecast, DIFFERENTIABLE, for one decode block: what
+    :meth:`TimestralQuantileForecaster.forecast_batch` returns with its
+    defaults (the eval path) — the ``+context`` pass and the mirrored
+    ``-context`` pass (covariate rows mirrored by :func:`mirror_rows`, binary
+    rows kept) averaged as ``0.5 · (Q + reflect(-Q_mirror))``, then the
+    non-negative clamp on series whose finite context is all ``>= 0`` —
+    each pass through :func:`forward_block`. Twice the forward compute of
+    :func:`forward_block` (two passes; both hold activations for backward).
+    Contexts / covariates are data (no gradient); returns torch
+    ``(B, horizon, K)``."""
+    import torch
+
+    c = _np(contexts)
+    past, known = _np(past_covariates), _np(known_covariates)
+    q = forward_block(forecaster_inner, c, horizon, past_covariates=past,
+                      known_covariates=known)
+    if symmetric_averaging:
+        levels = tuple(float(x) for x in forecaster_inner.quantile_levels)
+        if not all(abs(lo + hi - 1.0) < 1e-9 for lo, hi in zip(levels, reversed(levels),
+                                                                 strict=True)):
+            raise ValueError(f"symmetric averaging needs symmetric quantile levels, got {levels}")
+        qm = forward_block(forecaster_inner, -c, horizon, past_covariates=mirror_rows(past),
+                           known_covariates=mirror_rows(known))
+        q = 0.5 * (q + (-qm).flip(-1))
+    if clip_nonnegative:
+        fin = np.isfinite(c)
+        ok = fin.any(axis=-1) & ((c >= 0) | ~fin).all(axis=-1)
+        if ok.any():
+            okt = torch.as_tensor(ok, device=q.device)[:, None, None]
+            q = torch.where(okt, q.clamp_min(0.0), q)
+    return q
+
+
 def export_checkpoint(model, out_dir: str | Path, *, base_dir: str | Path,
                       meta: dict) -> str:
     """Write a fine-tuned model as an exported Timestral checkpoint the
@@ -662,7 +762,8 @@ __all__ = [
     "CONFIG_FILE", "META_FILE", "QuantileForecaster", "TIMESTRAL_LIB_COMMIT",
     "TIMESTRAL_LIB_VERSION", "TIMESTRAL_MODULE", "TimestralQuantileForecaster",
     "TimestralUnavailable", "WEIGHTS_FILE", "LoRALinear", "batched_forecasts",
-    "check_base_sha256", "export_checkpoint", "forecast_windows", "forward_block",
+    "check_base_sha256", "eval_forward_block", "export_checkpoint", "forecast_windows",
+    "forward_block",
     "load_pinned_base", "load_timestral", "merge_lora", "read_meta", "resolve_pinned_base",
     "safetensors_all_finite",
     "safetensors_header", "same_structure", "select_trainable", "sha256_file",

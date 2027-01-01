@@ -6,7 +6,10 @@
    satellite and CI hold no older court; a running node that carried the
    last court (or the house genesis) forward paid what every other node
    burned. With no record at ``b`` a running node and a fresh node now push
-   the same vector.
+   the same vector. Owner 2026-12-01: that vector is the weight fold's
+   bounded carry (``[lane_d] court_carry_max_settlements``) of the newest
+   PUBLISHED court, recorded in the receipt's ``lane_d_court_boundary`` for
+   the audit, never the step's memory of an unpublished one.
 2. ``LaneDStep.abandon(b)``: the worker moved past ``b`` unsettled ⇒ the W14
    absent record (``infra_deferred``) is published at ``b`` and becomes the
    latest pointer, the next settlement extends it, and the audit's fetch +
@@ -55,8 +58,14 @@ def test_no_record_at_b_is_the_same_vector_on_a_running_and_a_fresh_node(tmp_pat
     assert h.close(vec_running, vec_fresh), \
         ("running and fresh nodes diverge at a boundary with no lane D record",
          _nonzero(vec_running), _nonzero(vec_fresh))
-    assert h.close(vec_running, h.want_vector(r, cfg, missing, [])), \
-        "no lane D record at b: lane D's whole share burns (the audit's expectation)"
+    prev = settled[-1]
+    carried = SimpleNamespace(
+        court_for=lambda b: running.court_for(prev) if b == missing else None,
+        genesis_for=lambda b: running.genesis_for(prev) if b == missing else False)
+    vec_carried, _ = h.vector_at(cfg, at, step=carried)
+    assert h.close(vec_running, vec_carried), \
+        "no lane D record at b: the newest published court (b's predecessor) is carried"
+    assert getattr(r, "_last_lane_d_carry", None) == prev
 
 
 # ── abandon: the absent infra_deferred record ───────────────────────────────

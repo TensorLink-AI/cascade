@@ -309,9 +309,9 @@
           "additionalProperties": {"type": "integer", "minimum": 1}
         },
         "cells": {"$ref": "#/$defs/cell_counts",
-                  "description": "Owner 2026-11-27 (optional; band rule only): judged windows per \"<frequency class>|<band>\" cell, equal by construction."},
+                  "description": "Owner 2026-11-27 (optional; band rule only): judged windows per \"<frequency class>|<band>\" cell, equal by construction. Reports signed from 2026-11-30 leave it out: the cells keep what the draw gave them, and the judged count per cell is each verdict's cells."},
         "cells_dropped": {"$ref": "#/$defs/cell_counts",
-                          "description": "Owner 2026-11-27 (optional; band rule only): cells left out below min_cell_windows, with their drawn counts."}
+                          "description": "Owner 2026-11-27 (optional; band rule only): cells left out below min_cell_windows, with their drawn counts. Reports signed from 2026-11-30 leave it out: no cell is left out."}
       }
     },
     "cell_counts": {

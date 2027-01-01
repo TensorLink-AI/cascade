@@ -173,6 +173,7 @@ class _RollingMixin:
     def _dispatcher(self):
         from pathlib import Path
 
+        from .marketcast_runner import mkt_init_stager
         from .remote import RemoteDispatcher
 
         if not self.trainer_spec:
@@ -202,16 +203,20 @@ class _RollingMixin:
                if self.cfg.round.ops_continuation_interval_seconds else {}),
             **self._leg_pins_hook(),
             prefetch_shards=bool(getattr(self.cfg.round, "funded_prefetch_shards", True)),
+            # lane C warm-start inits travel with the leg (credential-free pods)
+            stage_init=mkt_init_stager(self),
             **self._dispatch_mode(),
         )
 
     def _leg_pins_hook(self) -> dict:
-        """DEC-CA-0067: the per-leg image hook, only while a repin is armed."""
+        """DEC-CA-0067: the per-leg image hook, only while a repin is armed
+        (or, owner 2026-12-01, ``[lane_b] pod_image`` is set: lane B's own
+        image needs its own code check + rendered config at dispatch)."""
         from ..shared.era import image_after_armed
+        from .leg_pins import dispatch_host_hook, lane_b_image
 
-        if not image_after_armed(self.cfg):
+        if not image_after_armed(self.cfg) and not lane_b_image(self.cfg):
             return {}
-        from .leg_pins import dispatch_host_hook
 
         return {"host_hook": dispatch_host_hook(self)}
 

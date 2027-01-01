@@ -57,10 +57,13 @@ Light imports only: this module is on the validator package's import path.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+
+from ..shared.lane_d_horizons import seen_on, signed_seen
 
 
 class RefusalReason(StrEnum):
@@ -79,6 +82,53 @@ class RefusalReason(StrEnum):
 
 REFUSAL_REASONS: tuple[RefusalReason, ...] = tuple(RefusalReason)
 
+# Owner 2026-11-30: the reasons that only say "this window is not provably
+# unseen" (its data or its mirror is older than the bound, or the feed's lag is
+# over the limit). With ``[lane_d] min_unseen_window_share`` below 1 such a
+# window is a SEEN window: drawable for the part of the judged set that need
+# not be unseen. The other reasons (no clocks, an unlisted feed, a forecast
+# product) refuse the window outright.
+SEEN_REASONS: frozenset[RefusalReason] = frozenset({
+    RefusalReason.OVER_LAG, RefusalReason.BEFORE_MARGIN, RefusalReason.PUBLISH_AHEAD,
+    RefusalReason.LATE_MIRROR, RefusalReason.ABSENT_FROM_S0, RefusalReason.BACKFILL})
+
+
+def seen_window(w: dict, feeds: dict, bound: float, cfg, reason) -> bool:
+    """Whether a window the forward rule turns away for ``reason`` may be
+    drawn as a SEEN window: the reason is one of :data:`SEEN_REASONS` and the
+    clocks its report record will sign call it seen
+    (:func:`~cascade.shared.lane_d_horizons.signed_seen`). The report keeps
+    the released format (no label for a seen window), so the signed clocks
+    are how every checker tells it apart."""
+    if reason not in SEEN_REASONS:
+        return False
+    feed = feeds[w.get("feed") or w["source"]]
+    return signed_seen(min(w["target_ts"]), min(w["first_seen_ts"]),
+                       feed_embargo_hours(feed, cfg) or 0.0, feed.get("mirror_lag_hours"),
+                       float(bound), cfg.max_mirror_lag_hours)
+
+
+def seen_pick_ids(pool: dict, among: set[str] | None = None) -> set[str]:
+    """The windows of ``pool`` (the newest snapshot) that may be drawn as SEEN
+    windows: one per series, the window whose ``sha256("lane-d/seen\n" + id)``
+    is lowest, among the ids in ``among`` when given (the windows the forward
+    rule turns away, so a series with one unseen band still gives a seen
+    window from another band). A series' bands all end at its newest point, so the draw takes
+    one window of a series at most; picking it here keeps the forecast work to
+    one window per series (owner 2026-11-30: the eval has to be quick) and
+    spreads the series over their short / medium / long bands. The pick reads
+    ids only, so the box, the eval host and a checker agree on it."""
+    best: dict[str, tuple[str, str]] = {}
+    for w in pool["windows"]:
+        wid = str(w["window_id"])
+        if not wid or (among is not None and wid not in among):
+            continue
+        rank = hashlib.sha256(f"lane-d/seen\n{wid}".encode()).hexdigest()
+        sid = str(w["series_id"])
+        if sid not in best or (rank, wid) < best[sid]:
+            best[sid] = (rank, wid)
+    return {wid for _, wid in best.values()}
+
 
 @dataclass(frozen=True)
 class WindowVerdict:
@@ -87,7 +137,12 @@ class WindowVerdict:
     ``embargo_hours`` is the series' effective embargo e (rev6.10 (a)) and
     ``embargo_window`` its rev6.12 class: ``False`` = fresh (the window also
     passes the e = 0 rule on every point), ``True`` = embargo window (a mixed
-    target included). Both are meaningful on an eligible verdict only."""
+    target included). Both are meaningful on an eligible verdict only.
+
+    ``seen`` (owner 2026-11-30): the window is not eligible (not provably
+    unseen) but may be drawn as a seen window (:data:`SEEN_REASONS`, only with
+    ``min_unseen_window_share`` below 1); ``embargo_hours`` is then its feed's
+    e too."""
 
     window_id: str
     eligible: bool
@@ -95,6 +150,7 @@ class WindowVerdict:
     bound: float
     embargo_hours: float = 0.0
     embargo_window: bool = False
+    seen: bool = False
 
 
 def forward_bound(t_entry: int, t_king: int, cfg) -> float:
@@ -187,15 +243,19 @@ def eligible_windows(pool: dict, *, t_entry: int, t_king: int, cfg) -> Iterator[
     a pool with no ``feeds`` block) is ``unlisted_feed``."""
     bound = forward_bound(t_entry, t_king, cfg)
     feeds = pool.get("feeds") or {}
+    with_seen = seen_on(cfg)
     for w in pool["windows"]:
         reason = window_reason(w, feeds, bound, cfg, embargo=True)
         e, emb = 0.0, False
-        if reason is None:
+        seen = with_seen and seen_window(w, feeds, bound, cfg, reason)
+        if reason is None or seen:
             e = feed_embargo_hours(feeds[w.get("feed") or w["source"]], cfg) or 0.0
+        if reason is None:
             emb = e > 0.0 and window_reason(w, feeds, bound, cfg) is not None
         yield WindowVerdict(window_id=str(w["window_id"]), eligible=reason is None,
-                            reason=reason, bound=bound, embargo_hours=e, embargo_window=emb)
+                            reason=reason, bound=bound, embargo_hours=e, embargo_window=emb,
+                            seen=seen)
 
 
-__all__ = ["REFUSAL_REASONS", "RefusalReason", "WindowVerdict", "eligible_windows",
-           "forward_bound", "window_horizon", "window_reason"]
+__all__ = ["REFUSAL_REASONS", "SEEN_REASONS", "RefusalReason", "WindowVerdict",
+           "eligible_windows", "forward_bound", "seen_on", "seen_pick_ids", "seen_window", "window_horizon", "window_reason"]

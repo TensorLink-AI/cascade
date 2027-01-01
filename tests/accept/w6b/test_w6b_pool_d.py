@@ -1,6 +1,9 @@
-"""W6b: the `pool_d/1` snapshot (history to 16384 + 64, per-series
+"""W6b: the `pool_d/1` snapshot (history to 131072 + 64, per-series
 timestamps, `frontier`, `feeds` with the effective `embargo_hours`), built
 from the W6a selection and the W6fs first-seen index (plan §3.0 W6b row).
+The stored history was 16384 + 64 until W6-S8 (2026-11-29); which series a
+snapshot holds is still decided on the newest 16384 + 64 points
+(tests/accept/w6_s8/README.md).
 
 On main each test fails at its first import of `cascade.pool.pool_d_build`
 (in PATHS), which `helpers.mods()` performs before any W6a / W6fs import.
@@ -55,24 +58,30 @@ def test_constants():
     b, _sel, _fs = mods()
     assert b.POOL_D_SCHEMA == "pool_d/1"
     assert b.BUILDER_VERSION == "cascade-pool-d/1"
-    assert b.HISTORY_LENGTH == 16384
+    assert b.HISTORY_LENGTH == 131072
+    assert b.MEMBERSHIP_HISTORY == 16384       # W6-S8: keep / refuse reads the newest 16384
     assert b.DEFAULT_EMBARGO_HOURS == 48.0
     cfg = b.PoolDBuildConfig()
-    assert (cfg.history_length, cfg.horizon, cfg.embargo_hours) == (16384, 64, 48.0)
+    assert (cfg.history_length, cfg.horizon, cfg.embargo_hours) == (131072, 64, 48.0)
 
 
-def test_history_extended_to_16384_plus_64(world):
+def test_history_extended_to_131072_plus_64(world):
+    """W6-S8 (2026-11-29): up to 131072 history points. The grid series has
+    17000 points, so it now keeps all 16936 before its target (it kept the
+    newest 16384); those newest 16384 are the same values as before."""
     b, _sel, _fs = mods()
     m = meta(world["d1"])
-    assert m["schema"] == "pool_d/1" and m["horizon"] == 64 and m["history_length"] == 16384
+    assert m["schema"] == "pool_d/1" and m["horizon"] == 64 and m["history_length"] == 131072
     with np.load(world["d1"] / "hist.npz") as hist, np.load(world["d1"] / "tgt.npz") as tgt:
         for sid in (GRID_R1, GRID_R2):
-            assert hist[sid].shape == (16384,) and tgt[sid].shape == (64,)
+            assert hist[sid].shape == (N_GRID - 64,) and tgt[sid].shape == (64,)
             assert hist[sid].dtype == np.float32 and tgt[sid].dtype == np.float32
         raw = grid_values("r1")[:N_GRID]
         np.testing.assert_array_equal(tgt[GRID_R1], raw[-64:].astype(np.float32))
-        np.testing.assert_array_equal(hist[GRID_R1], raw[-64 - 16384:-64].astype(np.float32))
-    assert by_id(m)[GRID_R1]["history_len"] == 16384
+        np.testing.assert_array_equal(hist[GRID_R1][-16384:],
+                                      raw[-64 - 16384:-64].astype(np.float32))
+        np.testing.assert_array_equal(hist[GRID_R1], raw[:-64].astype(np.float32))
+    assert by_id(m)[GRID_R1]["history_len"] == N_GRID - 64
     # lane A's pool keeps only context_length + horizon of the same series
     lane_a = np.load(world["pool"] / "tsforge__grid_load__region_r1.npy")
     assert lane_a.shape == (LANE_A_CFG.keep_length,)
@@ -228,7 +237,7 @@ def test_global_embargo_from_lane_d_loader():
     with pytest.raises(ValueError):
         b.lane_d_embargo_hours(types.SimpleNamespace(embargo_hours=-1.0))
     cfg = b.PoolDBuildConfig.from_lane_d(types.SimpleNamespace(embargo_hours=24.0, horizon=32))
-    assert (cfg.embargo_hours, cfg.horizon, cfg.history_length) == (24.0, 32, 16384)
+    assert (cfg.embargo_hours, cfg.horizon, cfg.history_length) == (24.0, 32, 131072)
 
 
 def test_lane_a_pool_bytes_unchanged(world, tmp_path):
@@ -386,8 +395,11 @@ def _check_evidence(doc):
         "evidence edited after it was generated"
     assert doc["problems"] == []
     assert doc["lane_a_unchanged"] is True
-    assert doc["history_length"] == 16384
-    assert 0 < doc["max_history_len"] <= 16384
+    assert doc["history_length"] == 131072
+    # W6-S8: at most history_length plus the band slack (max_horizon - horizon)
+    assert 0 < doc["max_history_len"] <= 131072 + 2048 - 64
+    assert [set(r) for r in doc["long_history"]] == [{"context", "series", "sources"}] * len(
+        doc["long_history"])
     assert isinstance(doc["n_series"], int) and doc["n_series"] > 0
     assert isinstance(doc["n_feeds"], int) and doc["n_feeds"] > 0
     for key in ("sha256", "lane_a_pool_sha256", "catalog_sha256"):

@@ -22,6 +22,11 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # config dataclass with its own pod image -> (chain.toml section, provisioner stage)
 STAGE_OF = {"MarketCastConfig": ("marketcast", "mkt")}
+# config dataclass with its own pod image whose pods the TRAINER rents (no
+# provisioner stage boots them) -> the trainer-side gate that checks the pod
+# against that section's own pin (2026-12-01: [lane_b] pod_image, funded lane
+# B legs; leg_pins.lane_b_image + the lane B code-fingerprint check)
+TRAINER_RENTED = {"LaneBConfig": ("cascade.trainer.leg_pins", "lane_b_image")}
 FLEET_DIGEST = "sha256:" + "1" * 64
 STAGE_DIGEST = "sha256:" + "2" * 64
 
@@ -42,7 +47,7 @@ def own_pod_image_sections() -> set[str]:
 def test_every_own_image_section_has_a_gate_stage():
     found = own_pod_image_sections()
     assert "MarketCastConfig" in found, found
-    missing = found - set(STAGE_OF)
+    missing = found - set(STAGE_OF) - set(TRAINER_RENTED)
     assert not missing, (f"config sections pin their own pod image but no provisioner stage gates "
                          f"on it (add it to stage_gate_pins and STAGE_OF): {sorted(missing)}")
 
@@ -59,3 +64,11 @@ def test_each_stage_gates_on_its_own_image_not_the_fleets():
                                               worker_code_fingerprint="e" * 64))
         pins = stage_gate_pins(cfg)
         assert pins.get(stage) == (STAGE_DIGEST, "e" * 64), (cls, pins)
+
+
+def test_trainer_rented_sections_have_their_own_gate():
+    import importlib
+
+    for cls, (module, fn) in TRAINER_RENTED.items():
+        mod = importlib.import_module(module)
+        assert callable(getattr(mod, fn, None)), (cls, module, fn)

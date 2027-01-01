@@ -1,15 +1,18 @@
 """The stakeholder scoreboard (``cascade/website/stakeholders.html``).
 
-Owner 2026-10-10: a short, visual page — the king's GIFT-Eval gap to a few
-headline leaderboard models, five big-number tiles, one trend chart. The page
-is a static asset with no build step, so these tests pin what it copies or
-reads against the code that produces it:
+Owner redesign 2026-12-18 (design/scoreboard-design.dc.html): for a reader who
+has never heard of Cascade — how much of the gap to Timestral-209M is closed,
+four tiles, the ranking against the leaderboard's models, the step chart of
+kings, then and now (Cascade I and Cascade II). The page is a static asset
+with no build step, so these tests pin what it copies or reads against the
+code that produces it (its computed values: test_website_redesign.py):
 
-* the trust anchor, index cap and per-leg budget (``chain.toml`` / hippius);
+* the trust anchor (``chain.toml``);
 * the GIFT-Eval reference file (``scripts/refresh_leaderboard_reference.py``)
   — schema, provenance, and that the page reads the reading computed with the
   king's own aggregation;
-* the receipt-summary, bench-report and ``status/v2.json`` fields it reads.
+* the receipt-summary, bench-report, ``status/v2.json`` and
+  ``status/lane_d.json`` fields it reads.
 
 Pure text/JSON assertions; no browser, no network.
 """
@@ -24,7 +27,7 @@ from types import SimpleNamespace
 import pytest
 
 from cascade.shared.config import LaneBConfig, load_chain_config
-from cascade.shared.hippius import RECEIPT_INDEX_MAX_KEEP, WEBSITE_STAKEHOLDERS_KEY
+from cascade.shared.hippius import WEBSITE_STAKEHOLDERS_KEY
 from cascade.shared.receipt import summarize_receipt
 from cascade.shared.v2_status import build_v2_status
 
@@ -59,19 +62,9 @@ def test_page_is_self_contained(html: str):
     assert "@import" not in html
 
 
-def test_trust_anchor_and_index_cap(html: str):
+def test_trust_anchor(html: str):
     cfg = load_chain_config(REPO / "chain.toml")
     assert re.search(r'var RECEIPT_ANCHOR = "([^"]+)"', html).group(1) == cfg.manifest.validator_hotkey
-    assert float(re.search(r"var INDEX_MAX_KEEP = (\d+);", html).group(1)) == RECEIPT_INDEX_MAX_KEEP
-
-
-def test_leg_budget_matches_the_training_contract(html: str):
-    """Pre-v2 lineage tokens = legs × this budget; it must be chain.toml's."""
-    m = re.search(r"var LEG_BUDGET = (\{[^}]*\});", html)
-    b = json.loads(re.sub(r"(\w+):", r'"\1":', m.group(1)))
-    cfg = load_chain_config(REPO / "chain.toml")
-    assert b["train_h"] == pytest.approx(cfg.training.target_train_hours)
-    assert b["ref_tps"] == cfg.training.ref_throughput_tokens_per_s
 
 
 # ── the GIFT-Eval reference ──────────────────────────────────────────────────
@@ -102,8 +95,7 @@ def test_reference_file_is_real_and_versioned(ref: dict):
 def test_page_reads_the_kings_own_aggregation(html: str, ref: dict):
     assert 'fetchJSON("benchmarks/leaderboard-reference.json")' in html
     assert re.search(r'var REF_HEADLINE = "([^"]+)"', html).group(1) in [m["model"] for m in ref["models"]]
-    assert "m&&m.cascade" in _fn(html, "refVal"), "the hero must read the cascade-aggregation reading"
-    assert "_lb.field" in _fn(html, "placeInField")
+    assert "m&&m.cascade" in _fn(html, "refModels"), "the ranking must read the cascade-aggregation reading"
 
 
 def test_king_numbers_come_from_signed_bench_reports(html: str):
@@ -134,37 +126,39 @@ def test_refresh_script_aggregates_with_the_sidecar():
 def test_page_reads_only_fields_the_summary_publishes(html: str):
     receipt, _k, _c = make_scored_receipt()
     summary = summarize_receipt(receipt)
-    consumed = {"status", "round_id", "epoch_start_block", "cohort_k", "cohort_lcbs",
-                "chal_hotkey", "king_hotkey", "n_participants", "king_gen_ref", "chal_gen_ref",
-                "dethroned",
+    consumed = {"status", "round_id", "epoch_start_block", "dethroned",
                 "post_round_king_hotkey", "validator_hotkey"}
     assert not consumed - set(summary)
     for f in consumed:
         assert f"r.{f}" in html, f"the page no longer reads {f}"
 
 
-@pytest.mark.parametrize("tile", ["Lineage tokens", "Competitions", "Miners", "Experts merged", "v2 · MoE"])
-def test_the_five_tiles(html: str, tile: str):
-    assert f'k:"{tile}"' in _fn(html, "renderTiles")
+@pytest.mark.parametrize("label,value", [("still to go", "t-togo"), ("rival models beaten", "t-beaten"),
+                                         ("since launch", "t-weeks"), ("cost to use", None)])
+def test_the_four_tiles(html: str, label: str, value: str | None):
+    tiles = html.split('id="tiles"', 1)[1].split("</div>\n</div>", 1)[0]
+    assert f'<span class="label">{label}</span>' in tiles
+    if value:
+        assert f'id="{value}"' in tiles and f'"{value}"' in _fn(html, "renderHero")
 
 
 def test_v2_status_fields_the_page_reads_exist():
     cfg = SimpleNamespace(lane_b=LaneBConfig(from_block=10, domains=("energy",)),
                           subnet=SimpleNamespace(netuid=91),
-                          v2=SimpleNamespace(from_block=10))
+                          v2=SimpleNamespace(from_block=10, commit_open_at_utc="2026-10-30T09:00:00Z",
+                                           commit_from_block=0))
     doc = build_v2_status(cfg, block=20, state={"lineage_tokens": 5, "merged_inits": {}})
     assert doc["golive"]["state"] == "live" and doc["golive"]["from_block"] == 10
-    assert doc["lane_b"]["gate"]["lineage_tokens"] == 5 and doc["lane_b"]["merged_total"] == 0
-    assert {"total_params", "active_params"} <= set(doc["model"])
+    assert doc["golive"]["commit_open_at_utc"] == "2026-10-30T09:00:00Z"
 
 
-def test_v2_tiles_read_the_status_doc(html: str):
-    assert 'fetchJSON("status/v2.json")' in html
-    tiles = _fn(html, "renderTiles")
-    for k in ("golive", "merged_total", "total_params", "active_params", '"scheduled"', '"live"'):
-        assert k in tiles, f"renderTiles() never reads {k}"
-    assert "lineage_tokens" in _fn(html, "lineageTokens")
-    assert "go-live not announced" in tiles, "the 0 placeholder must render as not announced"
+def test_launch_and_model_training_start_read_the_status_docs(html: str):
+    assert 'fetchJSON("status/v2.json")' in html and 'fetchJSON("status/lane_d.json")' in html
+    launch = _fn(html, "launchMs")
+    assert "golive" in launch and "commit_open_at_utc" in launch and "from_block" in launch
+    assert "config" in _fn(html, "trainingStartMs") and "from_block" in _fn(html, "trainingStartMs")
+    king = _fn(html, "cascadeII")
+    assert "ldKingBench(k)" in king and "since_boundary" in king and "house" in king
 
 
 @pytest.mark.parametrize("gone", ["Is the competition working?", "How big are the models?",
@@ -175,30 +169,15 @@ def test_cut_sections_stay_cut(html: str, gone: str):
 
 
 def test_links_to_and_from_the_mining_dashboard(html: str):
-    assert 'href="index.html"' in html
+    # the routes vercel.json serves: "/" is the mining dashboard, "/scoreboard" this page
+    assert 'href="/"' in html
     index = (REPO / "cascade" / "website" / "index.html").read_text(encoding="utf-8")
-    assert f'href="{WEBSITE_STAKEHOLDERS_KEY}"' in index
-
-
-def test_footer_registry_digest_is_the_new_kings_on_a_crowning(html: str):
-    foot = _fn(html, "renderFoot")
-    assert "r.dethroned?r.chal_gen_ref:r.king_gen_ref" in foot
+    assert 'href="/scoreboard"' in index
+    routes = {r["source"]: r["destination"] for r in json.loads(
+        (REPO / "cascade" / "website" / "vercel.json").read_text())["rewrites"]}
+    assert routes["/scoreboard"] == f"/{WEBSITE_STAKEHOLDERS_KEY}"
 
 
 def test_hero_falls_back_to_the_packaged_reference(html: str):
     assert 'fetch("data/gift-eval-reference.json"' in html
     assert REFERENCE.is_file()
-
-
-def test_v2_lineage_tokens_restart_at_the_v2_block(html: str):
-    """From v2 the lineage is one v2 leg per v2 promotion plus the king's own,
-    priced at [v2.training]; the v1 generations are a different model
-    (2026-11-10 the tile showed 16 v1 legs = 639B for a 1-leg v2 king)."""
-    m = re.search(r"var V2_LEG_BUDGET = (\{[^}]*\});", html)
-    b = json.loads(re.sub(r"(\w+):", r'"\1":', m.group(1)))
-    t = load_chain_config(REPO / "chain.toml").training.v2_contract
-    assert b == {"steps": t.training_steps, "batch": t.batch_size, "ctx": t.context_length}
-    lt = _fn(html, "lineageTokens")
-    assert "v2LegPoints()" in lt and "_v2Gens" in lt and "random_init" in lt
-    walk = _fn(html, "walkV2Gens")
-    assert "v2FromBlock()" in walk and "effective_era" in walk and "fired_block" in walk

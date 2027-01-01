@@ -144,11 +144,14 @@ It runs W4's ingest guards locally, and the error codes are W4's
    and `X-Signature`: the hex sr25519 signature over
    `cascade-lane-d-submit:v1:<hotkey>:<digest>:<context>:<timestamp>:<sha256(body)>`.
    The body is the canonical manifest (`intake.canonical_manifest`).
-3. **The upload** through the grants (above). The bytes the vault receives
-   reassemble every file exactly.
-4. **The result** `data` has `digest`, `hotkey`, `context`, `upload_path` and
-   `uploaded_bytes` (the sum of the four sizes), and never `grants`. `submit`
-   commits nothing.
+3. **The upload** through the grants (above). Since 2026-12-26 every file is
+   sealed to `[lane_d_ops] entry_pubkey` first (`cascade.shared.entry_crypt`;
+   the submit carries `X-Entry-Encryption: cascade-entry/1:<key id>` and the
+   grants cover the sealed sizes): the vault receives only ciphertext, and it
+   decrypts with the entry key to every file exactly.
+4. **The result** `data` has `digest`, `hotkey`, `context`, `upload_path`,
+   `uploaded_bytes` (the sum of the four SEALED sizes) and `encrypted_to` (the
+   key id), and never `grants`. `submit` commits nothing.
 
 Errors:
 
@@ -219,6 +222,31 @@ and `judge_cohort` at `LaneDConfig.crown_bar(--tenure)`. The tests pin:
 The only fake is the model forward (`forecast_quantiles`); its torch path is
 the scorer's own and CI covers it. The module is loaded with `importlib`
 from `cascade/miner/lane_d.py` (W9 invariant 12).
+
+## `pull-king [--digest D] [--out DIR] [--index-url URL]` (owner 2026-12-01)
+
+Downloads a crowned lane D king from the Hippius registry
+(`test_w10_pull_king.py`). The signed `champions/lane_d/index.json` (default:
+the public manifest store of `[storage]`) must verify under `[manifest]
+validator_hotkey` (`cascade.lane_d.publish.verify_index`) before anything is
+pulled; the king is the newest crown, or `--digest`. Its Hub repo is
+`cascade.lane_d.publish.hub_repo(hub_namespace, context, hotkey)`, pulled with
+`huggingface_hub.HfApi(endpoint="https://hub.hippius.com", token=False)`
+(anonymous, no ambient credential; the endpoint is per instance, the global
+`HF_ENDPOINT` / `HF_TOKEN` are never read or set; the Hippius registry API
+refuses model pushes since 2026-12-01, so kings live on the Hub's
+huggingface_hub API). The
+tests pin, with a fake index and a fake Hub:
+
+- a good index: the four files, `manifest.json`, `PROVENANCE.json` and
+  `MODEL_CARD.md` are written, byte-identical to the published ones, and the
+  next `cascade lane-d test --king DIR --king-context N` line is printed;
+- a bad signature is `index_signature_invalid` and the Hub is never called;
+- a file whose sha256 differs from the signed manifest is `hash_mismatch`
+  and no file (partial or staged) is left behind;
+- `--digest` picks a prior king's repo and files;
+- no index (HTTP 403/404) or an index with no king is `no_king`, naming the
+  house and `example-round`.
 
 ## Secrets (every flow)
 

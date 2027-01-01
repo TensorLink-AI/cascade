@@ -86,7 +86,7 @@ from types import MappingProxyType
 import numpy as np
 
 from cascade.eval.bootstrap import _seed_to_int, clamped_log_ratios, log_gain, parts_maxt_lcbs
-from cascade.shared.lane_d_horizons import bands_for, bands_on
+from cascade.shared.lane_d_horizons import bands_for, bands_on, seen_on, signed_seen
 from cascade.shared.sr25519 import SignatureVerifierUnavailable, verify_hotkey
 
 MATCH = "MATCH"
@@ -605,21 +605,42 @@ def _paired_lcb(ref, cand, *, alpha: float, B: int, seed: str) -> float:
     return float(np.quantile(1.0 - np.exp(d), alpha))
 
 
-def _suite_items(rec: Mapping, suite: str) -> dict[str, tuple[float, float]] | None:
+def _suite_items(rec: Mapping, suite: str
+                 ) -> dict[str, tuple[float | None, float | None]] | None:
+    """``{item: (crps, mase)}`` of the drawn suite; a ``null`` metric is
+    ``None`` (whether it may be is :func:`_undefined_agree`'s rule)."""
     entry = (rec.get("suites") or {}).get(suite) if isinstance(rec.get("suites"), Mapping) \
         else None
     rows = entry.get("rows") if isinstance(entry, Mapping) else None
     if not isinstance(rows, list):
         return None
-    out: dict[str, tuple[float, float]] = {}
+    out: dict[str, tuple[float | None, float | None]] = {}
     for row in rows:
         if not isinstance(row, Mapping) or not isinstance(row.get("item"), str):
             return None
-        c, m = row.get("crps"), row.get("mase")
-        if not (_finite(c) and _finite(m)) or row["item"] in out:
+        if "crps" not in row or "mase" not in row or row["item"] in out:
             return None
-        out[row["item"]] = (float(c), float(m))
+        vals = []
+        for v in (row["crps"], row["mase"]):
+            if v is not None and not _finite(v):
+                return None
+            vals.append(None if v is None else float(v))
+        out[row["item"]] = (vals[0], vals[1])
     return out
+
+
+def _undefined_agree(items: Mapping[str, Mapping[str, tuple]]) -> bool:
+    """The gate's undefined-cell rule (2026-12-28), re-derived: a decided
+    result may carry a ``null`` metric only where it is ``null`` for all three
+    roles on an item all three have (the window's own, excluded alike)."""
+    common = set.intersection(*(set(v) for v in items.values()))
+    for role_items in items.values():
+        for item, vals in role_items.items():
+            for j in range(len(GATE_METRICS)):
+                if vals[j] is None and (item not in common or any(
+                        items[r][item][j] is not None for r in items)):
+                    return False
+    return True
 
 
 def check_gate_rows(report: Mapping, bench_rows, cfg) -> list[str]:
@@ -628,7 +649,8 @@ def check_gate_rows(report: Mapping, bench_rows, cfg) -> list[str]:
     result's session and its role's digest; a ``pass`` / ``gate_regression``
     result's four LCBs equal the paired LCBs recomputed from the drawn
     suite's rows (seed ``cascade|lane_d|paired_gate|v1|lane-d/1:gate:<b>:
-    <hash>|<suite>|<metric>``, within 1e-12); a pass result for the crowned
+    <hash>|<suite>|<metric>``, within 1e-12; per metric, a cell ``null`` for
+    all three roles is left out, any other ``null`` is a mismatch); a pass result for the crowned
     digest must carry ``rows``. Pure; ``[]`` when everything agrees."""
     out: list[str] = []
     gate = report.get("gate") if isinstance(report, Mapping) else None
@@ -674,14 +696,17 @@ def check_gate_rows(report: Mapping, bench_rows, cfg) -> list[str]:
             continue
         items = {role: _suite_items(recs[role], str(suite)) for role in ROWS_ROLES}
         lcb = res.get("lcb")
-        if any(v is None for v in items.values()) or not isinstance(lcb, Mapping):
+        if any(v is None for v in items.values()) or not isinstance(lcb, Mapping) \
+                or not _undefined_agree(items):
             out.append(f"{at}.lcb")
             continue
         cand = items["candidate"]
         bad = False
         for ref in GATE_REFS:
-            ids = sorted(set(cand) & set(items[ref]))
+            shared = sorted(set(cand) & set(items[ref]))
             for j, m in enumerate(GATE_METRICS):
+                ids = [i for i in shared
+                       if cand[i][j] is not None and items[ref][i][j] is not None]
                 got = _paired_lcb([items[ref][i][j] for i in ids], [cand[i][j] for i in ids],
                                   alpha=alpha, B=B, seed=f"{_GATE_SEED_TAG}|{seed}|{suite}|{m}")
                 stated = (lcb.get(ref) or {}).get(m) if isinstance(lcb.get(ref), Mapping) \
@@ -1104,7 +1129,10 @@ class _Settlement:
                 self.d.add(f"{at}.source")
                 continue
             lag = w["mirror_lag_hours"]
-            if lag is not None and (not _finite(lag) or float(lag) > max_lag):
+            # owner 2026-11-30: with seen windows drawn, a window over the lag
+            # limit is a seen one (the cohort check counts it)
+            if lag is not None and (not _finite(lag) or (
+                    float(lag) > max_lag and not seen_on(self.cfg))):
                 self.d.add(f"{at}.mirror_lag_hours")
             if w["snapshot_sha256"] not in self.snapshot_shas:
                 self.d.add(f"{at}.snapshot_sha256")
@@ -1373,11 +1401,22 @@ class _Settlement:
         window_union.update(wids)
         bound = t_max + 3600.0 * float(cfg.forward_margin_hours)
         ok = len(set(wids)) == len(wids)
-        n_emb = 0
+        n_emb = n_seen = 0
         for wid in wids:
             w = self.windows.get(wid)
             if w is None or not _finite(w.get("embargo_hours")):
                 ok = False
+                continue
+            lag = w.get("mirror_lag_hours")
+            if seen_on(cfg) and signed_seen(
+                    w["min_target_ts"], w["min_first_seen_ts"], w["embargo_hours"],
+                    lag if _finite(lag) else None, bound, cfg.max_mirror_lag_hours):
+                # owner 2026-11-30: a seen window (by its signed clocks) is
+                # signed as not an embargo window and counts against the
+                # unseen share below.
+                if w["embargo_window"] is not False:
+                    d.add(f"{at}.window_ids")
+                n_seen += 1
                 continue
             # rev6.10 (a) / rev6.12 (a), every cadence: eligible at the feed
             # bound b - e (released after b, data time after b - e); fresh
@@ -1396,6 +1435,11 @@ class _Settlement:
             d.add(f"{at}.fresh_windows")
         if wids and (len(wids) - n_emb) < float(cfg.min_fresh_window_share) * len(wids):
             d.add(f"{at}.embargo_windows")
+        # owner 2026-11-30: at least the configured share of the judged set
+        # is unseen (1 = all of it, the rule before).
+        if n_seen and len(wids) - n_seen < float(
+                getattr(cfg, "min_unseen_window_share", 1.0)) * len(wids):
+            d.add(f"{at}.window_ids")
         for key in keys:
             if self.chain.used.get(key, set()) & set(wids):
                 ok = False

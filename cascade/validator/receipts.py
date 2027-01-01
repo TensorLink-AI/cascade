@@ -60,12 +60,15 @@ class ReceiptMixin:
         king_check_scores: tuple = (),
         sentinel: dict | None = None,
         lane_d: dict | None = None,
+        lane_d_court_boundary: int | None = None,
     ) -> RoundReceipt:
         """Assemble the round's public receipt (pure — no I/O, no signing).
 
         ``lane_d`` (LANE_D_PLAN W14) is the settlement's lane D receipt record
         (present, or ``status: "absent"``), passed through to the receipt;
-        ``None`` (unarmed) keeps today's bytes.
+        ``None`` (unarmed) keeps today's bytes. ``lane_d_court_boundary``
+        (owner 2026-12-01): the earlier settlement whose published lane D
+        court the vector carried (``None`` / 0: its own; bytes unchanged).
 
         ``era_base_seed`` (DEC-CA-0043, era settlements only) is
         ``block_seed(era.seed_block)``: the era's training seeds derive from
@@ -107,6 +110,7 @@ class ReceiptMixin:
                 emission=emission, king_check=king_check,
                 king_check_scores=king_check_scores,
                 lane_c=lane_c, lane_c_pay=lane_c_pay, sentinel=sentinel, lane_d=lane_d,
+                lane_d_court_boundary=lane_d_court_boundary,
                 lane_c_registrations=lane_c_registrations,
                 **self._netconfig_receipt_kw(),
                 **self._satellite_receipt_kw(manifest),
@@ -150,6 +154,7 @@ class ReceiptMixin:
             emission=emission, king_check=king_check,
             king_check_scores=king_check_scores,
             lane_c=lane_c, lane_c_pay=lane_c_pay, sentinel=sentinel, lane_d=lane_d,
+            lane_d_court_boundary=lane_d_court_boundary,
             lane_c_registrations=lane_c_registrations,
             **self._netconfig_receipt_kw(),
             **self._satellite_receipt_kw(manifest),
@@ -325,6 +330,7 @@ class ReceiptMixin:
                 king_check=self._king_check_for(str(manifest.round_id)),
                 king_check_scores=self._king_check_scores_for(str(manifest.round_id)),
                 sentinel=self._receipt_sentinel(client, manifest, epoch_start),
+                lane_d_court_boundary=getattr(self, "_last_lane_d_carry", None),
             )
             if wallet is not None:
                 receipt = sign_receipt(receipt, wallet)

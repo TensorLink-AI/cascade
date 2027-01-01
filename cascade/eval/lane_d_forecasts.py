@@ -33,7 +33,9 @@ box's SSH transport (:class:`cascade.validator.lane_d_inputs.SSHEvalHost`):
   dropped at read time. Without ``--public-root`` the drawn series come from
   the Hippius mirror (``deploy/laned/public_mirror.toml``, ranged GETs behind
   the Lium-volume blob cache; owner 2026-11-24, #894), else from a local
-  mirror at R;
+  mirror at R. The settlement's cut windows are cut by its first digest and
+  reused by the rest (live 2026-12-01; ``--cut-cache-dir``,
+  :mod:`cascade.eval.lane_d_public_cut`);
 * ``forecast --cache-dir D --budget-bytes N`` reads one request (an ``.npz``
   of the window histories plus a JSON ``meta`` record, :data:`REQUEST_SCHEMA`)
   from stdin and prints one :data:`REPLY_SCHEMA` JSON line: the quantiles, or
@@ -91,17 +93,25 @@ N_LEVELS = 9
 # The third-party modules each worker command imports lazily, and the
 # pyproject extra that installs each (scripts/evalhost/profiles/*.toml
 # uv_extras). ``boto3`` only when the public half reads the Hippius mirror.
+# ``Crypto`` (pycryptodome, via the ``chain`` extra's bittensor): every command
+# that may ingest through a grant decrypts a sealed entry (cascade.shared.
+# entry_crypt, owner 2026-12-26). The live eval pod's venv had no chain extra
+# (dry test 2026-12-26): without this every sealed entry failed its ingest as
+# ModuleNotFoundError -> checkpoint_unavailable at each settlement.
 HOST_MODULES = {
-    "forecast": ("torch", "safetensors"),
+    "forecast": ("torch", "safetensors", "Crypto"),
     # W-OFFBOX: the settlement's pool phase forecasts like `forecast`
-    "settle": ("torch", "safetensors"),
-    "public": ("torch", "safetensors", "pyarrow"),
+    "settle": ("torch", "safetensors", "Crypto"),
+    "public": ("torch", "safetensors", "pyarrow", "Crypto"),
+    # owner 2026-12-26: the augmentation guard's copies of the public half
+    # (built from the public half's cached cut windows: no parquet read)
+    "aug": ("torch", "safetensors", "Crypto"),
     # the warm sweep moves bytes only (no decode, no model)
     "warm-public": ("boto3",),
 }
 MIRROR_MODULES = ("boto3",)
 MODULE_EXTRAS = {"torch": "train", "safetensors": "train", "pyarrow": "pool-forge",
-                 "boto3": "hippius"}
+                 "boto3": "hippius", "Crypto": "chain"}
 EVAL_HOST_SYNC = ("uv sync --frozen --extra train --extra hippius --extra chain "
                   "--extra pool-forge")
 EXIT_MISSING_MODULES = 3
@@ -111,7 +121,7 @@ def missing_host_modules(cmd: str, *, hippius_mirror: bool = False) -> list[str]
     """The modules ``cmd`` needs that this interpreter cannot find (sorted).
     Looked up with :func:`importlib.util.find_spec`: nothing is imported."""
     names = list(HOST_MODULES.get(cmd, ()))
-    if cmd == "public" and hippius_mirror:
+    if cmd in ("public", "aug") and hippius_mirror:
         names += MIRROR_MODULES
     missing = []
     for name in names:
@@ -381,7 +391,8 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
                         block_hash: str | None, max_channels: int,
                         grant: Mapping | None = None, contract=None, expect=None,
                         device: str = "cpu", forecast: Callable | None = None,
-                        mirror=None) -> dict:
+                        mirror=None, keep: Mapping | None = None,
+                        cut_cache=None) -> dict:
     """One checkpoint's per-window scores on the settlement's public draws
     (rev6.18 A3, F4): each source's drawn series are read from the Hippius
     mirror when ``mirror`` is given (:class:`~cascade.eval.lane_d_public_mirror.
@@ -395,12 +406,64 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
     (:func:`~cascade.validator.lane_d_public.score_public_windows`).
     ``{"scores": {source: [{window_id, family, crps, mase}]}, "dropped":
     {source: [{window_id, reason}]}}``; the drops depend on the data only, so
-    they are the same for every digest. Raises :class:`LaneDForecastError`."""
-    from ..validator.lane_d_public import read_public_windows, score_public_windows
+    they are the same for every digest. Raises :class:`LaneDForecastError`.
+
+    ``keep`` (owner 2026-11-30; ``{"total", "series": {source: n}}`` of the
+    request): only the judged set is forecast and scored
+    (:func:`~cascade.validator.lane_d_public.keep_public` over the windows
+    that survive the data rules, by ``block_hash``); ``dropped`` stays the
+    data drops, from which the validator re-derives the same set. Without
+    it (a request of an older validator) every surviving window is scored.
+
+    ``cut_cache`` (live 2026-12-01; :class:`~cascade.eval.lane_d_public_cut.
+    CutCache`): the settlement's cut windows and drops are read and cut once
+    and reused by every later digest of the same draws (and by a retry after
+    a restart); the same windows, so the same scores and drops."""
+    from ..validator.lane_d_public import score_public_windows
 
     if mirror is None and public_root is None:
         raise LaneDForecastError("forecast_failed", "no public mirror: neither a Hippius "
                                  "mirror nor a local public root")
+    got = None
+    if cut_cache is not None:
+        from .lane_d_public_cut import cut_key
+
+        key = cut_key(draws, block_hash=block_hash, max_channels=max_channels,
+                      context=context, horizon=horizon, contexts=contexts, keep=keep)
+        got = cut_cache.load(key)
+    if got is None:
+        got = _cut_public_windows(draws, public_root=public_root, block_hash=block_hash,
+                                  max_channels=max_channels, mirror=mirror, keep=keep)
+        if cut_cache is not None:
+            cut_cache.store(key, *got)
+    windows, dropped = got
+    # owner 2026-11-27: each public window is forecast at its own h (its
+    # target's length); one forecast per horizon group, windows in id order
+    # inside it. Under the fixed rule every window is one group at
+    # ``horizon``: the pre-band single call.
+    by_h: dict[int, list[dict]] = {}
+    for w in windows:
+        by_h.setdefault(int(np.shape(w["target"])[-1]), []).append(w)
+    fc: dict = {}
+    for hz in sorted(by_h):
+        cut = [{"window_id": w["window_id"],
+                "history": np.asarray(w["history"])[..., -int(context):]} for w in by_h[hz]]
+        arr = forecast_entry(cache, digest, cut, context=context, horizon=hz,
+                             contexts=contexts, grant=grant, contract=contract, expect=expect,
+                             device=device, forecast=forecast)
+        fc.update(_split_rows(arr, cut))
+    per = score_public_windows(windows, {digest: fc}).get(digest, {})
+    return {"scores": {src: per.get(src, []) for src in sorted(dropped)}, "dropped": dropped}
+
+
+def _cut_public_windows(draws: Sequence[Mapping], *, public_root, block_hash: str | None,
+                        max_channels: int, mirror=None,
+                        keep: Mapping | None = None) -> tuple[list[dict], dict]:
+    """The settlement's judged public windows (``window_id`` order) and the
+    data drops per source: every draw's series read and cut, then the size
+    rule. The same for every digest of the settlement."""
+    from ..validator.lane_d_public import keep_public, read_public_windows
+
     windows, dropped = [], {}
     for d in draws:
         src = str(d["source"])
@@ -426,23 +489,10 @@ def public_scores_entry(cache: PrefetchCache, digest: str, draws: Sequence[Mappi
         windows += ws
         dropped[src] = drops
     windows.sort(key=lambda w: w["window_id"])
-    # owner 2026-11-27: each public window is forecast at its own h (its
-    # target's length); one forecast per horizon group, windows in id order
-    # inside it. Under the fixed rule every window is one group at
-    # ``horizon``: the pre-band single call.
-    by_h: dict[int, list[dict]] = {}
-    for w in windows:
-        by_h.setdefault(int(np.shape(w["target"])[-1]), []).append(w)
-    fc: dict = {}
-    for hz in sorted(by_h):
-        cut = [{"window_id": w["window_id"],
-                "history": np.asarray(w["history"])[..., -int(context):]} for w in by_h[hz]]
-        arr = forecast_entry(cache, digest, cut, context=context, horizon=hz,
-                             contexts=contexts, grant=grant, contract=contract, expect=expect,
-                             device=device, forecast=forecast)
-        fc.update(_split_rows(arr, cut))
-    per = score_public_windows(windows, {digest: fc}).get(digest, {})
-    return {"scores": {src: per.get(src, []) for src in sorted(dropped)}, "dropped": dropped}
+    if keep is not None:
+        windows, _ = keep_public(windows, boundary_block_hash=str(block_hash),
+                                 series=keep["series"], total=int(keep["total"]))
+    return windows, dropped
 
 
 def public_mirror(*, mirror_config=None, cache_dir=None, budget_bytes: int | None = None,
@@ -499,12 +549,36 @@ def warm_public(mirror, sources: Mapping[str, str], *, workers: int,
     return rc
 
 
+def _keep_field(meta: Mapping, draws: Sequence[Mapping]) -> dict | None:
+    """The request's optional ``keep`` (owner 2026-11-30): ``{"schema":
+    "lane-d-public-keep/1", "total": int >= 1, "series": {source: int}}``
+    naming every drawn source, or ``None`` when the request has none (an
+    older validator). ``ValueError`` on anything else."""
+    from ..validator.lane_d_public import PUBLIC_KEEP_SCHEMA
+
+    keep = meta.get("keep")
+    if keep is None:
+        return None
+    series = keep.get("series") if isinstance(keep, dict) else None
+    if (not isinstance(keep, dict) or keep.get("schema") != PUBLIC_KEEP_SCHEMA
+            or type(keep.get("total")) is not int or keep["total"] < 1
+            or not isinstance(series, dict)
+            or sorted(series) != sorted(str(d.get("source")) for d in draws)
+            or any(type(v) is not int or v < 0 for v in series.values())
+            or sum(series.values()) < 1 or not isinstance(meta.get("block_hash"), str)):
+        raise ValueError(f"request keep is not a {PUBLIC_KEEP_SCHEMA} rule over the drawn "
+                         "sources")
+    return {"total": keep["total"], "series": dict(series)}
+
+
 def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, public_root=None,
-                 chain_toml=None, mirror=None) -> dict:
+                 chain_toml=None, mirror=None, cut_cache=None) -> dict:
     """Answer one :data:`PUBLIC_REQUEST_SCHEMA` request (JSON): the
     :data:`PUBLIC_REPLY_SCHEMA` record. ``ValueError`` on a malformed request.
     Without ``public_root`` the series come from ``mirror`` (default: the
-    release's Hippius mirror config, :func:`public_mirror`)."""
+    release's Hippius mirror config, :func:`public_mirror`). ``cut_cache``
+    (:class:`~cascade.eval.lane_d_public_cut.CutCache`): the settlement's cut
+    windows, cut by the first digest and reused by the rest."""
     try:
         meta = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -526,6 +600,7 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
     grant = meta.get("grant")
     if not isinstance(pinned, dict) or (grant is not None and not isinstance(grant, dict)):
         raise ValueError("request pinned / grant must be objects")
+    keep = _keep_field(meta, draws)
     cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
                           king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
     try:
@@ -547,7 +622,7 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
                                   block_hash=meta.get("block_hash"),
                                   max_channels=max_channels, grant=grant, contract=contract,
                                   device=device, mirror=None if public_root is not None
-                                  else mirror)
+                                  else mirror, keep=keep, cut_cache=cut_cache)
     except LaneDForecastError as e:
         log.warning("lane_d_public_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": PUBLIC_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}
@@ -556,6 +631,195 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
                 "detail": str(e)}
     log.info("lane_d_public_ok digest=%s context=%d", digest, context)
     return {"schema": PUBLIC_REPLY_SCHEMA, "ok": True, **got}
+
+
+def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_toml=None,
+              cut_cache=None, pool_root=None, forecast: Callable | None = None,
+              honest_forecast: Callable | None = None) -> dict:
+    """Answer one ``aug`` request (owner 2026-12-26, the augmentation guard;
+    :mod:`cascade.validator.lane_d_aug`): a public request's fields (the
+    same digest, draws, context and keep rule the public half was scored on)
+    under :data:`~cascade.validator.lane_d_aug.AUG_COMMAND_SCHEMA` plus the
+    box's ``aug`` spec. The settlement's aug windows are built once from the
+    kept public windows alone (ONLY from ``cut_cache``, as the public half cut
+    them: a miss is a refusal, never a second cut; owner 2026-12-28: the
+    ``tsmix`` partners are other kept public windows, never live pool data,
+    so ``pool_root`` is accepted and unused), then
+    forecast and scored for this digest. The reply is
+    :data:`~cascade.validator.lane_d_aug.AUG_REPLY_SCHEMA`: the per-window
+    rows, or ``ok: false`` with the reason. Nothing here reads or writes the
+    public half's reply. ``ValueError`` on a malformed request.
+
+    Owner 2026-12-28 21:40: on the ADAPTIVE command the digest may name an
+    OUTSIDE honest panel model (:func:`cascade.shared.aug_honest.panel_id`,
+    Timestral-209M): it is forecast from its pinned snapshot
+    (:func:`~cascade.validator.lane_d_aug_adaptive.honest_forecaster`;
+    ``honest_forecast`` in tests) and the copies' parents are scored too."""
+    from ..shared.aug_panel import panel_of_id
+    from ..validator.lane_d_aug import (
+        AUG_COMMAND_SCHEMA,
+        AUG_REPLY_SCHEMA,
+        aug_key,
+        aug_scores_entry,
+        check_aug_request,
+    )
+    from ..validator.lane_d_aug_adaptive import (
+        AUGX_REQUEST_SCHEMA,
+        adaptive_scores_entry,
+        check_adaptive_request,
+    )
+
+    try:
+        meta = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"malformed lane D aug request ({e})") from e
+    if not isinstance(meta, dict) or meta.get("schema") != AUG_COMMAND_SCHEMA:
+        raise ValueError(f"not a {AUG_COMMAND_SCHEMA} request")
+    digest = meta.get("digest")
+    if not isinstance(digest, str):
+        raise ValueError(f"request digest must be a str; got {digest!r}")
+    context, horizon = _int_field(meta, "context"), _int_field(meta, "horizon")
+    max_channels = _int_field(meta, "max_channels")
+    contexts = meta.get("contexts")
+    if not isinstance(contexts, list) or not all(type(c) is int for c in contexts):
+        raise ValueError(f"request contexts must be a list of int; got {contexts!r}")
+    draws = meta.get("draws")
+    if not isinstance(draws, list) or not all(isinstance(d, dict) for d in draws):
+        raise ValueError("request draws must be a list of objects")
+    pinned = meta.get("pinned") or {}
+    grant = meta.get("grant")
+    if not isinstance(pinned, dict) or (grant is not None and not isinstance(grant, dict)):
+        raise ValueError("request pinned / grant must be objects")
+    block_hash = meta.get("block_hash")
+    if not isinstance(block_hash, str):
+        raise ValueError("an aug request needs the boundary block hash")
+    keep = _keep_field(meta, draws)
+    # owner 2026-12-28: the adaptive guard's spec rides the same command
+    # (lane_d_aug_adaptive; its copies come from the host's private dir)
+    raw_spec = meta.get("aug")
+    adaptive = isinstance(raw_spec, dict) and raw_spec.get("schema") == AUGX_REQUEST_SCHEMA
+    # owner 2026-12-28 ~23:40: the disguised public half's per-family copies
+    # (cascade/validator/lane_d_disguise.py) ride the same command
+    from ..validator.lane_d_disguise import REQUEST_SCHEMA as DISGUISE_REQUEST_SCHEMA
+    from ..validator.lane_d_disguise import check_disguise_request
+
+    disguise = isinstance(raw_spec, dict) and raw_spec.get("schema") == DISGUISE_REQUEST_SCHEMA
+    spec = (check_adaptive_request(raw_spec) if adaptive
+            else check_disguise_request(raw_spec) if disguise else check_aug_request(raw_spec))
+    cache = PrefetchCache(cache_dir, budget_bytes=int(budget_bytes),
+                          king_d=pinned.get("king_d") or None, house=pinned.get("house") or None)
+    # re-audit N3: ``score_groups`` picks what one call scores, never the copies
+    key = aug_key(draws=draws, block_hash=block_hash, max_channels=max_channels,
+                  contexts=contexts, keep=keep,
+                  spec={k: v for k, v in spec.items() if k != "score_groups"})
+    try:
+        contract = None
+        if grant is not None and digest not in cache.entries():
+            try:
+                contract = _lane_d_contract(chain_toml)
+            except Exception as e:  # noqa: BLE001 — this host's config, not the miner's bytes
+                raise LaneDForecastError("checkpoint_unavailable",
+                                         f"no lane D contract to ingest against ({e})") from e
+
+        def parents_of() -> list[dict]:
+            # Only the public half's own cut (bounded time): re-cutting the
+            # draws here would add ~12 min of CPU to a settlement for a
+            # shadow check, so a missing cut is this digest's refusal.
+            # Re-audit 6 (H-D1): the cut windows do not depend on the context
+            # (only its key does), so a cut the public half made at ANY of
+            # the armed contexts serves this digest (a retro king at a
+            # context nothing judged at the pin boundary)
+            got = None
+            if cut_cache is not None:
+                from .lane_d_public_cut import cut_key
+
+                for c in dict.fromkeys([int(context), *[int(x) for x in contexts]]):
+                    ck = cut_key(draws, block_hash=block_hash, max_channels=max_channels,
+                                 context=c, horizon=horizon, contexts=contexts, keep=keep)
+                    got = cut_cache.load(ck)
+                    if got is not None:
+                        break
+            if got is None:
+                raise RuntimeError("aug_no_cut: the public half's cut windows are not in the "
+                                   "cut cache (no aug copies without them)")
+            return got[0]
+
+        def fc(cut, hz):
+            return forecast_entry(cache, digest, cut, context=context, horizon=hz,
+                                  contexts=tuple(contexts), grant=grant, contract=contract,
+                                  device=device, forecast=forecast)
+
+        honest = None
+        if str(digest).startswith("honest:"):
+            if not adaptive and not disguise:
+                raise LaneDForecastError("forecast_failed",
+                                         "honest_unavailable: an honest panel model is scored "
+                                         "on the adaptive or disguised copies only")
+            from ..validator.lane_d_aug_adaptive import honest_forecaster, spec_panel
+            from ..validator.lane_d_disguise import spec_panel as disguise_panel
+
+            honest = panel_of_id(digest, spec_panel(spec) if adaptive else disguise_panel(spec))
+            if honest is None:
+                raise LaneDForecastError("forecast_failed",
+                                         f"honest_unavailable: {digest} is not in the spec's "
+                                         f"panel")
+
+            try:
+                fc = honest_forecaster(honest, device=device, forecast=honest_forecast)
+            except Exception as e:  # noqa: BLE001 — this host's install, never a miner's
+                raise LaneDForecastError("forecast_failed",
+                                         f"honest_unavailable: {honest.name}: "
+                                         f"{type(e).__name__}: {e}"[:300]) from e
+            if adaptive:
+                body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                             block_hash=block_hash, key=key, context=context,
+                                             cut_cache=cut_cache, score_parents=True)
+            else:
+                body = aug_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                        block_hash=block_hash, key=key, context=context,
+                                        cut_cache=cut_cache)
+        else:
+            entry = adaptive_scores_entry if adaptive else aug_scores_entry
+            body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
+                         key=key, context=context, cut_cache=cut_cache)
+    except LaneDForecastError as e:
+        log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
+        return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}
+    except Exception as e:  # noqa: BLE001 — shadow: any failure is reported, never raised
+        log.warning("lane_d_aug_failed digest=%s %s: %s", digest, type(e).__name__, e)
+        return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": "aug_failed",
+                "detail": f"{type(e).__name__}: {e}"[:300]}
+    log.info("lane_d_aug_ok digest=%s context=%d windows=%d build_s=%.1f forecast_s=%.1f",
+             digest, context, body["windows"], body["seconds"]["build"],
+             body["seconds"]["forecast"])
+    return body
+
+
+def _public_args(q) -> None:
+    """The ``public`` command's options (the ``aug`` command takes the same)."""
+    q.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
+    q.add_argument("--budget-bytes", type=int, required=True, help="the cache byte budget")
+    q.add_argument("--device", default="cuda")
+    q.add_argument("--public-root", type=Path, default=None,
+                   help="a LOCAL public mirror root <root>/<source>/{index,data}; without it "
+                        "the drawn series come from the Hippius mirror (--mirror-config)")
+    q.add_argument("--mirror-config", type=Path, default=None,
+                   help="the Hippius mirror config (default: the release's "
+                        "deploy/laned/public_mirror.toml)")
+    q.add_argument("--public-cache-dir", type=Path, default=None,
+                   help="the public blob cache (default: the config's cache_dir, the Lium "
+                        "volume)")
+    q.add_argument("--public-cache-budget-bytes", type=int, default=None,
+                   help="the public blob cache byte budget (default: the config's)")
+    q.add_argument("--chain-toml", type=Path, default=None,
+                   help="this host's chain.toml (the contract a cache miss ingests against)")
+    q.add_argument("--public-workers", type=int, default=None,
+                   help="series read at once (default: the mirror config's read_workers)")
+    q.add_argument("--cut-cache-dir", type=Path, default=None,
+                   help="the settlement's cut public windows, cut once and reused by every "
+                        "digest (default: <public cache dir>/cut; none with --public-root)")
+    q.add_argument("--cut-cache-budget-bytes", type=int, default=None,
+                   help="the cut-window cache byte budget (default 16 GiB; 0 disables it)")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -575,24 +839,13 @@ def _build_parser() -> argparse.ArgumentParser:
     f.add_argument("--chain-toml", type=Path, default=None,
                    help="this host's chain.toml (the contract a cache miss ingests against)")
     q = sub.add_parser("public", help="answer one public-half scoring request read from stdin")
-    q.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
-    q.add_argument("--budget-bytes", type=int, required=True, help="the cache byte budget")
-    q.add_argument("--device", default="cuda")
-    q.add_argument("--public-root", type=Path, default=None,
-                   help="a LOCAL public mirror root <root>/<source>/{index,data}; without it "
-                        "the drawn series come from the Hippius mirror (--mirror-config)")
-    q.add_argument("--mirror-config", type=Path, default=None,
-                   help="the Hippius mirror config (default: the release's "
-                        "deploy/laned/public_mirror.toml)")
-    q.add_argument("--public-cache-dir", type=Path, default=None,
-                   help="the public blob cache (default: the config's cache_dir, the Lium "
-                        "volume)")
-    q.add_argument("--public-cache-budget-bytes", type=int, default=None,
-                   help="the public blob cache byte budget (default: the config's)")
-    q.add_argument("--chain-toml", type=Path, default=None,
-                   help="this host's chain.toml (the contract a cache miss ingests against)")
-    q.add_argument("--public-workers", type=int, default=None,
-                   help="series read at once (default: the mirror config's read_workers)")
+    _public_args(q)
+    a = sub.add_parser("aug", help="owner 2026-12-26: score one digest on the augmentation "
+                       "guard's copies of the public half (request read from stdin)")
+    _public_args(a)
+    a.add_argument("--pool-root", type=Path, default=None,
+                   help="accepted and unused since lane-d-aug/2 (owner 2026-12-28: the "
+                        "copies' mix partners are public windows, never live pool data)")
     s = sub.add_parser("settle", help="W-OFFBOX: one settlement's pool phase (pins, windows, "
                        "forecasts, scores) read as JSON from stdin")
     s.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
@@ -604,6 +857,10 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="this host's B6 score cache (default: none)")
     s.add_argument("--chain-toml", type=Path, default=None,
                    help="this host's chain.toml (the contract a cache miss ingests against)")
+    g = sub.add_parser("guard-put", help="cache one eval pool guard bundle read from stdin "
+                       "under <cache-dir>/guard/ (owner 2026-12-07)")
+    g.add_argument("--cache-dir", type=Path, required=True, help="the W15 prefetch cache root")
+    g.add_argument("--sha256", required=True, help="the bundle's sha256 (refused otherwise)")
     w = sub.add_parser("warm-public", help="fill the public blob cache with whole source "
                        "mirrors ahead of a settlement (resumable)")
     w.add_argument("--index", action="append", required=True, metavar="SOURCE=INDEX_SHA256",
@@ -638,6 +895,23 @@ def _parse_indexes(items: Sequence[str]) -> dict[str, str]:
     return out
 
 
+def _cut_cache(args, mirror):
+    """The ``public`` command's :class:`~cascade.eval.lane_d_public_cut.
+    CutCache`: ``--cut-cache-dir``, else ``cut/`` beside the mirror's blob
+    cache; ``None`` (cut per digest, as before) with a budget of 0 or no
+    directory."""
+    from .lane_d_public_cut import CUT_SUBDIR, DEFAULT_BUDGET_BYTES, CutCache
+
+    budget = args.cut_cache_budget_bytes
+    budget = DEFAULT_BUDGET_BYTES if budget is None else int(budget)
+    root = args.cut_cache_dir
+    if root is None and mirror is not None and getattr(mirror, "cache", None) is not None:
+        root = Path(mirror.cache.root) / CUT_SUBDIR
+    if root is None or budget <= 0:
+        return None
+    return CutCache(root, budget_bytes=budget)
+
+
 def main(argv: list[str] | None = None) -> int:
     # A crash in native code (the 2026-11-28 allocator segfault under the
     # public read) would otherwise exit 139 with an EMPTY stderr: the box got
@@ -666,6 +940,17 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return warm_public(mirror, sources, workers=int(args.workers),
                            budget_bytes=args.fill_bytes, dry_run=bool(args.dry_run))
+    if args.cmd == "guard-put":
+        from ..validator.lane_d_guard import GUARD_SUBDIR, store_bundle
+
+        data = sys.stdin.buffer.read()
+        try:
+            store_bundle(Path(args.cache_dir) / GUARD_SUBDIR, data, str(args.sha256))
+        except (OSError, ValueError) as e:
+            print(f"lane D guard-put refused: {e}", file=sys.stderr)
+            return 2
+        print(json.dumps({"sha256": str(args.sha256), "bytes": len(data)}, sort_keys=True))
+        return 0
     if args.cmd == "hello":
         from .lane_d_handshake import probe_environment, worker_hello
 
@@ -673,7 +958,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(hello, sort_keys=True))
         return 0
     refusal = check_host_modules(args.cmd, hippius_mirror=(
-        args.cmd == "public" and args.public_root is None))
+        args.cmd in ("public", "aug") and args.public_root is None))
     if refusal:
         print(refusal, file=sys.stderr)
         return EXIT_MISSING_MODULES
@@ -691,6 +976,23 @@ def main(argv: list[str] | None = None) -> int:
                                      cache_dir=args.cache_dir, budget_bytes=args.budget_bytes,
                                      device=args.device, chain_toml=args.chain_toml),
                                  score_cache=score_cache)
+        elif args.cmd == "aug":
+            mirror = None
+            if args.public_root is None:
+                try:
+                    mirror = public_mirror(mirror_config=args.mirror_config,
+                                           cache_dir=args.public_cache_dir,
+                                           budget_bytes=args.public_cache_budget_bytes,
+                                           workers=args.public_workers)
+                except (OSError, ValueError, KeyError) as e:
+                    print(f"lane D public mirror config refused: {e}", file=sys.stderr)
+                    return 2
+            # the mirror only locates the cut cache (the copies' parents are
+            # the public half's own cut windows, never re-read)
+            reply = serve_aug(sys.stdin.buffer.read(), cache_dir=args.cache_dir,
+                              budget_bytes=args.budget_bytes, device=args.device,
+                              chain_toml=args.chain_toml, cut_cache=_cut_cache(args, mirror),
+                              pool_root=args.pool_root)
         elif args.cmd == "public":
             mirror = None
             if args.public_root is None:
@@ -705,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
             reply = serve_public(sys.stdin.buffer.read(), cache_dir=args.cache_dir,
                                  budget_bytes=args.budget_bytes, device=args.device,
                                  public_root=args.public_root, chain_toml=args.chain_toml,
-                                 mirror=mirror)
+                                 mirror=mirror, cut_cache=_cut_cache(args, mirror))
         else:
             reply = serve_forecast(sys.stdin.buffer.read(), cache_dir=args.cache_dir,
                                    budget_bytes=args.budget_bytes, device=args.device,
@@ -722,8 +1024,8 @@ __all__ = ["EXIT_MISSING_MODULES", "FORECAST_ERROR_CODES", "HOST_MODULES",
            "MINER_FAULT_CODES", "PUBLIC_REPLY_SCHEMA", "PUBLIC_REQUEST_SCHEMA",
            "REPLY_SCHEMA", "REQUEST_SCHEMA", "LaneDForecastError", "check_host_modules",
            "decode_request", "encode_request", "forecast_entry", "forecast_on_host", "main",
-           "missing_host_modules", "public_scores_entry", "serve_forecast", "serve_public",
-           "warm_public"]
+           "missing_host_modules", "public_scores_entry", "serve_aug", "serve_forecast",
+           "serve_public", "warm_public"]
 
 
 if __name__ == "__main__":

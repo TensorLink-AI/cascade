@@ -31,7 +31,12 @@ Jobs:
   ``lane_d_state.json`` and its persisted reports.
 * ``king-check``: every crowned persisted report against the signed lane D
   index (and, given local copies, the vault and the mirrors): §11.1 "one
-  digest, one identity" via :func:`cascade.lane_d.publish.check_one_digest`.
+  digest, one identity" via :func:`cascade.lane_d.publish.check_one_digest`,
+  over the king mirrors only (``[lane_d_ops] king_mirrors`` of
+  ``--chain-toml``; without it the default, the Hub only).
+  With ``--path-unit`` (the installed ``cascade-laned-king-publish.path``) it
+  also fails when that unit does not watch the folder the validator writes
+  publish requests to (``lane_d_publish_requests`` beside ``--state``).
 * ``house-source``: verify a ``laned_house_source/1`` produced on a pod by
   ``python -P -m cascade.lane_d.house_source build`` (D47 BF16 cast, D46 T)
   against its ``laned_house_provenance/1`` (stdlib re-hash, no weights read)
@@ -39,13 +44,17 @@ Jobs:
 * ``king-publish``: for every crowned persisted report not yet in the signed
   index (the validator's settlement step leaves a
   ``laned_king_publish_request/1`` per crowning), copy the king from the vault
-  to the Hub, R2 and HF mirrors (:func:`cascade.lane_d.publish.publish_king`,
+  to the king mirrors (``[lane_d_ops] king_mirrors``, default the Hippius Hub
+  only; :func:`cascade.lane_d.publish.publish_king`,
   read-back re-hash), re-sign ``champions/lane_d/index.json`` with the
   validator hotkey, put it on the public store and write the local copy
-  ``king-check`` reads. Holds one checkpoint in memory (~2.5 GB): run it where
-  that fits (testnet-ctl / the builder VM), not on a loaded box.
-* ``takedown``: B13, unpublish one king from the Hub and HF mirrors and
-  re-sign the index (``--reason licence|rights``).
+  ``king-check`` reads. A checkpoint is never held in memory: it is spooled
+  to a directory on disk (``--spool-dir``, default the directory of
+  ``--state``; removed when the job ends) and streamed from there, so the job
+  runs on the box. It refuses (exit 1, nothing written) when that disk has
+  less free than the king's files, one read-back and 1 GiB.
+* ``takedown``: B13, unpublish one king from the configured Hub / HF king
+  mirrors and re-sign the index (``--reason licence|rights``).
 
 Exit codes (every job): 0 done / nothing to do / dry-run planned; 1 an input
 is unreadable or invalid, or a check found a problem (nothing written);
@@ -65,7 +74,9 @@ import hashlib
 import json
 import logging
 import os
+import signal
 import sys
+import threading
 from pathlib import Path
 
 log = logging.getLogger("cascade.lane_d.ops")
@@ -306,10 +317,18 @@ def evidence(args) -> dict:
 
 
 def _reports(state_path: Path) -> list[dict]:
+    return list(_iter_reports(state_path))
+
+
+def _iter_reports(state_path: Path):
+    """Every persisted report, ascending, ONE AT A TIME. The reports total
+    hundreds of MB (2026-12-18: 166 reports, 491 MB, the largest 19.5 MB):
+    loading them all at once broke king-check's 256 MB systemd cap every
+    hour. Jobs that only walk the reports use this, never :func:`_reports`."""
     from ..validator.lane_d_state import persisted_report_boundaries, report_path
 
-    return [_read_json(report_path(state_path, b), f"report {b}")
-            for b in persisted_report_boundaries(state_path)]
+    for b in persisted_report_boundaries(state_path):
+        yield _read_json(report_path(state_path, b), f"report {b}")
 
 
 def _state(state_path: Path) -> dict:
@@ -384,6 +403,25 @@ def _mirrors(specs: list[str]) -> dict:
     return out
 
 
+def _king_mirrors(args, cfg=None) -> tuple[str, ...]:
+    """``[lane_d_ops] king_mirrors`` of ``cfg`` (else of ``--chain-toml`` when
+    given), else the default (the Hub only)."""
+    from .publish import DEFAULT_KING_MIRRORS
+
+    if cfg is None and getattr(args, "chain_toml", None) is not None:
+        from ..shared.config import load_chain_config
+
+        cfg = load_chain_config(args.chain_toml)
+    if cfg is None:
+        return DEFAULT_KING_MIRRORS
+    from ..shared.config.lane_d_ops import lane_d_ops_config
+
+    try:
+        return lane_d_ops_config(cfg).king_mirrors
+    except ValueError as e:
+        raise JobError(str(e)) from None
+
+
 def king_check(args) -> dict:
     from ..validator.lane_d_report import verify_report
     from .publish import check_one_digest, verify_index
@@ -393,11 +431,14 @@ def king_check(args) -> dict:
     if index is not None and not verify_index(index, args.signer_ss58):
         raise JobError(f"{args.index} does not verify under {args.signer_ss58}")
     mirrors = _mirrors(args.mirror)
+    names = _king_mirrors(args)
     vault = FilesystemStorage(args.vault_dir) if args.vault_dir else None
     full = vault is not None and bool(mirrors)
     problems: dict[str, list[str]] = {}
+    if args.path_unit is not None and (found := _path_unit_problem(args.path_unit, args.state)):
+        problems["path_unit"] = [found]
     crowned = 0
-    for report in _reports(args.state):
+    for report in _iter_reports(args.state):
         if report.get("crowned") is None:
             continue
         crowned += 1
@@ -409,7 +450,8 @@ def king_check(args) -> dict:
             problems[f"{b}"] = ["index_missing"]
             continue
         if full:
-            found = check_one_digest(index=index, report=report, vault=vault, mirrors=mirrors)
+            found = check_one_digest(index=index, report=report, vault=vault, mirrors=mirrors,
+                                     king_mirrors=names)
         else:                                       # index-only check (no local copies)
             entry = next((k for k in index.get("kings") or ()
                           if isinstance(k, dict) and k.get("digest") == report["crowned"]), None)
@@ -420,8 +462,9 @@ def king_check(args) -> dict:
     out = {"job": "king-check", "crowned_reports": crowned, "scope": "full" if full else "index",
            "problems": problems}
     if problems:
-        log.critical("lane_d_ops_king_unpublished %d crowned settlement(s) disagree with the "
-              "published index/mirrors: %s", len(problems), problems)
+        log.critical("lane_d_ops_king_unpublished %d problem(s): crowned settlement(s) disagree "
+              "with the published index/mirrors, or the publish path unit watches the wrong "
+              "folder: %s", len(problems), problems)
         raise _CheckFailed(out)
     log.info("lane_d_ops_king_ok %d crowned settlement(s) agree with the index (%s check)",
           crowned, out["scope"])
@@ -432,6 +475,24 @@ class _CheckFailed(Exception):
     def __init__(self, out: dict):
         super().__init__("check failed")
         self.out = out
+
+
+def _path_unit_problem(unit: Path, state_path: Path) -> str | None:
+    """``None`` when the systemd path unit file ``unit`` has a ``PathChanged=``
+    on the folder the validator writes publish requests to
+    (:func:`cascade.lane_d.publish.publish_request_path` of ``state_path``);
+    else the problem code. A path unit reads no environment file, so this is
+    the check that its literal path follows ``--state``."""
+    from .publish import publish_request_path
+
+    want = os.path.realpath(publish_request_path(state_path, 0).parent)
+    try:
+        lines = Path(unit).read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return "path_unit_unreadable"
+    watched = [v.strip() for k, sep, v in (ln.partition("=") for ln in lines)
+               if sep and k.strip() == "PathChanged"]
+    return None if want in (os.path.realpath(v) for v in watched if v) else "path_unit_mismatch"
 
 
 # ── house-source (D46 / D47, produced on a pod) ──────────────────────────────
@@ -486,7 +547,8 @@ def _licence(intake_dir: Path, digest: str, hotkey: str) -> str:
     from .service import LICENCES, QUEUE_FILENAME
 
     doc = _read_json(Path(intake_dir) / QUEUE_FILENAME, "intake queue")
-    rows = [r for r in (doc.get("entries") if isinstance(doc, dict) else None) or []
+    rows = [r for r in [*((doc.get("entries") if isinstance(doc, dict) else None) or []),
+                        *((doc.get("retired") if isinstance(doc, dict) else None) or [])]
             if isinstance(r, dict) and r.get("digest") == digest and r.get("hotkey") == hotkey]
     lic = rows[0].get("licence") if rows else None
     if not isinstance(lic, str) or lic not in LICENCES:
@@ -522,13 +584,29 @@ def _fs_or_live(args, cfg_needed: bool):
     return cfg, vault
 
 
-def _mirrors_for(args, cfg, king: dict) -> dict:
+def _mirrors_for(args, cfg, king: dict, names: tuple[str, ...],
+                 tmp_dir: Path | None = None) -> dict:
+    """The clients of the king mirrors ``names`` only."""
     if args.mirror:
-        return _mirrors(args.mirror)
+        return {k: v for k, v in _mirrors(args.mirror).items() if k in names}
     from .mirrors import open_live_mirrors
 
     return open_live_mirrors(cfg, context=int(king["context"]), hotkey=str(king["hotkey"]),
-                             digest=str(king["digest"]))
+                             digest=str(king["digest"]), tmp_dir=tmp_dir, names=names)
+
+
+class _TermAsExit:
+    """SIGTERM (``systemctl stop``, a shutdown) as ``SystemExit`` while a king
+    is being published, so the spool directory is removed on the way out."""
+
+    def __enter__(self):
+        self._main = threading.current_thread() is threading.main_thread()
+        if self._main:
+            self._prev = signal.signal(signal.SIGTERM, lambda *_: sys.exit(128 + signal.SIGTERM))
+
+    def __exit__(self, *exc):
+        if self._main:
+            signal.signal(signal.SIGTERM, self._prev)
 
 
 def _index_store(args, cfg):
@@ -566,7 +644,7 @@ def king_publish(args) -> dict:
     index = _local_index(args.index, args.signer_ss58)
     have = {k["digest"]: k for k in (index or {}).get("kings") or ()}
     planned: list[dict] = []
-    for report in _reports(args.state):
+    for report in _iter_reports(args.state):
         crowned, b = report.get("crowned"), report.get("boundary")
         if crowned is None:
             continue
@@ -607,29 +685,33 @@ def king_publish(args) -> dict:
         from .mirrors import open_live_vault
 
         vault = open_live_vault(cfg)
+    names = _king_mirrors(args, cfg)
     signer = _signer(args)
 
     def alert(doc: dict) -> None:
         log.error("lane_d_ops_king_publish_failed mirror alert %s", json.dumps(doc, sort_keys=True))
 
+    spool = Path(args.spool_dir if args.spool_dir is not None else Path(args.state).parent)
     published = []
     for king in planned:
         try:
-            res = publish_king(hotkey=king["hotkey"], digest=king["digest"], vault=vault,
-                               mirrors=_mirrors_for(args, cfg, king), alert=alert)
+            with _TermAsExit():
+                res = publish_king(hotkey=king["hotkey"], digest=king["digest"], vault=vault,
+                                   mirrors=_mirrors_for(args, cfg, king, names, tmp_dir=spool),
+                                   alert=alert, spool_dir=spool, king_mirrors=names)
         except PublishError as e:
             raise JobError(f"king {king['digest'][:16]}: {e}") from None
         published.append(res)
     kings = [*(index or {}).get("kings", ()), *planned]
     new_index = build_index(kings, signer)
     _write_index(args, new_index, cfg)
-    log.warning("lane_d_ops_king_published %d king(s) on the mirrors; index re-signed with %d "
-                "king(s)", len(planned), len(new_index["kings"]))
+    log.warning("lane_d_ops_king_published %d king(s) on the mirrors %s; index re-signed with "
+                "%d king(s)", len(planned), list(names), len(new_index["kings"]))
     return {**out, "action": "published", "mirrors": published}
 
 
 def takedown_job(args) -> dict:
-    from .publish import PublishError, takedown
+    from .publish import PublishError, takedown, takedown_mirror_names
 
     index = _local_index(args.index, args.signer_ss58)
     if index is None:
@@ -643,21 +725,22 @@ def takedown_job(args) -> dict:
         log.info("lane_d_ops_takedown_planned %s is already taken down (%s)", args.digest[:16],
                  king["takedown"])
         return {**out, "action": "current"}
+    names = _king_mirrors(args)
+    gone = list(takedown_mirror_names(names))
     if args.dry_run:
-        log.info("lane_d_ops_takedown_planned would unpublish %s from the Hub and HF (%s, block "
-                 "%d)", args.digest[:16], args.reason, args.block)
-        return {**out, "action": "planned"}
+        log.info("lane_d_ops_takedown_planned would unpublish %s from %s (%s, block %d)",
+                 args.digest[:16], gone, args.reason, args.block)
+        return {**out, "action": "planned", "mirrors": gone}
     cfg, _ = _fs_or_live(args, cfg_needed=not args.mirror or not args.index_store_dir)
-    mirrors = _mirrors_for(args, cfg, king)
+    mirrors = _mirrors_for(args, cfg, king, tuple(gone))
     try:
         new_index = takedown(index, digest=args.digest, reason=args.reason, block=args.block,
-                             mirrors={k: v for k, v in mirrors.items() if k in ("hub", "hf")},
-                             signer=_signer(args))
+                             mirrors=mirrors, signer=_signer(args), king_mirrors=names)
     except PublishError as e:
         raise JobError(str(e)) from None
     _write_index(args, new_index, cfg)
-    log.warning("lane_d_ops_takedown_done %s unpublished from the Hub and HF (%s); index "
-                "re-signed", args.digest[:16], args.reason)
+    log.warning("lane_d_ops_takedown_done %s unpublished from %s (%s); index re-signed",
+                args.digest[:16], gone, args.reason)
     return {**out, "action": "taken_down"}
 
 
@@ -765,6 +848,12 @@ def add_parser(subparsers) -> None:
     k.add_argument("--signer-ss58", required=True, help="the pinned report / index signer")
     k.add_argument("--vault-dir", type=Path, default=None, help="local vault copy (full check)")
     k.add_argument("--mirror", action="append", default=[], help="NAME=DIR local mirror copy")
+    k.add_argument("--chain-toml", type=Path, default=None,
+                   help="the deployed chain.toml ([lane_d_ops] king_mirrors: the mirrors "
+                        "checked; default the Hub only)")
+    k.add_argument("--path-unit", type=Path, default=None,
+                   help="the installed cascade-laned-king-publish.path: fail unless it watches "
+                        "lane_d_publish_requests beside --state")
     common(k)
     k.set_defaults(job_func=king_check)
 
@@ -785,7 +874,7 @@ def add_parser(subparsers) -> None:
                         help="filesystem vault (testnet / tests); default the live vault")
         sp.add_argument("--mirror", action="append", default=[],
                         help="NAME=DIR filesystem mirror (testnet / tests); default the live "
-                             "Hub, R2 and HF mirrors")
+                             "king mirrors ([lane_d_ops] king_mirrors, default the Hub only)")
         sp.add_argument("--index-store-dir", type=Path, default=None,
                         help="filesystem public store for the index; default the manifest store")
         sp.add_argument("--wallet-name", default=None)
@@ -797,10 +886,14 @@ def add_parser(subparsers) -> None:
     kp.add_argument("--state", type=Path, required=True, help="lane_d_state.json")
     kp.add_argument("--intake-state-dir", type=Path, required=True,
                     help="the intake state dir (the ready licence record)")
+    kp.add_argument("--spool-dir", type=Path, default=None,
+                    help="existing directory on disk the king is spooled under while it is "
+                         "copied (default: the directory of --state); needs the king's size, "
+                         "one read-back and 1 GiB free")
     publication(kp, index_help="the local champions/lane_d/index.json copy king-check reads")
     kp.set_defaults(job_func=king_publish)
 
-    td = jobs.add_parser("takedown", help="B13: unpublish one king from the Hub and HF")
+    td = jobs.add_parser("takedown", help="B13: unpublish one king from its Hub / HF mirrors")
     td.add_argument("--digest", required=True)
     td.add_argument("--reason", required=True, choices=("licence", "rights"))
     td.add_argument("--block", type=int, required=True, help="the block of the claim")

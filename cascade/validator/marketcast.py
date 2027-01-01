@@ -21,7 +21,8 @@ lane C (review fixes 2026-10-19):
    owner_hotkey``) computes each round's rows once, on its GPU: the signed
    snapshot active at the round's block, the entry's DRAWN windows
    (DEC-CA-0074, :func:`entry_draw`: per (asset, series, horizon) the
-   ``backtest_windows_per_cell`` best-ranked by the round block's hash, lying
+   ``backtest_windows_per_cell`` best-ranked by the round block's hash (the
+   latest ones under ``backtest_pick = "newest"``), lying
    wholly in the ``embargo_eval_days`` before the TRAINER-stamped dispatch —
    bars no leg reads — in the judge or confirm half of a fixed public
    partition; plus the ``forward_horizons``' closed forward windows after
@@ -762,6 +763,30 @@ def _covariate_rows(windows, snap, mc, covs) -> tuple[list, list]:
     return past, known
 
 
+def trim_to_eval_context(fc, windows, idx, past, known):
+    """``(contexts, past rows, known rows)`` for ``windows[idx]`` as the
+    fine-tune ``fc`` declared (its recipe's ``eval_context``, owner
+    2026-12-11): at a bar the map names, only the last n context points and
+    the matching covariate columns (past: the context's; known: context +
+    horizon, so the horizon columns stay). Windows themselves, the base and
+    every published / satellite-checked number are untouched."""
+    ec = dict(getattr(fc, "eval_context", None) or {})
+    ctxs, pp, kk = [], [], []
+    for i in idx:
+        w = windows[i]
+        c, p, k = w.context, past[i], known[i]
+        n = ec.get(int(w.freq_minutes))
+        cut = len(c) - int(n) if n else 0
+        if cut > 0:
+            c = c[cut:]
+            p = None if p is None else np.asarray(p)[..., cut:]
+            k = None if k is None else np.asarray(k)[..., cut:]
+        ctxs.append(c)
+        pp.append(p)
+        kk.append(k)
+    return ctxs, pp, kk
+
+
 def _ft_forward(fc, windows, idx, steps, *, knots, batch, past, known):
     """The fine-tune's forecasts on ``windows[idx]`` (one step count).
     ``ValueError`` (valid input rejected) propagates as-is; any other
@@ -769,10 +794,9 @@ def _ft_forward(fc, windows, idx, steps, *, knots, batch, past, known):
     :class:`MktForwardError` (red-team F7); infra propagates unchanged."""
     from ..eval.timestral_adapter import batched_forecasts
 
-    pp = [past[i] for i in idx]
-    kk = [known[i] for i in idx]
+    ctxs, pp, kk = trim_to_eval_context(fc, windows, idx, past, known)
     try:
-        return batched_forecasts(fc, [windows[i].context for i in idx], steps,
+        return batched_forecasts(fc, ctxs, steps,
                                  batch=batch, levels=knots,
                                  past=pp if any(p is not None for p in pp) else None,
                                  known=kk if any(k is not None for k in kk) else None)
@@ -1268,7 +1292,7 @@ class MarketCastMixin:
             safetensors_all_finite,
             same_structure,
         )
-        from ..shared.marketcast_recipe import meta_problem
+        from ..shared.marketcast_recipe import eval_context_map, meta_problem
 
         base_dir = self._mkt_base_dir_local()
         dest = self._fetch_checkpoint_dir(SimpleNamespace(trained_pointer=pointer))
@@ -1286,6 +1310,8 @@ class MarketCastMixin:
             sess = self.__dict__.get("_mkt_sess")
             fc = (sess.forecaster(dest) if sess is not None
                   else TimestralQuantileForecaster.from_dir(dest, device=str(self.device)))
+            # owner 2026-12-11: the fine-tune's own per-bar eval context
+            fc.eval_context = eval_context_map(meta, self._mkt_cfg())
         except MktFault:
             raise
         except (ValueError, KeyError, OSError) as e:
@@ -1963,13 +1989,17 @@ class MarketCastMixin:
 
             st = self._lane_c()
             b = int(head_block)
-            eb = int(effective_epoch_blocks(self.cfg.round, b))
+            # The adopted overlay's view, as a settlement judges under it: the
+            # base file's [marketcast] (48 windows/cell) gave a draw the fold
+            # refused when overlay #17 set 4 (2026-12-17 12:31 resume).
+            cfg = self.cfg_at(b) if hasattr(self, "cfg_at") else self.cfg
+            eb = int(effective_epoch_blocks(cfg.round, b))
             until = b // eb * eb + eb
             retry = self.__dict__.setdefault("_mkt_pub_retry", {})
-            lane_c = getattr(self.cfg, "lane_c", None)
+            lane_c = getattr(cfg, "lane_c", None)
             queued = 0
             for kind in [MKT_KIND, *sorted(dict(getattr(st, "comp", {}) or {}))]:
-                mc = mc_for(self.cfg, kind)
+                mc = mc_for(cfg, kind)
                 if kind in retry or mc is None or not mc.active(b):
                     continue
                 comp = lane_c.competition(kind) if lane_c is not None else None

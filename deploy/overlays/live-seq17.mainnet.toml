@@ -1,0 +1,45 @@
+# LIVE seq 17 (effective 9741600; MarketCast gain_margin 0.009, 4 windows per cell): the overrides of the signed
+# body in force, copied verbatim from the intake's netconfig state (history[].envelope.body)
+# on 2026-12-21. Overlays are full snapshots. Not a publish source: re-diff against the newest
+# published body before signing.
+
+[lane_b]
+acceptance_from_block = 0
+alpha = 0.05
+domains = ["arch"]
+from_block = 9586800
+gain_margin = 0.03
+horizon_targets = false
+open_rule = "tokens"
+open_tokens = 99000000000
+share = 0.35
+undeclared_gain_margin = 0.03
+
+[lane_c]
+full_pay_max_days = 30.0
+full_pay_min_days = 30.0
+share = 0.15
+takes_from = "lane_a"
+
+[lane_d]
+d_margin = 0.03
+embargo_hours = 0.0
+eval_delay_hours = 24.0
+forward_margin_hours = 1.0
+from_block = 9590400
+max_judged_per_coldkey_per_settlement = 1
+max_source_share = 0.1
+min_windows = 300
+public_weight = 0.6
+share = 0.5
+takes_from = "lane_a"
+
+[marketcast]
+backtest_windows_per_cell = 4
+embargo_days = 16
+embargo_eval_days = 14
+gain_margin = 0.009
+windows_per_cell = 4
+
+[v2]
+reign_warm_start_blocks = 0

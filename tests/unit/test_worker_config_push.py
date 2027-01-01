@@ -36,8 +36,15 @@ REPO = Path(__file__).resolve().parents[2]
 CHAIN = REPO / "chain.toml"
 RC15 = "sha256:5d41d94bc0c0d3ae3dfd042b0cc7e4d900c7d1f48173808436c12bf764a67641"
 RC2 = "sha256:0205f761fde14da71b9a90b4f1ecdc862d657f982accb11450e0ce22c61d2f12"
+# mkt-rc3 = mkt-rc2 + #991: the image the DEPLOYMENT pins (the repo default is
+# still rc2). Its profile once lived only as a hand-edit on a release tree and
+# was lost at the next release — every MarketCast leg then died in the pod's
+# loader (2026-11-29). Every case below that covers rc2 covers rc3 too.
+RC3 = "sha256:b1ce417dffb15e08ca915d210447eea00aff345fa055f8475b56dc4b1c25911c"
+MKT = (RC2, RC3)
 SOURCES = {RC15: "5e3fade3d5706b1cbb615c1020fd7e2fae617f3f",
-           RC2: "6c9cab969e36440df49c72e408852f0760f86aff"}
+           RC2: "6c9cab969e36440df49c72e408852f0760f86aff",
+           RC3: "3e639af749ecd0c2681a58c13bf4ae98546038c2"}
 BLOCKS = (None, 9_000_000, 9_586_800, 9_600_000, 10_000_000)
 
 
@@ -84,7 +91,7 @@ def test_unknown_image_gets_the_deployed_file_unchanged():
     assert derive_worker_toml(text, None) is text
 
 
-@pytest.mark.parametrize("image", [RC15, RC2])
+@pytest.mark.parametrize("image", [RC15, RC2, RC3])
 def test_kept_tables_are_verbatim_and_the_rest_dropped(image):
     prof = LEGACY_WORKER_PROFILES[image]
     raw = tomllib.loads(_text())
@@ -112,9 +119,36 @@ def test_rc15_profile_drops_exactly_the_tables_rc15_cannot_or_need_not_load():
         assert got[t] == raw[t]
 
 
-def test_rc2_profile_keeps_marketcast_and_lane_c_with_only_the_wait_down_converted():
+def _pinned(text: str, image: str) -> str:
+    """``text`` with ``[marketcast] pod_image`` pinned to ``image`` (the
+    deployment's override of the repo default)."""
+    old = tomllib.loads(text)["marketcast"]["pod_image"]
+    assert text.count(old) == 1
+    return text.replace(old, "ghcr.io/tensorlink-ai/cascade-worker:x@" + image)
+
+
+@pytest.mark.parametrize("image", MKT)
+def test_a_deployment_pinning_a_marketcast_image_resolves_its_profile(image):
+    text = _pinned(_text(), image)
+    pin = tomllib.loads(text)["marketcast"]["pod_image"]
+    prof = profile_for_image(pin)
+    assert prof is LEGACY_WORKER_PROFILES[image]
+    derived, name = worker_toml_for_image(text, pin)
+    assert name == prof.name and name.startswith("worker-v2.1.0-mkt-rc")
+    assert tomllib.loads(derived)["marketcast"]["pod_image"] == pin
+
+
+def test_rc3_profile_is_the_rc2_profile_under_its_own_name():
+    rc2, rc3 = LEGACY_WORKER_PROFILES[RC2], LEGACY_WORKER_PROFILES[RC3]
+    assert rc3.name == "worker-v2.1.0-mkt-rc3" and rc3.source_commit == SOURCES[RC3][:7]
+    assert (rc3.keep, rc3.down_convert) == (rc2.keep, rc2.down_convert)
+    assert worker_toml_for_image(_text(), RC3)[0] == worker_toml_for_image(_text(), RC2)[0]
+
+
+@pytest.mark.parametrize("image", MKT)
+def test_mkt_profile_keeps_marketcast_and_lane_c_with_only_the_wait_down_converted(image):
     raw = tomllib.loads(_text())
-    got = tomllib.loads(worker_toml_for_image(_text(), RC2)[0])
+    got = tomllib.loads(worker_toml_for_image(_text(), image)[0])
     assert got["lane_c"] == raw["lane_c"]
     diff = {k for k in set(raw["marketcast"]) | set(got["marketcast"])
             if raw["marketcast"].get(k) != got["marketcast"].get(k)}
@@ -135,7 +169,7 @@ def test_rc2_profile_keeps_marketcast_and_lane_c_with_only_the_wait_down_convert
         * 3600
 
 
-@pytest.mark.parametrize("image", [RC15, RC2])
+@pytest.mark.parametrize("image", [RC15, RC2, RC3])
 def test_current_loader_digests_are_identical_on_the_worker_config(image, tmp_path):
     full = _load(_text(), tmp_path, "full.toml")
     derived = _load(worker_toml_for_image(_text(), image)[0], tmp_path, "w.toml")
@@ -210,7 +244,7 @@ def _probe(tree: Path, toml: Path, fields: str = ""):
     return subprocess.run(argv, capture_output=True, text=True, timeout=300)
 
 
-@pytest.mark.parametrize("image", [RC15, RC2])
+@pytest.mark.parametrize("image", [RC15, RC2, RC3])
 def test_the_pinned_release_refuses_the_full_file_and_loads_its_worker_config(image, tmp_path):
     tree = _old_tree(SOURCES[image], tmp_path)
     full_p = tmp_path / "chain.deployed.toml"
@@ -220,7 +254,7 @@ def test_the_pinned_release_refuses_the_full_file_and_loads_its_worker_config(im
 
     w = tmp_path / "worker.toml"
     w.write_text(worker_toml_for_image(_text(), image)[0], encoding="utf-8")
-    mkt = image == RC2
+    mkt = image in MKT
     ok = _probe(tree, w, _MKT_LEG_FIELDS if mkt else "")
     assert ok.returncode == 0, ok.stderr[-2000:]
     old = json.loads(ok.stdout)

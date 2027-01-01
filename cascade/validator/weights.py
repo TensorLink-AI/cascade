@@ -429,6 +429,7 @@ class WeightsMixin:
         self._last_lane_b_pay = None
         self._last_lane_c_pay = None
         self._last_emission = None
+        self._last_lane_d_carry = None
         try:
             n_uids = client.n_uids()  # type: ignore[attr-defined]
             if boundary is None:
@@ -470,12 +471,18 @@ class WeightsMixin:
             d_live = (boundary is not None and lane_d is not None
                       and lane_d.active(int(boundary)) and not self.cfg.validator.force_burn)
             d_known: list | None = None
+            d_from = None
             if d_live:
                 ready, d_known = self._lane_d_court_ready(client, int(boundary))
                 if not ready:
                     self._lane_d_court_missing = int(boundary)
+                    # owner 2026-12-01: the newest published court within
+                    # [lane_d] court_carry_max_settlements is paid meanwhile
+                    d_from, d_known = self._lane_d_carried_court(int(boundary))
+                    self._last_lane_d_carry = d_from
             d_court = (self._lane_d_court(int(boundary), known=d_known)
-                       if d_live and not self._lane_d_genesis(int(boundary))
+                       if d_live and not self._lane_d_genesis(
+                           int(boundary if d_from is None else d_from))
                        else None)
             if lane_c_on or d_court is not None:
                 from ..shared.emission import EmissionPolicy
@@ -495,6 +502,9 @@ class WeightsMixin:
                                                lb_block if lane_b_on else None)
             if lane_b_on:
                 vec, pay = self._lane_b_vector(client, reward_uids, n_uids, lb_block)
+                if self._unchanged_on_chain(client, round_id, vec):
+                    self._last_lane_b_pay = pay
+                    return vec
                 if client.set_weight_vector(list(vec)) is False:  # type: ignore[attr-defined]
                     return self._weights_not_set(round_id)
                 self._last_lane_b_pay = pay
@@ -503,12 +513,14 @@ class WeightsMixin:
                 with contextlib.suppress(Exception):
                     self._last_weight_block = int(client.current_block())  # type: ignore[attr-defined]
                 return vec
+            vec = tuple(decayed_share_vector(
+                reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid))
+            if self._unchanged_on_chain(client, round_id, vec):
+                return vec
             if client.set_equal_share_weights(  # type: ignore[attr-defined]
                     reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid,
             ) is False:
                 return self._weights_not_set(round_id)
-            vec = tuple(decayed_share_vector(
-                reward_uids, n_uids, decay=decay, burn_uid=self.cfg.scoring.burn_uid))
             log.info("round=%s weights set: reward_uids=%s (n_uids=%d, burn_uid=%d)",
                      round_id, reward_uids or [self.cfg.scoring.burn_uid], n_uids,
                      self.cfg.scoring.burn_uid)
@@ -572,6 +584,10 @@ class WeightsMixin:
                 policy, boundary=boundary, king_since_block=self.state.king_since_block,
                 ladder=(ladder[1] if ladder is not None and ladder[0] == str(round_id)
                         else None))
+        if self._unchanged_on_chain(client, round_id, vec):
+            self._last_lane_b_pay = pay
+            self._last_lane_c_pay = pay_c
+            return vec
         if client.set_weight_vector(list(vec)) is False:  # type: ignore[attr-defined]
             return self._weights_not_set(round_id)
         self._last_lane_b_pay = pay
@@ -579,8 +595,14 @@ class WeightsMixin:
         log.info("round=%s weights set under the DEC-CA-0055 policy %s: %s", round_id,
                  policy.as_record(), {u: round(w, 4) for u, w in enumerate(vec) if w > 0})
         if d_court is not None:
-            log.info("round=%s lane D court at boundary %d: %s", round_id, boundary,
-                     d_court or "none published (lane D share burns)")
+            carried = getattr(self, "_last_lane_d_carry", None)
+            if carried is not None:
+                log.info("round=%s lane D court at boundary %d: %s, CARRIED from the "
+                         "published settlement at %d (this settlement's report is not yet "
+                         "known)", round_id, boundary, d_court, carried)
+            else:
+                log.info("round=%s lane D court at boundary %d: %s", round_id, boundary,
+                         d_court or "none published (lane D share burns)")
         with contextlib.suppress(Exception):
             self._last_weight_block = int(client.current_block())  # type: ignore[attr-defined]
         return vec
@@ -590,9 +612,11 @@ class WeightsMixin:
         it. Returns ``(ready, court)``: ``court`` is what ``court_for``
         answered when it is known (the fold's one read on that path), and
         ``ready`` is False when it is still unknown, i.e. lane D's share
-        burns in this vector. Exact boundary only: nothing is carried forward
-        from an older settlement (``court_for``'s contract; the audit pays a
-        record at the settlement's own boundary).
+        does not pay it in this vector. Exact boundary only (``court_for``'s
+        contract); when it is unknown the fold carries the newest published
+        court within the bound instead (:meth:`_lane_d_carried_court`, owner
+        2026-12-01) and the receipt names that boundary
+        (``lane_d_court_boundary``), which the audit reads.
 
         1. Already published or followed by this process: nothing to do.
         2. Once per boundary: make sure the boundary's step is submitted (the
@@ -649,6 +673,54 @@ class WeightsMixin:
                 log.warning("lane D: published settlement at boundary %d unreadable (%s)",
                             boundary, e)
         return court is not None, court
+
+    def _lane_d_carried_court(self, boundary: int) -> tuple[int | None, list | None]:
+        """Owner 2026-12-01 ("miners only stop getting paid when someone
+        beats them"): ``boundary``'s lane D report is not yet known, so the
+        vector pays the court of the most recent PUBLISHED settlement before
+        it, at most ``[lane_d] court_carry_max_settlements`` settlements back
+        (:func:`~cascade.shared.config.lane_d.court_carry_boundaries`, the
+        grid the audit checks the receipt's ``lane_d_court_boundary``
+        against). Each candidate is read from memory (``court_for``) or the
+        signed settlement published there (``load_published``, verified by
+        the audit's lane D checker). Returns ``(carried boundary, court)``,
+        or ``(None, None)`` when none is known in the bound (none ever
+        published, or the newest is too old): lane D's share burns. The
+        switch to ``boundary``'s own court happens on the next push that
+        knows it (:meth:`_lane_d_catch_up` pulls that push forward). Never
+        raises."""
+        from ..shared.config.lane_d import court_carry_boundaries
+
+        step = getattr(self, "lane_d_step", None)
+        court_for = getattr(step, "court_for", None)
+        if not callable(court_for):
+            return None, None
+        try:
+            n = int(getattr(self.cfg.lane_d, "court_carry_max_settlements", 0) or 0)
+            cands = court_carry_boundaries(self.cfg.round, int(boundary), n)
+        except Exception as e:  # noqa: BLE001 — lane D never reaches the weight push
+            log.warning("lane D: no carried court at boundary %d (%s); its share burns",
+                        boundary, e)
+            return None, None
+        load = getattr(step, "load_published", None)
+        for b in cands:
+            try:
+                court = court_for(int(b))
+                if court is None and callable(load) and load(int(b)):
+                    court = court_for(int(b))
+            except Exception as e:  # noqa: BLE001 — lane D never reaches the weight push
+                log.warning("lane D: the court published at boundary %d is unreadable (%s)",
+                            b, e)
+                continue
+            if court is not None:
+                log.warning("lane D: no published report at boundary %d yet; paying the court "
+                            "of the published settlement at %d (%s), carried at most %d "
+                            "settlement(s)", boundary, b, list(court), n)
+                return int(b), list(court)
+        if cands:
+            log.warning("lane D: no published report at boundary %d nor at the %d settlement(s) "
+                        "before it (%s); lane D's share burns", boundary, len(cands), cands)
+        return None, None
 
     def _lane_d_catch_up(self, client: object) -> None:
         """The last vector that landed burned lane D's share because no court
@@ -714,6 +786,32 @@ class WeightsMixin:
         if court is None:
             return []
         return [None if u is None else int(u) for u in court]
+
+    def _unchanged_on_chain(self, client: object, round_id: str, vec) -> bool:
+        """True when ``vec`` is exactly the vector that landed fewer than
+        WEIGHTS_RATE_LIMIT_BLOCKS ago: the chain already holds it and would
+        refuse the push on its rate limit. Nothing is pushed or stamped and
+        the caller records ``vec`` (the vector in force), not the empty
+        not-set one. 2026-12-19: the interval re-assert lands ~2 min before
+        each settlement verdict, so 6 of 8 settlement pushes were refused
+        ("weight set NOT accepted") although the chain had the same weights
+        and the receipt recorded an empty vector."""
+        last = getattr(self, "_last_pushed", None)
+        if last is None or self._last_weight_block is None:
+            return False
+        try:
+            age = int(client.current_block()) - int(self._last_weight_block)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — unknown age: push as before
+            return False
+        prev = last[0]
+        if not 0 <= age < WEIGHTS_RATE_LIMIT_BLOCKS or len(prev) != len(vec):
+            return False
+        if any(abs(float(a) - float(b)) > 1e-9 for a, b in zip(prev, vec, strict=True)):
+            return False
+        log.info("round=%s weights unchanged: the same vector landed %d blocks ago (chain "
+                 "rate limit %d), nothing to push: %s", round_id, age,
+                 WEIGHTS_RATE_LIMIT_BLOCKS, {u: round(w, 4) for u, w in enumerate(vec) if w > 0})
+        return True
 
     @staticmethod
     def _weights_not_set(round_id: str) -> tuple[float, ...]:
