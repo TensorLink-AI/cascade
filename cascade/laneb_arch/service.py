@@ -38,6 +38,7 @@ import math
 import os
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -662,7 +663,8 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
             "verify": {"consistency_tol": ctx.cfg.consistency_tol,
                        "ablate_all_min": ctx.cfg.ablate_all_min,
                        "ablate_layer_min": ctx.cfg.ablate_layer_min,
-                       "ablate_seed": int(seed % (2 ** 31))},
+                       "ablate_seed": int(seed % (2 ** 31)),
+                       **_materialise_spec(ctx)},
             "ids": opaque_ids([w for _h, w in ordered], seed),
             **({"fresh": fresh} if fresh else {}),
             **({"timestral": tim} if tim and not job.get("role") else {}),
@@ -1535,7 +1537,9 @@ def job_reply_bytes(req: Path) -> int:
     sd = spec.get("shadow_dis")
     if sd:
         total += 5 * sum(_rows_of(Path(req) / "shadow_dis" / "histories.npz", sd["horizons"]))
-    return int(total * 9 * 8)
+    # the external-screen hardening's materialised state (float32, capped)
+    mat = 4 * int((spec.get("verify") or {}).get("materialise_max_elems") or 0)
+    return int(total * 9 * 8) + mat
 
 
 def _rows_of(npz: Path, horizons) -> list[int]:
@@ -1824,6 +1828,12 @@ def run_job(ctx: JobContext, key: str) -> str:
         # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
         # quarantines the pod's host (re-audit N2)
         _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done, job=job)
+        if not defence and _materialise_spec(ctx):
+            # external-screen hardening: the materialised state, before any
+            # verdict exists (flagged under enforce: refused, never judged)
+            PS.mem_guard(lane_d, "materialised screen", wait_s=PS.MEM_WAIT_S)
+            if _materialised_screen(ctx, led, key, job, tmp / "out"):
+                return "refused"
         if table is None:
             PS.mem_guard(lane_d, "box re-score", wait_s=PS.MEM_WAIT_S)
         with _box(ctx):
@@ -1884,6 +1894,114 @@ def run_job(ctx: JobContext, key: str) -> str:
             disk.release()
         # re-audit N1: the eval host's Timestral override lives for this job only
         ((ctx.extra or {}).get("dis_ref_q") or {}).pop(key, None)
+
+
+def _materialise_spec(ctx) -> dict:
+    """The verifier's materialise request (``{}`` unless
+    ``external_screen_materialised`` and the screen is on): the frontier cap
+    is twice the parameter cap (float32 on the pull)."""
+    cfg = ctx.cfg
+    if not getattr(cfg, "external_screen_materialised", False) or \
+            str(getattr(cfg, "external_screen", "off") or "off") == "off":
+        return {}
+    return {"materialise": True, "materialise_max_elems": 2 * int(ctx.param_cap)}
+
+
+_MAT_SETUP: dict = {}
+
+
+def _mat_setup(cfg):
+    from .external_screen import screen_setup
+
+    path = str(getattr(cfg, "external_screen_private", "") or "")
+    try:
+        mt = Path(path).stat().st_mtime if path else 0.0
+    except OSError:
+        mt = -1.0
+    key = (path, mt)
+    if key not in _MAT_SETUP:
+        _MAT_SETUP.clear()
+        _MAT_SETUP[key] = screen_setup(path, hardened=True)
+    return _MAT_SETUP[key]
+
+
+def _materialised_screen(ctx, led, key: str, job: dict, out: Path) -> bool:
+    """Rule 1 with the hardening on the pulled ``materialised.safetensors``
+    (:func:`.external_stream.screen_materialised`). Under enforce (the
+    external screen's mode at this settlement): flagged = the job is refused
+    (typed code, UNCHARGED: its record says so) and True is returned; a
+    missing, unreadable or incomplete state = :class:`PodInfraError` (the
+    job fails as ours and is retried, never judged). Otherwise the record
+    is only kept on the job (``external_screen_materialised``)."""
+    from . import external_screen as X
+    from .external_stream import MATERIALISED_FILE, screen_materialised
+
+    cfg = ctx.cfg
+    mode = X.mode_in_force(cfg, int(job["settlement"]))
+    t0 = time.monotonic()
+    rec = {"schema": X.SCHEMA + "+materialised", "mode": mode, "verdict": "", "why": []}
+    path = Path(out) / MATERIALISED_FILE
+    try:
+        reply = json.loads((Path(out) / "reply.json").read_text(encoding="utf-8"))
+        mrep = ((reply.get("verify") or {}).get("materialised") or {})
+    except (OSError, ValueError):
+        mrep = {}
+    rec["pod"] = {k: v for k, v in mrep.items() if k in ("frontier", "screened", "pooled",
+                                                         "elems", "stored_views", "bytes",
+                                                         "incomplete")}
+    why = ""
+    if mrep.get("incomplete"):
+        why = "incomplete: " + str(mrep["incomplete"])[:120]
+    elif not mrep:
+        why = "no materialised report"
+    elif not path.is_file():
+        why = "no materialised state" if mrep.get("screened") or mrep.get("pooled") else ""
+    w = None
+    if not why and path.is_file():
+        try:
+            su = _mat_setup(cfg)
+            cache = str(getattr(cfg, "external_screen_cache_dir", "") or "") or \
+                str(Path(ctx.work) / X.CACHE_DIR)
+            store = X.TensorStore(cache, max_bytes=int(getattr(
+                cfg, "external_screen_cache_mb", 1536)) << 20)
+            w = screen_materialised(path, Path(_entry_dir(ctx, job)) / "weights.safetensors", su,
+                                    store, deadline=time.monotonic() + float(getattr(
+                                        cfg, "external_screen_entry_timeout_seconds", 300.0)))
+        except Exception as e:  # noqa: BLE001 — ours, never the miner's
+            why = f"screen: {type(e).__name__}: {e}"[:160]
+    if w is not None:
+        rec.update(verdict="external_weights" if w.get("flagged") else
+                   "incomplete" if int(w.get("unchecked_tensors") or 0) else "clear",
+                   why=list(w.get("why") or []),
+                   matched_entry_elems=int(w.get("matched_entry_elems") or 0),
+                   models={k: {x: v.get(x) for x in ("ext_share", "kinds")}
+                           for k, v in (w.get("models") or {}).items()},
+                   stream={k: v for k, v in (w.get("stream") or {}).items() if k != "top"},
+                   pairs=list(w.get("pairs") or [])[:4])
+    elif not why:
+        rec["verdict"] = "clear"                      # nothing computed from the state
+    if why:
+        rec.update(verdict="incomplete", reason=why)
+    if rec["verdict"] == "incomplete" and not why:
+        why = "incomplete (unchecked registry tensors)"
+    rec["seconds"] = round(time.monotonic() - t0, 2)
+    job["external_screen_materialised"] = dict(rec)
+    flagged = rec["verdict"] == "external_weights"
+    emit("external", ("fail" if mode == "enforce" else "shadow") if flagged else
+         "info" if why else "ok", key, route="materialised", mode=mode,
+         verdict=rec["verdict"])
+    if mode != "enforce":
+        return False
+    if flagged:
+        led.refuse(key, X.CODE)
+        job["external_screen"] = {**rec, "code": X.CODE, "refused": True, "charged": False}
+        _log.warning("lane B arch: %s REFUSED at the materialised screen (%s, uncharged): %s",
+                     str(job.get("entry_digest"))[:12], X.CODE, "+".join(rec["why"]) or "-")
+        ctx.persist()
+        return True
+    if why:
+        raise PodInfraError(f"materialised screen {why}")
+    return False
 
 
 def _reply(out: Path, key: str) -> dict:

@@ -158,6 +158,10 @@ def graph_state_kinds(doc) -> tuple[frozenset[str], frozenset[str]]:
 # The verifier's own verdicts on the entry's graph. Any other fault while the
 # verifier runs (its launch, a crash in OUR code, a timeout) is infra: the
 # verifier holds no miner code, so it never charges the entry.
+# the materialised arrays ride the verifier's ready frame (popped from the
+# report by the sandbox child; never a report field)
+MATERIALISED_KEY = "_materialised_arrays"
+
 VERDICT_CODES = frozenset({"graph_ops", "moe_missing", "graph_state", "param_cap",
                            "moe_bypassed", "graph_unfaithful", "moe_immaterial"})
 
@@ -250,12 +254,15 @@ def run(spec: dict, files: dict) -> dict:  # pragma: no cover — pod only (torc
     # (2026-12-11 dry run: SpecViolationError on every honest entry, twice)
     params, transient = graph_state_kinds(doc)
 
-    def forecast(state: dict) -> np.ndarray:
+    def module(state: dict):
         sd = {n: (torch.nn.Parameter(state[n], requires_grad=False) if n in params else state[n])
               for n in names if n not in transient}
         table = {**consts, **{n: state[n] for n in names if n in transient}}
         art = SerializedArtifact(graph_json, save(sd), save(table), save(((), {})))
-        mod = deserialize(art).module().to(device)
+        return deserialize(art).module()
+
+    def forecast(state: dict) -> np.ndarray:
+        mod = module(state).to(device)
         cfg = base
         return forecast_loaded(pm, cfg, mod, hists, context=int(spec["context"]),
                                contexts=tuple(spec["contexts"]), horizon=int(spec["horizon"]),
@@ -266,6 +273,23 @@ def run(spec: dict, files: dict) -> dict:  # pragma: no cover — pod only (torc
     if not cons <= float(spec["consistency_tol"]):
         raise VerifyFailed("graph_unfaithful", f"graph vs entry forecasts differ {cons:.3g}")
     report = {"consistency": cons, "graph_state_elements": total, "ablate": {}}
+    if spec.get("materialise"):
+        # the external-weights screen hardening (default off): the tensors the
+        # graph computes from its state alone, where they meet the input
+        # (:mod:`.materialise`); screened on the box, never here
+        from .materialise import MaterialiseError, derived_state
+
+        try:
+            # on the traced device: the graph carries the device its
+            # input-free ops were traced on
+            arrays, mrep = derived_state(module(weights).to(device), frozenset(names),
+                                         max_elems=int(spec["materialise_max_elems"]))
+        except MaterialiseError as e:
+            arrays, mrep = {}, {"incomplete": str(e)[:200]}
+        except Exception as e:  # noqa: BLE001 — never the verifier's verdict
+            arrays, mrep = {}, {"incomplete": f"{type(e).__name__}: {e}"[:200]}
+        report["materialised"] = mrep
+        report[MATERIALISED_KEY] = arrays
     zero = dict(weights)
     for p in moe_triples(shapes, base):
         zero[f"{p}.w_in"] = torch.zeros_like(weights[f"{p}.w_in"])

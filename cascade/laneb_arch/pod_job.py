@@ -112,6 +112,8 @@ from .stats import pack
 # forecasts.npz holds each model's ragged forecasts flat (.stats.pack).
 REQUEST_SCHEMA = "laneb-arch-request/3"
 REPLY_SCHEMA = "laneb-arch-reply/2"
+# the external-screen hardening's materialised state (only when the request asks)
+MATERIALISED_FILE = "materialised.safetensors"
 # POD-TIME TODO (owner): the pod image (or the job push) carries the pinned
 # encoder files at <ENCODER_CACHE>/<repo with "/" -> "__">/<file>.
 ENCODER_CACHE = os.environ.get("CASCADE_LANEB_ENCODERS", "/opt/cascade-encoders")
@@ -1007,6 +1009,7 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
             # 3. the trusted verifier (no miner code)
             vdir = out / "verify_in"
             shutil.rmtree(vdir, ignore_errors=True)
+            (out / MATERIALISED_FILE).unlink(missing_ok=True)
             vdir.mkdir(parents=True)
             (vdir / "graph.json").write_bytes(graph)
             np.savez(vdir / "constants.npz", **consts)
@@ -1029,6 +1032,13 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
                 # the verifier runs no miner code: its crash / timeout is ours
                 raise SandboxInfraError(f"verifier {e.code}: {e.detail}") from e
             reply["verify"] = vs.report
+            if vs.ready_arrays and (spec.get("verify") or {}).get("materialise"):
+                # external-screen hardening (default off): the trusted
+                # verifier's materialised state, screened on the box
+                from .materialise import write_safetensors
+
+                n = write_safetensors(out / MATERIALISED_FILE, vs.ready_arrays)
+                reply["verify"].setdefault("materialised", {})["bytes"] = int(n)
             vs.close()
     except SandboxInfraError as e:
         reply["infra"] = f"entry: {e}"
