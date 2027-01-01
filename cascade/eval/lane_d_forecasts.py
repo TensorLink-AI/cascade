@@ -495,6 +495,33 @@ def _cut_public_windows(draws: Sequence[Mapping], *, public_root, block_hash: st
     return windows, dropped
 
 
+def spare_windows(draws: Sequence[Mapping], kept: Sequence[Mapping], rule: Mapping, *,
+                  public_root, block_hash: str | None, max_channels: int,
+                  mirror=None) -> list[dict]:
+    """Owner 2027-01-01 (#1175 follow-up): the confirmation draw's parents on
+    this host: :func:`cascade.shared.crown_integrity.spare_ids` over the
+    draws' windows (metadata) and the kept cut ``kept`` (the verdict's
+    parents), at most ``rule["n"]``, then ONLY those series read and cut
+    (:func:`_cut_public_windows` without the size rule; the data rules drop a
+    window that cannot be scored, as the box's signed drops do). Disjoint
+    from the kept cut by window and by series."""
+    from ..shared import crown_integrity as CI
+
+    if rule.get("rule") != CI.CONFIRM_PARENTS_RULE:
+        raise ValueError(f"confirm_parents rule {rule.get('rule')!r} is not "
+                         f"{CI.CONFIRM_PARENTS_RULE!r}")
+    meta = [w for d in draws for w in d["windows"]]
+    ids = set(CI.spare_ids(meta, [w["window_id"] for w in kept], block_hash=block_hash,
+                           n=int(rule["n"])))
+    if not ids:
+        return []
+    sub = [{**d, "windows": [w for w in d["windows"] if w["window_id"] in ids]} for d in draws]
+    sub = [d for d in sub if d["windows"]]
+    windows, _drops = _cut_public_windows(sub, public_root=public_root, block_hash=block_hash,
+                                          max_channels=max_channels, mirror=mirror, keep=None)
+    return windows
+
+
 def public_mirror(*, mirror_config=None, cache_dir=None, budget_bytes: int | None = None,
                   workers: int | None = None):
     """The Hippius mirror of ``deploy/laned/public_mirror.toml`` (or
@@ -635,7 +662,7 @@ def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, publi
 
 def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_toml=None,
               cut_cache=None, pool_root=None, forecast: Callable | None = None,
-              honest_forecast: Callable | None = None) -> dict:
+              honest_forecast: Callable | None = None, mirror=None, public_root=None) -> dict:
     """Answer one ``aug`` request (owner 2026-12-26, the augmentation guard;
     :mod:`cascade.validator.lane_d_aug`): a public request's fields (the
     same digest, draws, context and keep rule the public half was scored on)
@@ -654,7 +681,11 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
     OUTSIDE honest panel model (:func:`cascade.shared.aug_honest.panel_id`,
     Timestral-209M): it is forecast from its pinned snapshot
     (:func:`~cascade.validator.lane_d_aug_adaptive.honest_forecaster`;
-    ``honest_forecast`` in tests) and the copies' parents are scored too."""
+    ``honest_forecast`` in tests) and the copies' parents are scored too.
+
+    Owner 2027-01-01 (#1175 follow-up): a disguise spec's confirmation seed
+    is built on the draw's SPARE windows (:func:`spare_windows`, read from
+    ``mirror`` / ``public_root``: only those series), never on the kept cut."""
     from ..shared.aug_panel import panel_of_id
     from ..validator.lane_d_aug import (
         AUG_COMMAND_SCHEMA,
@@ -744,6 +775,17 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
                                    "cut cache (no aug copies without them)")
             return got[0]
 
+        def spare_of(parents, rule) -> list[dict]:
+            # owner 2027-01-01 (#1175 follow-up): the confirmation's ADDITIONAL
+            # parents: the draw's spare windows (crown_integrity.spare_ids over
+            # the draws' metadata and the kept cut), read from the mirror (only
+            # these series; the data rules drop what cannot be scored)
+            if mirror is None and public_root is None:
+                raise RuntimeError("no public mirror for the confirmation's spare parents")
+            return spare_windows(draws, parents, rule, public_root=public_root,
+                                 block_hash=block_hash, max_channels=max_channels,
+                                 mirror=mirror)
+
         def fc(cut, hz):
             return forecast_entry(cache, digest, cut, context=context, horizon=hz,
                                   contexts=tuple(contexts), grant=grant, contract=contract,
@@ -777,11 +819,15 @@ def serve_aug(raw: bytes, *, cache_dir, budget_bytes: int, device: str, chain_to
             else:
                 body = aug_scores_entry(fc, parents_of=parents_of, spec=spec,
                                         block_hash=block_hash, key=key, context=context,
-                                        cut_cache=cut_cache)
+                                        cut_cache=cut_cache, spare_of=spare_of)
+        elif adaptive:
+            body = adaptive_scores_entry(fc, parents_of=parents_of, spec=spec,
+                                         block_hash=block_hash, key=key, context=context,
+                                         cut_cache=cut_cache)
         else:
-            entry = adaptive_scores_entry if adaptive else aug_scores_entry
-            body = entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
-                         key=key, context=context, cut_cache=cut_cache)
+            body = aug_scores_entry(fc, parents_of=parents_of, spec=spec, block_hash=block_hash,
+                                    key=key, context=context, cut_cache=cut_cache,
+                                    spare_of=spare_of)
     except LaneDForecastError as e:
         log.warning("lane_d_aug_refused %s digest=%s detail=%s", e.code, digest, e.detail)
         return {"schema": AUG_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": e.detail}
@@ -987,12 +1033,14 @@ def main(argv: list[str] | None = None) -> int:
                 except (OSError, ValueError, KeyError) as e:
                     print(f"lane D public mirror config refused: {e}", file=sys.stderr)
                     return 2
-            # the mirror only locates the cut cache (the copies' parents are
-            # the public half's own cut windows, never re-read)
+            # the mirror locates the cut cache (the copies' parents are the
+            # public half's own cut windows, never re-read) and reads only the
+            # confirmation's spare parents (owner 2027-01-01, when asked)
             reply = serve_aug(sys.stdin.buffer.read(), cache_dir=args.cache_dir,
                               budget_bytes=args.budget_bytes, device=args.device,
                               chain_toml=args.chain_toml, cut_cache=_cut_cache(args, mirror),
-                              pool_root=args.pool_root)
+                              pool_root=args.pool_root, mirror=mirror,
+                              public_root=args.public_root)
         elif args.cmd == "public":
             mirror = None
             if args.public_root is None:

@@ -988,15 +988,55 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   - **confirm**: with `confirm_mode` on, every settlement's hidden spec
     carries ONE more seed (`confirm_seed`, `confirm_k` main transforms under
     the HMAC tag `cascade-disguise-confirm/1`), forecast by the eval host in
-    the same request for the same pinned digests. The verdict's copies
-    never use the reserved `confirm_share` of the kept public windows
-    (`sha256(block hash, confirm tag, window id)` rank), so the
-    confirmation's parents are DISJOINT; the groups reusing an implicated
-    transform are left out, the rest equalised. A crown that needs
-    confirmation must clear the bar on it (its result stands; an infra retry
-    re-runs the same predetermined draw); one that cannot be evaluated (fewer
-    than `confirm_min_groups` x `confirm_min_per_group`) takes
-    `confirm_unavailable_action` (inconclusive).
+    the same request for the same pinned digests. **The confirmation is
+    ADDITIONAL evidence, never carved out of the verdict** (owner
+    2027-01-01, #1175 follow-up; it replaces the reserved `confirm_share`,
+    which took 25% of the verdict's public parents away, even in shadow;
+    `confirm_share` is now refused by name). Its parents are the draw's
+    SPARE public windows (`crown_integrity.spare_ids`, rule `spare/1`): the
+    drawn windows the keep rule left out (`public_cell_balance`), none of a
+    series any kept window holds, one per series, ranked by
+    `sha256(block hash | confirm tag | window id)`, the first
+    `confirm_max_parents` (default 3000; 0 = all), minus the data-rule drops.
+    The rule reads the draw's metadata only (never a target, model or
+    score), so the box re-derives it from the signed `public` block and the
+    eval host from its request (`confirm_parents: {rule, n}` in the disguise
+    spec): no cherry-picking, and an infra retry re-runs the same draw. The
+    eval host builds the verdict seeds on the kept cut exactly as with the
+    confirmation off and the confirmation seed on those spare windows only
+    (it reads just those series; a failed read builds no confirmation
+    copies and is not cached). The box selects the verdict's copies with
+    the confirmation's rows ignored (the verdict's copies, parents, groups,
+    rows and LCB are byte for byte the confirmation-off ones, w_hz
+    `test_u_confirm_on_keeps_*`) and gathers the confirmation's copies apart,
+    refusing the whole confirmation if any of its copies sits on another
+    parent. The groups reusing an implicated transform are left out, the
+    rest equalised. A crown that needs confirmation must clear the bar on it
+    (its result stands); one that cannot be evaluated (no spare window, a
+    host without the code, fewer than `confirm_min_groups` x
+    `confirm_min_per_group`) takes `confirm_unavailable_action`
+    (inconclusive: a signed `bench_hold`, re-queued) and NEVER shrinks the
+    verdict. The record carries `parents`, `verdict_overlap` and
+    `series_overlap` (both 0 by construction).
+    Capacity (measured on the signed reports 9837000-9846000): the draw is
+    10,000 windows (5,000 per source), the kept cut 5,000; GiftEvalPretrain
+    is SHORT of its keep quota every settlement (~4,284 survive the data
+    rules, all kept), so every spare window is RMISC: 4,245-4,315 left out,
+    2,740-3,035 series-disjoint ones (8-10 datasets, the three bands
+    ~evenly). At `confirm_k = 4` that is ~685-750 copies per group (one per
+    parent per seed; the verdict's live groups are 811) against the locked
+    2 x 100: enough. Note the mix: the verdict's half is ~0.87
+    GiftEvalPretrain, the confirmation's 100% RMISC (a different population;
+    a GiftEvalPretrain confirmation needs a second draw from that index).
+    There is no spare window INSIDE the kept cut at the live
+    `disguise_hidden_k = 6` (6 x 1,000 wanted from 5,000 parents: the
+    verdict's hidden seed takes every parent).
+    Cost (derived from the 2027-01-01 02:44 / 02:47 replies): ~2,740-3,000
+    extra copies per scored model per settlement: KING_D 3e6e77db at 26
+    copies/s ~1.8 GPU-min, Timestral at 42/s ~1.2 GPU-min, each judged
+    challenger ~1.8 GPU-min (about 3 GPU-min per settlement with no
+    challenger); plus one eval-host read of the ~3,000 spare RMISC series and
+    ~40 s of copy build, once per settlement (cached with the copies).
   Every mechanism `enforce` needs `validation_sha256` (the sha256 of the
   passed GPU validation report, `scripts/integrity_validation_eval.py`): no
   enforce boundary without one. Default thresholds (the held-out backtest,

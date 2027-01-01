@@ -934,6 +934,15 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
         from ..shared import disguise_hidden as HD
 
         hidden, why = HD.plan(cfg, block_hash=str(ctx.block_hash), seeds=1, lane="lane_b")
+        confirm_pool = None
+        if HD.confirm_seed(hidden) is not None:
+            # owner 2027-01-01 (#1175 follow-up): the confirmation's ADDITIONAL
+            # parents: the lane D draw's spare windows the eval host served
+            # (crown_integrity.spare_ids), never a share of the verdict's
+            from .host_windows import HistoryCut
+
+            confirm_pool = [HistoryCut(w, DR.PARENT_MAX_HISTORY)
+                            for w in (ctx.extra or {}).get("confirm_public") or ()]
         if hidden is None and int(cfg.disguise_hidden_k) > 0:
             # owner review 2026-12-29: never a public-only stand-in for the rule
             if m == "enforce":
@@ -946,7 +955,7 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             seed=DR.seed_of(ctx.block_hash, job["settlement"], job["entry_digest"],
                             job["king_digest"], "parents"),
             families=fams, per_family=int(cfg.disguise_windows_per_family),
-            horizon=ctx.horizon, hidden=hidden)
+            horizon=ctx.horizon, hidden=hidden, confirm_pool=confirm_pool)
         if hidden is not None:
             from ..shared.disguise_hidden import labels, pool_of
 

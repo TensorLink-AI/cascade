@@ -250,18 +250,21 @@ def _score_rows(windows: Sequence[Mapping], fc: Mapping) -> list[dict]:
 
 
 def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: str,
-                     key: str, context: int, cut_cache=None) -> dict:
+                     key: str, context: int, cut_cache=None, spare_of=None) -> dict:
     """One digest's aug reply body (eval host). ``forecast_entry(cut windows,
     horizon) -> array`` forecasts; ``parents_of()`` gives the kept public
     windows (called only when the aug windows are not cached under ``key``).
     The aug windows are built once per settlement and reused by every digest
     (``cut_cache``). Raises on any failure (the caller turns it into a typed
-    refusal; the public half is never touched)."""
+    refusal; the public half is never touched). ``spare_of(parents, rule)``
+    (owner 2027-01-01, #1175 follow-up) gives a disguise spec's confirmation
+    parents (the draw's spare windows) when the spec asks for them
+    (``confirm_parents``); None / absent: no confirmation copies."""
     from ..eval.lane_d_forecasts import _split_rows
 
     t0 = time.monotonic()
     got = cut_cache.load(key) if cut_cache is not None else None
-    parents = None
+    parents = spare = spare_err = None
     if got is not None:
         wins, info = got[0], {**dict((got[1].get("info") or [{}])[0]), "cached": True}
     else:
@@ -271,15 +274,30 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         if spec.get("schema") == DISGUISE_REQUEST_SCHEMA:
             # owner 2026-12-28 ~23:40: the disguised public half's copies
             # (cascade/validator/lane_d_disguise.py), per family
-            from .lane_d_disguise import build_disguised_windows
+            from .lane_d_disguise import build_disguised_windows, confirm_parents_of
 
+            # owner 2027-01-01 (#1175 follow-up): the confirmation's ADDITIONAL
+            # parents (the draw's spare windows), never the kept cut
+            rule = confirm_parents_of(spec)
+            if rule is not None and spare_of is not None:
+                try:
+                    spare = spare_of(parents, rule)
+                except Exception as e:  # noqa: BLE001 — the confirmation only, never the verdict
+                    # no confirmation copies this call (the box: unavailable);
+                    # not cached, so a retry re-reads the same predetermined set
+                    spare_err = f"{type(e).__name__}"
+                    import logging
+
+                    logging.getLogger("cascade.validator.lane_d_aug").warning(
+                        "lane_d_aug_confirm_parents_failed %s: %s", type(e).__name__,
+                        str(e)[:200])
             wins = build_disguised_windows(parents, block_hash=str(block_hash),
                                            per_family=int(spec["per_family"]),
                                            families=list(spec["families"]),
                                            max_history=int(spec["max_history"]),
                                            levels=str(spec["levels"]),
                                            # owner 2026-12-29 ~13:00: the hidden draws
-                                           hidden=spec.get("hidden"))
+                                           hidden=spec.get("hidden"), confirm_parents=spare)
         else:
             wins = build_aug_windows(parents, block_hash=str(block_hash),
                                      n=int(spec["windows"]), families=list(spec["families"]),
@@ -290,7 +308,11 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
             fam[w["aug_family"]] = fam.get(w["aug_family"], 0) + 1
         info = {"parents": len(parents), "families": dict(sorted(fam.items())),
                 "partners": "public, same dataset"}
-        if cut_cache is not None:
+        if spare is not None:
+            info["confirm_parents"] = len(spare)
+        if spare_err is not None:
+            info["confirm_parents_error"] = spare_err
+        if cut_cache is not None and spare_err is None:
             cut_cache.store(key, wins, {"info": [dict(info)]})
         info = {**info, "cached": False}
     groups = spec.get("score_groups")

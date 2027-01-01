@@ -33,11 +33,17 @@ signed inputs and the salted draw the box records.
    point edge; takes ``advantage_action``.
 5. CONFIRMATION (:func:`confirm_outcome`): a crown that needs confirmation
    must also clear the bar on a SECOND, independent hidden draw (its own
-   HMAC tag, parents disjoint from the verdict's, the implicated groups left
-   out), scored in the same run on the same pinned artifacts. Its result
+   HMAC tag, the implicated groups left out), scored in the same run on the
+   same pinned artifacts. Its parents are ADDITIONAL (owner 2027-01-01,
+   #1175 follow-up: the confirmation never carves its evidence out of the
+   verdict): the spare public windows of the settlement's lane D draw
+   (:func:`spare_ids`, drawn windows the keep rule left out, none of a
+   series the verdict's kept cut holds), so the verdict's copies, parents
+   and groups are the same with the confirmation on or off. Its result
    stands (no cherry-picking: an infra retry re-runs the SAME predetermined
-   draw). A confirmation that cannot be evaluated takes
-   ``confirm_unavailable_action``.
+   draw). A confirmation that cannot be evaluated (too few spare parents or
+   copies, a host without the spare windows) takes
+   ``confirm_unavailable_action``; it never shrinks the verdict.
 
 Actions: ``pass`` (record only), ``confirm``, ``block`` (the verdict is a
 fail: the entry's loss on the merits) and ``inconclusive`` (never crowned,
@@ -73,6 +79,10 @@ RETRY, CHARGED = "retry", "charged"
 # copies' opaque labels are c<j> (never a signed group)
 CONFIRM_TAG = "cascade-disguise-confirm/1"
 CONFIRM_PREFIX = "c"
+# owner 2027-01-01 (#1175 follow-up): the confirmation's parents rule
+# (:func:`spare_ids`), named in the lane D disguise spec / the lane B host
+# request so a host applying another rule is visible
+CONFIRM_PARENTS_RULE = "spare/1"
 
 # the operational failure table: class -> disposition (module docstring)
 FAILURES: dict[str, str] = {
@@ -125,7 +135,12 @@ class IntegrityConfig:
     confirm_mode: str = "off"
     confirm_from: int = 0
     confirm_k: int = 4
-    confirm_share: float = 0.25
+    # owner 2027-01-01 (#1175 follow-up): the confirmation's parents are the
+    # settlement's SPARE public windows (spare_ids), at most this many (the
+    # bound on the extra eval-host / pod forecasts; 0 = every spare window).
+    # Replaces confirm_share (which reserved a share of the verdict's own
+    # parents and shrank every verdict group).
+    confirm_max_parents: int = 3000
     confirm_min_groups: int = 2
     confirm_min_per_group: int = 100
     confirm_unavailable_action: str = INCONCLUSIVE
@@ -164,10 +179,11 @@ INT_KEYS = {"coverage_from": (0, 10**12), "min_retained": (1, 100_000),
             "advantage_from": (0, 10**12), "confirm_from": (0, 10**12),
             "real_guard_from": (0, 10**12),
             "confirm_k": (1, 16), "confirm_min_groups": (1, 16),
-            "confirm_min_per_group": (1, 100_000), "inconclusive_cap": (1, 100)}
+            "confirm_min_per_group": (1, 100_000), "inconclusive_cap": (1, 100),
+            "confirm_max_parents": (0, 100_000)}
 FLOAT_KEYS = {"max_source_copy_share": (0.0, 1.0), "max_cluster_copy_share": (0.0, 1.0),
               "lofo_max_drop_frac": (0.0, 1.0), "max_source_edge_share": (0.0, 10.0),
-              "max_cluster_edge_share": (0.0, 10.0), "confirm_share": (0.05, 0.5)}
+              "max_cluster_edge_share": (0.0, 10.0)}
 ACTION_KEYS = {"lofo_point_action": (CONFIRM, BLOCK, PASS),
                "lofo_confidence_action": (CONFIRM, BLOCK, PASS),
                "lofo_drop_action": (CONFIRM, BLOCK, PASS),
@@ -186,6 +202,11 @@ def parse_integrity(raw: object, where: str) -> IntegrityConfig:
         return raw
     if not isinstance(raw, Mapping):
         raise ValueError(f"[{where}.integrity] must be a table")
+    if "confirm_share" in raw:
+        # owner 2027-01-01 (#1175 follow-up): refused by name, never ignored
+        raise ValueError(f"[{where}.integrity] confirm_share is removed: the confirmation "
+                         f"no longer reserves the verdict's parents (its parents are the "
+                         f"spare public windows, at most confirm_max_parents)")
     known = {f.name for f in fields(IntegrityConfig)}
     unknown = sorted(str(k) for k in raw if k not in known)
     if unknown:
@@ -482,7 +503,8 @@ def confirm_outcome(c: IntegrityConfig, a: Mapping, *, settlement: int | None,
         res.update(status="passed" if ok else "failed", lcb=confirm.get("lcb"),
                    point=confirm.get("point"), groups=int(confirm.get("groups") or 0),
                    action=PASS if ok else BLOCK)
-    for k in ("excluded", "per_group", "by_group"):
+    for k in ("excluded", "per_group", "by_group", "parents", "verdict_overlap",
+              "series_overlap"):
         if confirm is not None and k in confirm:
             res[k] = confirm[k]
     out = dict(a)
@@ -522,6 +544,52 @@ def with_confirm_seed(h: dict, k: int, *, salt: bytes, block_hash, pool, lane: s
     return {**h, "seeds": [*h["seeds"], conf], "confirm_seed": int(conf["index"])}
 
 
+def spare_series(w: Mapping) -> str:
+    """A public window's series key (``<source>:<series_id>``; the source is
+    the window id's first field, as :func:`cascade.validator.lane_d_public.
+    keep_public` reads it)."""
+    return f"{str(w['window_id']).split(':', 1)[0]}:{w['series_id']}"
+
+
+def spare_rank(block_hash, window_id: str) -> str:
+    """The confirmation parents' rank key: ``sha256(block hash | CONFIRM_TAG
+    | window id)`` (public inputs only)."""
+    import hashlib
+
+    return hashlib.sha256(f"{block_hash}|{CONFIRM_TAG}|{window_id}".encode()).hexdigest()
+
+
+def spare_ids(drawn: Sequence[Mapping], kept_ids, *, block_hash, n: int) -> list[str]:
+    """Owner 2027-01-01 (#1175 follow-up): the CONFIRMATION draw's parents,
+    ADDITIONAL to the verdict's: of the settlement's drawn lane D public
+    windows (``drawn``: ``{window_id, series_id}`` each, every source's draw;
+    the metadata only, so the box and the eval host derive the same list) the
+    ones NOT in the kept cut (``kept_ids``, the verdict's public parents) and
+    of NO series a kept window holds, one per series, ranked by
+    :func:`spare_rank` and the first ``n`` taken (0 = all). A window the
+    data rules drop stays in the list (the host's read drops it, the box
+    leaves it out by the signed drops), so the rule never depends on a
+    target, a model or a score: no cherry-picking, and a retry re-derives
+    the same list. ``window_id`` order."""
+    kept = {str(i) for i in kept_ids}
+    kept_ser = {spare_series(w) for w in drawn if str(w["window_id"]) in kept}
+    best: dict[str, tuple[str, str]] = {}
+    for w in drawn:
+        wid = str(w["window_id"])
+        if wid in kept:
+            continue
+        s = spare_series(w)
+        if s in kept_ser:
+            continue
+        r = spare_rank(block_hash, wid)
+        if s not in best or (r, wid) < best[s]:
+            best[s] = (r, wid)
+    ranked = sorted(best.values())
+    if int(n) > 0:
+        ranked = ranked[:int(n)]
+    return sorted(wid for _r, wid in ranked)
+
+
 def failure_disposition(code: str) -> str:
     """The failure table's disposition of ``code`` (an unknown class is
     INCONCLUSIVE: never a pass)."""
@@ -541,9 +609,11 @@ def with_(c: IntegrityConfig, **kw) -> IntegrityConfig:
     return replace(c, **kw)
 
 
-__all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PREFIX", "CONFIRM_TAG", "FAILURES",
+__all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PARENTS_RULE", "CONFIRM_PREFIX",
+           "CONFIRM_TAG", "FAILURES",
            "INCONCLUSIVE", "IntegrityConfig", "MECHANISMS", "MODES", "PASS", "RETRY", "SCHEMA",
            "advantage_problems", "assess", "real_guard_problems", "config_record", "confirm_outcome",
            "coverage_problems", "edge_shares", "exposure", "exposure_problems",
            "failure_disposition", "integrity_problems", "lofo_problems", "of", "parse_integrity",
-           "summary_line", "with_", "with_confirm_seed"]
+           "spare_ids", "spare_rank", "spare_series", "summary_line", "with_",
+           "with_confirm_seed"]

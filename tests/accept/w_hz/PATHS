@@ -99,3 +99,6 @@ tests/unit/test_disguise_diagnostics.py
 cascade/shared/crown_integrity.py
 cascade/validator/lane_d_integrity.py
 tests/unit/test_crown_integrity.py
+# Owner 2027-01-01 (#1175 follow-up): the confirmation is ADDITIONAL (the draw's spare public
+# windows, never the verdict's parents); verdict byte-identical with it on or off (lane D)
+tests/unit/test_confirm_additional.py

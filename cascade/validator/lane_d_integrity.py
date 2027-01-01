@@ -54,19 +54,86 @@ def record_lofo(rec: dict, judged: Mapping, dpub: Mapping, cfg, mode: str, bound
                      boundary, dg[:16], DG.lofo_line(x))
 
 
-def confirm_parents(pub: Mapping, block_hash: str, cfg) -> set[str]:
-    """Owner 2027-01-01 (crown integrity): the kept public windows reserved
-    for the confirmation draw, the first ``share`` of them in the
-    ``sha256(block hash, confirm, window id)`` rank (public inputs only: every
-    replay reserves the same ones)."""
-    import hashlib
+def spare_parents(pub: Mapping, block_hash: str, rule: Mapping | None) -> list[dict]:
+    """Owner 2027-01-01 (#1175 follow-up): the confirmation's parents as the
+    box derives them from the SIGNED public half alone (the drawn windows,
+    the kept cut and the drops): :func:`cascade.shared.crown_integrity.
+    spare_ids` over the draws' windows with the kept cut, at most
+    ``rule["n"]``, minus the windows the data rules dropped (only the ones
+    the keep rule left out remain). ``[{window_id, source, family, freq,
+    band?}]`` in ``window_id`` order; [] without a rule or a draw."""
+    if not rule or rule.get("rule") != CI.CONFIRM_PARENTS_RULE:
+        return []
+    meta = [w for d in pub.get("draws") or () for w in d.get("windows") or ()]
+    if not meta:
+        return []
+    ids = CI.spare_ids(meta, [w["window_id"] for w in pub.get("windows") or ()],
+                       block_hash=str(block_hash), n=int(rule.get("n") or 0))
+    left = set(pub.get("balanced") or ())
+    by = {str(w["window_id"]): w for w in meta}
+    out = []
+    for i in ids:
+        if i not in left:
+            continue                          # a data-rule drop: never a parent
+        w = by[i]
+        out.append({"window_id": i, "source": i.split(":", 1)[0], "family": str(w["family"]),
+                    "freq": str(w["freq"]), **({"band": w["band"]} if "band" in w else {})})
+    return out
 
-    share = CI.of(cfg).confirm_share
-    ids = sorted(str(w["window_id"]) for w in pub.get("windows") or ())
-    n = int(math.ceil(float(share) * len(ids)))
-    rank = sorted(ids, key=lambda i: hashlib.sha256(
-        f"{block_hash}|{CI.CONFIRM_TAG}|{i}".encode()).hexdigest())
-    return set(rank[:n])
+
+def confirm_copies(tabs: Sequence[Mapping], rt: Mapping, pub: Mapping, conf_g, *,
+                   block_hash: str, rule: Mapping | None, verdict_parents) -> dict:
+    """The confirmation draw's usable copies (owner 2027-01-01, #1175
+    follow-up), gathered APART from the verdict's selection: the copies of
+    the confirmation groups every digest and the reference answered, on a
+    spare parent (:func:`spare_parents`) of the same source and dataset, with
+    a finite positive reference score. ``{"copies", "pub"}`` (``pub``: the
+    spare parents as a public half for :func:`~.lane_d_disguise._pub_of`) or
+    ``{"why"}``: no rule / no spare parent / a confirmation copy on any other
+    parent (a host applying another rule: the whole confirmation refused,
+    never a verdict change)."""
+    from .lane_d_disguise import copy_id
+
+    spare = spare_parents(pub, block_hash, rule)
+    if not spare:
+        return {"why": "no spare public window for the confirmation (rule "
+                       f"{(rule or {}).get('rule')!r})"}
+    sp = {w["window_id"]: w for w in spare}
+    if set(sp) & {str(p) for p in verdict_parents}:
+        return {"why": "a spare parent is a verdict parent"}       # impossible by construction
+    ids = set(tabs[0])
+    for t in tabs[1:]:
+        ids &= set(t)
+    ids &= set(rt)
+    copies = []
+    for cid in sorted(ids):
+        r = tabs[0][cid]
+        par, fam = str(r.get("parent")), str(r.get("aug_family"))
+        if D.group_of(fam) not in conf_g:
+            continue
+        w = sp.get(par)
+        if w is None or cid != copy_id(par, fam):
+            return {"why": "a confirmation copy is not on a spare parent (host rule mismatch)"}
+        if str(r.get("source")) != w["source"] or str(r.get("family")) != w["family"]:
+            continue
+        x = rt[cid]
+        try:
+            ok = math.isfinite(float(x.get("crps"))) and math.isfinite(float(x.get("mase"))) \
+                and bool(D.reference_ok([float(x["crps"])], [float(x["mase"])])[0])
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            continue
+        copies.append({"window_id": cid, "parent": par, "source": w["source"],
+                       "family": w["family"], "aug_family": fam, "group": D.group_of(fam),
+                       "seed": D.hidden_seed(fam)})
+    if not copies:
+        return {"why": "no scored confirmation copy on a spare parent"}
+    used = sorted({c["parent"] for c in copies})
+    wins = [sp[p] for p in used]
+    cpub = {"windows": wins, "_pos": {w["window_id"]: i for i, w in enumerate(wins)},
+            "draws": pub.get("draws"), "dropped": {}, "cells": None, "keep": None}
+    return {"copies": copies, "pub": cpub}
 
 
 def coverage_of(meta: Mapping, bands: Mapping, by_grp: Mapping, keep: Mapping | None,
@@ -187,9 +254,10 @@ def integrity_assessments(*, judged: Mapping, dpub: Mapping, dis_in: Mapping | N
     LCB per dropped group) and the advantage shares, then the CONFIRMATION
     when asked: the verdict's own max-T statistic (the whole cohort, the
     live half kept, the full B) with the public half replaced by the
-    confirmation draw's copies (its own HMAC tag, reserved parents disjoint
-    from the verdict's, the groups that reuse an implicated transform left
-    out, equalised). Errors are recorded per digest (the caller maps them to
+    confirmation draw's copies (its own HMAC tag, on the draw's SPARE public
+    windows: additional parents disjoint from the verdict's by window and by
+    series, the groups that reuse an implicated transform left out,
+    equalised). Errors are recorded per digest (the caller maps them to
     the failure table, never a pass)."""
     from .lane_d import _public_arrays, judge_cohort
 
@@ -271,7 +339,9 @@ def _confirm_stat(*, judged, dpub, spec, cfg, cohort, member, live, implicated, 
     ic = CI.of(cfg)
     cp = dpub.get("_confirm")
     if not cp:
-        return {"error": "no confirmation copies (the draw is off, or none scored)",
+        # owner 2027-01-01 (#1175 follow-up): unavailable, the verdict untouched
+        return {"error": "no confirmation copies ("
+                         f"{dpub.get('_confirm_why') or 'the draw is off, or none scored'})",
                 "groups": 0}
     names = HD.transform_of_label(spec.get("hidden"))
     bad = {names.get(g) for g in implicated if names.get(g)}
@@ -302,8 +372,17 @@ def _confirm_stat(*, judged, dpub, spec, cfg, cohort, member, live, implicated, 
     res = judge_cohort(live[kd], [live[m] for m in members], clusters=clusters, cfg=cfg,
                        seed=f"{judged['seed']}|confirm", public=pub_in, bar=float(crown_bar))
     r = res[members.index(member)]
+    # owner 2027-01-01 (#1175 follow-up): the evidence is ADDITIONAL: the
+    # confirmation's parents share no window and no series with the verdict's
+    cpar = {c["parent"] for c in sel}
+    vpar = {str(c["parent"]) for c in dpub.get("_copies") or ()}
+    ser = {str(w["window_id"]): CI.spare_series(w) for d in dpub.get("draws") or ()
+           for w in d.get("windows") or () if "series_id" in w}
     return {"lcb": float(r["lcb"]), "point": float(r["gain"]), "groups": ng,
-            "per_group": per, "excluded": excluded}
+            "per_group": per, "excluded": excluded, "parents": len(cpar),
+            "verdict_overlap": len(cpar & vpar),
+            "series_overlap": len({ser.get(p) for p in cpar} & {ser.get(p) for p in vpar}
+                                  - {None})}
 
 
 def write_integrity_record(state_path, boundary: int, recs: Mapping) -> Path | None:
@@ -326,5 +405,5 @@ def write_integrity_record(state_path, boundary: int, recs: Mapping) -> Path | N
     return path
 
 
-__all__ = ["confirm_parents", "coverage_of", "integrity_assessments", "lofo_records",
-           "record_coverage", "record_lofo", "write_integrity_record"]
+__all__ = ["confirm_copies", "coverage_of", "integrity_assessments", "lofo_records",
+           "record_coverage", "record_lofo", "spare_parents", "write_integrity_record"]
