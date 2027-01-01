@@ -281,12 +281,13 @@ def test_lane_d_folds_hold_requeue_cap_and_the_unsigned_block(monkeypatch, tmp_p
     import cascade.validator.lane_d as L
     from cascade.shared.config.lane_d import parse_lane_d
     from cascade.validator import lane_d_disguise as LD
+    from cascade.validator import lane_d_integrity as LI
 
     cfg = parse_lane_d({"public_weight": 0.5, "disguise_mode": "enforce",
                         "integrity": {**VAL, "coverage_mode": "enforce",
                                       "inconclusive_cap": 2}})
     A, B, C, H = "a" * 64, "b" * 64, "c" * 64, "d" * 64
-    monkeypatch.setattr(LD, "integrity_assessments", lambda **k: {
+    monkeypatch.setattr(LI, "integrity_assessments", lambda **k: {
         A: {"action": "inconclusive", "checks": {}, "implicated": [], "reasons": ["cov"]},
         B: {"action": "inconclusive", "checks": {}, "implicated": [], "reasons": ["cov"]},
         C: {"error": "boom"}})

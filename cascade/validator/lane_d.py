@@ -1045,7 +1045,9 @@ def _integrity_folds(cfg, state, candidates, judged, pub, public_scores, crown_b
                                        public_scores=public_scores, cfg=cfg,
                                        king_d=str(state["king"]["digest"]),
                                        block_hash=block_hash, boundary=int(boundary))
-        recs = disguise.integrity_assessments(
+        from .lane_d_integrity import integrity_assessments, write_integrity_record
+
+        recs = integrity_assessments(
             judged=judged, dpub=pub, dis_in=(public_scores or {}).get("disguise"), cfg=cfg,
             crown_bar=float(crown_bar), boundary=int(boundary), block_hash=str(block_hash),
             digests=[c["digest"] for c in fresh], real_guard=guard)
@@ -1080,7 +1082,9 @@ def _integrity_folds(cfg, state, candidates, judged, pub, public_scores, crown_b
                              boundary, dg[:16], r["applied"],
                              CI.summary_line(r) if not r.get("error") else
                              f"error={r['error']}")
-    disguise.write_integrity_record(state_path, int(boundary), recs)
+    from .lane_d_integrity import write_integrity_record
+
+    write_integrity_record(state_path, int(boundary), recs)
     return folds, requeue, blocked
 
 
