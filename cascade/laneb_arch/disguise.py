@@ -577,7 +577,10 @@ def apply_integrity(verdict, a: Mapping, *, prior_inconclusive: int, cap: int):
     from ..shared import crown_integrity as CI
     from .stats import Verdict
 
-    act = a.get("action")
+    # go/no-go 2027-01-01 (fail closed): the caller applies an ENFORCED
+    # disposition, so an unresolved confirm or an absent / unknown action is
+    # inconclusive, never the verdict unchanged; the signed text is typed codes only
+    act = CI.enforced_action(a.get("action"), enforced=True)
     capped = act == CI.INCONCLUSIVE and int(prior_inconclusive) + 1 > int(cap)
     if capped:
         act = CI.BLOCK

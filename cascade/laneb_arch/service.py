@@ -2393,6 +2393,7 @@ class _Disguise:
         if not ic.on():
             return rv
         settlement = int(self.job.get("settlement") or 0)
+        enforced = any(ic.mode_at(m, settlement) == "enforce" for m in CI.MECHANISMS)
         try:
             a = self.DR.integrity_assess(
                 cfg, live=lh, fams=fams, windows=self.wins, idx=self.idx, fc_bar=bq,
@@ -2402,7 +2403,6 @@ class _Disguise:
                 crown_alpha_=crown_alpha(self.ctx.terms, self.job),
                 confirm_same=(self.ctx.extra or {}).get("confirm_same"))
         except Exception as e:  # noqa: BLE001 — the failure table, never a pass
-            enforced = any(ic.mode_at(m, settlement) == "enforce" for m in CI.MECHANISMS)
             a = {"schema": CI.SCHEMA, "action": CI.INCONCLUSIVE if enforced else CI.PASS,
                  "would": CI.INCONCLUSIVE, "checks": {}, "implicated": [],
                  "reasons": [f"compute_failure: {type(e).__name__}"]}
@@ -2412,20 +2412,13 @@ class _Disguise:
         if (a.get("measures") or {}).get("lofo") is not None:
             rec["measures"]["lofo"] = a["measures"]["lofo"]
         self.integrity[tag] = rec
-        if self.mode != "enforce" or a["action"] == CI.PASS:
+        # go/no-go 2027-01-01 (fail closed): an absent / unknown action under
+        # an enforced mechanism is inconclusive, never a pass
+        act = CI.enforced_action(a.get("action"), enforced=enforced)
+        if self.mode != "enforce" or act == CI.PASS:
             return rv
-        prior = 0
-        try:
-            from .jobs import Ledger
-
-            ent = str(self.job.get("entry_digest"))
-            prior = sum(1 for k, j in Ledger(self.ctx.state).jobs.items()
-                        if k != self.key and str(j.get("entry_digest")) == ent
-                        and str((j.get("row") or {}).get("inconclusive") or "").startswith(
-                            "integrity"))
-        except Exception:  # noqa: BLE001 — a count we cannot read is 0 (the cap is a bound)
-            prior = 0
-        out, code = self.DR.apply_integrity(rv, a, prior_inconclusive=prior,
+        out, code = self.DR.apply_integrity(rv, {**a, "action": act},
+                                            prior_inconclusive=self._prior_inconclusive(),
                                             cap=int(ic.inconclusive_cap))
         rec["applied"] = code
         # the typed-code text the signed row carries (the reasons above stay here)
@@ -2433,6 +2426,21 @@ class _Disguise:
         _log.warning("lane B arch: %s integrity %s (%s): %s", self.key, code or "pass", tag,
                      CI.summary_line(a))
         return out
+
+    def _prior_inconclusive(self) -> int:
+        """The entry's earlier integrity-inconclusive rows (the
+        ``inconclusive_cap`` count; a count we cannot read is 0: the cap is
+        a bound)."""
+        try:
+            from .jobs import Ledger
+
+            ent = str(self.job.get("entry_digest"))
+            return sum(1 for k, j in Ledger(self.ctx.state).jobs.items()
+                       if k != self.key and str(j.get("entry_digest")) == ent
+                       and str((j.get("row") or {}).get("inconclusive") or "").startswith(
+                           "integrity"))
+        except Exception:  # noqa: BLE001 — a count we cannot read is 0 (the cap is a bound)
+            return 0
 
     def _diagnose(self, tag, lh, fams, groups, rv) -> None:
         """Owner 2027-01-01 (record only; never a verdict, a row or a job
@@ -2511,12 +2519,35 @@ class _Disguise:
             _log.info("laneb_real_guard_king key=%s king=%s %s", str(self.key)[:40],
                       str(rec["king"].get("digest"))[:16],
                       SD.real_guard_line({"mode": gm, **rec["king"]}))
-        if gm == "enforce" and v.passed and rec.get("would_block"):
+        if gm != "enforce" or not v.passed:
+            return v
+        from ..shared import crown_integrity as CI
+
+        # go/no-go 2027-01-01 (fail closed): the guard's disposition is an
+        # allow-list (crown_integrity.real_guard_problems): judged decides by
+        # its LCB, too_few passes, EVERY other status (not_computed: no raw
+        # parents, ...) is INCONCLUSIVE through the #1175 path: an
+        # inconclusive row (never crowned, never charged; the
+        # inconclusive_cap-th of an entry a block)
+        probs, act = CI.real_guard_problems(rec)
+        if act == CI.BLOCK:
             rec["blocked"] = True
             why = (f"real-data guard: LCB {float(rec['lcb']):.4f} > tau {rec['tau']} "
                    f"(n {rec['n']})")
             return replace(v, passed=False,
                            guard_reason=f"{v.guard_reason}; {why}" if v.guard_reason else why)
+        if act == CI.INCONCLUSIVE:
+            out, code = self.DR.apply_integrity(
+                v, {"action": CI.INCONCLUSIVE, "reasons": [f"real_guard: {'; '.join(probs)}"],
+                    # typed code for the signed text (#1184): inconclusive:real_guard
+                    "checks": {"real_guard": {"status": "fail", "mode": "enforce",
+                                              "action": CI.INCONCLUSIVE}}},
+                prior_inconclusive=self._prior_inconclusive(),
+                cap=int(CI.of(cfg).inconclusive_cap))
+            rec["applied"] = code
+            _log.warning("lane B arch: %s real-data guard %s: %s", self.key, code,
+                         "; ".join(probs))
+            return out
         return v
 
     def _guard_stat(self, gm: str, k: int, tau: float, q, who: str) -> dict:
