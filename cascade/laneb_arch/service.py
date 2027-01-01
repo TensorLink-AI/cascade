@@ -555,6 +555,12 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     # and verdict are the off ones
     if dis_ws is None:
         dis_ws = _dis_windows(ctx, job, live, public, aug_ws, defence)
+    # owner 2027-01-01 (#1175 follow-up): the confirmation's copies (labels
+    # c<j>) never enter the verdict's mix, decoys or batches: they ride AFTER
+    # every verdict batch of the fresh launch (enforce only), so the verdict's
+    # request is the confirmation-off one with windows appended at the end
+    conf_ws = [w for w in dis_ws or () if _is_confirm(w)]
+    dis_ws = [w for w in dis_ws or () if not _is_confirm(w)]
     shadow_ws: list = []
     tim = None
     if dis_ws and getattr(ctx.cfg, "disguise_mode", "off") == "shadow":
@@ -595,6 +601,20 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
         # the guard's raw parents too, AFTER the copies (the entry already
         # forecasts them: they are the job's own public windows)
         t_idx = dis_idx + guard_positions(ctx, job, ordered)
+        if conf_ws:
+            c0 = len(ordered)
+            ordered = ordered + [(DIS, w) for w in conf_ws]
+            horizons = horizons + [window_h(w, ctx.horizon) for w in conf_ws]
+            cidx = list(range(c0, len(ordered)))
+            crng = np.random.default_rng(draw_seed(
+                settlement=job["settlement"], block_hash=ctx.block_hash,
+                entry_digest=job["entry_digest"], king_digest=job["king_digest"],
+                half="confirm_mix"))
+            cidx = [cidx[int(j)] for j in crng.permutation(len(cidx))]
+            fresh = {**fresh, "order": list(fresh["order"]) + _sub_batches(
+                cidx, horizons, int(ctx.cfg.batch_windows))}
+            n = len(ordered)
+            t_idx = t_idx + cidx
         tim = {**timestral_spec(ctx.cfg), "idx": t_idx,
                "timeout_s": timestral_allowance_s(len(t_idx)) - TIMESTRAL_POD_MARGIN_S}
     req.mkdir(parents=True, exist_ok=True)
@@ -663,12 +683,16 @@ def _request(ctx: JobContext, key: str, job: dict, art, live: list, public: list
     pub_idx = [i for i, (h, _w) in enumerate(ordered) if h == "public"]
     if shadow_ws:
         facts[SHADOW_FACT] = shadow_ws          # popped by run_job: never a row field
+    if conf_ws and tim is not None:
+        # #1175 follow-up: the job's wall bound grows by the confirmation's share
+        facts[CONFIRM_FACT] = (len(conf_ws), n)
     return ordered, live_idx, pub_idx, facts
 
 
 # the shadow copies ride back from _request under this facts key (run_job pops
 # it before the facts reach the row's provenance)
 SHADOW_FACT = "_shadow_dis_windows"
+CONFIRM_FACT = "_confirm_windows"
 
 
 def savez_streamed(path: Path, items) -> None:
@@ -934,6 +958,15 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
         from ..shared import disguise_hidden as HD
 
         hidden, why = HD.plan(cfg, block_hash=str(ctx.block_hash), seeds=1, lane="lane_b")
+        confirm_pool = None
+        if HD.confirm_seed(hidden) is not None:
+            # owner 2027-01-01 (#1175 follow-up): the confirmation's ADDITIONAL
+            # parents: the lane D draw's spare windows the eval host served
+            # (crown_integrity.spare_ids), never a share of the verdict's
+            from .host_windows import HistoryCut
+
+            confirm_pool = [HistoryCut(w, DR.PARENT_MAX_HISTORY)
+                            for w in (ctx.extra or {}).get("confirm_public") or ()]
         if hidden is None and int(cfg.disguise_hidden_k) > 0:
             # owner review 2026-12-29: never a public-only stand-in for the rule
             if m == "enforce":
@@ -946,7 +979,7 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             seed=DR.seed_of(ctx.block_hash, job["settlement"], job["entry_digest"],
                             job["king_digest"], "parents"),
             families=fams, per_family=int(cfg.disguise_windows_per_family),
-            horizon=ctx.horizon, hidden=hidden)
+            horizon=ctx.horizon, hidden=hidden, confirm_pool=confirm_pool)
         if hidden is not None:
             from ..shared.disguise_hidden import labels, pool_of
 
@@ -986,6 +1019,12 @@ def _dis_windows(ctx: JobContext, job: dict, live: list, public: list, aug_ws: l
             if probs:
                 raise JobFailed("integrity_coverage", "; ".join(probs)[:200])
     return out
+
+
+def _is_confirm(w) -> bool:
+    from ..shared.crown_integrity import CONFIRM_PREFIX
+
+    return str(w.get("aug_family") or "").startswith(CONFIRM_PREFIX)
 
 
 def _confirm_same(hidden) -> dict[str, list[str]]:
@@ -1690,6 +1729,7 @@ def run_job(ctx: JobContext, key: str) -> str:
             ordered, live_idx, pub_idx, facts = _request(ctx, key, job, art, live, public,
                                                          tmp / "req", king_art=king_art)
             shadow_ws = facts.pop(SHADOW_FACT, [])
+            n_conf, n_all = facts.pop(CONFIRM_FACT, (0, 1))
             # owner 2026-12-30 (box memory, .pod_scores): every window now lives
             # on the box disk (the request's histories + its targets beside it)
             # until the verdict reads it; a job in flight holds kilobytes
@@ -1699,7 +1739,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         # job in flight before anything is rented (refused as infra, never charged)
         disk = PS.DiskReservation(ctx.work, key, job_reply_bytes(tmp / "req"))
         run_s = (ctx.cfg.job_timeout_seconds * (1.5 if shadow_ws else 1.0)
-                 + _timestral_bound(tmp / "req"))
+                 * (n_all / max(n_all - n_conf, 1)) + _timestral_bound(tmp / "req"))
         gate = (ctx.extra or {}).get("pull_gate")
         lane_d = (ctx.extra or {}).get("lane_d_running")
         PS.mem_guard(lane_d, "job start")         # audit 1163: beside a lane D step

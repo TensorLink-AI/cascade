@@ -226,14 +226,24 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                   for d in draws for w in d["windows"] for fam in fams]
             from cascade.shared.disguise_hidden import confirm_labels
 
-            # owner 2027-01-01: the confirmation draw's copies (when asked)
-            for lab in labs + confirm_labels(hidden):
+            for lab in labs:
                 hf = (hidden_level or {}).get(dg, {}).get(lab, f)
                 rr += [{"window_id": LD.copy_id(w["window_id"], lab),
                         "parent": w["window_id"], "source": d["source"],
                         "family": w["family"], "aug_family": lab,
                         "crps": _base(w["window_id"]) * hf, "mase": _base(w["window_id"]) * hf}
                        for d in draws for w in d["windows"]]
+            # owner 2027-01-01 (#1175 follow-up): the confirmation draw's copies
+            # (when asked) on the draw's SPARE windows only, as the eval host
+            # builds them (crown_integrity.spare_ids over the draws + kept cut)
+            sp = _spare_of(draws, block_hash) if confirm_labels(hidden) else []
+            for lab in confirm_labels(hidden):
+                hf = (hidden_level or {}).get(dg, {}).get(lab, f)
+                rr += [{"window_id": LD.copy_id(w["window_id"], lab),
+                        "parent": w["window_id"], "source": w["window_id"].split(":", 1)[0],
+                        "family": w["family"], "aug_family": lab,
+                        "crps": _base(w["window_id"]) * hf, "mase": _base(w["window_id"]) * hf}
+                       for w in sp]
             if dg in (raw_level or {}):
                 rf = raw_level[dg]
                 rr += [{"window_id": LD.copy_id(w["window_id"], "raw"),
@@ -243,8 +253,12 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                        for d in draws for w in d["windows"]]
             replies[dg] = {"schema": A.AUG_REPLY_SCHEMA, "ok": True, "windows": len(rr),
                            "rows": rr}
+        from cascade.shared.disguise_hidden import confirm_seed
+
         out["disguise"] = {"spec": {"schema": LD.REQUEST_SCHEMA, "families": list(fams),
-                                    "hidden": hidden},
+                                    "hidden": hidden,
+                                    **({"confirm_parents": {"rule": "spare/1", "n": 4000}}
+                                       if confirm_seed(hidden) is not None else {})},
                            "replies": replies, "errors": {}, "codes": {}}
         # re-audit N3: the retro's own pinned, fully scored copies (here the
         # same copy set, as the box's resumable _retro_half hands it over)
@@ -254,6 +268,19 @@ def _public(monkeypatch, block_hash: str, level: dict, dis: dict | None, cfg,
                                  "complete": True, "pending": [], "absent": {},
                                  "pin": {"boundary": 0, "block_hash": block_hash}}
     return {"public_indexes": {src: src for src in PUBLIC_SOURCES}, "public_scores": out}
+
+
+def _spare_of(draws, block_hash: str) -> list[dict]:
+    """The draw's spare windows (owner 2027-01-01, #1175 follow-up): what the
+    eval host builds the confirmation on (no data-rule drop in this fixture)."""
+    import cascade.validator.lane_d_public as lp
+    from cascade.shared.crown_integrity import spare_ids
+
+    alive = sorted((w for d in draws for w in d["windows"]), key=lambda w: w["window_id"])
+    kept, _ = lp.keep_public(alive, boundary_block_hash=block_hash,
+                             series=lp.draw_series(draws), total=int(lp.PUBLIC_KEEP_TOTAL))
+    ids = set(spare_ids(alive, [w["window_id"] for w in kept], block_hash=block_hash, n=4000))
+    return [w for w in alive if w["window_id"] in ids]
 
 
 # the copies' levels (lower = better): the king is a memoriser that keeps no
@@ -1159,7 +1186,11 @@ def test_t_crown_diagnostics_are_record_only_on_every_satellite(tmp_path, monkey
 # ── owner 2027-01-01 (spec change): crown integrity ENFORCED (lane D) ──────
 
 LOWD = {"min_retained": 5, "min_parents": 5, "min_clusters": 1, "confirm_min_per_group": 3,
-        "confirm_min_groups": 1, "confirm_share": 0.25}
+        "confirm_min_groups": 1}
+# owner 2027-01-01 (#1175 follow-up): the confirmation's parents are the draw's
+# SPARE windows; this fixture's draw (882 windows) is kept whole at the live
+# total, so the confirmation runs keep 120 (19 spare series-disjoint windows)
+KEEP_CONF = 120
 
 
 def _confirm_spec(k: int = 6, kc: int = 3) -> dict:
@@ -1175,10 +1206,17 @@ def _confirm_spec(k: int = 6, kc: int = 3) -> dict:
 
 
 def _integ_run(tmp_path, monkeypatch, table: dict | None, *, confirm: bool = False,
-               hidden_level=None, live_alice: float = 0.2, **extra):
+               hidden_level=None, live_alice: float = 0.2, keep_total: int | None = None,
+               **extra):
     """The flip then the next settlement (alice clears the king on the
-    copies) with ``[lane_d.integrity]`` = ``table`` (None: no table)."""
+    copies) with ``[lane_d.integrity]`` = ``table`` (None: no table).
+    ``keep_total``: the public keep rule's total (spare windows exist below
+    the draw's size)."""
     import cascade.validator.lane_d as L
+    import cascade.validator.lane_d_public as lp
+
+    if keep_total is not None:
+        monkeypatch.setattr(lp, "PUBLIC_KEEP_TOTAL", int(keep_total))
 
     # a bench that passes every clear (the gate then decides on integrity)
     monkeypatch.setattr(L, "paired_gate", lambda *a, **k: {
@@ -1275,19 +1313,27 @@ def test_u_integrity_inconclusive_is_a_bench_hold_requeue_on_every_satellite(
 @pytest.mark.parametrize("release", SATELLITE_RELEASES)
 def test_u_integrity_confirmation_crowns_on_every_satellite(tmp_path, monkeypatch, release):
     """LOFO sends the clear to CONFIRMATION (a drop threshold that always
-    fires): the same settlement's confirmation seed (own HMAC draw, reserved
-    parents disjoint from the verdict's, the implicated transforms left out)
-    confirms; alice crowns; no burn on any satellite."""
+    fires): the same settlement's confirmation seed (own HMAC draw, on the
+    draw's SPARE windows: additional parents disjoint from the verdict's, the
+    implicated transforms left out) confirms; alice crowns; the signed
+    reports are byte for byte the ones without any integrity table; no burn
+    on any satellite."""
     t = {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
          "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
     reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, confirm=True,
-                                  hidden_level=CARRIED)
+                                  hidden_level=CARRIED, keep_total=KEEP_CONF)
     dg = e["alice"]["digest"]
     c = rec["candidates"][dg]
     assert c["checks"]["lofo"]["status"] == "fail" and c["confirm"]["status"] == "passed", c
     assert c["action"] == "pass" and reps[1]["crowned"] is not None
     # the implicated hidden groups' transforms never enter the confirmation
     assert "h0.0" in c["implicated"] and "h1.0" in c["confirm"]["excluded"]
+    assert c["confirm"]["parents"] > 0 and c["confirm"]["verdict_overlap"] == 0, c
+    base = _integ_run(tmp_path / "base", monkeypatch, None, hidden_level=CARRIED,
+                      keep_total=KEEP_CONF)[0]
+    for a, b in zip(base, reps, strict=True):
+        assert json.dumps(_unsigned(a), sort_keys=True) == json.dumps(_unsigned(b),
+                                                                      sort_keys=True)
     _no_integrity_in(reps)
     _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
 
@@ -1303,7 +1349,7 @@ def test_u_integrity_failed_confirmation_blocks_on_every_satellite(tmp_path, mon
     worse = {"alice": {"h0.0": 0.05, **{f"h0.{j}": 0.7 for j in range(1, 6)},
                        **{f"h1.{j}": 1.6 for j in range(3)}}}
     reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, confirm=True, hidden_level=worse,
-                                  live_alice=0.9)
+                                  live_alice=0.9, keep_total=KEEP_CONF)
     c = rec["candidates"][e["alice"]["digest"]]
     assert c["confirm"]["status"] == "failed" and c["action"] == "block", c
     assert _gate_of(reps[1], e["alice"]["digest"])["outcome"] == "gate_regression"
@@ -1335,7 +1381,8 @@ def test_u_integrity_dispositions_replay_identically(tmp_path, monkeypatch):
             ("inc", {**LOWD, "coverage_mode": "enforce", "min_clusters": 10_000}, {}),
             ("conf", {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
                       "lofo_drop_action": "confirm", "confirm_mode": "enforce",
-                      "confirm_k": 3}, {"confirm": True, "hidden_level": CARRIED})):
+                      "confirm_k": 3}, {"confirm": True, "hidden_level": CARRIED,
+                                        "keep_total": KEEP_CONF})):
         a = _integ_run(tmp_path / f"{name}-1", monkeypatch, t, **kw)
         b = _integ_run(tmp_path / f"{name}-2", monkeypatch, t, **kw)
         for ra, rb in zip(a[0], b[0], strict=True):
@@ -1352,6 +1399,86 @@ def test_u_integrity_dispositions_replay_identically(tmp_path, monkeypatch):
 
         assert clean(a[3]) == clean(b[3]), name
 
+
+
+# ── owner 2027-01-01 (#1175 follow-up): the confirmation is ADDITIONAL ─────
+
+
+def _verdict_side(rep) -> str:
+    """The signed verdict evidence of a report: its public rows, verdicts
+    (their statistic: the disposition ``outcome`` left out) and the disguise
+    extension (the copy counts and real scores)."""
+    verdicts = [{k: v for k, v in x.items() if k != "outcome"} for x in rep["verdicts"]]
+    return json.dumps(_unsigned({"public": rep["public"], "verdicts": verdicts,
+                                 "disguise": rep["extensions"].get("disguise")}),
+                      sort_keys=True)
+
+
+def test_u_confirm_on_keeps_the_verdict_s_copies_parents_groups_and_statistic_identical(
+        tmp_path, monkeypatch):
+    """The confirmation in SHADOW beside LOFO / coverage / exposure /
+    advantage in shadow (LOFO would confirm): the signed reports are byte for
+    byte the ones with no integrity table and no confirmation seed (the
+    verdict's copies, parents, groups, rows and LCB); the confirmation ran on
+    the draw's spare windows, sharing no window and no series with the
+    verdict's parents; the verdict's coverage record is identical."""
+    base, _b, e, none = _integ_run(tmp_path / "base", monkeypatch, None, hidden_level=CARRIED,
+                                   keep_total=KEEP_CONF)
+    assert none is None and base[1]["crowned"] is not None
+    t = {**LOWD, "coverage_mode": "shadow", "exposure_mode": "shadow",
+         "max_source_copy_share": 1.0, "max_cluster_copy_share": 1.0, "lofo_mode": "shadow",
+         "lofo_max_drop_frac": 0.05, "advantage_mode": "shadow", "confirm_mode": "shadow",
+         "confirm_k": 3}
+    reps, _st, e, rec = _integ_run(tmp_path / "on", monkeypatch, t, confirm=True,
+                                   hidden_level=CARRIED, keep_total=KEEP_CONF)
+    off, _s, _e, rec_off = _integ_run(tmp_path / "off", monkeypatch,
+                                      {k: v for k, v in t.items()
+                                       if not k.startswith("confirm_")
+                                       or k in ("confirm_min_per_group", "confirm_min_groups")},
+                                      hidden_level=CARRIED, keep_total=KEEP_CONF)
+    for a, b, c in zip(base, reps, off, strict=True):
+        assert json.dumps(_unsigned(a), sort_keys=True) == json.dumps(_unsigned(b),
+                                                                      sort_keys=True)
+        assert json.dumps(_unsigned(c), sort_keys=True) == json.dumps(_unsigned(b),
+                                                                      sort_keys=True)
+    dg = e["alice"]["digest"]
+    c = rec["candidates"][dg]
+    assert c["would"] == "pass" and c["confirm"]["status"] == "passed", c
+    assert c["confirm"]["parents"] > 0 and c["confirm"]["groups"] >= 1
+    assert c["confirm"]["verdict_overlap"] == 0 and c["confirm"]["series_overlap"] == 0
+    # the verdict's coverage (its copies, parents, clusters per group) and
+    # LOFO are the confirmation-off run's
+    m_on, m_off = c["measures"], rec_off["candidates"][dg]["measures"]
+
+    def timeless(o):
+        return {k: v for k, v in (o or {}).items() if k != "seconds"}
+
+    assert m_on["coverage"] == m_off["coverage"]
+    assert timeless(m_on["lofo"]) == timeless(m_off["lofo"])
+    _no_integrity_in(reps)
+
+
+@pytest.mark.parametrize("release", SATELLITE_RELEASES)
+def test_u_confirm_unavailable_never_shrinks_the_verdict_on_every_satellite(
+        tmp_path, monkeypatch, release):
+    """No spare window (the whole draw kept): the confirmation cannot run.
+    The crown that needed it takes confirm_unavailable_action (a signed
+    bench_hold, the entry re-queued); the verdict's rows, copies and LCB are
+    byte for byte the no-integrity run's; no burn on any satellite."""
+    base = _integ_run(tmp_path / "base", monkeypatch, None, hidden_level=CARRIED)[0]
+    t = {**LOWD, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.05,
+         "lofo_drop_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    reps, st, e, rec = _integ_run(tmp_path, monkeypatch, t, confirm=True, hidden_level=CARRIED)
+    dg = e["alice"]["digest"]
+    c = rec["candidates"][dg]
+    assert c["confirm"]["status"] == "unavailable" and c["action"] == "inconclusive", c
+    assert "no spare public window" in c["confirm"]["why"]
+    assert _gate_of(reps[1], dg)["outcome"] == "bench_hold" and reps[1]["crowned"] is None
+    assert st["entries"][dg]["status"] == "pending"
+    for a, b in zip(base, reps, strict=True):
+        assert _verdict_side(a) == _verdict_side(b)
+    _no_integrity_in(reps)
+    _check_signed(tmp_path, monkeypatch, reps, _pub_want(), release)
 
 
 @pytest.mark.parametrize("release", SATELLITE_RELEASES)
