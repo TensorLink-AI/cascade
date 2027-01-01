@@ -155,3 +155,10 @@ cascade/laneb_arch/external_screen.py
 cascade/laneb_arch/data/external_registry.json
 scripts/build_laneb_external_registry.py
 tests/unit/test_laneb_arch_external_screen.py
+# 2027-01-01 screen hardening (default off): flat-stream matcher, materialised state,
+# extended registry
+cascade/laneb_arch/external_stream.py
+cascade/laneb_arch/materialise.py
+cascade/laneb_arch/data/external_registry_ext.json
+tests/unit/test_laneb_arch_external_harden.py
+tests/unit/test_laneb_arch_materialise.py

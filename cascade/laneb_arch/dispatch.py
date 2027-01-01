@@ -1767,12 +1767,40 @@ class Dispatcher:
 
         reg = getattr(self, "_ext_registry", None)
         if reg is None:
-            _prm, extra = self._external_params()
-            reg = load_registry()
-            if extra:
-                reg = merge_registries([reg, *(load_registry(x) for x in extra)])
+            if self._external_hardened():
+                reg = self._external_setup().registry
+            else:
+                _prm, extra = self._external_params()
+                reg = load_registry()
+                if extra:
+                    reg = merge_registries([reg, *(load_registry(x) for x in extra)])
             self._ext_registry = reg
         return reg
+
+    def _external_hardened(self) -> bool:
+        return bool(getattr(self.rt.cfg, "external_screen_hardened", False))
+
+    def _external_setup(self):
+        """The hardened screen's setup (:func:`.external_screen.screen_setup`:
+        the extended registry, the hardening params, the stream index);
+        cached. A missing or stale stream index is logged (entries stay
+        ``incomplete``: held under enforce)."""
+        from .external_screen import screen_setup
+
+        got = getattr(self, "_ext_setup", None)
+        if got is None:
+            path = str(getattr(self.rt.cfg, "external_screen_private", "") or "")
+            got = screen_setup(path, hardened=True)
+            if got.index_error:
+                log.warning("lane B arch: external screen hardening: %s", got.index_error)
+            self._ext_setup = got
+        return got
+
+    def _external_sha(self) -> str:
+        """The screen identity of the once-per-entry log reuse."""
+        if self._external_hardened():
+            return self._external_setup().sha()
+        return _params_sha(self._external_params()[0])
 
     def _external_params(self):
         """``(Params, extra registry paths)`` from the private params file;
@@ -1805,7 +1833,7 @@ class Dispatcher:
                     except ValueError:
                         continue
                     rec = r.get("record") or {}
-                    if params is not None and rec.get("params_sha") != _params_sha(params):
+                    if params is not None and rec.get("params_sha") != self._external_sha():
                         continue
                     if rec.get("registry_sha256") == registry_sha256 and \
                             rec.get("verdict") in ("clear", "external_weights"):
@@ -1816,7 +1844,7 @@ class Dispatcher:
 
     def _external_log(self, boundary: int, mode: str, e, rec: dict | None, why: str = "") -> None:
         if rec:
-            rec = {**rec, "params_sha": _params_sha(self._external_params()[0])}
+            rec = {**rec, "params_sha": self._external_sha()}
         """One line per screened entry in ``<work>/external_screen.jsonl``
         (the operator's record; never read by judging)."""
         from .external_screen import SHADOW_LOG
@@ -1848,6 +1876,7 @@ class Dispatcher:
         judged as normal and screened again next boundary. Returns the
         refused job keys."""
         self._external_records = {}
+        self._external_held = set()
         cfg = self.rt.cfg
         if str(getattr(cfg, "external_screen", "off") or "off") == "off" or (
                 not p.entries and str(p.extra.get("kind")) != "arch"):
@@ -1883,6 +1912,10 @@ class Dispatcher:
                                                            1536)) << 20)
         cap = float(getattr(cfg, "external_screen_entry_timeout_seconds", 300.0))
         prm, _extra = self._external_params()
+        hk = {}
+        if self._external_hardened():
+            su = self._external_setup()
+            hk = {"harden": su.harden, "stream_index": su.index}
         charged = bool(getattr(cfg, "external_screen_charged", False))
         out = []
         for e in todo:
@@ -1891,7 +1924,7 @@ class Dispatcher:
             if rec is None:
                 try:
                     v = X.screen_entry(e.entry_dir, reg, store, digest=e.entry_digest,
-                                       deadline=time.monotonic() + cap, params=prm)
+                                       deadline=time.monotonic() + cap, params=prm, **hk)
                 except X.ScreenTimeout:
                     why = "timeout"
                 except Exception as ex:  # noqa: BLE001 — never blocks judging
@@ -1905,6 +1938,10 @@ class Dispatcher:
                 if rec is None:
                     emit("external", "info", key, reason=why, mode=mode)
                     self._external_log(p.boundary, mode, e, None, why)
+                    if hk and mode == "enforce":
+                        # hardened: an unscreened entry is HELD (not judged this
+                        # boundary; screened again at the next)
+                        self._external_held.add(e.entry_digest)
                     continue
             rec = {**rec, "mode": mode}
             r1 = rec.get("rule1") or {}
@@ -1912,6 +1949,9 @@ class Dispatcher:
                     "matched": r1.get("matched_entry_elems", 0),
                     "rule2": int(bool((rec.get("rule2") or {}).get("flagged"))),
                     "rule3": int(bool((rec.get("rule3") or {}).get("flagged")))}
+            if hk and mode == "enforce" and not r1.get("flagged") and \
+                    rec.get("verdict") == "incomplete":
+                self._external_held.add(e.entry_digest)
             if not (mode == "enforce" and r1.get("flagged")):
                 self._external_records[e.entry_digest] = rec
                 flagged = r1.get("flagged") or nums["rule2"] or nums["rule3"]
@@ -1945,8 +1985,12 @@ class Dispatcher:
         e = SimpleNamespace(entry_digest=king, hotkey=str(getattr(p, "king_hotkey", "") or ""))
         if rec is None:
             try:
+                hk = {}
+                if self._external_hardened():
+                    su = self._external_setup()
+                    hk = {"harden": su.harden, "stream_index": su.index}
                 v = X.screen_entry(king_dir, reg, store, digest=king,
-                                   deadline=time.monotonic() + cap, params=prm)
+                                   deadline=time.monotonic() + cap, params=prm, **hk)
             except Exception as ex:  # noqa: BLE001 — never blocks judging
                 log.warning("lane B arch: external screen of the king failed (%s)",
                             type(ex).__name__)
@@ -4002,6 +4046,12 @@ class Dispatcher:
         self.lineage_shadow(p)
         # 2027-01-01 design audit: external pretrained weights (default off)
         self.external_screen(p)
+        held = getattr(self, "_external_held", None) or set()
+        if held:
+            # hardened + enforce: an entry the screen could not finish is not
+            # planned this boundary (screened again at the next)
+            emit("external", "info", "", boundary=boundary, held=len(held))
+            p = dc_replace(p, entries=[e for e in p.entries if e.entry_digest not in held])
         jobs = self.candidates(p)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
