@@ -126,7 +126,7 @@ def test_keys_are_scale_and_sign_invariant_and_drop_empty_windows():
 def test_chunked_anchors_equal_one_pass():
     rng = np.random.default_rng(1)
     x = rng.standard_normal(20_000)
-    a = XS.anchors(x, 16, 4, 2)
+    a = XS.anchors(x, HP.k, HP.levels, 2)
     b = XS.chunked_anchors(lambda s, e: x[s:e], x.size, HP, 2, chunk=777)
     assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1])
 
@@ -209,7 +209,7 @@ def test_a_short_shared_run_is_not_a_model(world):
     own = rng.standard_normal(200_000).astype(np.float32) * 0.05
     own[1000:1400] = _flat(world["ext"])[5000:5400]
     r = _screen(world, {"own": own})
-    assert not r["flagged"] and r["matched_entry_elems"] <= 400
+    assert not r["flagged"] and r["matched_entry_elems"] <= 400 + HP.block
 
 
 def test_a_rotated_copy_is_caught_by_its_singular_values(world):

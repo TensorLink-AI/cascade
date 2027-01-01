@@ -63,7 +63,7 @@ class HardenParams:
     """The hardening's mechanics (public defaults; deployed values from the
     private params file's ``"harden"`` section)."""
 
-    k: int = 16                    # anchor window: the anchor + k - 1 followers
+    k: int = 24                    # anchor window: the anchor + k - 1 followers
     levels: int = 4                # ratio quantisation levels per sign
     keep: int = 8                  # keys kept: hash % keep == 0
     keep_large: int = 32           # ... for registry models above large_elems
@@ -538,7 +538,7 @@ def _extend(es: Stream, rv: RegValues, ti: int, rn: int, pe: int, pr: int, alpha
         got += j * blk
         e, ar = e[j * blk:], ar[j * blk:]
         b = blk // 2
-        while b >= 4 and e.size >= b:
+        while b >= 8 and e.size >= b:
             er = _block_errs(e[:b], ar[:b], b)
             if er.size and er[0] <= tol:
                 got += b
