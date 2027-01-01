@@ -708,12 +708,92 @@ def summary_line(rec: Mapping) -> str:
             f"confirm={conf or '-'}")
 
 
+# ── the signed / miner-visible reason (typed codes only) ───────────────────
+#
+# Owner 2027-01-01 (leak fix): an assessment's ``reasons`` name HIDDEN group
+# labels (``group h2.1: retained 12 < 30``, ``point_reversal: ['h3.1']``) and
+# per-group counts. They stay in the UNSIGNED box-side records (lane B's job
+# record under ``laneb_disguise/``, lane D's ``<state>_disguise/integrity-
+# <boundary>.json``). Anything SIGNED or shown to a miner (a lane B row's
+# ``guard_reason`` / ``inconclusive``, so ``receipts/index.json`` and the
+# miner dashboard) carries :func:`public_reason`: ``integrity: <codes>``,
+# codes from the closed vocabulary below and nothing else.
+
+_CHECK_CODES = {"coverage": "coverage", "exposure": "exposure", "advantage": "advantage",
+                "real_guard": "real_guard"}
+_LOFO_CODES = {"point_reversal": "lofo_point", "confidence": "lofo_confidence",
+               "drop": "lofo_drop"}
+REASON_CODES = frozenset({*_CHECK_CODES.values(), *_LOFO_CODES.values(), "confirm",
+                          "inconclusive_cap",
+                          *(f"inconclusive:{m}" for m in (*MECHANISMS, "compute"))})
+# a hidden copy group's opaque label (cascade.shared.disguise.hidden_label)
+HIDDEN_LABEL_RE = re.compile(r"h\d+\.\d+")
+PUBLIC_PREFIX = "integrity: "
+
+
+def _not_computed(x: Mapping) -> bool:
+    return any("not computed" in str(w) for w in x.get("why") or ())
+
+
+def reason_codes(a: Mapping | None) -> list[str]:
+    """The typed codes of the ENFORCED mechanisms behind an assessment's
+    disposition (:func:`assess` / :func:`confirm_outcome` record, or a
+    ``{"error": ...}`` record): a failed enforced check's code (``lofo``: one
+    per failed kind), ``inconclusive:<mechanism>`` for an enforced check (or
+    a confirmation) that could not be computed, ``confirm`` for a
+    confirmation that ran and did not clear; ``inconclusive:compute`` when
+    the assessment itself failed. Never a label, a family or a count."""
+    a = a or {}
+    if a.get("error"):
+        return ["inconclusive:compute"]
+    out: list[str] = []
+    for mech in MECHANISMS:
+        x = (a.get("checks") or {}).get(mech)
+        if not isinstance(x, Mapping) or x.get("status") != "fail" \
+                or x.get("mode") != "enforce" or x.get("action") == PASS:
+            continue
+        if mech == "lofo":
+            kinds = x.get("kinds") or {}
+            got = [_LOFO_CODES[k] for k in ("point_reversal", "confidence", "drop")
+                   if kinds.get(k)]
+            out += got or ["inconclusive:lofo"]
+        elif (_not_computed(x) if mech in ("coverage", "exposure")
+              else x.get("action") == INCONCLUSIVE):
+            out.append(f"inconclusive:{mech}")
+        else:
+            out.append(_CHECK_CODES.get(mech, f"inconclusive:{mech}"))
+    conf = a.get("confirm")
+    if isinstance(conf, Mapping) and conf.get("action") not in (None, PASS):
+        out.append("confirm" if conf.get("status") == "failed" else "inconclusive:confirm")
+    elif a.get("action") == CONFIRM:
+        out.append("inconclusive:confirm")            # unresolved: never a pass
+    if not out and a.get("action") in (INCONCLUSIVE, BLOCK):
+        out.append("inconclusive:compute")
+    seen: list[str] = []
+    for c in out:
+        if c in REASON_CODES and c not in seen:
+            seen.append(c)
+    return seen
+
+
+def public_reason(a: Mapping | None, *, capped: bool = False) -> str:
+    """``integrity: <code>[,<code>...]`` (:func:`reason_codes`; ``capped``:
+    the entry's ``inconclusive_cap`` reached, ``inconclusive_cap`` first):
+    the ONLY integrity text a signed or miner-visible field carries."""
+    codes = (["inconclusive_cap"] if capped else []) + reason_codes(a)
+    text = PUBLIC_PREFIX + (",".join(codes) or "inconclusive:compute")
+    if HIDDEN_LABEL_RE.search(text):                  # unreachable: closed vocabulary
+        raise ValueError("integrity public reason carries a hidden label")
+    return text
+
+
 def with_(c: IntegrityConfig, **kw) -> IntegrityConfig:
     return replace(c, **kw)
 
 
 __all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PARENTS_RULE", "CONFIRM_PREFIX",
-           "CONFIRM_TAG", "FAILURES", "REAL_GUARD_DECIDED", "check_confirm_parents",
+           "CONFIRM_TAG", "FAILURES", "HIDDEN_LABEL_RE", "PUBLIC_PREFIX", "REAL_GUARD_DECIDED",
+           "REASON_CODES", "check_confirm_parents", "public_reason", "reason_codes",
            "INCONCLUSIVE", "IntegrityConfig", "MECHANISMS", "MODES", "PASS", "RETRY", "SCHEMA",
            "advantage_disposition", "advantage_problems", "assess", "config_record",
            "confirm_outcome", "enforced_action", "real_guard_problems",

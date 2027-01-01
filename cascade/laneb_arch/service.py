@@ -2416,6 +2416,8 @@ class _Disguise:
                                             prior_inconclusive=self._prior_inconclusive(),
                                             cap=int(ic.inconclusive_cap))
         rec["applied"] = code
+        # the typed-code text the signed row carries (the reasons above stay here)
+        rec["signed_reason"] = out.inconclusive or out.guard_reason
         _log.warning("lane B arch: %s integrity %s (%s): %s", self.key, code or "pass", tag,
                      CI.summary_line(a))
         return out
@@ -2531,7 +2533,10 @@ class _Disguise:
                            guard_reason=f"{v.guard_reason}; {why}" if v.guard_reason else why)
         if act == CI.INCONCLUSIVE:
             out, code = self.DR.apply_integrity(
-                v, {"action": CI.INCONCLUSIVE, "reasons": [f"real_guard: {'; '.join(probs)}"]},
+                v, {"action": CI.INCONCLUSIVE, "reasons": [f"real_guard: {'; '.join(probs)}"],
+                    # typed code for the signed text (#1184): inconclusive:real_guard
+                    "checks": {"real_guard": {"status": "fail", "mode": "enforce",
+                                              "action": CI.INCONCLUSIVE}}},
                 prior_inconclusive=self._prior_inconclusive(),
                 cap=int(CI.of(cfg).inconclusive_cap))
             rec["applied"] = code

@@ -1070,7 +1070,13 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   holds and stays a block at the hold's re-gate (`integrity_block`). The
   confirmation is never a signed group (the signed rows are seed 0's).
   Records: `<state>_disguise/integrity-<boundary>.json` (unsigned); lines
-  `lane_d_integrity`. An untagged / absent table: the reports byte for byte
+  `lane_d_integrity`. The reasons (hidden group labels, per-group counts)
+  never leave those records: the signed gate result carries no free text
+  (`outcome`, `lcb`, `blocked_by` reference names), the entries a typed
+  `status` / `reason`, and `status/lane_d.json` neither (owner 2027-01-01,
+  leak fix: `test_u_integrity_actions_write_no_hidden_label_*`; the report's
+  only label carriers stay the disguise's own public rows and
+  `extensions.disguise`). An untagged / absent table: the reports byte for byte
   as before (tested). Operational failures (the failure table
   `crown_integrity.FAILURES`): eval host unreachable, pod infra, the
   reference, a registry mismatch and a short pool are RETRIED (ours, the

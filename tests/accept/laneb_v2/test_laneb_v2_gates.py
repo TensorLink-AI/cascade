@@ -1547,3 +1547,63 @@ def test_g2_integrity_confirm_unavailable_never_shrinks_the_verdict(tmp_path, mo
     assert str(r["pass"]["inconclusive"]).startswith("integrity:")
     _frozen_ok(r)
     assert _frozen_pays(tmp_path / "u", r, "add_unavail") == []
+
+
+# ── owner 2027-01-01 (leak fix): signed / miner-visible reasons are typed codes ──
+
+
+def _no_hidden_label(where: str, text: str) -> None:
+    from cascade.shared.crown_integrity import HIDDEN_LABEL_RE
+
+    hit = HIDDEN_LABEL_RE.findall(text)
+    assert not hit, f"{where} carries hidden group labels {hit}: {text[:400]}"
+
+
+@pytest.mark.parametrize("case", ("lofo_block", "lofo_unconfirmable", "exposure_coverage"))
+def test_g2_integrity_signed_and_miner_visible_fields_carry_no_hidden_label(
+        tmp_path, monkeypatch, case):
+    """An ENFORCED integrity action whose (unsigned) reasons name hidden
+    groups (LOFO kinds list the groups, coverage names each short group):
+    the signed rows (every field), their ``receipts/index.json`` columns and
+    the miner dashboard's lines carry typed codes only, no ``h<seed>.<j>``;
+    the full reasons stay in the unsigned job record; the frozen 890fe6d1
+    check_lane_b PASSES the receipt and pays nobody (zero burn)."""
+    from types import SimpleNamespace
+
+    from cascade.miner.dashboard import lane_b_arch_lines
+    from cascade.shared.crown_integrity import HIDDEN_LABEL_RE, PUBLIC_PREFIX, REASON_CODES
+    from cascade.shared.v2_status import v2_index_fields
+
+    lofo = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001}
+    t, over, want = {
+        "lofo_block": ({**lofo, "lofo_drop_action": "block", "lofo_point_action": "block",
+                        "lofo_confidence_action": "block"}, {}, "guard_reason"),
+        "lofo_unconfirmable": ({**lofo, "lofo_drop_action": "confirm",
+                                "lofo_point_action": "confirm",
+                                "lofo_confidence_action": "confirm", "confirm_mode": "enforce",
+                                "confirm_k": 3}, {"n_spare": 0}, "inconclusive"),
+        # exposure (enforced) makes it inconclusive; coverage (shadow) names
+        # every hidden group short in the reasons, never in the row
+        "exposure_coverage": ({**LOW, "exposure_mode": "enforce", "max_source_copy_share": 0.0,
+                               "max_cluster_copy_share": 0.0, "coverage_mode": "shadow",
+                               "min_clusters": 10_000}, {}, "inconclusive")}[case]
+    r, _g = _integrity_rows(tmp_path, monkeypatch, t, **over)
+    bar = _records(tmp_path, "pass")["integrity"]["bar"]
+    assert bar["action"] in ("block", "inconclusive"), bar
+    # the unsigned record keeps the detail (the groups named)
+    assert HIDDEN_LABEL_RE.search(json.dumps(bar["reasons"])), bar["reasons"]
+    text = str(r["pass"][want])
+    assert text.startswith(PUBLIC_PREFIX) and not r["pass"]["passed"], r["pass"]
+    codes = text.split(PUBLIC_PREFIX, 1)[1].split(",")
+    assert codes and set(codes) <= REASON_CODES, text
+    assert bar["signed_reason"] == text
+    for name, row in r.items():
+        _no_hidden_label(f"signed row {name}", json.dumps(row, allow_nan=False))
+    cols = v2_index_fields(SimpleNamespace(lane_b=list(r.values()), lane_b_pay=None, lane_c=None,
+                                           lane_c_pay=None, emission=None, king_check=None))
+    _no_hidden_label("receipts/index.json columns", json.dumps(cols, allow_nan=False))
+    lines = lane_b_arch_lines(cols["lane_b_verdicts"], bar=0.03, tau_public=0.02)
+    assert lines and any("crown integrity" in x for x in lines), lines
+    _no_hidden_label("miner dashboard", "\n".join(lines))
+    _frozen_ok(r)
+    assert _frozen_pays(tmp_path, r, f"leak_{case}") == []
