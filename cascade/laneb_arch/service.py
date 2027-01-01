@@ -334,8 +334,13 @@ def _challenger(j: Mapping) -> bool:
 
 def _faulted(j: Mapping) -> bool:
     """The entry's own fault: its checkpoint refused (``refused`` without a
-    lineage record) or a charged loss (an ``entry_fault:`` row)."""
+    lineage record, and not an UNCHARGED external-screen refusal: the
+    record's ``charged`` is ``[lane_b_arch] external_screen_charged``) or a
+    charged loss (an ``entry_fault:`` row)."""
     if j.get("status") == "refused":
+        ext = j.get("external_screen") or {}
+        if ext.get("refused") and not ext.get("charged"):
+            return False
         return not j.get("lineage")
     row = j.get("row") or {}
     return j.get("status") in ("judged", "folded") and \
