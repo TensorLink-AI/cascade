@@ -386,8 +386,8 @@ def leaks_target(t: Transform, *, trials: int = 64, seed: int = 20261229) -> boo
 LEAK_TEST_MIN_FINITE_HISTORY = (32, 128)
 LEAK_TEST_MAX_DRAWS = 16
 # what a violation is called (generic codes: never a name or a value)
-INVARIANCE_CODES = ("eligibility", "attempts", "draws", "partners", "history", "record",
-                    "no_copy")
+INVARIANCE_CODES = ("assignment", "eligibility", "attempts", "draws", "partners", "history",
+                    "record", "no_copy")
 
 
 class _TraceGen(np.random.Generator):
@@ -486,7 +486,7 @@ def _traced(t: Transform, L: int, calls: list) -> Transform:
             if Xa.shape == np.shape(S):
                 if not t.needs_pool:
                     Xa = np.where(np.isfinite(S), Xa, np.nan)
-                rec_["hist"] = Xa[:, :L].copy()
+                rec_["hist"] = Xa[:, :int(kw.get("hist_len", L))].copy()
         except (TypeError, ValueError):
             pass
         rec_["rec"] = rec
@@ -546,6 +546,8 @@ def _invariance_diff(a: tuple, b: tuple) -> str | None:
     target-substituted build ``b`` (each ``(copies, trace, calls)``), else
     None. The rule order is :data:`INVARIANCE_CODES`'."""
     (ca, ta, fa), (cb, tb, fb) = a, b
+    if [(pid, nm) for pid, nm, _ev in ta] != [(pid, nm) for pid, nm, _ev in tb]:
+        return "assignment"            # which transform tried which parent, in order
     ea = [(pid, nm, ev[:1]) for pid, nm, ev in ta]
     eb = [(pid, nm, ev[:1]) for pid, nm, ev in tb]
     if ea != eb:
@@ -631,6 +633,87 @@ def target_invariance(t: Transform, *, trials: int = 64, seed: int = 20261229,
             tt = _traced(t, _L, calls)
             out = build_copies([ws[0]], transforms=[{"name": t.name, "seed": _tseed}],
                                registry_of={t.name: tt}, seed=_tseed, n_per=1,
+                               horizon_of=lambda w: int(np.shape(w["target"])[-1]),
+                               max_history=None, min_finite_history=_mfh,
+                               max_draws=int(max_draws), dataset_key=lambda w: ("leaktest",),
+                               series_id=lambda w: w["series_id"], partners=ws,
+                               label="leak", levels="history", trace=trace)
+            return out, trace, calls
+
+        base = run(parts)
+        if base[0]:
+            ran += 1
+        for sub in subs:
+            why = _invariance_diff(base, run(sub))
+            if why is not None:
+                found.add(why)
+                if stop_first:
+                    return [why]
+    if ran == 0:
+        found.add("no_copy")
+    return sorted(found)
+
+
+def target_invariance_set(ts: Sequence[Transform], *, trials: int = 32, seed: int = 20270101,
+                          n_parents: int = 8,
+                          min_finite_history: Sequence[int] = LEAK_TEST_MIN_FINITE_HISTORY,
+                          max_draws: int = LEAK_TEST_MAX_DRAWS, stop_first: bool = False
+                          ) -> list[str]:
+    """:func:`target_invariance` for a MULTI-transform build (review P0
+    follow-up, 2027-01-01): one seed's :func:`build_copies` over ``ts``
+    together, on ``n_parents`` same-dataset parents (each the others'
+    partner), per-transform quota the production one (ceil(parents / k),
+    :func:`cascade.shared.disguise_hidden.build`) or 1 (the cap binds), once
+    on the originals and once per target substitution of EVERY parent (the
+    three :func:`_substitute` kinds, plus all-zero targets on a random
+    subset, which target checks drop). The parent-to-transform assignment
+    (``"assignment"``) and everything :func:`target_invariance` compares
+    must be identical; a target-check drop may only remove a copy.
+    Returns the sorted violated :data:`INVARIANCE_CODES` (empty =
+    invariant)."""
+    ts = list(ts)
+    if not ts:
+        return []
+    names = [t.name for t in ts]
+    if len(set(names)) != len(names):
+        raise ValueError("target_invariance_set: transform names must be unique")
+    rng = np.random.default_rng(seed)
+    mfhs = [int(m) for m in min_finite_history] or [LEAK_TEST_MIN_FINITE_HISTORY[0]]
+    found: set[str] = set()
+    ran = 0
+    P = max(2, int(n_parents))
+    for k in range(int(trials)):
+        C = max(max(int(t.min_channels) for t in ts), 1 + int(rng.integers(0, 3)))
+        h = int(rng.integers(1, 97))
+        N = max(int(rng.integers(128, 1025)), max(int(t.min_length) for t in ts)) + h
+        L = N - h
+        parts = []
+        for _j in range(P):
+            Y = _leak_series(rng, C, N)
+            miss = rng.random((C, L)) < float(rng.uniform(0.0, 0.3))
+            if k % 4 != 3:
+                miss[:, (3 * L) // 4:] = False
+            Y[:, :L][miss] = np.nan
+            parts.append(Y)
+        subs = []
+        for kind in range(3):
+            subs.append([np.concatenate([Y[:, :L], _substitute(Y[:, L:], Y[:, :L], kind, rng)],
+                                        axis=1) for Y in parts])
+        zero = rng.random(P) < 0.5
+        subs.append([np.concatenate([Y[:, :L], np.zeros_like(Y[:, L:]) if z else Y[:, L:]],
+                                    axis=1) for Y, z in zip(parts, zero, strict=True)])
+        mfh = mfhs[(k + k // 4) % len(mfhs)]
+        n_per = 1 if k % 2 else -(-P // len(ts))
+        seed_hex = hmac_hex(b"cascade-aug-leak-test/set", seed, k)
+        spec = [{"name": n, "seed": hmac_hex(b"cascade-aug-leak-test/set", seed, k, n)}
+                for n in names]
+
+        def run(series, _L=L, _mfh=mfh, _n=n_per, _seed=seed_hex, _spec=spec):
+            ws = [_window(f"leak/{i}", f"s{i}", Y, _L, False) for i, Y in enumerate(series)]
+            calls: list = []
+            trace: list = []
+            reg = {t.name: _traced(t, _L, calls) for t in ts}
+            out = build_copies(ws, transforms=_spec, registry_of=reg, seed=_seed, n_per=_n,
                                horizon_of=lambda w: int(np.shape(w["target"])[-1]),
                                max_history=None, min_finite_history=_mfh,
                                max_draws=int(max_draws), dataset_key=lambda w: ("leaktest",),
@@ -964,7 +1047,12 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
     is shown under two disguises); the parents are taken in
     :func:`parent_rank` order and each goes to the transform with the
     fewest copies so far that can copy it (ties in ``transforms`` order),
-    until every transform has ``n_per`` or the parents run out. Pool
+    until every transform has ``n_per`` or the parents run out. A parent
+    moves on to the next transform only on a history-determined miss (the
+    transform does not apply, or its draws ran out); a draw DROPPED on its
+    target (:func:`.aug_transforms.target_problem`) ends the parent's copy
+    and counts toward that transform's ``n_per`` (review P0 follow-up,
+    2027-01-01: the assignment never depends on a target). Pool
     transforms take their partners from ``partners`` (default the parents):
     other series of the same dataset and channel count, never the parent's
     own series. Deterministic in its inputs. Window id
@@ -1011,7 +1099,7 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
             if count[name] >= int(n_per):
                 continue
             t = registry_of[name]
-            ev: list | None = None if trace is None else []
+            ev: list = []
             made = make_copy(t, S, L, copy_rng(tseed, pid, name),
                              pool if t.needs_pool else (),
                              min_finite_history=min_finite_history, max_draws=max_draws,
@@ -1019,6 +1107,15 @@ def build_copies(parents: Sequence[Mapping], *, transforms: Sequence[Mapping],
             if trace is not None:
                 trace.append((pid, name, ev))
             if made is None:
+                if ev and ev[-1][0] == "drop":
+                    # review P0 follow-up (2027-01-01): a TARGET-check drop
+                    # ends this parent's copy for this seed and uses the
+                    # transform's slot, so neither which transform disguises
+                    # a parent nor the later parents' assignment can depend on
+                    # a target; only a history-determined miss (not
+                    # applicable, draws exhausted) moves on to the next
+                    count[name] += 1
+                    break
                 continue
             hist, tgt, _rec = made
             if np.ndim(p["history"]) == 1:
@@ -1038,7 +1135,8 @@ __all__ = ["CATEGORY_KEY", "CHALLENGE_POOL", "MAIN_POOL", "MANIFEST_NAME", "MANI
            "SaltError", "Transform", "admitted", "apply_checked", "bad_pool_tags", "build_copies",
            "categories", "copy_rng", "pool_commitment", "pool_tagged", "pool_tags",
            "dir_sha256", "INVARIANCE_CODES", "LEAK_TEST_MAX_DRAWS",
-           "LEAK_TEST_MIN_FINITE_HISTORY", "leaks_target", "target_invariance", "disguise_pool",
+           "LEAK_TEST_MIN_FINITE_HISTORY", "leaks_target", "target_invariance",
+           "target_invariance_set", "disguise_pool",
            "draw_transforms", "entry_passes",
            "hidden_draws", "hidden_strata_draws", "history_only", "hmac_hex", "load_private",
            "load_salt", "make_copy", "parent_rank", "public_label", "registry", "salt_id",
