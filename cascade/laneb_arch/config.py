@@ -190,6 +190,25 @@ class ArchConfig:
     # the overall time cap of one entry's lineage pass; past it the entry is
     # logged and judged as normal (never refused on a partial pass)
     lineage_entry_timeout_seconds: float = 300.0
+    # 2027-01-01 design audit (61e2e963 embeds Timestral-5M, d 0.09-0.11 on
+    # all 8 layers; no other entry of 41 matches any of 22 public
+    # checkpoints): the intake screen for EXTERNAL pretrained weights
+    # (.external_screen). "off" (default) | "shadow" (the verdict is only
+    # recorded in the unsigned job record) | "enforce" (at settlements >=
+    # external_screen_from a rule 1 weight match is refused before any
+    # eval-host call or pod; rules 2-3 stay record-only). The owner decides.
+    # Main-only: a refusal has no verdict row, so it never reaches a satellite.
+    external_screen: str = "off"
+    external_screen_from: int = 0
+    # a refusal counts as the entry's own fault (recent_fault_hotkeys) only
+    # when true; default uncharged (like a lineage refusal)
+    external_screen_charged: bool = False
+    # the lazily fetched registry tensors ("" = <work_dir>/external_cache),
+    # capped at external_screen_cache_mb (oldest out first)
+    external_screen_cache_dir: str = ""
+    external_screen_cache_mb: int = 512
+    # one entry's screen; past it the entry is logged and judged as normal
+    external_screen_entry_timeout_seconds: float = 300.0
     # owner 2026-12-23: the public half drawn from the real benchmark suites
     # (bench_public: a block-hash-seeded rotation balanced across them) instead
     # of lane D's pretraining-corpus draw (GiftEvalPretrain + RMISC), where an
@@ -529,6 +548,22 @@ def config_problems(c: ArchConfig) -> list[str]:
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
             or not 0.0 < float(v) <= 3600.0:
         out.append("lineage_entry_timeout_seconds must be a number in (0, 3600]")
+    if c.external_screen not in ("off", "shadow", "enforce"):
+        out.append('external_screen must be "off", "shadow" or "enforce"')
+    v = c.external_screen_from
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 10 ** 12:
+        out.append("external_screen_from must be a settlement block >= 0")
+    if not isinstance(c.external_screen_charged, bool):
+        out.append("external_screen_charged must be true or false")
+    if not isinstance(c.external_screen_cache_dir, str):
+        out.append("external_screen_cache_dir must be a path string")
+    v = c.external_screen_cache_mb
+    if isinstance(v, bool) or not isinstance(v, int) or not 16 <= v <= 4096:
+        out.append("external_screen_cache_mb must be an integer in [16, 4096]")
+    v = c.external_screen_entry_timeout_seconds
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \
+            or not 0.0 < float(v) <= 3600.0:
+        out.append("external_screen_entry_timeout_seconds must be a number in (0, 3600]")
     for k, hi in (("lineage_max_rel_l2", 2.0), ("lineage_ratio", 1.0)):
         v = getattr(c, k)
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) \

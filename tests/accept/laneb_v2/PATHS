@@ -149,3 +149,9 @@ tests/unit/test_confirm_additional.py
 # (crown_integrity.public_reason); the index columns and the miner dashboard's lines (lane B)
 cascade/shared/v2_status.py
 cascade/miner/dashboard.py
+# 2027-01-01 design audit (61e2e963 embeds Timestral-5M): the intake screen for external
+# pretrained weights, off | shadow | enforce (default off), its pinned registry + builder (lane B)
+cascade/laneb_arch/external_screen.py
+cascade/laneb_arch/data/external_registry.json
+scripts/build_laneb_external_registry.py
+tests/unit/test_laneb_arch_external_screen.py

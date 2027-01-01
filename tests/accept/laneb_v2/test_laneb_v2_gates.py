@@ -1607,3 +1607,79 @@ def test_g2_integrity_signed_and_miner_visible_fields_carry_no_hidden_label(
     _no_hidden_label("miner dashboard", "\n".join(lines))
     _frozen_ok(r)
     assert _frozen_pays(tmp_path, r, f"leak_{case}") == []
+
+
+def test_g2_frozen_zero_burn_with_the_external_screen_on(tmp_path):
+    """2027-01-01 design audit (the external-weights intake screen, default
+    off). Satellites never update: with the screen in ``enforce`` an entry
+    carrying a public checkpoint's weights is REFUSED by the real dispatcher
+    before any pod (uncharged, then charged): a refusal is a non-pass, it has
+    no row, is never paid, and the fold's rows / post state are byte-identical
+    to the screen being off. A clear entry's screen record rides on its
+    unsigned ledger record only. Every receipt PASSes the frozen checker."""
+    from dataclasses import replace as dc_replace
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch import external_screen as X
+    from tests.unit.test_laneb_arch_external_screen import (
+        REF,
+        _arch,
+        _cfg,
+        _dispatcher,
+        _entry,
+        _ext_weights,
+        _Files,
+        _registry,
+        _side_copy,
+    )
+
+    ov = read_overrides(DRAFT)
+    cfg = _current_cfg(ov)
+    files = _Files()
+    ext = _ext_weights(1)
+    world = SimpleNamespace(root=tmp_path / "w", ext=ext, files=files,
+                            reg=_registry(tmp_path / "w", {"pub/Tiny-5M": ext}, files))
+    e_bad, e_ok = _entry(world.root, "bad", _side_copy(ext, 0.1)), _entry(world.root, "ok", {})
+    e_bad2 = _entry(world.root, "bad2", _side_copy(ext, 0.08, seed=9))
+    v, d, ran = _dispatcher(tmp_path / "d", world, [_arch(e_bad, "b"), _arch(e_ok, "a")],
+                            _cfg(external_screen="enforce"))
+    st = v.state
+    p = dc_replace(d.prepare(B1, None), boundary=B1)
+    assert d.external_screen(p) == [job_key(B1, "b" * 64, REF)]
+    refused = st.arch_jobs[job_key(B1, "b" * 64, REF)]
+    assert refused["status"] == "refused" and refused["error"] == X.CODE
+    assert not refused["external_screen"]["charged"] and not refused.get("row")
+    kw = {"reference_digest": REF}
+    k_ok = _judge(st, B1, "a" * 64, REF, _row("hk_win", True, 0.26, **kw), "reference")
+    d._external_attach(st, [k_ok])
+    assert st.arch_jobs[k_ok]["external_screen"]["verdict"] == "clear"
+    # the same verdict with the screen OFF: no refusal, no record
+    off = LaneBState()
+    _judge(off, B1, "a" * 64, REF, _row("hk_win", True, 0.26, **kw), "reference")
+    rows = fold(st, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+                reference_digest=REF)
+    rows_off = fold(off, boundary=B1, round_id="r1", lane_d_king_digest="", terms=TERMS,
+                    reference_digest=REF)
+    assert json.dumps(rows, sort_keys=True) == json.dumps(rows_off, sort_keys=True)
+    assert [r["hotkey"] for r in rows] == ["hk_win"]
+    assert "external" not in json.dumps(rows)              # never a row / receipt field
+    recs = [_receipt("ext_refused_beside_a_crown", st, cfg, B1, rows, "r1")]
+    assert recs[0]["post"] == _receipt("x", off, cfg, B1, rows_off, "r1")["post"]
+    # a charged refusal of a challenger to the sitting arch king: the king holds
+    v.state = st
+    d.rt.cfg = _cfg(external_screen="enforce", external_screen_charged=True)
+    p2 = dc_replace(d.prepare(B2, None), boundary=B2, entries=[_arch(e_bad2, "c")],
+                    extra={**p.extra, "kind": "arch", "bar_digest": "a" * 64})
+    assert d.external_screen(p2) == [job_key(B2, "c" * 64, "a" * 64)]
+    assert st.arch_jobs[job_key(B2, "c" * 64, "a" * 64)]["external_screen"]["charged"]
+    rows2 = fold(st, boundary=B2, round_id="r2", lane_d_king_digest="", terms=TERMS,
+                 reference_digest=REF)
+    assert rows2 == [] and not ran and not d.host.requests
+    recs.append(_receipt("ext_refused_challenger_king_held", st, cfg, B2, rows2, "r2"))
+    res = _run_frozen(tmp_path, ov, recs)
+    by = {r["name"]: r for r in res["results"]}
+    for name, r in by.items():
+        assert r["status"] == "PASS", (name, r)          # a FAIL burns lane B's share
+        assert r["pay_why"] is None, (name, r)
+    assert by["ext_refused_beside_a_crown"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
+    assert by["ext_refused_challenger_king_held"]["paid_wins"] == [[UIDS["hk_win"], SLOT, 1.0]]
