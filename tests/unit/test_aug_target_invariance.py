@@ -447,3 +447,104 @@ def test_lane_b_hidden_copies_never_move_to_another_transform(tmp_path):
     kw = {"taken": set(), "seed": 7, "block_hash": "0x" + "2" * 64, "settlement": 900,
           "families": (), "per_family": D.ALL_WINDOWS, "horizon": 16, "hidden": h}
     _check_lane(DR.build_windows(pool, **kw), DR.build_windows(_zeroed(pool), **kw))
+
+
+# ── the public-family builders (review P0 follow-up 2, 2027-01-01) ───────────
+#
+# The same rule as build_copies: a target-check drop ends that parent's copy
+# and uses up the slot, never the next family and never a later parent.
+# ``T.dropped`` patched to False restores the old behaviour, which the check
+# catches.
+
+HB = "0x" + "5" * 64
+
+
+def _ld_parents(rng, n=24):
+    out = []
+    for i in range(n):
+        t = np.arange(400 + 32, dtype=np.float64)
+        y = 20 + 3 * np.sin(2 * np.pi * t / 24.0 + i) + rng.normal(0, 0.5, t.size)
+        src = "gift_eval_pretrain" if i % 2 else "rmisc"
+        out.append({"window_id": f"{src}:s{i}:400:h32", "series_id": f"s{i}", "source": src,
+                    "family": f"fam{i % 2}", "freq": "H", "seasonal_period": 24,
+                    "history": y[:400], "target": y[400:]})
+    return out
+
+
+def _lb_parents(rng, n=24):
+    out = []
+    for i in range(n):
+        t = np.arange(600 + 16, dtype=np.float64)
+        s = 10 + np.sin(t / 9.0 + i) + rng.normal(0, 0.1, t.size)
+        out.append({"window_id": f"time:u{i}:500:h16", "source": "time",
+                    "family": f"ds{i % 2}", "series_id": f"u{i}", "history": s[:600],
+                    "target": s[600:], "seasonal_period": 1, "h": 16})
+    return out
+
+
+def _ld_disguise(ws):
+    from cascade.validator import lane_d_disguise as LD
+
+    return LD.build_disguised_windows(ws, block_hash=HB, per_family=8,
+                                      families=("tsmix", "tirex"), max_history=4096)
+
+
+def _ld_aug(ws):
+    from cascade.validator import lane_d_aug as LA
+
+    return LA.build_aug_windows(ws, block_hash=HB, n=8, families=("tsmix", "tirex"),
+                                max_history=4096)
+
+
+def _lb_aug(ws):
+    from cascade.laneb_arch import augment as AU
+
+    return AU.augment_windows(ws, ws, block_hash=HB, settlement=900,
+                              families=("tsmix", "tirex"), limit=8)
+
+
+PUBLIC_BUILDERS = [(_ld_disguise, _ld_parents), (_ld_aug, _ld_parents), (_lb_aug, _lb_parents)]
+
+
+@pytest.mark.parametrize("build,parents", PUBLIC_BUILDERS,
+                         ids=["lane_d_disguise", "lane_d_aug", "lane_b_augment"])
+def test_public_family_builders_never_move_a_copy_on_a_target_drop(build, parents):
+    assert R.builder_invariance(build, parents) == []
+
+
+@pytest.mark.parametrize("build,parents", PUBLIC_BUILDERS,
+                         ids=["lane_d_disguise", "lane_d_aug", "lane_b_augment"])
+def test_the_builder_check_catches_the_old_fallthrough(build, parents, monkeypatch):
+    monkeypatch.setattr(T, "dropped", lambda ev: False)          # the pre-fix behaviour
+    assert "assignment" in R.builder_invariance(build, parents)
+
+
+def test_the_builder_check_holds_for_the_registry_builder_too():
+    reg = _pair()
+
+    def build(ws):
+        return _multi(reg, ws, n_per=3)
+
+    def parents(rng):
+        L, h = 300, 24
+        return [_window(i, 50 + rng.normal(0, 1, (1, L + h)), L) for i in range(8)]
+
+    assert R.builder_invariance(build, parents) == []
+
+
+def test_make_copy_public_trace_and_dropped():
+    rng = np.random.default_rng(0)
+    S = 10 + rng.normal(0, 1, (1, 324))
+    tr: list = []
+    assert T.make_copy("tirex", S, 300, np.random.default_rng(1), (), min_finite_history=32,
+                       max_draws=16, trace=tr) is not None
+    assert tr[0] == ("eligible", True) and tr[-1] == ("keep", "") and not T.dropped(tr)
+    S0 = S.copy()
+    S0[:, 300:] = np.nan                                         # an unscorable target
+    tr = []
+    assert T.make_copy("tirex", S0, 300, np.random.default_rng(1), (), min_finite_history=32,
+                       max_draws=16, trace=tr) is None
+    assert T.dropped(tr)
+    a = T.make_copy("tsmix", S, 300, np.random.default_rng(2), (), min_finite_history=32,
+                    max_draws=16, trace=(tr := []))
+    assert a is None and tr == [("eligible", False)] and not T.dropped(tr)

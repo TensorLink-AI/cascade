@@ -102,7 +102,10 @@ def augment_windows(parents: Sequence[Mapping], partners: Sequence[Mapping], *,
                     block_hash: str, settlement: int, families: Sequence[str],
                     horizon: int | None = None, limit: int | None = None) -> list[dict]:
     """At most one aug window per parent (a parent no family can copy is
-    dropped), in ``parents`` order, at most ``limit``. ``parents``: public
+    dropped), in ``parents`` order, at most ``limit`` (a draw dropped on its
+    TARGET ends that parent's copy and counts toward ``limit``, never moving
+    on to the next family or parent: review P0 follow-up, 2027-01-01).
+    ``parents``: public
     series held OUT of the job's public half. ``partners``: the ``tsmix``
     partner candidates, the withheld public candidates (a parent's own
     series is never its partner). Empty means no ``tsmix``."""
@@ -113,8 +116,9 @@ def augment_windows(parents: Sequence[Mapping], partners: Sequence[Mapping], *,
             raise ValueError(f"unknown augmentation family {f!r}")
     groups = _groups(partners)
     out = []
+    used = 0                  # copies made + target-check drops (the slots used)
     for p in parents:
-        if limit is not None and len(out) >= int(limit):
+        if limit is not None and used >= int(limit):
             break
         pid = str(p["window_id"])
         h = window_h(p, horizon)
@@ -129,10 +133,18 @@ def augment_windows(parents: Sequence[Mapping], partners: Sequence[Mapping], *,
             aug_seed(block_hash, settlement, pid, "order")))
         for fam in order:
             rng = np.random.default_rng(aug_seed(block_hash, settlement, pid, fam))
+            ev: list = []
             made = T.make_copy(fam, S, L, rng, pool, min_finite_history=MIN_FINITE_HISTORY,
-                               max_draws=MAX_DRAWS, levels=LEVELS)
+                               max_draws=MAX_DRAWS, levels=LEVELS, trace=ev)
             if made is None:
+                if T.dropped(ev):
+                    # review P0 follow-up (2027-01-01): a target-check drop
+                    # ends this parent's copy (never the next family) and
+                    # uses up its slot
+                    used += 1
+                    break
                 continue
+            used += 1
             hist, tgt, _rec = made
             if np.ndim(p["history"]) == 1:
                 hist, tgt = hist[0], tgt[0]

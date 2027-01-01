@@ -278,7 +278,9 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
     """Up to ``per_family`` copies per family (0: every parent; ``window_id``
     order), at most one per (parent, family): the parents (the kept public
     windows) in :func:`~.lane_d_aug.parent_rank` order, a parent the family
-    cannot copy skipped. ``tsmix`` partners are the other parents of the
+    cannot copy skipped (a draw dropped on its TARGET uses up that family's
+    slot, never passing it to a later parent: review P0 follow-up,
+    2027-01-01). ``tsmix`` partners are the other parents of the
     same dataset and channel count. Deterministic in (parents, block hash,
     per_family, families, max_history, levels); a (parent, family) copy is
     the aug guard's copy of that parent under that family (same seed, same
@@ -311,10 +313,16 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
                                 max_history)
             if not T.applies(fam, S, len(pool)):
                 continue
+            ev: list = []
             made = T.make_copy(fam, S, L, np.random.default_rng(_seed(block_hash, pid, fam)),
                                pool, min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
-                               levels=levels)
+                               levels=levels, trace=ev)
             if made is None:
+                if T.dropped(ev):
+                    # review P0 follow-up (2027-01-01): a target-check drop
+                    # uses up this family's slot (never passed to a later
+                    # parent), so the family's parents never depend on a target
+                    got += 1
                 continue
             hist, tgt, _rec = made
             if np.ndim(p["history"]) == 1:
