@@ -389,7 +389,7 @@ entry read-only with
 `nice -n 19 python -P -m cascade.laneb_arch.external_screen --entry <dir>`
 (exit 1 on a rule 1 flag).
 
-## Live windows (owner 2026-12-28)## Live windows (owner 2026-12-28)
+## Live windows (owner 2026-12-28)
 
 Lane B's live windows used lane D's rules unchanged, so few were eligible.
 At snapshot `pool_d-1798437600` a waiting entry had about 150 to 195 of the
