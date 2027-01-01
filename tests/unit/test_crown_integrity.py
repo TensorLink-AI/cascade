@@ -420,3 +420,273 @@ def test_no_enforce_without_a_passed_validation_record():
     assert CI.parse_integrity({"coverage_mode": "shadow"}, "lane_d").coverage_mode == "shadow"
     ok = CI.parse_integrity({"coverage_mode": "enforce", "validation_sha256": "cd" * 32}, "x")
     assert ok.mode_at("coverage", 1) == "enforce"
+
+
+# ── fail closed (go/no-go validation 2027-01-01, failure_probe.json) ───────
+
+# the modules that emit a real-data guard status (record or top level)
+_GUARD_EMITTERS = (("cascade/shared/disguise_real_guard.py", None),
+                   ("cascade/validator/lane_d_real_guard.py", None),
+                   ("cascade/laneb_arch/service.py", ("real_guard", "_guard_stat")))
+
+
+def _emitted_guard_statuses() -> set[str]:
+    """Every literal ``status`` the guard code can emit, read from the
+    SOURCE (dict literals ``{"status": "<x>"}`` and ``status="<x>"``
+    keywords), so a status added later is in this set without editing the
+    test."""
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    out: set[str] = set()
+    for rel, funcs in _GUARD_EMITTERS:
+        tree = ast.parse((root / rel).read_text(encoding="utf-8"))
+        scopes = [tree] if funcs is None else [
+            n for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in funcs]
+        assert scopes, rel
+        for scope in scopes:
+            for n in ast.walk(scope):
+                if isinstance(n, ast.Dict):
+                    for k, v in zip(n.keys, n.values, strict=True):
+                        if isinstance(k, ast.Constant) and k.value == "status" \
+                                and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                            out.add(v.value)
+                elif isinstance(n, ast.keyword) and n.arg == "status" \
+                        and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                    out.add(n.value.value)
+    return out
+
+
+def _judged(lcb=0.01, wb=False):
+    return {"status": "judged", "lcb": lcb, "tau": 0.05, "would_block": wb, "n": 300}
+
+
+def test_real_guard_every_emitted_status_fails_closed():
+    """Bug 1 (FAIL-OPEN): the top-level lane D statuses no_raw_parents /
+    reference_unscored passed under enforce. The disposition is an
+    allow-list: judged decides by its LCB, too_few passes (the guard's own
+    rule; an open owner decision), EVERY other status is INCONCLUSIVE."""
+    emitted = _emitted_guard_statuses()
+    # the scan sees the statuses the code emits today (both lanes)
+    assert {"judged", "too_few", "no_raw_parents", "reference_unscored", "unscored", "error",
+            "not_computed"} <= emitted, emitted
+    assert set(CI.REAL_GUARD_DECIDED) == {"judged", "too_few"}
+    for st in sorted(emitted | {"", "brand_new_status"}):
+        reasons, act = CI.real_guard_problems({"status": st, "would_block": False})
+        if st == "judged":
+            assert act == CI.INCONCLUSIVE          # judged without a finite LCB
+        elif st == "too_few":
+            assert (reasons, act) == ([], CI.PASS)
+        else:
+            assert act == CI.INCONCLUSIVE and reasons, st
+            assert CI.real_guard_problems({"status": st, "would_block": True})[1] == \
+                CI.INCONCLUSIVE, st
+    for rec in (None, {}, {"would_block": False}, {"status": None}, "judged", ["judged"]):
+        assert CI.real_guard_problems(rec)[1] == CI.INCONCLUSIVE, rec
+    assert CI.real_guard_problems(_judged())[1] == CI.PASS
+    assert CI.real_guard_problems(_judged(0.09, True))[1] == CI.BLOCK
+    for bad in (_judged(float("nan")), _judged(None), _judged(float("inf"), True),
+                {**_judged(), "would_block": None}, {**_judged(), "would_block": "yes"}):
+        assert CI.real_guard_problems(bad)[1] == CI.INCONCLUSIVE, bad
+    # through assess under enforce: never a pass, never a block (uncharged)
+    c = _p({"real_guard_mode": "enforce"})
+    for st in sorted(emitted - set(CI.REAL_GUARD_DECIDED) | {"brand_new_status"}):
+        a = CI.assess(c, settlement=1, bar=0.03, passed=True, real_guard={"status": st})
+        assert a["action"] == CI.INCONCLUSIVE and a["checks"]["real_guard"]["status"] == \
+            "fail", st
+    assert CI.assess(c, settlement=1, bar=0.03, passed=True, real_guard=None)["action"] == \
+        CI.INCONCLUSIVE
+    assert CI.assess(c, settlement=1, bar=0.03, passed=True,
+                     real_guard={"status": "too_few"})["action"] == CI.PASS
+    # shadow: would only, never acting
+    s = _p({"real_guard_mode": "shadow"})
+    a = CI.assess(s, settlement=1, bar=0.03, passed=True, real_guard={"status": "no_raw_parents"})
+    assert a["action"] == CI.PASS and a["would"] == CI.INCONCLUSIVE
+
+
+def _lane_d_guard_cfg():
+    from cascade.shared.config.lane_d import parse_lane_d
+
+    return parse_lane_d({"public_weight": 0.5, "disguise_mode": "enforce",
+                         "disguise_real_guard": "shadow",
+                         "integrity": {**VAL, "real_guard_mode": "enforce",
+                                       "inconclusive_cap": 3}})
+
+
+@pytest.mark.parametrize("top", ["no_raw_parents", "reference_unscored", "error",
+                                 "brand_new_status"])
+def test_lane_d_top_level_guard_status_is_a_bench_hold_requeue(monkeypatch, tmp_path, top):
+    """End to end on lane D's own plumbing (integrity_assessments +
+    _integrity_folds): a top-level guard status other than judged is a hold
+    (fold None: the gate signs bench_hold) and a re-queue, uncharged."""
+    import cascade.validator.lane_d as L
+    from cascade.validator import lane_d_real_guard as RG
+
+    cfg = _lane_d_guard_cfg()
+    D, K = "a" * 64, "k" * 64
+    monkeypatch.setattr(RG, "real_guard_records", lambda **k: {"status": top})
+    judged = {"verdicts": [{"digest": D, "cleared": True, "lcb": 0.08}],
+              "cohorts": [{"index": 0, "members": [D], "king_digest": K, "window_ids": []}],
+              "rows": []}
+    state = {"king": {"digest": K}, "entries": {D: {}}}
+    cands = [{"digest": D, "held": False, "house": False}]
+    folds, requeue, blocked = L._integrity_folds(cfg, state, cands, judged,
+                                                 {"_copies": [], "scores": {}}, {}, 0.03, 100,
+                                                 "0x" + "1" * 64, tmp_path / "state.json")
+    assert folds == {D: None} and requeue == {D: 1} and not blocked
+    from cascade.validator import lane_d_disguise as LD
+
+    rec = json.loads((LD.record_dir(tmp_path / "state.json") / "integrity-100.json")
+                     .read_text())["candidates"][D]
+    assert "error" not in rec                       # the guard's own path, not compute_failure
+    assert rec["action"] == CI.INCONCLUSIVE and rec["checks"]["real_guard"]["status"] == "fail"
+    assert rec["applied"].startswith("inconclusive 1/3")
+    # a judged guard that passes stays a pass; one that would block is a block
+    for models, want in (({D: _judged()}, CI.PASS), ({D: _judged(0.09, True)}, CI.BLOCK),
+                         ({}, CI.INCONCLUSIVE)):
+        monkeypatch.setattr(RG, "real_guard_records",
+                            lambda models=models, **k: {"status": "judged", "models": models})
+        folds, requeue, blocked = L._integrity_folds(
+            cfg, state, cands, judged, {"_copies": [], "scores": {}}, {}, 0.03, 100,
+            "0x" + "1" * 64, tmp_path / "state.json")
+        got = CI.BLOCK if D in blocked else (CI.INCONCLUSIVE if D in requeue else CI.PASS)
+        assert got == want, models
+
+
+def test_empty_advantage_record_is_inconclusive_not_a_block():
+    """Bug 2: a non-None but EMPTY advantage record was charged as
+    advantage_action (block). Not computed is INCONCLUSIVE."""
+    c = _p({"advantage_mode": "enforce", "advantage_action": "block"})
+    for adv in ({}, {"source": {}}, {"source": {"max": 0.3}}, {"cluster": {"max": 0.2}},
+                {"source": {"max": None}, "cluster": {"max": None}},
+                {"source": {"max": float("nan")}, "cluster": {"max": 0.1}},
+                {"source": None, "cluster": {"max": 0.1}}, {"source": {"max": "0.3"},
+                                                             "cluster": {"max": 0.1}},
+                # edge_shares of a non-positive point: nothing to decompose
+                {"source": {"point": -0.1, "shares": None, "max": None, "argmax": None},
+                 "cluster": {"point": -0.1, "shares": None, "max": None, "argmax": None}}):
+        a = CI.assess(c, settlement=1, bar=0.03, passed=True, advantage=adv)
+        assert a["action"] == CI.INCONCLUSIVE, adv
+        assert a["checks"]["advantage"]["action"] == CI.INCONCLUSIVE
+        assert CI.advantage_disposition(adv, c)[1] == CI.INCONCLUSIVE
+    # a computed concentration still takes advantage_action
+    assert CI.advantage_disposition(_adv(src=1.2), c)[1] == CI.BLOCK
+    assert CI.advantage_disposition(_adv(), c) == ([], CI.PASS)
+    # lane B applies it as an inconclusive row, uncharged
+    from cascade.laneb_arch.disguise import apply_integrity
+    from cascade.laneb_arch.stats import Verdict
+
+    v = Verdict(True, 0.05, 0.04, 0.02, 0.03, 900, 12, 4000, "", "", 0)
+    out, code = apply_integrity(v, CI.assess(c, settlement=1, bar=0.03, passed=True,
+                                             advantage={}), prior_inconclusive=0, cap=3)
+    assert code == "integrity_inconclusive" and out.target_lcb is None and not out.passed
+
+
+def test_no_mechanism_fails_open_on_an_absent_or_malformed_record():
+    """The audit of every mechanism (same pattern: unknown / absent -> pass)."""
+    c = _p({**ENF, "real_guard_mode": "enforce", "lofo_max_drop_frac": 0.3,
+            "lofo_drop_action": "confirm"})
+    good = {"coverage": _cov(), "exposure_": _exp(),
+            "lofo": _lofo({"a": 0.045, "b": 0.04}, {"a": 0.07, "b": 0.06}),
+            "advantage": _adv(), "real_guard": _judged()}
+    assert CI.assess(c, settlement=1, bar=0.03, passed=True, **good)["action"] == CI.PASS
+    bad = {"exposure_": [{}, {"source": {"max": 0.1}}, {"source": {"max": None, "argmax": "a"},
+                                                        "cluster": {"max": 0.1, "argmax": "x"}},
+                         {"source": {"max": float("nan"), "argmax": "a"},
+                          "cluster": {"max": 0.1, "argmax": "x"}},
+                         CI.exposure([])],                      # no kept copy at all
+           "lofo": [{}, _lofo({}, {}), {"base_lcb": 0.05},
+                    _lofo({"a": float("nan"), "b": 0.04}, {"a": 0.07, "b": 0.06}),
+                    _lofo({"a": 0.045}, {"a": float("nan")}),
+                    {**_lofo({"a": 0.045}, {"a": 0.07}), "base_lcb": None},  # drop on, no base
+                    _lofo({"a": 0.045}, {"a": 0.07}, base=float("nan"))],
+           "coverage": [{}, {"groups": {}}, {"error": "x"}]}
+    for key, recs in bad.items():
+        for r in recs:
+            a = CI.assess(c, settlement=1, bar=0.03, passed=True, **{**good, key: r})
+            assert a["action"] == CI.INCONCLUSIVE, (key, r, a["reasons"])
+    # the confirmation: no finite LCB / point is unavailable, never a charged failure
+    lc = _p({"lofo_mode": "enforce", "confirm_mode": "enforce"})
+    a = CI.assess(lc, settlement=1, bar=0.03, passed=True,
+                  lofo=_lofo({"a": 0.02, "b": 0.05}, {"a": 0.05, "b": 0.06}))
+    assert a["action"] == CI.CONFIRM
+    for conf in ({"groups": 3}, {"lcb": None, "point": 0.06, "groups": 3},
+                 {"lcb": 0.04, "groups": 3}, {"lcb": float("nan"), "point": 0.06, "groups": 3},
+                 {"lcb": 0.04, "point": float("nan"), "groups": 3}):
+        out = CI.confirm_outcome(lc, a, settlement=1, bar=0.03, confirm=conf)
+        assert out["action"] == CI.INCONCLUSIVE and out["confirm"]["status"] == "unavailable", \
+            conf
+    # an absent / unknown action under enforce is inconclusive (both lanes)
+    for act in (None, "", "confirm", "weird"):
+        assert CI.enforced_action(act, enforced=True) == CI.INCONCLUSIVE
+    assert CI.enforced_action(None, enforced=False) == CI.PASS
+    assert CI.enforced_action("confirm", enforced=False) == CI.INCONCLUSIVE
+    for act in (CI.PASS, CI.BLOCK, CI.INCONCLUSIVE):
+        assert CI.enforced_action(act, enforced=True) == act
+    from cascade.laneb_arch.disguise import apply_integrity
+    from cascade.laneb_arch.stats import Verdict
+
+    v = Verdict(True, 0.05, 0.04, 0.02, 0.03, 900, 12, 4000, "", "", 0)
+    for act in (None, "confirm", "weird"):
+        out, code = apply_integrity(v, {"action": act, "reasons": ["x"]},
+                                    prior_inconclusive=0, cap=3)
+        assert code == "integrity_inconclusive" and not out.passed, act
+
+
+def _lane_b_dis(monkeypatch, *, guard_rec, prior=0, cap=3):
+    """A minimal lane B ``_Disguise`` whose guard record is ``guard_rec``
+    (the stat patched), under ``disguise_real_guard = "enforce"``."""
+    from types import SimpleNamespace
+
+    from cascade.laneb_arch import disguise as DR
+    from cascade.laneb_arch import service as S
+
+    d = object.__new__(S._Disguise)
+    cfg = SimpleNamespace(disguise_real_guard="enforce", disguise_real_guard_k=1000,
+                          disguise_real_guard_tau=0.05, disguise_mode="enforce",
+                          public_source="lane_d_cut",
+                          integrity=CI.IntegrityConfig(inconclusive_cap=cap))
+    d.DR, d.key, d.job = DR, "job-1", {"hotkey": "h", "entry_digest": "e" * 64}
+    d.ctx = SimpleNamespace(cfg=cfg)
+    d.wins, d.gwins = ([1], [1]) if guard_rec is not None else ([], [])
+    d.ent_q = d.ref_q = d.gref_q = object()
+    monkeypatch.setattr(S._Disguise, "_guard_stat", lambda self, *a, **k: dict(guard_rec or {}))
+    monkeypatch.setattr(S._Disguise, "_prior_inconclusive", lambda self: prior)
+    return d
+
+
+def test_lane_b_guard_not_judged_is_an_inconclusive_row(monkeypatch):
+    """Lane B's own enforced guard (disguise_real_guard = "enforce"): the
+    same allow-list. not_computed (no raw parents) was a pass; it is an
+    inconclusive row through the #1175 path, the cap-th a block."""
+    from cascade.laneb_arch.stats import Verdict
+
+    v = Verdict(True, 0.05, 0.04, 0.02, 0.03, 900, 12, 4000, "", "", 0)
+    d = _lane_b_dis(monkeypatch, guard_rec=None)                  # no raw parents
+    out = d.real_guard(v)
+    assert d.guard["status"] == "not_computed"
+    assert not out.passed and out.target_lcb is None
+    assert out.inconclusive == "integrity: inconclusive:real_guard"
+    assert d.guard["applied"] == "integrity_inconclusive"
+    d = _lane_b_dis(monkeypatch, guard_rec=None, prior=3, cap=3)  # the cap: a block
+    out = d.real_guard(v)
+    assert not out.passed and "inconclusive_cap" in out.guard_reason
+    for rec, want in (({**_judged(), "status": "judged"}, "pass"),
+                      ({**_judged(0.09, True)}, "block"),
+                      ({"status": "too_few", "would_block": False, "lcb": None}, "pass"),
+                      ({**_judged(float("nan"))}, "inconclusive"),
+                      ({"status": "brand_new_status", "would_block": False}, "inconclusive")):
+        d = _lane_b_dis(monkeypatch, guard_rec=rec)
+        out = d.real_guard(v)
+        got = "pass" if out is v else ("inconclusive" if out.target_lcb is None else "block")
+        assert got == want, rec
+        if want == "block":
+            assert d.guard["blocked"] and "real-data guard: LCB 0.0900" in out.guard_reason
+    # a failing verdict is never touched; shadow never acts
+    f = Verdict(False, 0.01, 0.04, 0.02, 0.03, 900, 12, 4000, "", "", 0)
+    assert _lane_b_dis(monkeypatch, guard_rec=None).real_guard(f) is f
+    d = _lane_b_dis(monkeypatch, guard_rec=None)
+    d.ctx.cfg.disguise_real_guard = "shadow"
+    assert d.real_guard(v) is v

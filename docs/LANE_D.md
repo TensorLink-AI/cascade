@@ -996,7 +996,21 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
     path: `disguise_real_guard = "shadow"` computes it, `real_guard_mode =
     "enforce"` (from `real_guard_from`) makes a clearing verdict's
     `would_block` a BLOCK (a folded gate regression); an unscored guard of an
-    enforced verdict is INCONCLUSIVE; too few clusters is never a block;
+    enforced verdict is INCONCLUSIVE; too few clusters is never a block.
+    **Fail closed (go/no-go 2027-01-01):** the guard's status is read
+    through an allow-list (`crown_integrity.REAL_GUARD_DECIDED`): `judged`
+    decides by its LCB (a judged record without a finite LCB / boolean
+    `would_block` is INCONCLUSIVE), `too_few` passes (an open owner
+    decision), and EVERY other status (`no_raw_parents`,
+    `reference_unscored`, `unscored`, `error`, absent, any later one) is
+    INCONCLUSIVE: a signed `bench_hold` re-queue, uncharged, the
+    `inconclusive_cap`-th a block. The same allow-list reading applies to
+    every mechanism: an absent, empty, key-missing or non-finite exposure /
+    LOFO / advantage record is NOT COMPUTED (INCONCLUSIVE), never a pass and
+    never a charged block (an empty advantage record was charged as
+    `advantage_action` before); a confirmation without a finite LCB / point
+    is unavailable (`confirm_unavailable_action`), not failed; an absent or
+    unknown action under enforce is INCONCLUSIVE;
   - **confirm**: with `confirm_mode` on, every settlement's hidden spec
     carries ONE more seed (`confirm_seed`, `confirm_k` main transforms under
     the HMAC tag `cascade-disguise-confirm/1`), forecast by the eval host in

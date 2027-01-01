@@ -1070,10 +1070,10 @@ def _integrity_folds(cfg, state, candidates, judged, pub, public_scores, crown_b
     for c in fresh:
         dg = c["digest"]
         r = recs.get(dg) or {"error": "not assessed"}
-        act = r.get("action") if not r.get("error") else (
-            CI.INCONCLUSIVE if enforced else CI.PASS)
-        if act == CI.CONFIRM:                      # unresolved: never a pass
-            act = CI.INCONCLUSIVE
+        # an error, an unresolved confirm or an absent / unknown action is
+        # inconclusive under enforce, never a pass (go/no-go 2027-01-01)
+        act = CI.enforced_action(None if r.get("error") else r.get("action"),
+                                 enforced=enforced)
         applied = ""
         if act == CI.INCONCLUSIVE:
             n = int((state["entries"].get(dg) or {}).get("integrity_holds") or 0) + 1
