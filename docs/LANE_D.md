@@ -1295,6 +1295,59 @@ both lanes judge the same way:
 - **What to do.** Build models that generalise rather than memorise public
   benchmark series: a memorised series does not help on a disguised copy.
 
+### Report privacy (owner 2027-01-01; `[lane_d] report_privacy_from_block`, default 0 = off)
+
+From the activation settlement on (reports signed before it are never
+touched), the main validator's published signed report
+(`lane-d/reports/lane_d_report_<b>.json`) carries no hidden-disguise grouping
+and no diagnostic score beyond what public verification needs
+(`cascade/validator/lane_d_privacy.py`). It is applied to the assembled
+report right before signing, after every verdict, gate, court and pay value
+is computed.
+
+- **Opaque copy ids.** A hidden copy's id `aug|<parent>|h<seed>.<j>` becomes
+  `aug|<parent>|hx<16 hex>`: an HMAC-SHA256 of the private salt, the
+  boundary, the boundary block hash and the copy. It is salted per settlement
+  and per copy, so no token links two copies of one transform, or one parent
+  or transform across settlements; every opaque id has one form and length,
+  and copies sit in their parents' order (a signed half holds at most one
+  hidden copy per parent: the eval host's builder). The renaming never
+  reorders a list (refused, fail closed, otherwise), so every number a
+  satellite re-derives is bit-identical. Public-family copies (`tsmix`,
+  `tirex`) keep their names.
+- **Extensions: private by default.** Only the listed extensions reach the
+  report (`PUBLIC_EXTENSIONS`; inside `disguise` the rule, the encoding and
+  the counts: `families` = the public families, `hidden` = `{groups,
+  per_group}`; `disguise_retro` without its per-hidden-group gains). The real
+  per-copy CRPS / MASE behind the encoded rows, the per-hidden-group fields
+  and any extension not on the list go to the private sidecar.
+- **The private sidecar** `<state dir>/lane_d_state_private/lane_d_private_<b>.json`
+  (dir 0700, file 0600, root only, never published): the moved fields, the
+  opaque-to-internal id map and the signed public rows' sha256. Its sha256 is
+  signed in the report (`extensions.report_privacy.sidecar_sha256`). It is
+  written before the report, a re-call at a settled boundary writes the same
+  bytes (an existing file that differs is refused), and it is kept as long as
+  the reports (the validator never deletes either).
+
+What stays verifiable by anyone (a satellite, the public): the signature, the
+signed rows and their sha256, and the replay of every verdict, the gate, the
+court and the pay from the signed rows, exactly as before (the frozen
+checkers 09f19baa / 890fe6d1 / 0445a442 pay these reports as the unredacted
+ones). What the owner or an auditor holding the sidecar verifies:
+
+```
+python -P -m cascade.validator.lane_d_privacy verify --report lane_d_report_<b>.json \
+    --state /root/cascade/lane_d_state.json            # or --sidecar <path>
+# --tokens also re-derives every opaque token (CASCADE_AUG_SALT in the env)
+```
+
+It checks the signed commitment, the id map against the signed copies, and
+re-runs the encoding check (the signed encoded rows are the sidecar's real
+scores encoded) on the sidecar. What a reader can no longer do from the
+report alone: group copies by hidden transform, or read the raw per-copy
+reference and model scores. Each copy's public parent and its encoded score
+per judged model stay signed (they are the consensus rows).
+
 ## Lane D FAQ
 
 **How many entries can one coldkey have?** Lane D has its own caps (shipped

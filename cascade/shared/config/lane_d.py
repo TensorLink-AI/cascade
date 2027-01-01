@@ -350,6 +350,14 @@ class LaneDConfig:
     # extensions["public_draw"]); lane B's lane_d_cut reuses it.
     public_freq_floor: float = 0.0
     public_floor_min_values: int = 0
+    # Owner 2027-01-01 (cascade/validator/lane_d_privacy.py): from this
+    # settlement on, the published signed report carries opaque hidden-copy ids
+    # (salted per settlement and per copy) and only the public extensions; the
+    # real per-copy scores and every diagnostic not needed for public
+    # verification go to a private sidecar whose sha256 is signed. 0 = off
+    # (every report byte for byte as before). Box side (the main validator
+    # signs; satellites never re-derive the redacted fields).
+    report_privacy_from_block: int = 0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -907,6 +915,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
                                           "public_min_values_per_window", lo=0,
                                           hi=10**12),
         **_public_balance(ld),
+        report_privacy_from_block=_int(ld.get("report_privacy_from_block", 0),
+                                       "report_privacy_from_block", lo=0),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,
