@@ -342,7 +342,7 @@ def test_a_low_rank_refactor_u_at_v_is_caught(tmp_path):
                      * 0.01).astype(np.float32) for i in range(4)}
     reg = _registry(tmp_path, {"pub/Low": low}, files)
     side = {}
-    for i, (k, w) in enumerate(low.items()):
+    for i, w in enumerate(low.values()):
         u, sv, vt = np.linalg.svd(w.astype(np.float64), full_matrices=False)
         side[f"f{i}.down"] = (u[:, :32] * sv[:32]).astype(np.float32)     # (256, 32)
         side[f"f{i}.up"] = vt[:32].astype(np.float32)                     # (32, 192)
