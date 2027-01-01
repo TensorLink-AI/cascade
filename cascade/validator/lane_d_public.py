@@ -259,25 +259,175 @@ def series_band(seed: str, row: Mapping, bands, *, min_history: int,
 class _Cell:
     """One draw cell's members as compact columns (:func:`draw_public`)."""
 
-    __slots__ = ("bands", "hs", "lens", "ords")
+    __slots__ = ("bands", "chans", "hs", "lens", "ords")
 
     def __init__(self):
         self.ords = array("q")
         self.lens = array("q")
         self.hs = array("q")
         self.bands = array("B")
+        self.chans = array("q")
 
-    def add(self, ordinal: int, length: int, h: int, band: int) -> None:
+    def add(self, ordinal: int, length: int, h: int, band: int, chans: int = 1) -> None:
         self.ords.append(ordinal)
         self.lens.append(length)
         self.hs.append(h)
         self.bands.append(band)
+        self.chans.append(chans)
+
+
+# ── owner 2027-01-01: the storage-weighted draw (default off) ───────────────
+#
+# ``[lane_d] public_min_values_per_window = V > 0`` replaces step 4 (the picks)
+# of the draw; slots, bands, cells, capacity, the split quota, the cuts and the
+# window ids are the same code. Each series' expected number of drawn windows
+# is its share of its cell's even-split quota (the deployed rule's
+# expectation, ``b = quota * w / capacity``, ``w`` = its slots with
+# ``multi_window``, else 1), capped at its stored size over ``V``:
+#
+#     pi = min(lam * b, w, length * channels / V),  sum(pi) = sum(quota)
+#
+# (``lam >= 1`` re-spreads what the cap removes over the other series; every
+# cap when they cannot hold the quota). So no series is drawn more often than
+# once per ``V`` of its stored values. The drawn series are a systematic
+# sample of ``pi``: series ordered by the top 64 bits of ``H(":order:",
+# ordinal, 0)`` (ties by ordinal), one start ``u = H(":start:", 0, 0) /
+# 2**256``, a series taking as many windows as integers ``u + j`` fall in its
+# stretch of the running sum (the running count capped at ``sum(quota)``); its
+# cuts are rounds ``1 .. k`` of :func:`pick_cut`. The source's ``quota`` is then
+# the drawn count per cell. Plain float64 in a fixed order (numpy cumsum / elementwise only), so any
+# auditor re-derives it from the index alone.
+PUBLIC_DRAW_EXTENSION = "public_draw"
+PUBLIC_DRAW_SCHEMA = "lane-d-public-draw/1"
+STORAGE_RULE = "storage_cap/1"
+
+
+def storage_inclusion(base, ceiling, n: float) -> tuple[np.ndarray, float | None]:
+    """``(pi, lam)``: ``pi = min(lam * base, ceiling)`` summing to ``n``
+    (``base > 0``), solved exactly over the sorted breakpoints; every
+    ``ceiling`` (``lam = None``) when they sum to at most ``n``."""
+    b = np.asarray(base, dtype=np.float64)
+    u = np.asarray(ceiling, dtype=np.float64)
+    if b.size == 0 or float(n) <= 0.0:
+        return np.zeros(b.size), None
+    if float(np.cumsum(u)[-1]) <= float(n):
+        return u.copy(), None
+    t = u / b
+    order = np.argsort(t, kind="stable")
+    t = t[order]
+    run = u[order]
+    np.cumsum(run, out=run)                       # sequential: the same sums as a copy
+    capped = np.empty_like(run)
+    capped[0] = 0.0
+    capped[1:] = run[:-1]
+    del run
+    rest = b[order]
+    np.cumsum(rest[::-1], out=rest[::-1])
+    del order
+    capped -= float(n)
+    capped /= rest                  # -(lam_j): (capped_j - n) / rest_j
+    del rest
+    capped = -capped
+    j = int(np.argmax(capped <= t))
+    lam = float(capped[j])
+    del capped, t
+    return np.minimum(lam * b, u), lam
+
+
+def systematic_hits(pi, keys, ordinals, start: float, most, total: int | None = None
+                    ) -> np.ndarray:
+    """Windows per series of a systematic sample of ``pi`` in ``(keys,
+    ordinals)`` order from ``start`` in ``[0, 1)``, never above ``most`` and
+    (the running count capped at ``total``) never more than ``total`` in all."""
+    order = np.lexsort((np.asarray(ordinals), np.asarray(keys)))
+    run = np.cumsum(np.asarray(pi, dtype=np.float64)[order])
+    hi = np.ceil(run - float(start))
+    if total is not None:
+        hi = np.minimum(hi, float(total))
+    lo = np.concatenate([[0.0], hi[:-1]])
+    out = np.zeros(len(order), dtype=np.int64)
+    out[order] = (hi - lo).astype(np.int64)
+    return np.minimum(out, np.asarray(most, dtype=np.int64))
+
+
+def _storage_picks(cells: dict, caps: dict, quota: dict, *, seed: str, multi: bool,
+                   min_history: int, values_per_window: int):
+    """Step 4 under the storage rule (see above): ``(picks, picked, quota,
+    record)`` in :func:`draw_public`'s shapes. Memory: GiftEvalPretrain has
+    3.2M drawable series, so the cells' columns are moved into lean arrays
+    (int32 / int16 / uint8 where the value fits) and emptied, and every
+    temporary is freed as soon as it is used (the caller drops ``cells``)."""
+    m, v = int(min_history), int(values_per_window)
+    names = sorted(cells)
+    target = int(sum(int(quota.get(k, 0)) for k in names))
+    if not names:
+        return {}, {}, dict(quota), {"rule": STORAGE_RULE, "min_values_per_window": v,
+                                     "target": 0, "drawn": 0, "capped": 0, "lambda": None}
+    n_all = sum(len(cells[k].ords) for k in names)
+    o = np.empty(n_all, dtype=np.int32)
+    L = np.empty(n_all, dtype=np.int64)
+    hw = np.empty(n_all, dtype=np.int32)
+    bid = np.empty(n_all, dtype=np.uint8)
+    w = np.empty(n_all, dtype=np.int64)
+    base = np.empty(n_all, dtype=np.float64)
+    ceiling = np.empty(n_all, dtype=np.float64)
+    cix = np.empty(n_all, dtype=np.int32)
+    at = 0
+    for ci, name in enumerate(names):
+        cell = cells[name]
+        k = len(cell.ords)
+        sl = slice(at, at + k)
+        L[sl] = np.frombuffer(cell.lens, dtype=np.int64)
+        hw[sl] = np.frombuffer(cell.hs, dtype=np.int64)
+        o[sl] = np.frombuffer(cell.ords, dtype=np.int64)
+        bid[sl] = np.frombuffer(cell.bands, dtype=np.uint8)
+        w[sl] = np.maximum(0, (L[sl] - m) // hw[sl]) if multi else 1
+        base[sl] = float(quota.get(name, 0)) * w[sl].astype(np.float64) \
+            / float(max(1, int(caps[name])))
+        size = L[sl].astype(np.float64) * np.maximum(1, np.frombuffer(cell.chans,
+                                                                      dtype=np.int64))
+        ceiling[sl] = np.minimum(w[sl].astype(np.float64), size / float(v))
+        cix[sl] = ci
+        for col in ("ords", "lens", "hs", "bands", "chans"):
+            setattr(cell, col, array(getattr(cell, col).typecode))
+        at += k
+    live = base > 0.0
+    lam = None
+    if live.all():
+        pi, lam = storage_inclusion(base, ceiling, target)
+    else:
+        pi = np.zeros(n_all)
+        if live.any():
+            got, lam = storage_inclusion(base[live], ceiling[live], target)
+            pi[live] = got
+            del got
+    capped = int(np.sum((ceiling < w) & (pi >= ceiling) & live))
+    del base, ceiling, live
+    keys = np.fromiter((_hint(seed, "order", int(x), 0) >> 192 for x in o),
+                       dtype=np.uint64, count=n_all)
+    start = _hint(seed, "start", 0, 0) / float(2 ** 256)
+    hits = systematic_hits(pi, keys, o, start, w, total=target)
+    del keys, pi, w
+    picks: dict[int, list[int]] = {}
+    picked: dict[int, tuple[int, int]] = {}
+    drawn = np.zeros(len(names), dtype=np.int64)
+    for i in np.flatnonzero(hits):
+        oi, Li, hi_ = int(o[i]), int(L[i]), int(hw[i])
+        for r in range(1, int(hits[i]) + 1):
+            picks.setdefault(oi, []).append(
+                pick_cut(seed, oi, r, Li, hi_, m, multi, picks.get(oi, [])))
+        picked[oi] = (hi_, int(bid[i]))
+        drawn[int(cix[i])] += int(hits[i])
+    got_quota = {name: int(drawn[ci]) for ci, name in enumerate(names)}
+    return picks, picked, got_quota, {"rule": STORAGE_RULE, "min_values_per_window": v,
+                                      "target": target, "drawn": int(hits.sum()),
+                                      "capped": capped, "lambda": lam}
 
 
 def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: int,
                 n_windows: int = PUBLIC_WINDOWS_PER_SOURCE,
                 min_history: int = PUBLIC_MIN_HISTORY, bands=None,
-                max_horizon: int = 2048) -> dict:
+                max_horizon: int = 2048, min_values_per_window: int = 0) -> dict:
     """The settlement's public draw for ``source`` from its index at
     ``index_dir`` (two streaming passes: cells, then the drawn rows). Plain
     JSON; ``windows`` sorted by ``window_id``.
@@ -285,7 +435,12 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
     ``bands`` (owner 2026-11-27; ``None`` = every window at ``horizon``):
     each series first draws its band (:func:`series_band`); its slots,
     capacity and cuts then use that band's ``h`` (the record's ``horizon``
-    stays ``[lane_d] horizon``; each window carries its ``h`` and ``band``)."""
+    stays ``[lane_d] horizon``; each window carries its ``h`` and ``band``).
+
+    ``min_values_per_window`` (owner 2027-01-01, ``[lane_d]
+    public_min_values_per_window``; 0 = off, the draw byte for byte as
+    before): the storage-weighted picks (:func:`_storage_picks`); the draw
+    then also carries ``storage`` (the rule as applied, never signed)."""
     spec = PUBLIC_SOURCES[source]
     manifest = load_manifest(index_dir)
     if manifest["source"] != source:
@@ -319,14 +474,20 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
                 band_ids[band] = len(band_names)
                 band_names.append(band)
             cell.add(int(row["ordinal"]), int(row["length"]), int(hw),
-                     0 if band is None else band_ids[band])
+                     0 if band is None else band_ids[band],
+                     int(row.get("n_channels", 1) or 1))
 
     caps = {c: (sum(series_slots(L, hw, m) for L, hw in zip(cell.lens, cell.hs, strict=True))
                 if multi else len(cell.ords)) for c, cell in cells.items()}
     quota = split_quota(caps, int(n_windows))
     picks: dict[int, list[int]] = {}
     picked: dict[int, tuple[int, int]] = {}       # ordinal -> (h, band id)
-    for name in sorted(cells):
+    storage = None
+    if int(min_values_per_window) > 0:
+        picks, picked, quota, storage = _storage_picks(
+            cells, caps, quota, seed=seed, multi=multi, min_history=m,
+            values_per_window=int(min_values_per_window))
+    for name in (sorted(cells) if storage is None else ()):
         cell = cells[name]
         remaining, r = int(quota.get(name, 0)), 1
         while remaining > 0:
@@ -368,7 +529,21 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
             "quota": dict(sorted(quota.items())), "windows": windows,
             # owner 2026-11-30: the source's size, the keep rule's weight
             # (every index row; never part of the signed draw record)
-            "n_series": n_series}
+            "n_series": n_series,
+            **({"storage": storage} if storage is not None else {})}
+
+
+def draw_rule_record(draws: list[dict]) -> dict | None:
+    """The storage rule as applied, for the report's ``extensions``
+    (:data:`PUBLIC_DRAW_EXTENSION`; plain JSON, never consensus), or
+    ``None`` when no draw used it."""
+    got = {str(d["source"]): dict(d["storage"]) for d in draws if d.get("storage")}
+    if not got:
+        return None
+    vs = sorted({int(r["min_values_per_window"]) for r in got.values()})
+    return {"schema": PUBLIC_DRAW_SCHEMA, "rule": STORAGE_RULE,
+            "min_values_per_window": vs[0] if len(vs) == 1 else vs,
+            "sources": dict(sorted(got.items()))}
 
 
 def public_record(draws: list[dict], dropped: Mapping[str, list[dict]] | None = None) -> dict:
@@ -585,7 +760,9 @@ def score_public_windows(windows: list[dict], forecasts: Mapping[str, Mapping]) 
     return out
 
 
-__all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_KEEP_EXTENSION",
+__all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_DRAW_EXTENSION",
+           "PUBLIC_DRAW_SCHEMA", "PUBLIC_KEEP_EXTENSION", "STORAGE_RULE",
+           "draw_rule_record", "storage_inclusion", "systematic_hits",
            "PUBLIC_KEEP_SCHEMA", "PUBLIC_KEEP_TOTAL", "PUBLIC_MAX_HISTORY",
            "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
            "PUBLIC_SEED_TAG", "PUBLIC_WINDOWS_PER_SOURCE", "build_window", "cell_of",

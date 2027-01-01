@@ -40,6 +40,25 @@ Inputs: the index (W6p), `source`, the boundary block hash, `horizon` =
 Window id `"<source>:<series_id>:<cut>:h<h>"`; the history is everything
 before the cut (≤ 131072 points), the target the next `h` points.
 
+**Storage-weighted picks** (owner 2027-01-01; `[lane_d]
+public_min_values_per_window = V`, 0 = off and step 4 as above). Steps 1-3
+and the cuts are unchanged; step 4 becomes, over every drawable series
+(cells in key order, each by ordinal), with `w` = its slots under
+`multi_window` else 1 and `b = quota(cell) * w / capacity(cell)`:
+
+- `pi = min(lam * b, w, L * C / V)` (`C` = `n_channels`, at least 1), `lam`
+  solved so `sum(pi) = sum(quota)` (every cap when they sum to less);
+- series ordered by the top 64 bits of `H("order", ordinal, 0)` (ties by
+  ordinal); `u = H("start", 0, 0) / 2**256`; a series takes
+  `ceil(S_i - u) - ceil(S_{i-1} - u)` windows (`S` the running sum of `pi`
+  in that order, at most `w`; the running count `ceil(S_i - u)` capped at
+  `sum(quota)`), its cuts rounds `1 .. k` of the step-4 cut rule;
+- `quota` (the report field) = the drawn count per cell; the draw logs
+  `{rule: "storage_cap/1", min_values_per_window, target, drawn, capped,
+  lambda}` (report `extensions.public_draw`, `lane-d-public-draw/1`).
+
+Tests: `tests/accept/w_hz/test_lane_d_public_storage.py`.
+
 ## Reading and scoring
 
 - `read_public_windows(draw, index_dir=, data_root=, block_hash=,

@@ -329,6 +329,16 @@ class LaneDConfig:
     # never an overlay (netconfig_bounds.RELEASE_ONLY_KEYS), left out of the
     # judge request.
     state_prune_from_block: int = 0
+    # Owner 2027-01-01: the public draw weighted by storage
+    # (cascade/validator/lane_d_public.py, _storage_picks): no public series is
+    # drawn more often than once per this many of its stored values (length x
+    # channels), so a bank of B values covers at most B / this many of the
+    # drawn windows. 0 = off (the even split, byte for byte). Box side: the
+    # eval hosts read the draw the box sends, and a satellite does not
+    # re-derive the public windows; the report's signed shape is unchanged
+    # (the rule is logged in extensions["public_draw"]). Lane B's
+    # public_source = "lane_d_cut" reuses this draw.
+    public_min_values_per_window: int = 0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -859,6 +869,9 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         integrity=_integrity(ld),
         state_prune_from_block=_int(ld.get("state_prune_from_block", 0),
                                     "state_prune_from_block", lo=0),
+        public_min_values_per_window=_int(ld.get("public_min_values_per_window", 0),
+                                          "public_min_values_per_window", lo=0,
+                                          hi=10**12),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

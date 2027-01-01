@@ -105,3 +105,14 @@ tests/unit/test_confirm_additional.py
 # Owner 2027-01-01 (leak fix): no hidden label enters a signed report field or
 # status/lane_d.json after an enforced integrity action (lane D)
 cascade/validator/lane_d_status.py
+# Owner 2027-01-01: the storage-weighted public draw ([lane_d]
+# public_min_values_per_window, default off; lane B's lane_d_cut reuses it);
+# every satellite checker re-derives the settlement unchanged
+tests/accept/w_hz/test_lane_d_public_storage.py
+cascade/validator/lane_d_public.py
+cascade/validator/lane_d.py
+cascade/audit/lane_d.py
+cascade/shared/config/lane_d.py
+cascade/shared/netconfig_bounds.py
+docs/LANE_D.md
+tests/accept/w5k/README.md

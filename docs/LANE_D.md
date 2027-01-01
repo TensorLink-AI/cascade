@@ -354,7 +354,19 @@ sources in proportion to their number of series (4664 / 336 on the indexes
 of 2026-11-30); a source that cannot fill its share is filled from the
 other. The windows left out are listed as drops with reason
 `public_cell_balance`, and the report states the rule under
-`extensions.public_keep`. Each window's score ratio is clamped to [0.5, 2]
+`extensions.public_keep`.
+
+*Storage-weighted draw (owner 2027-01-01, off by default).* With
+`[lane_d] public_min_values_per_window = V > 0` the draw's picks weigh each
+series by its stored size: a series' expected number of drawn windows is its
+share of its cell's even-split quota, capped at `length x channels / V`, and
+the quota the cap frees is spread over the other series in proportion to
+their share. No public series is then drawn more often than once per `V` of
+its stored values. Cells, capacities, bands, cuts, window ids, the keep rule
+and the signed report's shape are unchanged; the report's `quota` is the
+drawn count per cell and the rule is logged under `extensions.public_draw`.
+The key is box-local (never an overlay): the eval hosts read the draw the
+box sends, and lane B's `public_source = "lane_d_cut"` reuses it. Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
