@@ -71,10 +71,7 @@ class HardenParams:
     block: int = 32                # extension block
     block_tol: float = 0.5         # a block's scaled distance to keep extending
     min_run: int = 64              # a counted run's length (values)
-    # a counted run's scaled distance (and never above rule 1's max_rel_l2):
-    # a key only survives small perturbations, so a real run is close; a
-    # chance fit of a smooth registry row is not
-    run_max_d: float = 0.1
+    run_max_d: float = 0.1         # a counted run's scaled distance (<= rule 1's max_rel_l2)
     max_seeds: int = 2_000_000     # candidate key hits verified per entry
     spectral_exact: float = 0.004  # whole-tensor singular values + norm (rule 1 "rotated")
     pair_max: int = 20_000         # two-term checks per entry

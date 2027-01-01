@@ -1032,12 +1032,13 @@ def run_job(req: Path, out: Path, *, code_root: Path) -> dict:
                 # the verifier runs no miner code: its crash / timeout is ours
                 raise SandboxInfraError(f"verifier {e.code}: {e.detail}") from e
             reply["verify"] = vs.report
-            if vs.ready_arrays and (spec.get("verify") or {}).get("materialise"):
+            mat = getattr(vs, "ready_arrays", None)
+            if mat and (spec.get("verify") or {}).get("materialise"):
                 # external-screen hardening (default off): the trusted
                 # verifier's materialised state, screened on the box
                 from .materialise import write_safetensors
 
-                n = write_safetensors(out / MATERIALISED_FILE, vs.ready_arrays)
+                n = write_safetensors(out / MATERIALISED_FILE, mat)
                 reply["verify"].setdefault("materialised", {})["bytes"] = int(n)
             vs.close()
     except SandboxInfraError as e:
