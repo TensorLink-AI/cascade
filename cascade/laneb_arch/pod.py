@@ -511,8 +511,13 @@ class Transport:
                     out = self._run(self._ssh_argv(cmd), stdout=fh, stderr=subprocess.PIPE,
                                     timeout=t)
                 if out.returncode != 0:
+                    # 2027-01-01 dry judge: a box-side ssh killed by a signal
+                    # (negative rc: the OOM killer, an operator's kill) lost
+                    # the chunk, not the pod's file; it is resumed like a
+                    # dropped link (rc 255), never ends the attempt
                     err = PodInfraError(f"pull: {name} rc={out.returncode}",
-                                        kind="conn" if out.returncode == 255 else None)
+                                        kind="conn" if out.returncode == 255
+                                        or out.returncode < 0 else None)
             except (OSError, subprocess.TimeoutExpired) as e:
                 err = PodInfraError(f"pull: {type(e).__name__}", kind=_kind(e))
             got = (part.stat().st_size if part.exists() else 0) - have

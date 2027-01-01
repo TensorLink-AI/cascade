@@ -698,6 +698,13 @@ def _check_public(report: dict) -> None:
                                     "window ids not unique and sorted")
         spans: dict[str, list[tuple[int, int]]] = {}
         drawn = {w["window_id"]: w for w in s["windows"] if not _is_copy(w["window_id"])}
+        forms = {("hx" if _OPAQUE_COPY.fullmatch(f) else "h") for f in
+                 (str(x).rsplit("|", 1)[-1] for x in ids if _is_copy(x))
+                 if _OPAQUE_COPY.fullmatch(f) or _HIDDEN_LABEL.fullmatch(f)}
+        if len(forms) > 1:
+            # owner 2027-01-01: a report is either opaque or labelled, never both
+            raise ReportSchemaError("bad_value", _join(at, "windows"),
+                                    "hidden copies mix h<seed>.<j> and hx<16 hex> ids")
         for j, w in enumerate(s["windows"]):
             wat = _join(_join(at, "windows"), j)
             if _is_copy(w["window_id"]):
@@ -740,6 +747,8 @@ def _check_public(report: dict) -> None:
 
 
 _COPY_FAMILIES = ("tsmix", "tirex", "mvmix")
+_OPAQUE_COPY = re.compile(r"hx[0-9a-f]{16}")
+_HIDDEN_LABEL = re.compile(r"h\d+\.\d+")
 
 
 def _is_copy(window_id: str) -> bool:
@@ -753,10 +762,14 @@ def _copy_problem(w: dict, drawn: dict) -> str | None:
     from ..shared.disguise import is_hidden
 
     parts = str(w["window_id"]).split("|")
-    # owner 2026-12-29 ~13:00: a hidden copy's family is opaque, h<seed>.<j>
-    if len(parts) != 3 or not (parts[2] in _COPY_FAMILIES or is_hidden(parts[2])) \
+    # owner 2026-12-29 ~13:00: a hidden copy's family is opaque, h<seed>.<j>;
+    # owner 2027-01-01 (lane_d_privacy, from report_privacy_from_block):
+    # hx<16 hex>, salted per settlement and per copy
+    if len(parts) != 3 or not (parts[2] in _COPY_FAMILIES or is_hidden(parts[2])
+                               or _OPAQUE_COPY.fullmatch(parts[2])) \
             or parts[1] not in drawn:
-        return "a copy must be aug|<drawn window id of this source>|<family or h<seed>.<j>>"
+        return ("a copy must be aug|<drawn window id of this source>|<family, h<seed>.<j> "
+                "or hx<16 hex>>")
     parent = drawn[parts[1]]
     if {k: v for k, v in w.items() if k != "window_id"} != \
             {k: v for k, v in parent.items() if k != "window_id"}:

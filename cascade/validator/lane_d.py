@@ -1940,6 +1940,11 @@ def public_draws(cfg, public_indexes, block_hash: str) -> list[dict]:
     v = int(getattr(cfg, "public_min_values_per_window", 0) or 0)
     if v > 0:
         extra["min_values_per_window"] = v
+        # owner 2027-01-01: the balanced storage draw (0 = off: the call as before)
+        floor = float(getattr(cfg, "public_freq_floor", 0.0) or 0.0)
+        if floor > 0.0:
+            extra["freq_floor"] = floor
+            extra["floor_min_values"] = int(getattr(cfg, "public_floor_min_values", 0) or 0)
     return [draw_public(public_indexes[src], source=src, boundary_block_hash=str(block_hash),
                         horizon=int(cfg.horizon), **extra) for src in sorted(public_indexes)]
 
@@ -2514,7 +2519,13 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2027-01-01: the storage-weighted public
                                 # draw (box side; the judge reads the draw the
                                 # box sends)
-                                "public_min_values_per_window"})
+                                "public_min_values_per_window",
+                                # owner 2027-01-01: the balanced storage draw
+                                # (box side, the same reason)
+                                "public_freq_floor", "public_floor_min_values",
+                                # owner 2027-01-01: the report privacy step (box
+                                # side, lane_d_privacy; the judge never reads it)
+                                "report_privacy_from_block"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -3172,6 +3183,22 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         # rev6.18 B7: the scoring host, signed; the audit checks its env is
         # qualified at this boundary.
         report["host"] = host
+    sidecar = None
+    if getattr(cfg, "report_privacy_from_block", 0):
+        # owner 2027-01-01 (default off): from the activation boundary the
+        # published report carries opaque hidden-copy ids and only the
+        # public extensions; the rest goes to the private sidecar whose
+        # sha256 is signed (lane_d_privacy). After every signed value is
+        # computed, so none moves; never a report signed before the boundary.
+        from .lane_d_privacy import PrivacyError, privacy_active, privatize
+
+        if privacy_active(cfg, boundary):
+            try:
+                report, sidecar = privatize(report, boundary=boundary,
+                                            block_hash=boundary_block_hash)
+            except PrivacyError as e:
+                # fail closed (infrastructure: retried; nothing signed or written)
+                raise LaneDPublicError("public_missing", str(e)) from None
     report = sign_report(report, signer)
     # Fail closed: a report outside lane-d-report/1 is never returned, and
     # neither the report file nor the state is written (ReportSchemaError
@@ -3179,6 +3206,12 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # ``signature`` are required fields.
     validate_report(report)
     body_sha = report_digest(report)
+    if sidecar is not None:
+        # the private sidecar lands before the report that commits to it (on
+        # a recovery too: deterministic, an existing file must be identical)
+        from .lane_d_privacy import save_sidecar
+
+        save_sidecar(state_path, boundary, sidecar)
     if persisted is None:
         # W3b6b: the bound records' bytes land before the report that binds them.
         _save_bench_rows(state_path, bench_texts)

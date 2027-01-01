@@ -274,6 +274,15 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     # overlay would reach followers whose loaders do not know the key
     ("lane_d", "public_min_values_per_window"): "the public draw rule is box-local, never an "
                                                 "overlay",
+    # owner 2027-01-01: the balanced storage draw (same reason)
+    ("lane_d", "public_freq_floor"): "the public draw rule is box-local, never an overlay",
+    ("lane_d", "public_floor_min_values"): "the public draw rule is box-local, never an "
+                                           "overlay",
+    # owner 2027-01-01: the report privacy step is the main validator's (it
+    # signs; the redacted fields are never consensus); an overlay would reach
+    # followers whose loaders do not know the key
+    ("lane_d", "report_privacy_from_block"): "the report privacy step is box-local, never an "
+                                             "overlay",
 }
 
 # Eval DATA keys (owner 2026-11-24: what data a lane is judged on is
