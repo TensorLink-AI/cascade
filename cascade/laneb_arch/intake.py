@@ -506,8 +506,15 @@ class ArchIntake:
         Owner 2026-12-26: an entry with a VOIDED verdict (``job["voided"]``:
         the king it lost to was vacated as derived from its private entry,
         :func:`.crown.void_victim`) is reopened as well, unless a verdict
-        folded after the void (``folded_at > voided_at``) closes it again."""
+        folded after the void (``folded_at > voided_at``) closes it again.
+
+        Incident 2027-01-01 (#1163): an entry closed ``refused`` whose
+        refusal the ledger reopened as OUR fault (``job["reopened"]``,
+        :meth:`.jobs.Ledger.reopen_marker_refusals`) is reopened, unless the
+        ledger holds another final verdict for it."""
         crowned = {str(d) for d in crowned}
+        ours = {str(j["entry_digest"]) for j in arch_jobs.values()
+                if not j.get("role") and j.get("reopened")}
         final: dict[str, str] = {}
         pending: set[str] = set()
         # owner 2026-12-26: an entry whose verdict against a king was voided
@@ -543,22 +550,27 @@ class ArchIntake:
                 out.append(d)
         for d in sorted(pending - set(final)):
             self.reopen(d)
+        for d in sorted(ours - set(final)):
+            self.reopen(d, reason="refused")
         return out
 
-    def reopen(self, digest: str) -> bool:
-        """``closed`` (reason ``judged``) -> ``revealed`` for an entry whose
-        only folded verdicts are uncrowned passes (:meth:`sync_from_ledger`).
-        Anything else is left as it is. Returns whether it reopened."""
+    def reopen(self, digest: str, *, reason: str = "judged") -> bool:
+        """``closed`` (reason ``reason``) -> ``revealed``: an entry whose
+        only folded verdicts are uncrowned passes (``judged``), or whose
+        refusal was reopened as ours (``refused``, incident 2027-01-01)
+        (:meth:`sync_from_ledger`). Anything else is left as it is. Returns
+        whether it reopened."""
         with self._lock:
             rec = self._entries.get(digest)
-            if (rec is None or rec["state"] != CLOSED or rec.get("closed_reason") != "judged"
+            if (rec is None or rec["state"] != CLOSED or rec.get("closed_reason") != reason
                     or not rec.get("reveal_ts")):
                 return False
             before = copy.deepcopy(self._entries)
             rec.update(state=REVEALED, closed_reason=None)
             self._commit(before)
-        log.warning("laneb_arch_intake reopened %s (an uncrowned pass is not a final verdict)",
-                    digest[:12])
+        why = ("its refusal was ours (#1163 cache marker), re-judged" if reason == "refused"
+               else "an uncrowned pass is not a final verdict")
+        log.warning("laneb_arch_intake reopened %s (%s)", digest[:12], why)
         return True
 
     def revealed_entries(self, cache_dir) -> list:

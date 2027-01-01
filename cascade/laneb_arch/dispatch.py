@@ -1115,20 +1115,48 @@ def _reply_complete(sd: Path, spec: Mapping) -> bool:
     return True
 
 
+# the LEGACY in-dir marker (#1163): never written again, removed on sight
 ENTRY_USED = ".laneb_last_used"
+# incident 2027-01-01: the box's cache markers live BESIDE the entry dirs,
+# never inside one (an in-dir file is an unlisted file to check_entry:
+# 15 entries were refused files_mismatch). ``<root>/.used/<digest>`` is the
+# LRU mark, ``<root>/.intact/<digest>`` a verified retro king copy.
+USED_DIR = ".used"
+INTACT_DIR = ".intact"
+LEGACY_INTACT = ".laneb_intact"
+
+
+def _sidecar(d: Path, kind: str) -> Path:
+    return Path(d).parent / kind / Path(d).name
+
+
+def _drop_legacy_marker(d: Path, name: str) -> bool:
+    """Remove a legacy in-dir marker; True when there was one."""
+    f = Path(d) / name
+    try:
+        if f.is_file() and not f.is_symlink():
+            f.unlink()
+            return True
+    except OSError:
+        pass
+    return False
 
 
 def _touch_used(d: Path) -> None:
-    """Audit 1163 LOW: the entries cache's LRU is by LAST USE (this file's
-    mtime, touched each time the dispatcher uses the entry)."""
+    """Audit 1163 LOW: the entries cache's LRU is by LAST USE (the sidecar
+    ``<root>/.used/<digest>``'s mtime, touched each time the dispatcher uses
+    the entry). Never a file inside the entry dir: a legacy one is removed."""
+    _drop_legacy_marker(d, ENTRY_USED)
     with contextlib.suppress(OSError):
-        (Path(d) / ENTRY_USED).touch()
+        f = _sidecar(d, USED_DIR)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.touch()
 
 
 def _last_used(d: Path) -> float:
-    f = Path(d) / ENTRY_USED
-    with contextlib.suppress(OSError):
-        return f.stat().st_mtime
+    for f in (_sidecar(d, USED_DIR), Path(d) / ENTRY_USED):
+        with contextlib.suppress(OSError):
+            return f.stat().st_mtime
     with contextlib.suppress(OSError):
         return Path(d).stat().st_mtime
     return 0.0
@@ -1176,18 +1204,22 @@ def _drop_unverified_entries(root: Path) -> None:
     if not Path(root).is_dir():
         return
     for sub in Path(root).iterdir():
-        if not sub.is_dir() or ".part" in sub.name:
+        if not sub.is_dir() or ".part" in sub.name or sub.name.startswith("."):
             continue
-        mark = sub / ".laneb_intact"
+        mark = _sidecar(sub, INTACT_DIR)
+        legacy = _drop_legacy_marker(sub, LEGACY_INTACT)    # 2027-01-01: out of the dir
         if mark.is_file():
             continue
-        if _entry_intact(sub, sub.name):
+        if legacy or _entry_intact(sub, sub.name):
             with contextlib.suppress(OSError):
+                mark.parent.mkdir(parents=True, exist_ok=True)
                 mark.write_text("1", encoding="ascii")
         else:
             log.warning("lane B arch: retro king copy %s failed its manifest; fetched again",
                         sub.name[:16])
             shutil.rmtree(sub, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                mark.unlink()
 
 
 def _saved_attempt(d: Path, reply_schema: str) -> tuple[int, list[dict]] | None:
@@ -1447,6 +1479,7 @@ class Dispatcher:
                 if j["status"] == "running":
                     j["status"] = "failed"        # the run died with the process: infra
                     j["error"] = "internal: validator restarted mid-job"
+            self.reopen_marker_refusals(st)         # incident 2027-01-01 (#1163)
             paused = self._pause_abandon(st)
             n = terminate_leftovers(st, self.provider, self.access.v._persist_lane_b,
                                     spare_retro=False)
@@ -1456,6 +1489,25 @@ class Dispatcher:
             log.warning("lane B arch: judging_paused: no job is planned and nothing is "
                         "crowned; %d open job(s) abandoned as infra at startup", len(paused))
         return n
+
+    def reopen_marker_refusals(self, st) -> list[str]:
+        """Incident 2027-01-01 (#1163), at startup (caller holds the lock):
+        every entry refused ``files_mismatch`` by the box's own in-dir cache
+        marker is reopened as OUR fault (:meth:`.jobs.Ledger.reopen_marker_refusals`:
+        abandoned, uncharged, no entry fault; the intake reopens the entry
+        and it gets a fresh job at the next boundary). Persisted at once;
+        each key is logged. Idempotent."""
+        from .jobs import Ledger
+
+        out = Ledger(st).reopen_marker_refusals()
+        if out:
+            self.v._persist_lane_b()
+        for k in out:
+            emit("dispatch", "info", k, reason="marker_refusal_reopened")
+            log.warning("lane B arch: reopened %s (refused files_mismatch by the box's own "
+                        "#1163 cache marker: ours, uncharged, re-judged at the next boundary)",
+                        k)
+        return out
 
     @property
     def paused(self) -> bool:
@@ -2438,8 +2490,9 @@ class Dispatcher:
                     keep.add(str(win.rebased_pointer))
         dirs = []
         for d in root.iterdir():
-            # audit 1163 LOW: never a download in flight (``<digest>.part``)
-            if not d.is_dir() or ".part" in d.name:
+            # audit 1163 LOW: never a download in flight (``<digest>.part``);
+            # 2027-01-01: never the markers' own sidecar dirs (``.used``)
+            if not d.is_dir() or ".part" in d.name or d.name.startswith("."):
                 continue
             size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
             dirs.append((_last_used(d), d, size))
@@ -2450,6 +2503,8 @@ class Dispatcher:
             if d.name in keep:
                 continue
             shutil.rmtree(d, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                _sidecar(d, USED_DIR).unlink()
             total -= size
             log.warning("lane B arch: entries cache over budget: removed %s (%.2f GiB)",
                         d.name[:16], size / 2 ** 30)

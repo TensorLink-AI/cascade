@@ -65,6 +65,31 @@ class LedgerError(RuntimeError):
     pass
 
 
+# incident 2027-01-01 (#1163, :meth:`Ledger.reopen_marker_refusals`): the
+# first settlement of rel0101a, the first release whose entries-cache LRU
+# marker was written INTO each entry dir; the reopened job's ``reopened`` mark
+MARKER_REFUSALS_FROM = 9845100
+MARKER_REOPEN = "laneb_marker_1163"
+_MISMATCH = re.compile(r"unlisted (\[.*?\]) missing (\[.*?\])\Z")
+
+
+def marker_only_mismatch(detail: str) -> bool:
+    """True when a ``files_mismatch`` detail (:func:`.artifact.check_entry`)
+    names only box cache markers as unlisted and nothing as missing."""
+    import ast
+
+    from .artifact import BOX_MARKERS
+
+    m = _MISMATCH.fullmatch(str(detail).strip())
+    if m is None:
+        return False
+    try:
+        unlisted, missing = ast.literal_eval(m.group(1)), ast.literal_eval(m.group(2))
+    except (ValueError, SyntaxError):
+        return False
+    return bool(unlisted) and not missing and set(unlisted) <= BOX_MARKERS
+
+
 def defence_key(settlement: int, king_digest: str, lane_d_digest: str) -> str:
     return job_key(settlement, king_digest, lane_d_digest) + ":" + DEFENCE
 
@@ -187,11 +212,52 @@ class Ledger:
             out.append(k)
         return out
 
-    def refuse(self, key: str, code: str) -> None:
+    def refuse(self, key: str, code: str, *, detail: str = "") -> None:
+        """A miner-fault refusal. ``detail`` (the refusal's own detail, e.g.
+        which files were unlisted) is kept on the job from 2027-01-01 on
+        (incident #1163: a refusal must say why, so a wrong one can be
+        found and reopened in code)."""
         job = self._job(key)
         if job["status"] in TERMINAL or job["status"] == "judged":
             raise LedgerError(f"{key}: refuse on a {job['status']} job")
         job.update(status="refused", error=str(code), stage="")
+        job["detail"] = str(detail)[:300]
+
+    def reopen_marker_refusals(self) -> list[str]:
+        """Incident 2027-01-01 (#1163): the box wrote its entries-cache LRU
+        marker INTO each entry dir, so :func:`.artifact.check_entry` refused
+        every revealed entry ``files_mismatch`` — OUR fault, recorded as the
+        entry's. Every such refusal is turned into an ``abandoned`` job
+        (infra, never judged, never charged, exactly as
+        :meth:`.dispatch.Dispatcher.abandon_stale`): it is then no entry
+        fault (:func:`.service._faulted`, ``recent_fault_hotkeys``), the
+        entry is not done (:meth:`entry_done`) and the intake reopens it
+        (``sync_from_ledger``, the job's ``reopened`` mark), so it gets a
+        fresh job at the next boundary.
+
+        Matched: a challenger job (no role, no lineage record) ``refused``
+        with code ``files_mismatch`` whose stored detail names only the
+        markers as unlisted (nothing missing); a refusal stored WITHOUT a
+        detail (every release before this fix) matches when its settlement
+        is at or after :data:`MARKER_REFUSALS_FROM` (rel0101a's deploy, the
+        first release with the marker). Deterministic and idempotent (a
+        reopened job is no longer refused). Returns the keys."""
+        out = []
+        for k, j in sorted(self.jobs.items()):
+            if j.get("role") or j.get("lineage") or j.get("status") != "refused" \
+                    or str(j.get("error") or "") != "files_mismatch":
+                continue
+            if "detail" in j:
+                if not marker_only_mismatch(str(j.get("detail") or "")):
+                    continue
+            elif int(j.get("settlement") or 0) < MARKER_REFUSALS_FROM:
+                continue
+            j.update(status="abandoned", stage="", refused_error=str(j.get("error") or ""),
+                     error="infra: #1163 entry-cache marker in the entry dir "
+                           "(files_mismatch was ours)",
+                     reopened=MARKER_REOPEN)
+            out.append(k)
+        return out
 
     def bar_faulted(self, key: str, code: str, *, soft: bool = False, detail: str = "",
                     coupling: Mapping | None = None) -> None:
