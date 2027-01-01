@@ -54,17 +54,6 @@ def record_lofo(rec: dict, judged: Mapping, dpub: Mapping, cfg, mode: str, bound
                      boundary, dg[:16], DG.lofo_line(x))
 
 
-def confirm_parents_spec(cfg) -> dict:
-    """Owner 2027-01-01 (#1175 follow-up): the disguise spec's confirmation
-    parents rule beside a confirmation seed (:func:`cascade.shared.
-    crown_integrity.spare_ids`: the draw's SPARE public windows, at most
-    ``confirm_max_parents``). A host without this code ignores it and builds
-    no confirmation copies on spare parents (the box then finds none: the
-    confirmation is unavailable, the verdict untouched)."""
-    return {"confirm_parents": {"rule": CI.CONFIRM_PARENTS_RULE,
-                                "n": int(CI.of(cfg).confirm_max_parents)}}
-
-
 def spare_parents(pub: Mapping, block_hash: str, rule: Mapping | None) -> list[dict]:
     """Owner 2027-01-01 (#1175 follow-up): the confirmation's parents as the
     box derives them from the SIGNED public half alone (the drawn windows,
@@ -119,6 +108,32 @@ def spare_windows(draws: Sequence[Mapping], kept: Sequence[Mapping], rule: Mappi
     windows, _drops = _cut_public_windows(sub, public_root=public_root, block_hash=block_hash,
                                           max_channels=max_channels, mirror=mirror, keep=None)
     return windows
+
+
+def confirm_of(tabs, rt, pub, dis_in, block_hash, meta, keep) -> dict | None:
+    """:func:`confirm_copies` of a selection whose spec has a confirmation
+    seed (None otherwise, or when the verdict's selection failed)."""
+    spec = (dis_in or {}).get("spec") or {}
+    conf_g = set(HD.confirm_labels(spec.get("hidden")))
+    if not conf_g or keep is None:
+        return None
+    return confirm_copies(tabs, rt, pub, conf_g, block_hash=block_hash,
+                          rule=HD.confirm_parents_of(spec),
+                          verdict_parents={meta[c]["parent"] for v in keep.values() for c in v})
+
+
+def confirm_pub(out: dict, conf: Mapping, dis_in, digests, cfg, bars) -> None:
+    """``out["_confirm"]``: the confirmation's copies in the verdict's own
+    encoded units (box side only; never signed; the verdict's half in
+    ``out`` untouched), or ``out["_confirm_why"]``."""
+    from .lane_d_disguise import _pub_of, floor_digest
+    from .lane_d_public import KEEP_DROP, public_record
+
+    if conf.get("copies"):
+        out["_confirm"] = _pub_of(conf["pub"], dis_in, conf["copies"], digests, KEEP_DROP,
+                                  public_record, ref=floor_digest(cfg), bars=bars)
+    elif conf.get("why"):
+        out["_confirm_why"] = str(conf["why"])
 
 
 def confirm_copies(tabs: Sequence[Mapping], rt: Mapping, pub: Mapping, conf_g, *,
@@ -445,6 +460,6 @@ def write_integrity_record(state_path, boundary: int, recs: Mapping) -> Path | N
     return path
 
 
-__all__ = ["confirm_copies", "confirm_parents_spec", "coverage_of", "integrity_assessments", "lofo_records",
+__all__ = ["confirm_copies", "confirm_of", "confirm_pub", "coverage_of", "integrity_assessments", "lofo_records",
            "record_coverage", "record_lofo", "spare_parents", "spare_windows",
            "write_integrity_record"]

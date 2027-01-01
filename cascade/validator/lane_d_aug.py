@@ -272,7 +272,8 @@ def aug_scores_entry(forecast_entry, *, parents_of, spec: Mapping, block_hash: s
         if spec.get("schema") == DISGUISE_REQUEST_SCHEMA:
             # owner 2026-12-28 ~23:40: the disguised public half's copies
             # (cascade/validator/lane_d_disguise.py), per family
-            from .lane_d_disguise import build_disguised_windows, confirm_parents_of
+            from ..shared.disguise_hidden import confirm_parents_of
+            from .lane_d_disguise import build_disguised_windows
 
             # #1175 follow-up: the confirmation's spare parents; a failure
             # builds none (not cached: a retry re-reads the same set)

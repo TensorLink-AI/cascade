@@ -199,12 +199,7 @@ def disguise_request(cfg, *, contexts: Sequence[int], block_hash: str | None = N
             "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history",
             "honest": [m.pin()] if m is not None else [], "hidden": hidden,
             **({} if hidden is not None else {"hidden_why": str(why)}),
-            **({} if HD.confirm_seed(hidden) is None else _LI().confirm_parents_spec(cfg))}
-
-
-def confirm_parents_of(spec: Mapping | None) -> dict | None:
-    cp = (spec or {}).get("confirm_parents")
-    return dict(cp) if isinstance(cp, Mapping) else None
+            **HD.confirm_parents_spec(cfg, hidden)}
 
 
 def host_spec(spec: Mapping) -> dict:
@@ -274,10 +269,7 @@ def check_disguise_request(spec) -> dict:
                            or not all(isinstance(g, str) for g in sg)):
         raise ValueError("disguise spec score_groups must be a non-empty list of groups")
     if spec.get("confirm_parents") is not None:
-        # owner 2027-01-01 (#1175 follow-up): the confirmation's spare parents
-        from ..shared.crown_integrity import check_confirm_parents
-
-        check_confirm_parents(spec["confirm_parents"], HD.confirm_seed(spec.get("hidden")))
+        HD.check_confirm_parents(spec)
     if spec.get("real_guard_k") is not None:
         # owner 2026-12-31: the real-data guard's raw parents (lane_d_real_guard)
         from ..shared.disguise_real_guard import check_real_guard_k
@@ -302,8 +294,7 @@ def copy_id(parent_id: str, family: str) -> str:
 def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_family: int,
                             families: Sequence[str], max_history: int,
                             levels: str = "history", hidden: Mapping | None = None,
-                            confirm_parents: Sequence[Mapping] | None = None
-                            ) -> list[dict]:
+                            confirm_parents=None) -> list[dict]:
     """Up to ``per_family`` copies per family (0: every parent; ``window_id``
     order), at most one per (parent, family): the parents (the kept public
     windows) in :func:`~.lane_d_aug.parent_rank` order, a parent the family
@@ -316,8 +307,7 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
     ``levels``). ``hidden`` (owner 2026-12-29 ~13:00, a spec's hidden
     draws): every seed's private copies too (:func:`cascade.shared.
     disguise_hidden.build`: at most one per parent per seed, history levels,
-    a transform not declared history-only refused), id ``aug|<parent>|h<seed>.<j>``.
-    A confirmation seed: on ``confirm_parents`` only (docs/LANE_D.md)."""
+    a transform not declared history-only refused), id ``aug|<parent>|h<seed>.<j>``."""
     fams = D.check_families(families, allow_empty=hidden is not None)
     groups: dict[tuple, list[Mapping]] = {}
     for w in sorted(parents, key=lambda w: str(w["window_id"])):
@@ -368,18 +358,12 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
 
         if levels != "history":
             raise ValueError("hidden disguises need levels=\"history\"")
-        kw = {"copy_id": copy_id, "horizon_of": lambda p: int(np.shape(p["target"])[-1]),
-              "max_history": int(max_history), "min_finite_history": MIN_FINITE_HISTORY,
-              "max_draws": MAX_DRAWS, "dataset_key": dataset_key, "series_id": _series_id,
-              "per_transform": int(per_family)}
-        cs = HD.confirm_seed(hidden)
-        verdict = hidden if cs is None else {
-            **{k: v for k, v in hidden.items() if k != "confirm_seed"},
-            "seeds": HD.verdict_seeds(hidden)}
-        out += HD.build(parents, verdict, **kw)
-        if cs is not None and confirm_parents:
-            conf = {**verdict, "seeds": [s for s in hidden["seeds"] if int(s["index"]) == cs]}
-            out += HD.build(list(confirm_parents), conf, **kw)
+        out += HD.build_split(parents, hidden, confirm_parents, copy_id=copy_id,
+                              horizon_of=lambda p: int(np.shape(p["target"])[-1]),
+                              max_history=int(max_history),
+                              min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
+                              dataset_key=dataset_key, series_id=_series_id,
+                              per_transform=int(per_family))
     out.sort(key=lambda w: w["window_id"])
     return out
 
@@ -437,9 +421,6 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if not groups:
         return None, "no copy group (no public family, no hidden draw)"
     pubs = set(spec_families(cfg, (dis_in or {}).get("spec")))
-    # owner 2027-01-01 (#1175 follow-up): confirmation copies (spare parents)
-    # never enter the verdict's selection; gathered apart (confirm_copies)
-    conf_g = set(HD.confirm_labels(((dis_in or {}).get("spec") or {}).get("hidden")))
     pos = pub["_pos"]
     wins = pub["windows"]
     ids = set(tabs[0])
@@ -476,11 +457,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
                               min_per_family=int(cfg.disguise_min_per_family))
     if stats is not None:
         stats["coverage"] = _LI().coverage_of(meta, bands, by_grp, keep, groups)
-        if conf_g and keep is not None:
-            stats["confirm"] = _LI().confirm_copies(
-                tabs, rt, pub, conf_g, block_hash=block_hash,
-                rule=confirm_parents_of((dis_in or {}).get("spec")),
-                verdict_parents={meta[c]["parent"] for g in groups for c in keep[g]})
+        stats["confirm"] = _LI().confirm_of(tabs, rt, pub, dis_in, block_hash, meta, keep)
     if keep is None:
         counts = {g: len(by_grp.get(g) or ()) for g in groups}
         return None, f"too few copies per group {counts} (< {cfg.disguise_min_per_family})"
@@ -557,13 +534,8 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
                   ref=floor_digest(cfg), bars=bars)
     out["_all_copies"] = copies
     out["_coverage"] = st.get("coverage")      # owner 2027-01-01: crown integrity
-    conf = st.get("confirm") or {}
-    if conf.get("copies"):
-        # the confirmation's copies in the verdict's units (never signed)
-        out["_confirm"] = _pub_of(conf["pub"], dis_in, conf["copies"], digests, KEEP_DROP,
-                                  public_record, ref=floor_digest(cfg), bars=bars)
-    elif conf.get("why"):
-        out["_confirm_why"] = str(conf["why"])
+    if st.get("confirm"):
+        _LI().confirm_pub(out, st["confirm"], dis_in, digests, cfg, bars)
     return out
 
 

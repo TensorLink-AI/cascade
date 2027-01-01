@@ -263,7 +263,6 @@ class _Pod:
 
     def pull(self, local):
         local.mkdir(parents=True, exist_ok=True)
-        rng = np.random.default_rng(1)
         hz = self.spec["horizons"]
 
         def tgt(i):
@@ -275,7 +274,10 @@ class _Pod:
                     (0 if np.ndim(self.hists[i]) == 1 else slice(None))], False
             return np.asarray(got, dtype=np.float64)[..., :hz[i]], k in self.memoriser
 
-        def fc(noise, perfect_on_originals=False):
+        def fc(noise, perfect_on_originals=False, seed=1):
+            # one stream per model (as a real pod: a window's forecast never
+            # depends on how many windows FOLLOW it in the request)
+            rng = np.random.default_rng(seed)
             out = []
             for i in range(self.spec["n"]):
                 t, orig = tgt(i)
@@ -285,8 +287,8 @@ class _Pod:
             return out
 
         bar = fc(0.6)
-        ent = fc(0.6, perfect_on_originals=True) if self.memoriser else fc(0.05)
-        arrays = {"bar_q": pack(bar), "entry_q": pack(ent), "base_q": pack(fc(0.3))}
+        ent = fc(0.6, perfect_on_originals=True, seed=2) if self.memoriser else fc(0.05, seed=2)
+        arrays = {"bar_q": pack(bar), "entry_q": pack(ent), "base_q": pack(fc(0.3, seed=3))}
         reply = {"schema": REPLY_SCHEMA, "job_key": self.spec["job_key"],
                  "ref": {"ok": True, "walls": [1.0]},
                  "entry": {"ok": True, "wall_ratio": 1.2, "worst_batch_ratio": 1.4,
