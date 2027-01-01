@@ -416,7 +416,10 @@ print(json.dumps(out))
 def _satellite(tmp: Path, release: str, chain: dict) -> list[dict]:
     got = subprocess.run(["git", "-C", str(REPO), "cat-file", "-e", f"{release}^{{commit}}"],
                          capture_output=True)
-    assert got.returncode == 0, f"release {release} is not in this clone (fetch full history)"
+    if got.returncode != 0:
+        # the repo's convention (test_lane_d_near_zero_target.py): a shallow CI
+        # checkout has no release history; the box and full clones run it
+        pytest.skip(f"release {release} is not in this clone")
     tree = tmp / f"old-{release}"
     if not tree.exists():
         tree = old_tree(tmp, release)
