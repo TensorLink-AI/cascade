@@ -114,24 +114,6 @@ from .lane_d_aug import (
 log = logging.getLogger("cascade.validator.lane_d_disguise")
 
 
-class _Lazy:
-    """A module imported on first use (owner 2027-01-01: crown integrity and
-    its diagnostics cost a settlement nothing, not even an import, while no
-    ``[lane_d.integrity]`` table is configured: the box heap budget)."""
-
-    def __init__(self, name: str) -> None:
-        self._name = name
-
-    def __getattr__(self, attr):
-        import importlib
-
-        return getattr(importlib.import_module(self._name), attr)
-
-
-CI = _Lazy("cascade.shared.crown_integrity")
-DG = _Lazy("cascade.shared.disguise_diag")
-
-
 def _integrity_table(cfg) -> bool:
     return getattr(cfg, "integrity", None) is not None
 
@@ -433,8 +415,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     pos = pub["_pos"]
     # the confirmation's parents: a reserved share of the kept public windows
     # (block-hash rank), never a verdict copy's parent (disjoint)
-    reserved = _LI().confirm_parents(pub, block_hash, share=CI.of(cfg).confirm_share) \
-        if conf_g else set()
+    reserved = _LI().confirm_parents(pub, block_hash, cfg) if conf_g else set()
     wins = pub["windows"]
     ids = set(tabs[0])
     for t in tabs[1:]:
@@ -2075,10 +2056,7 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             dpub["_coverage"] = st.get("coverage")
         rec["copies"] = dict(dpub.get("disguise") or {})
         if dpub.get("_coverage"):
-            # owner 2027-01-01: the settlement's copy coverage (record only)
-            rec["coverage"] = _plain(dict(dpub["_coverage"]))
-            log.info("lane_d_disguise_coverage mode=%s boundary=%s %s", mode, boundary,
-                     DG.coverage_line(rec["coverage"]))
+            _LI().record_coverage(rec, dpub, mode, boundary)   # owner 2027-01-01
         faults = {d: n for d, n in (dpub.get("_blamed") or {}).items() if n}
         if faults:
             # owner review 2026-12-29: a bar's unscored copies count as its
@@ -2104,19 +2082,9 @@ def settlement_step(*, cfg, state: dict, boundary: int, block_hash, judged: Mapp
             # owner 2026-12-29 ~13:00: the rule's bar is disguise_margin
             rec["verdicts"] = _plain(shadow_verdicts(judged=judged, dpub=dpub, cfg=cfg,
                                                      crown_bar=float(cfg.disguise_margin)))
-            # owner 2027-01-01: leave-one-family-out on the verdicts that pass
-            # or sit within one point of the bar (record only, reduced B; only
-            # with a [lane_d.integrity] table: the box heap budget)
-            lofo = _LI().lofo_records(judged=judged, dpub=dpub, cfg=cfg,
-                                crown_bar=float(cfg.disguise_margin), verdicts=rec["verdicts"]) \
-                if _integrity_table(cfg) else {}
-            if lofo:
-                rec["lofo"] = _plain(lofo)
-                for dg, x in sorted(lofo.items()):
-                    if dg.startswith("_"):
-                        continue
-                    log.info("lane_d_disguise_lofo mode=%s boundary=%s digest=%s %s", mode,
-                             boundary, dg[:16], DG.lofo_line(x))
+            if _integrity_table(cfg):
+                # owner 2027-01-01: record-only leave-one-family-out
+                _LI().record_lofo(rec, judged, dpub, cfg, mode, boundary)
         rec["floor"] = _plain(floor_records(judged=judged, dpub=dpub, dis_in=dis_in, cfg=cfg,
                                             crown_bar=crown_bar, king_d=king_d,
                                             boundary=boundary))

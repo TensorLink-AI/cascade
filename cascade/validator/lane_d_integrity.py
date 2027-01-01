@@ -33,13 +33,35 @@ from .lane_d_disguise import (
 )
 
 
-def confirm_parents(pub: Mapping, block_hash: str, *, share: float) -> set[str]:
+def record_coverage(rec: dict, dpub: Mapping, mode: str, boundary) -> None:
+    """The settlement's copy coverage into its record (record only)."""
+    rec["coverage"] = _plain(dict(dpub["_coverage"]))
+    log.info("lane_d_disguise_coverage mode=%s boundary=%s %s", mode, boundary,
+             DG.coverage_line(rec["coverage"]))
+
+
+def record_lofo(rec: dict, judged: Mapping, dpub: Mapping, cfg, mode: str, boundary) -> None:
+    """Leave-one-family-out on the verdicts that pass or sit within one point
+    of the bar (record only, reduced B)."""
+    lofo = lofo_records(judged=judged, dpub=dpub, cfg=cfg,
+                        crown_bar=float(cfg.disguise_margin), verdicts=rec["verdicts"])
+    if lofo:
+        rec["lofo"] = _plain(lofo)
+        for dg, x in sorted(lofo.items()):
+            if dg.startswith("_"):
+                continue
+            log.info("lane_d_disguise_lofo mode=%s boundary=%s digest=%s %s", mode,
+                     boundary, dg[:16], DG.lofo_line(x))
+
+
+def confirm_parents(pub: Mapping, block_hash: str, cfg) -> set[str]:
     """Owner 2027-01-01 (crown integrity): the kept public windows reserved
     for the confirmation draw, the first ``share`` of them in the
     ``sha256(block hash, confirm, window id)`` rank (public inputs only: every
     replay reserves the same ones)."""
     import hashlib
 
+    share = CI.of(cfg).confirm_share
     ids = sorted(str(w["window_id"]) for w in pub.get("windows") or ())
     n = int(math.ceil(float(share) * len(ids)))
     rank = sorted(ids, key=lambda i: hashlib.sha256(
@@ -305,4 +327,4 @@ def write_integrity_record(state_path, boundary: int, recs: Mapping) -> Path | N
 
 
 __all__ = ["confirm_parents", "coverage_of", "integrity_assessments", "lofo_records",
-           "write_integrity_record"]
+           "record_coverage", "record_lofo", "write_integrity_record"]

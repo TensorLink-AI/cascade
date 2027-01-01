@@ -500,6 +500,28 @@ def confirm_outcome(c: IntegrityConfig, a: Mapping, *, settlement: int | None,
     return out
 
 
+def with_confirm_seed(h: dict, k: int, *, salt: bytes, block_hash, pool, lane: str,
+                      seeds: int) -> dict:
+    """The hidden spec ``h`` plus its CONFIRMATION seed (module docstring):
+    index ``len(h["seeds"])``, ``k`` main transforms drawn under its OWN HMAC
+    tag (:data:`CONFIRM_TAG`), predetermined by the block hash (an infra retry
+    re-runs the same draw); ``h["confirm_seed"]`` names it. Never a verdict
+    seed; an old eval host builds and scores it as one more seed."""
+    from . import aug_registry as R
+
+    if int(k) <= 0 or int(seeds) != 1 or len(pool) < 1:
+        return h
+    kc = min(int(k), len(pool))
+    t = f"{CONFIRM_TAG}:{lane}#0"
+    names = R.draw_transforms(salt, tag=t, block_hash=str(block_hash), pool=pool, k=kc)
+    conf = {"index": len(h["seeds"]), "seed": R.settlement_seed(salt, tag=t,
+                                                                block_hash=str(block_hash)),
+            "transforms": [{"name": n, "set": "main",
+                            "seed": R.transform_seed(salt, tag=t, block_hash=str(block_hash),
+                                                     name=n)} for n in names]}
+    return {**h, "seeds": [*h["seeds"], conf], "confirm_seed": int(conf["index"])}
+
+
 def failure_disposition(code: str) -> str:
     """The failure table's disposition of ``code`` (an unknown class is
     INCONCLUSIVE: never a pass)."""
@@ -524,4 +546,4 @@ __all__ = ["ACTIONS", "BLOCK", "CHARGED", "CONFIRM", "CONFIRM_PREFIX", "CONFIRM_
            "advantage_problems", "assess", "real_guard_problems", "config_record", "confirm_outcome",
            "coverage_problems", "edge_shares", "exposure", "exposure_problems",
            "failure_disposition", "integrity_problems", "lofo_problems", "of", "parse_integrity",
-           "summary_line", "with_"]
+           "summary_line", "with_", "with_confirm_seed"]

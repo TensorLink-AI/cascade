@@ -124,29 +124,14 @@ def confirm_k(cfg) -> int:
     return int(getattr(ic, "confirm_k", 0) or 0)
 
 
-def _with_confirm(h: dict, cfg, *, salt: bytes, block_hash, pool, lane: str, seeds: int) -> dict:
-    """Owner 2027-01-01 (crown integrity, :mod:`cascade.shared.crown_integrity`
-    CONFIRMATION): with the confirmation armed (shadow or enforce) and one
-    verdict seed (never beside the multi-seed retro), one more seed, index
-    ``seeds``, of ``confirm_k`` main transforms drawn under its OWN HMAC tag
-    (``CONFIRM_TAG``): an independent draw, predetermined by the block hash
-    (an infra retry re-runs the same one). ``h["confirm_seed"]`` names it; it
-    is never a verdict seed (:func:`seed_count`, :func:`labels`). An old eval
-    host builds and scores it as one more seed."""
-    from .crown_integrity import CONFIRM_TAG
-
-    kc = confirm_k(cfg)
-    if kc <= 0 or int(seeds) != 1 or len(pool) < 1:
+def _with_confirm(h: dict, cfg, **kw) -> dict:
+    """Owner 2027-01-01: the confirmation seed when armed
+    (:func:`cascade.shared.crown_integrity.with_confirm_seed`); else ``h``."""
+    if confirm_k(cfg) <= 0 or int(kw.get("seeds") or 0) != 1:
         return h
-    kc = min(kc, len(pool))
-    t = f"{CONFIRM_TAG}:{lane}#0"
-    names = R.draw_transforms(salt, tag=t, block_hash=str(block_hash), pool=pool, k=kc)
-    conf = {"index": len(h["seeds"]), "seed": R.settlement_seed(salt, tag=t,
-                                                                block_hash=str(block_hash)),
-            "transforms": [{"name": n, "set": "main",
-                            "seed": R.transform_seed(salt, tag=t, block_hash=str(block_hash),
-                                                     name=n)} for n in names]}
-    return {**h, "seeds": [*h["seeds"], conf], "confirm_seed": int(conf["index"])}
+    from .crown_integrity import with_confirm_seed
+
+    return with_confirm_seed(h, confirm_k(cfg), **kw)
 
 
 def confirm_seed(h: Mapping | None) -> int | None:
@@ -173,11 +158,8 @@ def confirm_labels(h: Mapping | None) -> list[str]:
 def transform_of_label(h: Mapping | None) -> dict[str, str]:
     """``{label: transform name}`` over every seed (box and our eval host
     only: names never leave them)."""
-    out = {}
-    for s in (h or {}).get("seeds") or ():
-        for j, t in enumerate(s.get("transforms") or ()):
-            out[D.hidden_label(int(s["index"]), j)] = str(t["name"])
-    return out
+    return {D.hidden_label(int(x["index"]), j): str(t["name"])
+            for x in (h or {}).get("seeds") or () for j, t in enumerate(x.get("transforms") or ())}
 
 
 def _pool_record(reg, salt: bytes, *, lane: str, pool) -> dict:
