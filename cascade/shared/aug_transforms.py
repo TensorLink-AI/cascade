@@ -490,7 +490,8 @@ def level_len(levels: str, L: int) -> int | None:
 
 def make_copy(family: str, S: np.ndarray, L: int, rng: np.random.Generator,
               pool: Sequence[np.ndarray] = (), *, min_finite_history: int, max_draws: int,
-              levels: str = "history") -> tuple[np.ndarray, np.ndarray, object] | None:
+              levels: str = "history", trace: list | None = None
+              ) -> tuple[np.ndarray, np.ndarray, object] | None:
     """One ``family`` copy of the ``(C, L + h)`` series ``S``. Returns
     ``(history, target, rec)``, with leading all-NaN history columns trimmed
     as ``lane_d_public.build_window`` trims them, or None when ``max_draws``
@@ -499,25 +500,47 @@ def make_copy(family: str, S: np.ndarray, L: int, rng: np.random.Generator,
     docstring): ``"history"`` (every scorer: the levels come from the
     history and a draw is redrawn on the history only, so a kept copy's
     history does not depend on the target; :func:`copy_problem`) or
-    ``"whole"`` (the 12-26 build)."""
+    ``"whole"`` (the 12-26 build). ``trace`` (None in the callers that do
+    not need it): gets ``("eligible", bool)``, then one ``(action, why)``
+    per attempt (``redraw`` / ``drop`` / ``keep``) and ``("exhausted", "")``
+    when the draws ran out; :func:`dropped` reads it. The decisions are the
+    same with or without it."""
     hl = level_len(levels, L)
     if not applies(family, S, len(pool)):
+        if trace is not None:
+            trace.append(("eligible", False))
         return None
+    if trace is not None:
+        trace.append(("eligible", True))
     for _ in range(int(max_draws)):
         X, rec = apply(family, S, rng, pool, hl)
         bad = copy_problem(X, S, L, min_finite_history, levels)
         if bad is not None:
+            if trace is not None:
+                trace.append((str(bad[0]), str(bad[1])))
             if bad[0] == "drop":
                 return None
             continue
+        if trace is not None:
+            trace.append(("keep", ""))
         hist = X[:, :L]
         return hist[:, _first_observed(hist):].copy(), X[:, L:].copy(), rec
+    if trace is not None:
+        trace.append(("exhausted", ""))
     return None
+
+
+def dropped(trace: Sequence) -> bool:
+    """Whether a :func:`make_copy` trace ended on a TARGET-check drop (review
+    P0 follow-up, 2027-01-01): the builders then end that parent's copy and
+    use up the slot, never trying another family or parent in its place."""
+    return bool(trace) and trace[-1][0] == "drop"
 
 
 __all__ = ["ALPHA", "FAMILIES", "K_MAX", "LEVELS", "PARAMS", "SOURCE_SCRIPT_SHA256",
            "TARGET_SCALE_EPS", "WindowPool",
            "amplitude_mod", "applies", "apply", "aug_problem", "censor", "channels",
-           "copy_problem", "family_order", "history_problem", "level_len", "make_copy",
+           "copy_problem", "dropped", "family_order", "history_problem", "level_len",
+           "make_copy",
            "mean_abs", "mvmix", "obs_std", "spikes", "target_problem", "tirex", "tsmix",
            "window_series"]

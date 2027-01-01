@@ -611,7 +611,7 @@ signed field; default `disguise_mode = "off"` (nothing runs, nothing changes).
 | knob | default | meaning |
 |---|---|---|
 | `disguise_mode` | `"off"` | `off` / `shadow` / `enforce` |
-| `disguise_windows_per_family` | 1000 | copies per group (each family and each hidden transform; owner 2026-12-29 ~13:40); 0 = every parent. A hidden draw dropped on its target ends that parent's copy for the seed and uses the transform's slot, never moving the parent to another transform (2027-01-01, as lane D, `docs/LANE_D.md`) |
+| `disguise_windows_per_family` | 1000 | copies per group (each family and each hidden transform; owner 2026-12-29 ~13:40); 0 = every parent. A hidden draw dropped on its target ends that parent's copy for the seed and uses the transform's slot, never moving the parent to another transform; the public families' copies (`augment.augment_windows`) follow the same rule (2027-01-01, as lane D, `docs/LANE_D.md`) |
 | `disguise_min_per_family` | 100 | fewer scored copies in a family = `disguise_short` (ours, retried) |
 | `disguise_families` | `["tsmix", "tirex"]` | the owner's 2026-12-26 disguises (mvmix dropped, owner 2026-12-29); `[]` (no public family) is allowed when `disguise_hidden_k >= 1` (owner 2026-12-31) |
 | `disguise_public_k` | 0 | owner 2026-12-31: `k >= 1` draws `k` of `disguise_families` per settlement from the block hash (public, no salt; every job of the settlement the same; `cascade/shared/disguise.py` `public_families`); 0 = every family |

@@ -900,7 +900,10 @@ One rule, `cascade/shared/disguise.py`, in lane D and lane B alike:
   nor any later parent's assignment depends on a target. Only a
   history-determined miss (the transform does not apply, or its draws run
   out) moves on. `aug_registry.target_invariance_set` checks a
-  multi-transform build end to end. Fewer eligible transforms than `disguise_hidden_k`
+  multi-transform build end to end. The public-family builders follow the
+  same rule (lane D disguise families and aug guard, lane B `augment`): a
+  target drop uses up the slot and never moves on to the next family or
+  parent (`aug_registry.builder_invariance`). Fewer eligible transforms than `disguise_hidden_k`
   fails closed (`hidden pool short`), never a smaller draw. In shadow with
   no hidden draw nothing is scored. Accepted risk (owner 2026-12-29): the
   private transform code and the drawn names / seeds live on our own lane D
