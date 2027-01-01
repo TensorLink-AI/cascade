@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cascade.eval.benchmarks import bench_uv_args
+from cascade.eval.benchmarks import BENCH_METHOD, LEGACY_BENCH_METHOD, bench_uv_args
 from cascade.validator.bench_identity import current_revisions
 from cascade.validator.eval_offload import make_eval_host_fn
 from cascade.validator.validator_bench import ValidatorBenchMixin
@@ -85,10 +85,37 @@ def test_both_cached_sides_are_invalidated_when_data_pins_change(tmp_path):
     manifest = fev / "manifest.json"
     manifest.write_text(json.dumps({"tasks": {"sha256": "one"}, "datasets": []}))
     original = current_revisions(tmp_path)
+    rows = {s: {"bench_method": BENCH_METHOD} for s in SUITES}
     runner = SimpleNamespace(_vbench_cache={"king": {"scores": {"fev_crps": .8},
-                                                   "revisions": original}},
+                                                   "revisions": original, "rows": rows}},
                              bench_sweep_fn=None, bench_sweep_many_fn=None,
                              _vbench_current_data_revisions=lambda: current_revisions(tmp_path))
     assert ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": True})
     manifest.write_text(json.dumps({"tasks": {"sha256": "two"}, "datasets": []}))
     assert ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": True}) is None
+
+
+def test_a_cached_side_swept_with_another_bench_method_is_swept_again(tmp_path):
+    """W-BMASK: a cached side is reused only when every suite row carries this
+    release's bench method; an unstamped (impute/0) or older row misses."""
+    for name in SUITES[:3]:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "_cascade_revision.json").write_text(json.dumps({"revision": name + "-one"}))
+    fev = tmp_path / "fev"
+    fev.mkdir()
+    (fev / "manifest.json").write_text(json.dumps({"tasks": {"sha256": "one"}, "datasets": []}))
+    revs = current_revisions(tmp_path)
+
+    def hit(rows):
+        runner = SimpleNamespace(
+            _vbench_cache={"king": {"scores": {"fev_crps": .8}, "revisions": revs, "rows": rows}},
+            bench_sweep_fn=None, bench_sweep_many_fn=None,
+            _vbench_current_data_revisions=lambda: current_revisions(tmp_path))
+        return ValidatorBenchMixin._vbench_cache_hit(runner, "king", {"require_fev": True})
+
+    stamped = {s: {"bench_method": BENCH_METHOD} for s in SUITES}
+    assert hit(stamped)
+    assert hit({**stamped, "fev": {"bench_method": LEGACY_BENCH_METHOD}}) is None
+    assert hit({**stamped, "fev": {}}) is None
+    assert hit({}) is None
