@@ -325,6 +325,7 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
     aug_public = None
     aug_revisions = None
     dis_public = None
+    confirm_public = None
     dis = req.get("dis_public")
     if dis:
         dis_public = [split_record(w, f"d.{i}", arrays)
@@ -358,10 +359,19 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
         from ..eval.lane_d_forecasts import _cut_public_windows
 
         draws = list(pub["draws"])
-        ws, _drops = _cut_public_windows(
-            draws, public_root=public_root, block_hash=str(req["block_hash"]),
-            max_channels=int(req["max_channels"]), mirror=mirror,
-            keep={"series": pub["series"], "total": int(pub["n_keep"])})
+        spare_n = pub.get("confirm_spare")
+        keep = {"series": pub["series"], "total": int(pub["n_keep"])}
+        if spare_n is None:
+            ws, _drops = _cut_public_windows(
+                draws, public_root=public_root, block_hash=str(req["block_hash"]),
+                max_channels=int(req["max_channels"]), mirror=mirror, keep=keep)
+        else:
+            # owner 2027-01-01 (#1175 follow-up): the same read, the same kept
+            # cut, plus the confirmation's spare parents from it
+            ws, confirm_public = _kept_and_spare(draws, keep, int(spare_n), arrays,
+                                                 public_root=public_root, mirror=mirror,
+                                                 block_hash=str(req["block_hash"]),
+                                                 max_channels=int(req["max_channels"]))
         public = [split_record(w, f"p.{i}", arrays)
                   for i, w in enumerate(annotate_public(ws, draws))]
     out = Path(out)
@@ -383,7 +393,37 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
         reply["aug_revisions"] = dict(aug_revisions or {})
     if dis_public is not None:
         reply["dis_public"] = dis_public
+    if confirm_public is not None:
+        reply["confirm_public"] = confirm_public
     return reply
+
+
+def _kept_and_spare(draws: Sequence[Mapping], keep: Mapping, n: int, arrays: dict, *,
+                    public_root, mirror, block_hash: str, max_channels: int
+                    ) -> tuple[list[dict], list[dict]]:
+    """Owner 2027-01-01 (#1175 follow-up, ``public["confirm_spare"] = n``):
+    the kept cut (exactly what the plain branch serves: every drawn window
+    read once, the data rules, lane D's keep rule) and, from the SAME read,
+    the confirmation's spare parents (:func:`cascade.shared.crown_integrity.
+    spare_ids`: drawn windows the keep rule left out, none of a kept series,
+    one per series, ``sha256(block hash | confirm tag | window id)`` rank,
+    the first ``n``; the data-rule drops among them left out), annotated
+    and cut to :data:`~.disguise.PARENT_MAX_HISTORY` points. A host without
+    this code ignores the key (the box: no confirmation parents)."""
+    from ..eval.lane_d_forecasts import _cut_public_windows
+    from ..shared.crown_integrity import spare_ids
+    from ..validator.lane_d_public import keep_public
+    from .disguise import PARENT_MAX_HISTORY
+
+    alive, _drops = _cut_public_windows(draws, public_root=public_root, block_hash=block_hash,
+                                        max_channels=max_channels, mirror=mirror, keep=None)
+    kept, _gone = keep_public(alive, boundary_block_hash=block_hash, series=keep["series"],
+                              total=int(keep["total"]))
+    ids = set(spare_ids([w for d in draws for w in d["windows"]],
+                        [w["window_id"] for w in kept], block_hash=block_hash, n=int(n)))
+    spare = [w for w in alive if w["window_id"] in ids]
+    return kept, [split_record(cut_history(w, PARENT_MAX_HISTORY), f"c.{i}", arrays)
+                  for i, w in enumerate(annotate_public(spare, draws))]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

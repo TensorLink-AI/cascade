@@ -157,7 +157,8 @@ def seed_of(*parts) -> int:
 
 def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash: str,
                   settlement: int, families: Sequence[str], per_family: int,
-                  horizon: int | None = None, hidden: Mapping | None = None) -> list[dict]:
+                  horizon: int | None = None, hidden: Mapping | None = None,
+                  confirm_pool: Sequence[Mapping] | None = None) -> list[dict]:
     """One copy per group (family) from the parents drawn from ``pool``,
     each parent under ONE group only (owner review 2026-12-29: one disguise
     per parent per launch; the groups take the parents in turn): the parents
@@ -170,7 +171,16 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
     :func:`cascade.shared.disguise_hidden.plan` spec): each seed's private
     copies of the same parents too, at most one per parent per seed, id
     ``dis|<parent>|h<seed>.<j>`` (opaque: the pod and every record see no
-    transform name)."""
+    transform name).
+
+    Owner 2027-01-01 (#1175 follow-up): the CONFIRMATION seed (``hidden
+    ["confirm_seed"]``) takes NO share of ``pool``: the verdict's parents,
+    deal and copies are exactly the ones without it. Its copies (labels
+    ``c<j>``) come from ``confirm_pool`` only: the settlement's SPARE lane D
+    public windows (:func:`cascade.shared.crown_integrity.spare_ids`, served
+    by the eval host), none in ``taken``, none a verdict parent or of a
+    verdict parent's series; none when it is empty (the confirmation is then
+    unavailable, never carved out of the verdict)."""
     from .augment import augment_windows
     from .windows import draw, series_key
 
@@ -193,26 +203,19 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
 
     seeds_h = HDc.verdict_seeds(hidden)
     n_hid = len(seeds_h[0].get("transforms") or ()) if seeds_h else 0
-    # owner 2027-01-01 (crown integrity): the confirmation seed's transforms
-    # take their OWN shares of the parents (disjoint from the verdict's)
+    # owner 2027-01-01 (#1175 follow-up): the confirmation seed takes no share
+    # of the verdict's parents (its parents are ADDITIONAL: confirm_pool)
     cs = HDc.confirm_seed(hidden)
     conf = next((x for x in (hidden or {}).get("seeds") or () if cs is not None
                  and int(x["index"]) == cs), None)
-    n_conf = len((conf or {}).get("transforms") or ())
-    shares = len(order) + int(n_hid) + int(n_conf)
+    shares = len(order) + int(n_hid)
     if shares <= 0:
         return []
     dealt: dict[str, list] = {f: [] for f in order}
     hid_parents: list = []
-    conf_parents: list = []
     for i, p in enumerate(parents):
         j = i % shares
-        if j < len(order):
-            dealt[order[j]].append(p)
-        elif j < len(order) + int(n_hid):
-            hid_parents.append(p)
-        else:
-            conf_parents.append(p)
+        (dealt[order[j]] if j < len(order) else hid_parents).append(p)
     for f in order:
         got = augment_windows(dealt[f], cands, block_hash=str(block_hash),
                               settlement=int(settlement), families=(f,), horizon=horizon,
@@ -234,7 +237,9 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
               "dataset_key": dataset_key, "series_id": aug_series_id,
               "per_transform": 0 if cap is None else int(cap)}
         out += HD.build(parents, verdict, copy_id=lambda pid, lab: f"{HALF}|{pid}|{lab}", **kw)
-        if conf is not None and conf_parents:
+        conf_parents = _confirm_parents(confirm_pool, taken=taken, verdict=cands) \
+            if conf is not None else []
+        if conf_parents:
             # the confirmation copies: opaque labels c<j> (never a verdict group)
             from ..shared.crown_integrity import CONFIRM_PREFIX
 
@@ -246,6 +251,23 @@ def build_windows(pool: Sequence[Mapping], *, taken: set, seed: int, block_hash:
                 w["window_id"] = f"{HALF}|{w['parent']}|{lab}"
             out += got
     return out
+
+
+def _confirm_parents(confirm_pool: Sequence[Mapping] | None, *, taken: set,
+                     verdict: Sequence[Mapping]) -> list:
+    """The confirmation's parents (owner 2027-01-01, #1175 follow-up): the
+    spare windows of ``confirm_pool`` in ``window_id`` order, none in
+    ``taken`` and none a verdict parent candidate (``verdict``) or of its
+    series (the host serves them disjoint; checked again here)."""
+    from .windows import series_key
+
+    if not confirm_pool:
+        return []
+    vid = {str(w["window_id"]) for w in verdict}
+    vser = {series_key(w) for w in verdict}
+    return sorted((w for w in confirm_pool if series_key(w) not in taken
+                   and series_key(w) not in vser and str(w["window_id"]) not in vid),
+                  key=lambda w: str(w["window_id"]))
 
 
 def groups_of(windows: Sequence[Mapping], families: Sequence[str]) -> tuple[str, ...]:

@@ -198,7 +198,8 @@ def disguise_request(cfg, *, contexts: Sequence[int], block_hash: str | None = N
             "families": list(public_families(cfg, block_hash)),
             "max_history": int(min(ctx, AUG_MAX_HISTORY)), "levels": "history",
             "honest": [m.pin()] if m is not None else [], "hidden": hidden,
-            **({} if hidden is not None else {"hidden_why": str(why)})}
+            **({} if hidden is not None else {"hidden_why": str(why)}),
+            **HD.confirm_parents_spec(cfg, hidden)}
 
 
 def host_spec(spec: Mapping) -> dict:
@@ -267,6 +268,8 @@ def check_disguise_request(spec) -> dict:
     if sg is not None and (not isinstance(sg, list) or not sg
                            or not all(isinstance(g, str) for g in sg)):
         raise ValueError("disguise spec score_groups must be a non-empty list of groups")
+    if spec.get("confirm_parents") is not None:
+        HD.check_confirm_parents(spec)
     if spec.get("real_guard_k") is not None:
         # owner 2026-12-31: the real-data guard's raw parents (lane_d_real_guard)
         from ..shared.disguise_real_guard import check_real_guard_k
@@ -290,8 +293,8 @@ def copy_id(parent_id: str, family: str) -> str:
 
 def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_family: int,
                             families: Sequence[str], max_history: int,
-                            levels: str = "history", hidden: Mapping | None = None
-                            ) -> list[dict]:
+                            levels: str = "history", hidden: Mapping | None = None,
+                            confirm_parents=None) -> list[dict]:
     """Up to ``per_family`` copies per family (0: every parent; ``window_id``
     order), at most one per (parent, family): the parents (the kept public
     windows) in :func:`~.lane_d_aug.parent_rank` order, a parent the family
@@ -355,11 +358,12 @@ def build_disguised_windows(parents: Sequence[Mapping], *, block_hash: str, per_
 
         if levels != "history":
             raise ValueError("hidden disguises need levels=\"history\"")
-        out += HD.build(parents, hidden, copy_id=copy_id,
-                        horizon_of=lambda p: int(np.shape(p["target"])[-1]),
-                        max_history=int(max_history), min_finite_history=MIN_FINITE_HISTORY,
-                        max_draws=MAX_DRAWS, dataset_key=dataset_key, series_id=_series_id,
-                        per_transform=int(per_family))
+        out += HD.build_split(parents, hidden, confirm_parents, copy_id=copy_id,
+                              horizon_of=lambda p: int(np.shape(p["target"])[-1]),
+                              max_history=int(max_history),
+                              min_finite_history=MIN_FINITE_HISTORY, max_draws=MAX_DRAWS,
+                              dataset_key=dataset_key, series_id=_series_id,
+                              per_transform=int(per_family))
     out.sort(key=lambda w: w["window_id"])
     return out
 
@@ -417,13 +421,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
     if not groups:
         return None, "no copy group (no public family, no hidden draw)"
     pubs = set(spec_families(cfg, (dis_in or {}).get("spec")))
-    # owner 2027-01-01 (crown integrity): the confirmation draw's copies are
-    # gathered beside (never in) the verdict's groups, only when asked
-    conf_g = set(HD.confirm_labels(((dis_in or {}).get("spec") or {}).get("hidden")))
     pos = pub["_pos"]
-    # the confirmation's parents: a reserved share of the kept public windows
-    # (block-hash rank), never a verdict copy's parent (disjoint)
-    reserved = _LI().confirm_parents(pub, block_hash, cfg) if conf_g else set()
     wins = pub["windows"]
     ids = set(tabs[0])
     for t in tabs[1:]:
@@ -436,13 +434,10 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
         r = tabs[0][cid]
         par, fam = str(r.get("parent")), str(r.get("aug_family"))
         i = pos.get(par)
-        if i is None or cid != copy_id(par, fam) or (D.group_of(fam) not in groups
-                                                     and D.group_of(fam) not in conf_g):
+        if i is None or cid != copy_id(par, fam) or D.group_of(fam) not in groups:
             continue
         if not (fam in pubs or D.is_hidden(fam)):
             continue
-        if conf_g and ((par in reserved) != (D.group_of(fam) in conf_g)):
-            continue                          # a verdict copy on a reserved parent, or v.v.
         w = wins[i]
         if str(r.get("source")) != w["source"] or str(r.get("family")) != w["family"]:
             continue
@@ -462,11 +457,7 @@ def select_copies(dis_in: Mapping | None, digests: Sequence[str], *, cfg, block_
                               min_per_family=int(cfg.disguise_min_per_family))
     if stats is not None:
         stats["coverage"] = _LI().coverage_of(meta, bands, by_grp, keep, groups)
-        if conf_g and keep is not None:
-            # parents DISJOINT from the verdict's by construction (reserved)
-            stats["confirm_copies"] = sorted(
-                (meta[c] for g in sorted(conf_g) for c in by_grp.get(g) or ()),
-                key=lambda m: m["window_id"])
+        stats["confirm"] = _LI().confirm_of(tabs, rt, pub, dis_in, block_hash, meta, keep)
     if keep is None:
         counts = {g: len(by_grp.get(g) or ()) for g in groups}
         return None, f"too few copies per group {counts} (< {cfg.disguise_min_per_family})"
@@ -543,11 +534,8 @@ def disguised_pub(pub: Mapping, dis_in: Mapping | None, *, cfg, block_hash: str,
                   ref=floor_digest(cfg), bars=bars)
     out["_all_copies"] = copies
     out["_coverage"] = st.get("coverage")      # owner 2027-01-01: crown integrity
-    if st.get("confirm_copies"):
-        # owner 2027-01-01 (crown integrity): the confirmation draw's copies in
-        # the verdict's own encoded units (box side only; never signed)
-        out["_confirm"] = _pub_of(pub, dis_in, st["confirm_copies"], digests, KEEP_DROP,
-                                  public_record, ref=floor_digest(cfg), bars=bars)
+    if st.get("confirm"):
+        _LI().confirm_pub(out, st["confirm"], dis_in, digests, cfg, bars)
     return out
 
 

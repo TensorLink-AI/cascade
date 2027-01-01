@@ -155,6 +155,50 @@ def confirm_labels(h: Mapping | None) -> list[str]:
     return [D.hidden_label(c, j) for j in range(len((s or {}).get("transforms") or ()))]
 
 
+def build_split(parents, h: Mapping, confirm_parents, **kw) -> list[dict]:
+    """Owner 2027-01-01 (#1175 follow-up): :func:`build` of a spec's VERDICT
+    seeds on ``parents`` (the kept cut), exactly as without a confirmation
+    seed, and of its CONFIRMATION seed on ``confirm_parents`` only (the
+    draw's spare windows, :func:`cascade.shared.crown_integrity.spare_ids`;
+    none when not given): never on the verdict's parents."""
+    c = confirm_seed(h)
+    if c is None:
+        return build(parents, h, **kw)
+    verdict = {**{k: v for k, v in h.items() if k != "confirm_seed"}, "seeds": verdict_seeds(h)}
+    out = build(parents, verdict, **kw)
+    if confirm_parents:
+        conf = {**verdict, "seeds": [s for s in h["seeds"] if int(s["index"]) == c]}
+        out += build(list(confirm_parents), conf, **kw)
+    return out
+
+
+def confirm_parents_spec(cfg, h: Mapping | None) -> dict:
+    """A lane D disguise spec's confirmation parents rule beside a
+    confirmation seed (``{}`` otherwise: the spec byte for byte as before):
+    the draw's SPARE public windows, at most ``confirm_max_parents``. A host
+    without this code ignores it and builds no confirmation on spare parents
+    (the box: unavailable, the verdict untouched)."""
+    if confirm_seed(h) is None:
+        return {}
+    from . import crown_integrity as CI
+
+    return {"confirm_parents": {"rule": CI.CONFIRM_PARENTS_RULE,
+                                "n": int(CI.of(cfg).confirm_max_parents)}}
+
+
+def confirm_parents_of(spec: Mapping | None) -> dict | None:
+    """A disguise spec's confirmation parents rule (None: none asked)."""
+    cp = (spec or {}).get("confirm_parents")
+    return dict(cp) if isinstance(cp, Mapping) else None
+
+
+def check_confirm_parents(spec: Mapping) -> None:
+    """The eval host's check of a disguise spec's ``confirm_parents``."""
+    from .crown_integrity import check_confirm_parents as check
+
+    check(spec.get("confirm_parents"), confirm_seed(spec.get("hidden")))
+
+
 def transform_of_label(h: Mapping | None) -> dict[str, str]:
     """``{label: transform name}`` over every seed (box and our eval host
     only: names never leave them)."""
@@ -330,6 +374,6 @@ def _build(parents, h, *, copy_id, horizon_of, max_history, min_finite_history, 
     return out
 
 
-__all__ = ["HIDDEN_TAG", "HiddenBuildError", "build", "check_spec", "commitment",
-           "confirm_k", "confirm_labels", "confirm_seed", "labels", "plan", "pool_of", "scrub",
+__all__ = ["HIDDEN_TAG", "HiddenBuildError", "build", "build_split", "check_confirm_parents",
+           "check_spec", "commitment", "confirm_k", "confirm_parents_of", "confirm_parents_spec", "confirm_labels", "confirm_seed", "labels", "plan", "pool_of", "scrub",
            "seed_count", "transform_of_label", "verdict_seeds"]

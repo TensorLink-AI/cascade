@@ -1020,7 +1020,7 @@ def test_g2_frozen_passes_rows_with_the_real_data_guard(tmp_path):
     assert by["guard_next"]["paid_wins"] == [[UIDS["hk_inc"], SLOT, 1.0]]
 
 
-def _groups_rows(tmp_path, monkeypatch, writer=None, **over):
+def _groups_rows(tmp_path, monkeypatch, writer=None, n_spare=0, **over):
     """Rows the REAL job driver signs with the disguise enforced on lane D's
     cut under ``over`` (owner 2026-12-31: one drawn public family + six
     hidden, or all hidden), the hidden draws from an 11-transform toy pool:
@@ -1037,7 +1037,8 @@ def _groups_rows(tmp_path, monkeypatch, writer=None, **over):
     for name, hk, memo in (("pass", "hk_win", False), ("memoriser", "hk_lose", True)):
         cfg = replace(CUT, disguise_mode="enforce", disguise_hidden_k=6,
                       aug_private_dir=str(priv), disguise_min_per_family=3, **over)
-        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=cfg, memoriser=memo, n_pub=200)
+        ctx, key, _ = _cut_ctx(tmp_path / name, cfg=cfg, memoriser=memo, n_pub=200,
+                               n_spare=n_spare)
         assert run_job(ctx, key) == "judged"
         row = dict(Ledger(ctx.state).get(key)["row"])
         row.update(hotkey=hk, uid=UIDS[hk])
@@ -1259,10 +1260,16 @@ LOW = {"min_retained": 3, "min_parents": 3, "min_clusters": 1, "confirm_min_per_
        "confirm_min_groups": 1}
 
 
+# owner 2027-01-01 (#1175 follow-up): the confirmation's parents are the lane D
+# draw's SPARE windows the eval host serves beside the kept cut
+N_SPARE = 90
+
+
 def _integrity_rows(tmp_path, monkeypatch, table, **over):
     from cascade.shared.crown_integrity import parse_integrity
 
     ic = parse_integrity({"validation_sha256": "ab" * 32, **table}, "lane_b_arch")
+    over.setdefault("n_spare", N_SPARE if ic.confirm_mode != "off" else 0)
     return _groups_rows(tmp_path, monkeypatch, integrity=ic, disguise_public_k=1, **over)
 
 
@@ -1321,7 +1328,7 @@ def test_g2_integrity_stable_pass_is_paid_with_every_mechanism_enforced(tmp_path
     assert set(bar["checks"]) == {"coverage", "exposure", "lofo", "advantage"}
     assert all(x["status"] in ("ok", "na") or x["action"] != "block"
                for x in bar["checks"].values()), bar
-    # the confirmation copies were built on disjoint parents and forecast
+    # the confirmation copies never enter the verdict's groups
     assert not [g for g in groups["pass"] if g.startswith("c")]
     assert bar["action"] == "pass" and bar["checks"]["lofo"]["status"] == "ok"
     _frozen_ok(r)
@@ -1434,3 +1441,109 @@ def test_g2_integrity_replays_identically(tmp_path, monkeypatch):
         return [clean(v) for v in o] if isinstance(o, list) else o
 
     assert clean(ra) == clean(rb)
+
+
+# ── owner 2027-01-01 (#1175 follow-up): the confirmation is ADDITIONAL ─────
+
+
+def _spy_windows(monkeypatch):
+    """Every job's disguise build (the verdict's copies and the
+    confirmation's), as the pod is sent them."""
+    from cascade.laneb_arch import disguise as DR
+
+    real, seen = DR.build_windows, []
+
+    def spy(pool, **kw):
+        out = real(pool, **kw)
+        seen.append(out)
+        return out
+
+    monkeypatch.setattr(DR, "build_windows", spy)
+    return seen
+
+
+def _split(wins):
+    import numpy as np
+
+    from cascade.shared.crown_integrity import CONFIRM_PREFIX
+
+    def key(w):
+        return (w["window_id"], w["parent"], w["aug_family"],
+                np.asarray(w["history"]).tobytes(), np.asarray(w["target"]).tobytes())
+
+    def is_conf(w):
+        return str(w["aug_family"]).startswith(CONFIRM_PREFIX)
+
+    return [key(w) for w in wins if not is_conf(w)], [w for w in wins if is_conf(w)]
+
+
+def test_g2_integrity_confirm_on_keeps_the_verdict_byte_identical(tmp_path, monkeypatch):
+    """The confirmation on (shadow, then enforce and confirming): the
+    verdict's copies, parents and groups (~630-per-group form: every parent
+    dealt to the verdict's groups only) and the signed rows are byte for
+    byte the no-integrity job's; the confirmation's copies sit on the lane D
+    draw's spare windows, disjoint from the verdict's parents by window and
+    series; the frozen 890fe6d1 check_lane_b pays exactly the pass."""
+    seen = _spy_windows(monkeypatch)
+    base, g0 = _groups_rows(tmp_path / "base", monkeypatch, disguise_public_k=1,
+                            n_spare=N_SPARE)
+    b_wins = [_split(w)[0] for w in seen]
+    shadow = {**LOW, "lofo_mode": "shadow", "lofo_max_drop_frac": 0.0001,
+              "confirm_mode": "shadow", "confirm_k": 3}
+    enforce = {**LOW, "lofo_mode": "enforce", "lofo_max_drop_frac": 0.0001,
+               "lofo_drop_action": "confirm", "lofo_point_action": "confirm",
+               "lofo_confidence_action": "confirm", "confirm_mode": "enforce", "confirm_k": 3}
+    for name, t in (("shadow", shadow), ("enforce", enforce)):
+        seen.clear()
+        r, g = _integrity_rows(tmp_path / name, monkeypatch, t)
+        assert {k: {x: n for x, n in v.items() if not x.startswith("c")}
+                for k, v in g.items()} == g0
+        for k in ("pass", "memoriser"):
+            assert json.dumps(r[k], sort_keys=True) == json.dumps(base[k], sort_keys=True), \
+                (name, k)
+        for wins, want in zip(seen, b_wins, strict=True):
+            verdict, conf = _split(wins)
+            assert verdict == want, name                          # the verdict's copies
+            vpar = {w[1] for w in verdict}
+            cpar = {w["parent"] for w in conf}
+            assert conf and not cpar & vpar
+            assert all(p.split(":")[1] >= "s5000" for p in cpar)  # the spare windows only
+        rec = _records(tmp_path / name, "pass")
+        assert rec["rule"] == _records(tmp_path / "base", "pass")["rule"]
+        conf = rec["integrity"]["bar"]["confirm"]
+        assert conf["status"] == "passed" and conf["groups"] == 3, conf
+        _frozen_ok(r)
+        assert _frozen_pays(tmp_path / name, r, f"add_{name}") == [[UIDS["hk_win"], SLOT, 1.0]]
+
+
+def test_g2_integrity_confirm_unavailable_never_shrinks_the_verdict(tmp_path, monkeypatch):
+    """No spare window served (a host one release behind, or none left): the
+    confirmation cannot run; the crown that needed it is inconclusive (never
+    crowned, never charged); the verdict's copies, coverage and LOFO
+    statistic are the confirmation-off job's; the frozen check pays nobody
+    (zero burn)."""
+    seen = _spy_windows(monkeypatch)
+    lofo = {**LOW, "lofo_max_drop_frac": 0.0001}
+    base, _g = _integrity_rows(tmp_path / "base", monkeypatch, {**lofo, "lofo_mode": "shadow"})
+    b_wins = [_split(w)[0] for w in seen]
+    seen.clear()
+    t = {**lofo, "lofo_mode": "enforce", "lofo_drop_action": "confirm",
+         "lofo_point_action": "confirm", "lofo_confidence_action": "confirm",
+         "confirm_mode": "enforce", "confirm_k": 3}
+    r, _g2 = _integrity_rows(tmp_path / "u", monkeypatch, t, n_spare=0)
+    for wins, want in zip(seen, b_wins, strict=True):
+        verdict, conf = _split(wins)
+        assert verdict == want and conf == []
+
+    def timeless(o):
+        if isinstance(o, dict):
+            return {k: timeless(v) for k, v in o.items() if k != "seconds"}
+        return o
+
+    bar = _records(tmp_path / "u", "pass")["integrity"]["bar"]
+    b0 = _records(tmp_path / "base", "pass")["integrity"]["bar"]
+    assert timeless(bar["measures"]) == timeless(b0["measures"])
+    assert bar["confirm"]["status"] == "unavailable" and bar["action"] == "inconclusive", bar
+    assert str(r["pass"]["inconclusive"]).startswith("integrity:")
+    _frozen_ok(r)
+    assert _frozen_pays(tmp_path / "u", r, "add_unavail") == []

@@ -263,7 +263,6 @@ class _Pod:
 
     def pull(self, local):
         local.mkdir(parents=True, exist_ok=True)
-        rng = np.random.default_rng(1)
         hz = self.spec["horizons"]
 
         def tgt(i):
@@ -275,7 +274,10 @@ class _Pod:
                     (0 if np.ndim(self.hists[i]) == 1 else slice(None))], False
             return np.asarray(got, dtype=np.float64)[..., :hz[i]], k in self.memoriser
 
-        def fc(noise, perfect_on_originals=False):
+        def fc(noise, perfect_on_originals=False, seed=1):
+            # one stream per model (as a real pod: a window's forecast never
+            # depends on how many windows FOLLOW it in the request)
+            rng = np.random.default_rng(seed)
             out = []
             for i in range(self.spec["n"]):
                 t, orig = tgt(i)
@@ -285,8 +287,8 @@ class _Pod:
             return out
 
         bar = fc(0.6)
-        ent = fc(0.6, perfect_on_originals=True) if self.memoriser else fc(0.05)
-        arrays = {"bar_q": pack(bar), "entry_q": pack(ent), "base_q": pack(fc(0.3))}
+        ent = fc(0.6, perfect_on_originals=True, seed=2) if self.memoriser else fc(0.05, seed=2)
+        arrays = {"bar_q": pack(bar), "entry_q": pack(ent), "base_q": pack(fc(0.3, seed=3))}
         reply = {"schema": REPLY_SCHEMA, "job_key": self.spec["job_key"],
                  "ref": {"ok": True, "walls": [1.0]},
                  "entry": {"ok": True, "wall_ratio": 1.2, "worst_batch_ratio": 1.4,
@@ -304,7 +306,7 @@ class _Pod:
         np.savez(local / "forecasts.npz", **arrays)
 
 
-def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
+def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True, n_spare=0):
     from cascade.laneb_arch.host_windows import lazy_records, split_record
     from cascade.laneb_arch.service import Bar, JobContext
     from cascade.shared.lane_b import LaneBState
@@ -315,15 +317,20 @@ def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
     live, _ = _data()
     rng = np.random.default_rng(5)
     pub = [_pub_win(i, rng) for i in range(n_pub)]
+    # owner 2027-01-01 (#1175 follow-up): the lane D draw's spare windows (the
+    # confirmation's additional parents, as the dispatcher hands them over)
+    spare = [_pub_win(i, rng) for i in range(5000, 5000 + int(n_spare))]
     truth = {hashlib.sha256(np.asarray(w["history"], dtype=np.float64).tobytes()).hexdigest():
-             w["target"] for w in live + pub}
+             w["target"] for w in live + pub + spare}
     memo = ({hashlib.sha256(np.asarray(w["history"], dtype=np.float64).tobytes()).hexdigest()
              for w in pub} if memoriser else set())
     if lazy:                                      # as the dispatcher hands them over
         arrays: dict = {}
         recs = [split_record(w, f"p.{i}", arrays) for i, w in enumerate(pub)]
+        crecs = [split_record(w, f"c.{i}", arrays) for i, w in enumerate(spare)]
         np.savez(tmp_path / "reply.npz", **arrays)
         pub = lazy_records(recs, np.load(tmp_path / "reply.npz"))
+        spare = lazy_records(crecs, np.load(tmp_path / "reply.npz"))
     ref = tmp_path / "ref"
     ref.mkdir(parents=True, exist_ok=True)
     (ref / "config.json").write_text("{}")
@@ -338,7 +345,8 @@ def _cut_ctx(tmp_path, *, cfg, n_pub=120, memoriser=False, lazy=True):
                      code_bundle=lambda: (b"bundle", "a" * 40), live=live, public=pub,
                      block_hash=BH, work=tmp_path,
                      extra={"entry_dir": _entry(tmp_path / "entry"),
-                            "disguise_dir": str(tmp_path / "dis")})
+                            "disguise_dir": str(tmp_path / "dis"),
+                            **({"confirm_public": tuple(spare)} if spare else {})})
     key = job_key(9680400, "1" * 64, KD)
     Ledger(state).ensure(key, hotkey="hk", uid=5, reveal_ts=100, king_kind="lane_d")
     seen: dict = {}

@@ -819,6 +819,44 @@ def aug_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     return [join_record(r, arrays) for r in reply.get("aug_public") or []]
 
 
+def confirm_spare_n(cfg) -> int | None:
+    """Owner 2027-01-01 (#1175 follow-up): the spare parents to ask the eval
+    host for (``[lane_b_arch.integrity] confirm_max_parents``) when the
+    confirmation draw is on; None when it is off."""
+    from ..shared import disguise_hidden as HD
+
+    if HD.confirm_k(cfg) <= 0:
+        return None
+    from ..shared import crown_integrity as CI
+
+    return int(CI.of(cfg).confirm_max_parents)
+
+
+def confirm_public_windows(req: Mapping, reply: Mapping, arrays,
+                           public: Sequence[Mapping]) -> tuple[list, str]:
+    """``(windows, why)``: the eval host's ``confirm_public`` (lazily read)
+    when every one of them is a spare window of the request's own draw
+    (:func:`cascade.shared.crown_integrity.spare_ids` over its draws and the
+    served kept cut ``public``, at most the asked count), else ``([], why)``:
+    a host without the code, or one that served another set (the
+    confirmation is then unavailable; the verdict is never touched)."""
+    from ..shared.crown_integrity import spare_ids
+    from .host_windows import lazy_records
+
+    if reply.get("confirm_public") is None:
+        return [], "host_without_confirm_public"
+    pub = req.get("public") or {}
+    want = set(spare_ids([w for d in pub.get("draws") or () for w in d["windows"]],
+                         [str(w["window_id"]) for w in public],
+                         block_hash=str(req.get("block_hash")),
+                         n=int(pub.get("confirm_spare") or 0)))
+    recs = list(reply.get("confirm_public") or [])
+    got = [str(r.get("window_id")) for r in recs]
+    if len(set(got)) != len(got) or not set(got) <= want:
+        return [], "confirm_public_not_the_spare_rule"
+    return lazy_records(recs, arrays), ""
+
+
 def dis_public_windows(reply: Mapping, arrays: Mapping) -> list[dict]:
     """The disguised copies' parent candidates (owner 2026-12-28 ~23:40);
     [] from a host without them."""
@@ -3579,6 +3617,12 @@ class Dispatcher:
             draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
             pub = {"draws": draws, "series": draw_series(draws),
                    "n_keep": public_keep(self.rt.cfg)}
+            n_spare = confirm_spare_n(self.rt.cfg)
+            if n_spare is not None:
+                # owner 2027-01-01 (#1175 follow-up): the confirmation's
+                # ADDITIONAL parents, the draw's spare windows (no key when the
+                # confirmation is off: the request byte for byte as before)
+                pub["confirm_spare"] = n_spare
         elif suites and want_public:
             # owner 2026-12-23: the benchmark suites (bench_public), drawn by
             # the eval host from its pinned copy at the settlement block hash
@@ -3713,6 +3757,15 @@ class Dispatcher:
         if dis_public:
             # owner 2026-12-28 ~23:40: the disguised copies' parents
             p = dc_replace(p, extra={**p.extra, "dis_public": dis_public})
+        if ((req.get("public") or {}).get("confirm_spare")) is not None:
+            # owner 2027-01-01 (#1175 follow-up): the confirmation's spare
+            # parents, checked against the rule re-derived from the request's
+            # own draws and the served kept cut (never a verdict window)
+            conf, why = confirm_public_windows(req, reply, arrays, public)
+            emit("dispatch", "info", "", boundary=boundary, public="confirm",
+                 windows=len(conf), **({"reason": why} if why else {}))
+            if conf:
+                p = dc_replace(p, extra={**p.extra, "confirm_public": conf})
         if reply.get("stubs_only") is not True and any(
                 (j or {}).get("drawn") for j in (reply.get("jobs") or {}).values()):
             # a host one release behind sends every job's drawn windows: they
@@ -3923,6 +3976,10 @@ class Dispatcher:
                    # audit M5: the eval host re-forecasts a secret sample of the
                    # pod's Timestral copies (bounded: never a lane D step's wait)
                    **({"dis_public": tuple(p.extra.get("dis_public") or ()),
+                       # owner 2027-01-01 (#1175 follow-up): the confirmation's
+                       # spare parents (absent unless asked and served)
+                       **({"confirm_public": tuple(p.extra["confirm_public"])}
+                          if p.extra.get("confirm_public") else {}),
                        "disguise_dir": str(Path(self.rt.state_dir)),
                        "tim_check": self._tim_check(int(p.lane_d_cfg.horizon))}
                       if getattr(self.rt.cfg, "disguise_mode", "off") != "off" else {})},
