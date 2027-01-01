@@ -75,6 +75,7 @@ class HardenParams:
     max_seeds: int = 2_000_000     # candidate key hits verified per entry
     spectral_exact: float = 0.004  # whole-tensor singular values + norm (rule 1 "rotated")
     pair_max: int = 20_000         # two-term checks per entry
+    pair_min_cos: float = 0.45     # |cos(A, B)| of a pair worth a two-term check
     index: str = ""                # the stream index dir (resolved next to the params file)
 
     def problems(self) -> list[str]:
@@ -678,18 +679,22 @@ def two_term(gram: np.ndarray, g: np.ndarray, ww: float) -> float:
 
 
 def pair_matches(computed: Mapping[str, np.ndarray], held: Mapping[str, np.ndarray], reg,
-                 get: Callable, thr: float, *, budget: int, deadline: float | None = None
-                 ) -> list[dict]:
+                 get: Callable, thr: float, *, budget: int, deadline: float | None = None,
+                 min_cos: float = 0.0) -> list[dict]:
     """Registry tensors equal to ``a A + b B`` with ``A`` computed by the
     entry's graph and ``B`` any other same-shape tensor it holds or computes
     (a value split into two terms the forward combines). ``get(t)`` gives
     the registry tensor's 2-D view (raises StoreError). At most ``budget``
-    pair x registry checks; each is one dot per operand pair."""
+    pair x registry checks; each is one dot per operand pair. A pair with
+    ``|cos(A, B)| < min_cos`` is skipped: when ``W = A - B`` with ``|cos(A,
+    B)|`` small, ``A`` alone is within rule 1's scaled distance of ``W``
+    (for ``min_cos`` up to ``thr / sqrt(1 + thr^2)``)."""
     from .external_screen import StoreError, as2d
 
     by_shape: dict[tuple, list] = {}
     for t in reg.tensors:
-        by_shape.setdefault(t.shape2d, []).append(t)
+        if t.model not in getattr(reg, "no_align", ()):
+            by_shape.setdefault(t.shape2d, []).append(t)
     pool = {**{f"held:{k}": v for k, v in held.items()},
             **{f"comp:{k}": v for k, v in computed.items()}}
     shapes: dict[tuple, list] = {}
@@ -714,6 +719,9 @@ def pair_matches(computed: Mapping[str, np.ndarray], held: Mapping[str, np.ndarr
                 gram = np.array([[np.einsum("ij,ij->", A, A), np.einsum("ij,ij->", A, B)],
                                  [0.0, np.einsum("ij,ij->", B, B)]])
                 gram[1, 0] = gram[0, 1]
+                if gram[0, 0] <= 0.0 or gram[1, 1] <= 0.0 or \
+                        abs(gram[0, 1]) < min_cos * math.sqrt(gram[0, 0] * gram[1, 1]):
+                    continue
                 for t, tr in regs:
                     used += 1
                     if used > budget:
@@ -781,7 +789,9 @@ def screen_materialised(path: str | Path, entry_weights: str | Path, setup, stor
             return store.get(reg, t).reshape(t.shape2d)
 
         pairs = pair_matches(comp, held, reg, get, float(P.max_rel_l2),
-                             budget=int(hp.pair_max), deadline=deadline)
+                             budget=int(hp.pair_max), deadline=deadline,
+                             min_cos=min(float(hp.pair_min_cos),
+                                         float(P.max_rel_l2) / math.sqrt(1 + float(P.max_rel_l2) ** 2)))
     if pairs:
         per: dict = {}
         for h in pairs:

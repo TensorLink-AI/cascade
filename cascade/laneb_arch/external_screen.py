@@ -256,6 +256,9 @@ def screen_setup(private: str | Path | None, *, hardened: bool = False) -> Scree
     from . import external_stream as XS
 
     hp = load_harden(private)
+    n0 = len(regs[0].models)
+    reg.no_align = frozenset(i for i in range(n0, n0 + len(regs[1].models))
+                             if int(reg.models[i].get("float_elems") or 0) > int(hp.large_elems))
     idx, err = None, ""
     if not hp.index:
         err = "no stream index configured"
@@ -382,13 +385,18 @@ class Registry:
     tensors: list                   # [RegTensor]
     code: dict                      # {"packages": {name: {"ids": [...]}}, "names": [...]}
     sha256: str = ""
+    # models the one-to-one matches skip (the hardening's extended models
+    # above HardenParams.large_elems: no entry can hold them whole; the
+    # stream matcher still covers them)
+    no_align: frozenset = frozenset()
 
     def by_numel(self) -> dict:
         """``{numel: [RegTensor]}``: the WHOLE-tensor candidates (same
         shape, transpose, or any reshape with the same element count)."""
         out: dict[int, list] = {}
         for t in self.tensors:
-            out.setdefault(t.numel, []).append(t)
+            if t.model not in self.no_align:
+                out.setdefault(t.numel, []).append(t)
         return out
 
     def by_shape2d(self) -> dict:
@@ -396,6 +404,8 @@ class Registry:
         whole registry tensor: a concatenation / stack in the entry)."""
         out: dict[tuple, list] = {}
         for t in self.tensors:
+            if t.model in self.no_align:
+                continue
             s = t.shape2d
             out.setdefault(s, []).append((t, False))
             if s[0] != s[1]:
@@ -408,6 +418,8 @@ class Registry:
         SPLIT into entry tensors: fused QKV / gate-up halves)."""
         out: dict[tuple, list] = {}
         for t in self.tensors:
+            if t.model in self.no_align:
+                continue
             r, c = t.shape2d
             for axis, k, norms in t.blocks:
                 s = (r // k, c) if axis == "r" else (r, c // k)

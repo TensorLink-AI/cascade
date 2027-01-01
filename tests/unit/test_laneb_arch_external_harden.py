@@ -283,3 +283,25 @@ def test_screen_setup_without_an_index_reports_it(tmp_path):
     plain = X.screen_setup(p, hardened=False)
     assert plain.harden is None and plain.params.max_rel_l2 == 0.5
     assert su.sha() != plain.sha()
+
+
+def test_large_extended_models_skip_the_one_to_one_matches_only():
+    su = X.screen_setup(None, hardened=True)
+    big = {i for i, m in enumerate(su.registry.models)
+           if i >= len(X.load_registry().models) and m["float_elems"] > su.harden.large_elems}
+    assert su.registry.no_align == frozenset(big) and big
+    assert not {t.model for ts in su.registry.by_numel().values() for t in ts} & big
+    plain = X.screen_setup(None, hardened=False)
+    assert plain.registry.no_align == frozenset()
+
+
+def test_a_weakly_correlated_pair_is_left_to_the_one_to_one_rule(world):
+    rng = np.random.default_rng(9)
+    W = world["ext"]["layers.0.w0"].astype(np.float64)
+    N = 0.3 * W.std() * rng.standard_normal(W.shape)         # small mask: S itself is close
+    reg = world["reg"]
+    get = lambda t: world["store"].get(reg, t).reshape(t.shape2d)      # noqa: E731
+    assert XS.pair_matches({"mask": N}, {"stored": W + N}, reg, get, 0.5, budget=10_000)
+    assert not XS.pair_matches({"mask": N}, {"stored": W + N}, reg, get, 0.5, budget=10_000,
+                               min_cos=0.45)
+    assert X.distances(W + N, W)["scaled"] < 0.45                # and rule 1 catches S alone
