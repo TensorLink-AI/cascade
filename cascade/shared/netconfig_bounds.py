@@ -269,6 +269,11 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     # would reach followers whose loaders do not know the key
     ("lane_d", "state_prune_from_block"): "the lane D state layout is box-local, never an "
                                           "overlay",
+    # owner 2027-01-01: the storage-weighted public draw is the main
+    # validator's (the box draws, the eval hosts read what it sends); an
+    # overlay would reach followers whose loaders do not know the key
+    ("lane_d", "public_min_values_per_window"): "the public draw rule is box-local, never an "
+                                                "overlay",
 }
 
 # Eval DATA keys (owner 2026-11-24: what data a lane is judged on is

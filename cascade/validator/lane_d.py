@@ -232,6 +232,14 @@ CLOCKS_FILE = "clk.npz"
 # W-IMG (plan rev6.24 (e)): the eval host code identity a settlement ran on
 EVAL_IMAGE_EXTENSION = "eval_image"
 PUBLIC_KEEP_EXTENSION = "public_keep"   # == lane_d_public.PUBLIC_KEEP_EXTENSION
+PUBLIC_DRAW_EXTENSION = "public_draw"   # == lane_d_public.PUBLIC_DRAW_EXTENSION
+
+
+def _draw_rule(pub: dict) -> dict | None:
+    """The storage rule record of a public half's draws (``None`` off)."""
+    from .lane_d_public import draw_rule_record
+
+    return draw_rule_record(list(pub.get("draws") or []))
 OPEN_STATUSES = ("pending", "hold")
 
 
@@ -1928,6 +1936,10 @@ def public_draws(cfg, public_indexes, block_hash: str) -> list[dict]:
 
     extra = ({"bands": tuple(cfg.horizon_bands), "max_horizon": int(cfg.max_horizon)}
              if bands_on(cfg) else {})
+    # owner 2027-01-01: the storage-weighted picks (0 = off: the call as before)
+    v = int(getattr(cfg, "public_min_values_per_window", 0) or 0)
+    if v > 0:
+        extra["min_values_per_window"] = v
     return [draw_public(public_indexes[src], source=src, boundary_block_hash=str(block_hash),
                         horizon=int(cfg.horizon), **extra) for src in sorted(public_indexes)]
 
@@ -2498,7 +2510,11 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2027-01-01: the lost entries' frozen-set
                                 # prune (box side, lane_d_prune; the judge never
                                 # reads it)
-                                "state_prune_from_block"})
+                                "state_prune_from_block",
+                                # owner 2027-01-01: the storage-weighted public
+                                # draw (box side; the judge reads the draw the
+                                # box sends)
+                                "public_min_values_per_window"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -3101,6 +3117,10 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                        # drawn-minus-dropped window list)
                        **({PUBLIC_KEEP_EXTENSION: dict(pub["keep"])}
                           if pub is not None and pub.get("keep") else {}),
+                       # owner 2027-01-01: the storage-weighted public draw as
+                       # applied (logged; absent with the rule off)
+                       **({PUBLIC_DRAW_EXTENSION: _draw_rule(pub)}
+                          if pub is not None and _draw_rule(pub) is not None else {}),
                        # owner 2026-12-28 ~23:40 (enforce only): the disguised
                        # public half as applied, and the retro run record (the
                        # true reason of a burned slot); never consensus
