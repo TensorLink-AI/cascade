@@ -1751,6 +1751,166 @@ class Dispatcher:
                      sorted(v[:12] for v in victims), p.boundary, held)
         return out
 
+    # ── the external-weights intake screen (2027-01-01 design audit) ────────
+
+    def _external_registry(self):
+        from .external_screen import load_registry
+
+        reg = getattr(self, "_ext_registry", None)
+        if reg is None:
+            reg = self._ext_registry = load_registry()
+        return reg
+
+    def _external_logged(self, registry_sha256: str) -> dict[str, dict]:
+        """``{digest: record}`` of the FINAL screen lines (verdict not
+        ``incomplete``) written with this registry: the verdict is fixed
+        (the entry's files and the registry are content-addressed), so each
+        entry is screened once."""
+        from .external_screen import SHADOW_LOG
+
+        out: dict[str, dict] = {}
+        try:
+            with open(self.cfg.work_dir / SHADOW_LOG, encoding="utf-8") as f:
+                for ln in f:
+                    try:
+                        r = json.loads(ln)
+                    except ValueError:
+                        continue
+                    rec = r.get("record") or {}
+                    if rec.get("registry_sha256") == registry_sha256 and \
+                            rec.get("verdict") in ("clear", "external_weights"):
+                        out[str(r.get("digest"))] = rec
+        except OSError:
+            pass
+        return out
+
+    def _external_log(self, boundary: int, mode: str, e, rec: dict | None, why: str = "") -> None:
+        """One line per screened entry in ``<work>/external_screen.jsonl``
+        (the operator's record; never read by judging)."""
+        from .external_screen import SHADOW_LOG
+
+        row = {"ts": int(time.time()), "boundary": int(boundary), "mode": mode,
+               "digest": e.entry_digest, "hotkey": e.hotkey, "reason": why,
+               "record": rec or {}}
+        try:
+            path = self.cfg.work_dir / SHADOW_LOG
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, sort_keys=True) + "\n")
+        except OSError as ex:
+            log.warning("lane B arch: external screen log not written (%s)", type(ex).__name__)
+
+    def external_screen(self, p: Prepared) -> list[str]:
+        """The intake screen for EXTERNAL pretrained weights
+        (:mod:`.external_screen`, ``[lane_b_arch] external_screen``; default
+        ``off``: nothing runs). Every open entry (not the sitting king, no
+        conclusive verdict) is screened ONCE per registry (the log's final
+        line is reused). ``enforce`` at settlements >= ``external_screen_from``:
+        a RULE 1 flag is refused here, before any eval-host call or pod (a
+        ``refused`` ledger job, code :data:`.external_screen.CODE`, the record
+        under ``external_screen``; uncharged unless ``external_screen_charged``)
+        and the intake closes it. Otherwise (``shadow``, ``enforce`` before
+        its ``*_from``, rules 2-3, a clear entry) the record is only attached
+        to the entry's planned job (its unsigned ledger record, never a row).
+        A timeout or fault never blocks the boundary: logged, the entry is
+        judged as normal and screened again next boundary. Returns the
+        refused job keys."""
+        self._external_records = {}
+        cfg = self.rt.cfg
+        if str(getattr(cfg, "external_screen", "off") or "off") == "off" or not p.entries:
+            return []
+        from . import external_screen as X
+        from .jobs import Ledger, LedgerError, job_key
+
+        mode = X.mode_in_force(cfg, p.boundary)
+        king, kind = str(p.extra["bar_digest"]), str(p.extra["kind"])
+        try:
+            reg = self._external_registry()
+        except (OSError, ValueError) as ex:
+            log.warning("lane B arch: external screen skipped (registry: %s)", type(ex).__name__)
+            return []
+        with self.access.lock:
+            led = Ledger(self.access.state())
+            todo = [e for e in p.entries
+                    if e.entry_digest != king and not led.entry_done(e.entry_digest, king)]
+        if not todo:
+            return []
+        done = self._external_logged(reg.sha256)
+        cache = str(getattr(cfg, "external_screen_cache_dir", "") or "") or \
+            str(self.cfg.work_dir / X.CACHE_DIR)
+        store = X.TensorStore(cache, max_bytes=int(getattr(cfg, "external_screen_cache_mb",
+                                                           512)) << 20)
+        cap = float(getattr(cfg, "external_screen_entry_timeout_seconds", 300.0))
+        charged = bool(getattr(cfg, "external_screen_charged", False))
+        out = []
+        for e in todo:
+            key = job_key(p.boundary, e.entry_digest, king)
+            rec = done.get(e.entry_digest)
+            if rec is None:
+                try:
+                    v = X.screen_entry(e.entry_dir, reg, store, digest=e.entry_digest,
+                                       deadline=time.monotonic() + cap)
+                except X.ScreenTimeout:
+                    why = "timeout"
+                except Exception as ex:  # noqa: BLE001 — never blocks judging
+                    log.warning("lane B arch: external screen of %s failed (%s: %s); judged "
+                                "as normal", e.entry_digest[:12], type(ex).__name__, ex)
+                    why = "error"
+                else:
+                    why = ""
+                    rec = v.record(mode=mode)
+                    self._external_log(p.boundary, mode, e, rec)
+                if rec is None:
+                    emit("external", "info", key, reason=why, mode=mode)
+                    self._external_log(p.boundary, mode, e, None, why)
+                    continue
+            rec = {**rec, "mode": mode}
+            r1 = rec.get("rule1") or {}
+            nums = {"verdict": rec.get("verdict", ""), "why": "+".join(r1.get("why") or []) or "-",
+                    "matched": r1.get("matched_entry_elems", 0),
+                    "rule2": int(bool((rec.get("rule2") or {}).get("flagged"))),
+                    "rule3": int(bool((rec.get("rule3") or {}).get("flagged")))}
+            if not (mode == "enforce" and r1.get("flagged")):
+                self._external_records[e.entry_digest] = rec
+                flagged = r1.get("flagged") or nums["rule2"] or nums["rule3"]
+                emit("external", "shadow" if flagged else "ok", key, mode=mode, **nums)
+                continue
+            rec = {**rec, "code": X.CODE, "refused": True, "charged": charged}
+            with self.access.lock:
+                led = Ledger(self.access.state())
+                job = led.ensure(key, hotkey=e.hotkey, coldkey=e.coldkey, uid=e.uid,
+                                 reveal_ts=e.reveal_ts, king_kind=kind)
+                if job["status"] not in ("queued", "failed"):
+                    log.warning("lane B arch: %s carries external weights but its job is %s; "
+                                "left as it is", e.entry_digest[:12], job["status"])
+                    continue
+                try:
+                    led.refuse(key, X.CODE, detail=nums["why"])
+                except LedgerError:
+                    continue
+                job["external_screen"] = rec
+                self.v._persist_lane_b()
+            emit("external", "fail", key, code=X.CODE, charged=int(charged), **nums)
+            log.warning("lane B arch: %s REFUSED (%s, %s): %s", e.entry_digest[:12], X.CODE,
+                        "charged" if charged else "uncharged", nums["why"])
+            out.append(key)
+        return out
+
+    def _external_attach(self, st, keys: Sequence[str]) -> None:
+        """The screen's record on each planned challenger job (its unsigned
+        ledger record; never a row, a receipt or a signed field). Called
+        under the lane B lock."""
+        recs = getattr(self, "_external_records", None) or {}
+        if not recs:
+            return
+        for k in keys:
+            j = st.arch_jobs.get(k)
+            if j is None or j.get("role"):
+                continue
+            rec = recs.get(str(j.get("entry_digest")))
+            if rec is not None:
+                j["external_screen"] = dict(rec)
+
     def _lineage_ensure(self, m) -> bool:
         """The lineage rule's file hook: a cached entry, else fetched from
         the private vault (streamed); False = not available (that model is
@@ -3709,6 +3869,8 @@ class Dispatcher:
         # rental; in shadow the same pass runs on its own thread, logs only
         self.lineage_refuse(p)
         self.lineage_shadow(p)
+        # 2027-01-01 design audit: external pretrained weights (default off)
+        self.external_screen(p)
         jobs = self.candidates(p)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
@@ -3796,6 +3958,7 @@ class Dispatcher:
                 lane_d_params=p.lane_d_params,
                 defence_live=live.get(defence) if defence else None,
                 king_hotkey=p.king_hotkey, king_uid=p.king_uid, **mult)
+            self._external_attach(self.access.state(), keys)
             self.v._persist_lane_b()
         entries = {e.entry_digest: e for e in p.entries}
         got = self._run_parallel(p, keys, live, public, entries,
