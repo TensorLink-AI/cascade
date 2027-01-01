@@ -1940,6 +1940,11 @@ def public_draws(cfg, public_indexes, block_hash: str) -> list[dict]:
     v = int(getattr(cfg, "public_min_values_per_window", 0) or 0)
     if v > 0:
         extra["min_values_per_window"] = v
+        # owner 2027-01-01: the balanced storage draw (0 = off: the call as before)
+        floor = float(getattr(cfg, "public_freq_floor", 0.0) or 0.0)
+        if floor > 0.0:
+            extra["freq_floor"] = floor
+            extra["floor_min_values"] = int(getattr(cfg, "public_floor_min_values", 0) or 0)
     return [draw_public(public_indexes[src], source=src, boundary_block_hash=str(block_hash),
                         horizon=int(cfg.horizon), **extra) for src in sorted(public_indexes)]
 
@@ -2514,7 +2519,10 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2027-01-01: the storage-weighted public
                                 # draw (box side; the judge reads the draw the
                                 # box sends)
-                                "public_min_values_per_window"})
+                                "public_min_values_per_window",
+                                # owner 2027-01-01: the balanced storage draw
+                                # (box side, the same reason)
+                                "public_freq_floor", "public_floor_min_values"})
 
 
 def lane_d_config_record(cfg) -> dict:
