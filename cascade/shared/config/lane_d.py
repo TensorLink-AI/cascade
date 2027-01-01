@@ -318,6 +318,17 @@ class LaneDConfig:
     disguise_real_guard: str = "off"
     disguise_real_guard_k: int = 1000
     disguise_real_guard_tau: float = 0.05
+    # owner 2027-01-01 (cascade/validator/lane_d_prune.py): from the
+    # settlement at this boundary on (0 = off, the default: the state is
+    # byte-identical), a ``lost`` entry's ``frozen_set`` moves to the
+    # content-addressed archive beside the state (``<stem>_frozen_sets/``)
+    # and the entry keeps its sha256 commitment (``frozen_set_sha256``).
+    # Nothing reads a lost entry's set (it is never judged again) and no
+    # released checker reads a frozen set or recomputes a state digest, so
+    # the signed reports are unchanged. Main validator only: never signed,
+    # never an overlay (netconfig_bounds.RELEASE_ONLY_KEYS), left out of the
+    # judge request.
+    state_prune_from_block: int = 0
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -846,6 +857,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         **_aug_adaptive(ld),
         **_disguise(ld),
         integrity=_integrity(ld),
+        state_prune_from_block=_int(ld.get("state_prune_from_block", 0),
+                                    "state_prune_from_block", lo=0),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

@@ -2548,7 +2548,11 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # shadow only; the judge never reads it)
                                 "disguise_real_guard", "disguise_real_guard_k",
                                 "disguise_real_guard_tau",
-                                "disguise_retro_max_boundaries"})
+                                "disguise_retro_max_boundaries",
+                                # owner 2027-01-01: the lost entries' frozen-set
+                                # prune (box side, lane_d_prune; the judge never
+                                # reads it)
+                                "state_prune_from_block"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -3228,6 +3232,15 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
         hold = rec.get("gate_hold")
         if hold and hold["boundary"] == boundary and "report_sha256" not in hold:
             hold["report_sha256"] = body_sha
+    if getattr(cfg, "state_prune_from_block", 0):
+        # owner 2027-01-01 (default off): a lost entry's frozen set moves to
+        # the content-addressed archive beside the state, its sha256 kept on
+        # the entry. After the report (which carries no frozen set) and
+        # before the posterior; the same on a recovery (deterministic).
+        from .lane_d_prune import prune_active, prune_lost_frozen_sets
+
+        if prune_active(cfg, boundary):
+            prune_lost_frozen_sets(state, state_path, boundary=boundary)
     state["boundary"] = boundary
     state["last_report"] = {"boundary": boundary, "rows_sha256": report["rows_sha256"],
                             "report_sha256": body_sha, "prior_state_sha256": prior_sha}
