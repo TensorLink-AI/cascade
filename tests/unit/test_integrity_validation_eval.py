@@ -118,3 +118,31 @@ def test_a_bad_lock_is_refused(tmp_path):
     (t / "cfg2.json").write_text(json.dumps({"integrity": {"coverage_mode": "yes"}}))
     with pytest.raises(ValueError):
         m.lock(t / "cfg2.json", t / "lock2.json")
+
+
+def test_nested_copy_ids_parent_rows_and_group_aliases(tmp_path):
+    """The validation stage's real layout: a copy's ``parent`` is the
+    PARENT ROW's window id (``aug|<window id>|<group>``, the raw window
+    nested inside), and a group scored once under another label is named by
+    the groups file's ``alias`` (e.g. a shared public family)."""
+    m = _mod()
+    assert m._meta("aug|src1:ds4/f#s9:100:h64|h0.1") == ("src1", "src1|ds4", "h64")
+    assert m._meta("v|C0.1|aug|src1:ds4/f#s9:100:h64|h0.1") == ("src1", "src1|ds4", "h64")
+    assert m._meta("junk") == ("?", "?", "-")
+    t = _setup(tmp_path)
+    # move B0.0 to an alias of C0.0: C0.0's copies are no longer in the files
+    g = json.loads((t / "groups.json").read_text())
+    g["alias"] = {"C0.0": "B0.0"}
+    (t / "groups.json").write_text(json.dumps(g))
+    for f in (t / "scores" / "cutA").glob("*.json"):
+        d = json.loads(f.read_text())
+        d.pop("copy:C0.0", None)
+        f.write_text(json.dumps(d))
+    m.lock(t / "cfg.json", t / "lock.json")
+    args = type("A", (), {"scores": t / "scores", "groups": t / "groups.json",
+                          "lock": t / "lock.json", "subjects": t / "subjects.json",
+                          "out": t / "rep.json", "heldout": False})()
+    rep = m.run(args)
+    row = next(r for r in rep["rows"] if r["subject"] == "honest" and r["rule"] == "proposed")
+    assert "C0.0" in row["copies"] and row["copies"]["C0.0"] > 0
+    assert row["checks"]["coverage"] == "ok" and row["checks"]["exposure"] == "ok"
