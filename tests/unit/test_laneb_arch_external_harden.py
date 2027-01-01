@@ -311,3 +311,16 @@ def test_smooth_tables_never_count_as_runs():
     t = np.arange(4096, dtype=np.float64)
     assert XS.roughness(np.sin(t / 50.0)) < 0.1
     assert XS.roughness(np.random.default_rng(0).standard_normal(4096)) > 1.2
+
+
+def test_smooth_windows_make_no_entry_keys_and_a_capped_pass_is_incomplete(world):
+    t = np.arange(20_000, dtype=np.float64)
+    assert XS.anchors(np.sin(t / 40.0), HP.k, HP.levels, 1, min_rough=HP.min_rough)[0].size == 0
+    assert XS.anchors(np.sin(t / 40.0), HP.k, HP.levels, 1)[0].size > 0
+    flat = _flat(world["ext"])
+    d = world["tmp"] / "capped"
+    _write_st(d / "weights.safetensors", {"blob": flat})
+    r = X.screen_weights(d / "weights.safetensors", world["reg"], world["store"],
+                         params=world["params"], harden=XS.HardenParams(max_seeds=5),
+                         stream_index=world["idx"])
+    assert r["stream"]["capped"] and r["unchecked_tensors"] >= 1

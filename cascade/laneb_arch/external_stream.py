@@ -163,14 +163,17 @@ def _hash_rows(q: np.ndarray) -> np.ndarray:
     return h
 
 
-def anchors(x: np.ndarray, k: int, levels: int, keep: int) -> tuple[np.ndarray, np.ndarray]:
+def anchors(x: np.ndarray, k: int, levels: int, keep: int,
+            min_rough: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
     """``(positions, keys)`` of the content-defined anchors of one value
     stream ``x`` (float64): positions ``p`` whose ``|x[p]|`` exceeds every
     one of the next ``k - 1`` values (finite, nonzero), keyed by the
     quantised ratios ``x[p + i] / x[p]`` (invariant under a global scale and
     a sign flip), kept when ``key % keep == 0``. Keys of a near-empty window
     (fewer than ``k // 2`` nonzero ratios or fewer than 4 distinct levels:
-    padding, one-hot, a constant run) are dropped."""
+    padding, one-hot, a constant run) are dropped, and (``min_rough`` > 0,
+    the entry side) so are smooth windows (:func:`roughness`), which never
+    make a counted run."""
     x = np.asarray(x, dtype=np.float64)
     n = x.size
     empty = (np.empty(0, np.int64), np.empty(0, np.uint64))
@@ -184,6 +187,17 @@ def anchors(x: np.ndarray, k: int, levels: int, keep: int) -> tuple[np.ndarray, 
     if not p.size:
         return empty
     w = np.lib.stride_tricks.sliding_window_view(x, k)[p]
+    if min_rough > 0.0:
+        c = w - w.mean(axis=1, keepdims=True)
+        dd = np.diff(w, axis=1)
+        num = np.einsum("ij,ij->i", dd, dd)
+        den = np.einsum("ij,ij->i", c, c)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            rough = np.sqrt(num / den)
+        sm = rough >= min_rough
+        p, w = p[sm], w[sm]
+        if not p.size:
+            return empty
     with np.errstate(invalid="ignore", divide="ignore"):
         r = w[:, 1:] / w[:, :1]
     q = (np.clip(np.rint(r * levels), -levels, levels) + levels).astype(np.int64)
@@ -200,7 +214,8 @@ def anchors(x: np.ndarray, k: int, levels: int, keep: int) -> tuple[np.ndarray, 
 
 
 def chunked_anchors(read: Callable[[int, int], np.ndarray], n: int, hp: HardenParams,
-                    keep: int, chunk: int = 1 << 22, deadline: float | None = None):
+                    keep: int, chunk: int = 1 << 22, deadline: float | None = None,
+                    min_rough: float = 0.0):
     """:func:`anchors` over a stream of length ``n`` read in chunks (each
     chunk overlaps the next by ``k - 1`` values; every anchor is found once)."""
     k = int(hp.k)
@@ -211,7 +226,7 @@ def chunked_anchors(read: Callable[[int, int], np.ndarray], n: int, hp: HardenPa
 
             raise ScreenTimeout("external screen time cap reached")
         e = min(n, s + chunk + k - 1)
-        p, h = anchors(read(s, e), k, int(hp.levels), keep)
+        p, h = anchors(read(s, e), k, int(hp.levels), keep, min_rough)
         sel = p < chunk
         out_p.append(p[sel] + s)
         out_h.append(h[sel])
@@ -603,7 +618,8 @@ def match_streams(streams: Sequence[Stream], idx: StreamIndex, reg, store, hp: H
     bad_tensors: set = set()
     k = int(hp.k)
     for st in streams:
-        p, h = chunked_anchors(st.read, st.n, hp, int(hp.keep), deadline=deadline)
+        p, h = chunked_anchors(st.read, st.n, hp, int(hp.keep), deadline=deadline,
+                               min_rough=float(hp.min_rough))
         if not p.size or not idx.keys.size:
             continue
         lo = np.searchsorted(idx.keys, h, "left")

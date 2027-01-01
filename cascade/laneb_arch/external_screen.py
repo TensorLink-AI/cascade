@@ -1147,7 +1147,9 @@ def screen_weights(weights: str | Path, reg: Registry, store: TensorStore, *,
                               stream_index, reg, store, HP, THR, deadline=deadline,
                               sizes={t.name: t.numel for t in tens})
         stream = sr
-        unchecked += int(sr.unchecked)
+        # past the candidate budget the pass is not finished: the entry is
+        # incomplete (held under hardened enforce), never cleared
+        unchecked += int(sr.unchecked) + int(sr.capped)
         matched_elems = _merged_entry_elems(ev.rows, sr.entry_elems)
     out = _verdict(reg, ev, P, matched_elems, stream)
     rows = sorted(ev.rows, key=lambda r: (-r["elems"], r["tensor"]))
@@ -1220,11 +1222,6 @@ def _verdict(reg: Registry, ev: _Pairs, P: Params, matched_elems: int, stream=No
     out = {"flagged": flagged, "why": why, "matched_entry_elems": int(matched_elems),
            "models": models}
     if stream is not None:
-        if stream.capped:
-            # more candidate key hits than any entry that does not hold
-            # registry content can produce (none of the audited entries has any)
-            out["flagged"] = True
-            out["why"] = [*out["why"], "stream_capped"]
         out["stream"] = {"runs": len(stream.runs), "seeds": int(stream.seeds),
                          "verified": int(stream.verified_groups),
                          "unchecked": int(stream.unchecked), "capped": bool(stream.capped),
