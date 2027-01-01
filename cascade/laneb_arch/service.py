@@ -1619,7 +1619,7 @@ def run_job(ctx: JobContext, key: str) -> str:
         except ArtifactRefused as e:
             if defence:
                 raise JobFailed("arch_king_refused", e.code) from e
-            led.refuse(key, e.code)
+            led.refuse(key, e.code, detail=e.detail)
             emit("artifact", "fail", key, code=e.code)
             return "refused"
         king_art = None

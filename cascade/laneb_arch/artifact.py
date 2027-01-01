@@ -391,6 +391,14 @@ FORMATS: dict[str, FormatRules] = {
 }
 
 
+# Box-side cache markers older releases wrote INSIDE a cached entry dir
+# (#1163's ``.laneb_last_used`` LRU marker, the retro copy's
+# ``.laneb_intact``; incident 2027-01-01: 15 entries refused files_mismatch).
+# The markers now live beside the entry dirs (:mod:`.dispatch`); a legacy one
+# left in a dir is not the entry's file and never refuses it.
+BOX_MARKERS = frozenset({".laneb_last_used", ".laneb_intact"})
+
+
 def check_entry(root: str | Path, cfg: ArchConfig, *, param_cap: int,
                 contexts: tuple[int, ...]) -> Artifact:
     """Check the entry directory ``root`` (box side) and return its
@@ -434,6 +442,10 @@ def check_entry(root: str | Path, cfg: ArchConfig, *, param_cap: int,
             raise ArtifactRefused("unexpected_file", f"symlink {rel}")
         if p.is_file() and rel != ENTRY_FILE:
             on_disk.add(rel)
+    # incident 2027-01-01 (#1163): a box-side cache marker the validator
+    # itself wrote INTO the entry dir is never the entry's file (ignored
+    # only at the top level and only when entry.json does not list it)
+    on_disk -= BOX_MARKERS - set(files)
     if on_disk != set(files):
         raise ArtifactRefused("files_mismatch",
                               f"unlisted {sorted(on_disk - set(files))[:3]} "
