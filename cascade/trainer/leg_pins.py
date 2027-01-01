@@ -727,37 +727,47 @@ def dispatch_host_hook(runner, *, fingerprint_fn=host_code_fingerprint, image_fn
 # ── the per-tick signal: ERROR log + operator alert ─────────────────────────
 
 
-def image_qualification_condition(cfg) -> dict | None:
-    """The operator-watchdog condition for the after release, or ``None``:
-    ``image_after_unqualified`` (armed without a valid record — every
-    post-switch leg is refused) or ``image_after_override`` (used unqualified
-    under the owner's emergency override)."""
+def image_qualification_conditions(cfg) -> list[dict]:
+    """The operator-watchdog conditions for the gated images, one per image.
+    The after release: ``image_after_unqualified`` (armed without a valid
+    record — every post-switch leg is refused) or ``image_after_override``
+    (used unqualified under the owner's emergency override). The MarketCast
+    pod image: ``mkt_image_unqualified`` / ``mkt_image_override``. The two
+    gates are independent, so one image's condition never hides the other's."""
     from ..shared.image_qualification import mkt_qualification_status, qualification_status
 
+    checks = []
     if image_after_armed(cfg):
-        st = qualification_status(cfg)
-        if not st.usable:
-            return {"code": "image_after_unqualified", "scope": "image",
-                    "reason": st.reason[:300]}
-        if st.override and not st.qualified:
-            return {"code": "image_after_override", "scope": "image",
-                    "reason": st.reason[:300]}
+        checks.append(("image_after", qualification_status(cfg)))
     if str(getattr(getattr(cfg, "marketcast", None), "pod_image", "") or ""):
-        st = mkt_qualification_status(cfg)
+        checks.append(("mkt_image", mkt_qualification_status(cfg)))
+    out = []
+    for prefix, st in checks:
         if not st.usable:
-            return {"code": "mkt_image_unqualified", "scope": "image",
-                    "reason": st.reason[:300]}
-        if st.override and not st.qualified:
-            return {"code": "mkt_image_override", "scope": "image", "reason": st.reason[:300]}
-    return None
+            out.append({"code": f"{prefix}_unqualified", "scope": "image",
+                        "reason": st.reason[:300]})
+        elif st.override and not st.qualified:
+            out.append({"code": f"{prefix}_override", "scope": "image",
+                        "reason": st.reason[:300]})
+    return out
+
+
+def image_qualification_condition(cfg) -> dict | None:
+    """The first of :func:`image_qualification_conditions`, or ``None``."""
+    return next(iter(image_qualification_conditions(cfg)), None)
 
 
 def log_image_qualification(cfg) -> dict | None:
-    """One trainer tick: a loud ERROR while the after release is unqualified
-    (refused) or used under the override. Returns the condition."""
-    cond = image_qualification_condition(cfg)
-    if cond is None:
-        return None
+    """One trainer tick: a loud ERROR for every gated image that is
+    unqualified (refused) or used under the override. Returns the first
+    condition."""
+    conds = image_qualification_conditions(cfg)
+    for cond in conds:
+        _log_image_condition(cfg, cond)
+    return conds[0] if conds else None
+
+
+def _log_image_condition(cfg, cond: dict) -> None:
     if cond["code"] == "image_after_unqualified":
         log.error("DEC-CA-0067: [v2] *_after release %s is NOT QUALIFIED — every post-switch "
                   "rent/dispatch on it is refused (legs wait as operator faults): %s",
@@ -775,7 +785,6 @@ def log_image_qualification(cfg) -> dict | None:
                   "release %s is used WITHOUT a qualification record (%s). Emergency only: "
                   "qualify it and turn the override off",
                   str(cfg.v2.train_image_digest_after)[:19], cond["reason"])
-    return cond
 
 
 # ── owner rule 2026-11-02: never the wrong image ────────────────────────────
