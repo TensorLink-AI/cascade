@@ -63,6 +63,14 @@ DEFAULT_SMALL_CAP = 0.01
 DEFAULT_SMALL_VALUES = 20_700_000
 MAX_EXTRA_SHARE = 0.30
 _HEX = set("0123456789abcdef")
+# The public draw's constants and the keep total (cascade/validator/
+# lane_d_public.py PUBLIC_WINDOWS_PER_SOURCE / PUBLIC_MIN_HISTORY /
+# PUBLIC_KEEP_TOTAL), re-stated so this module never imports the validator
+# package (the audit's static import closure reaches it through the config
+# loader); tests/unit/test_lane_d_source_registry.py pins the equality.
+PUBLIC_WINDOWS_PER_SOURCE = 5000
+PUBLIC_MIN_HISTORY = 128
+PUBLIC_KEEP_TOTAL = 5000
 
 
 class ExtraRegistryError(ValueError):
@@ -254,13 +262,86 @@ def extra_fixed_quotas(cfg, values: Mapping[str, int], total: int) -> dict[str, 
     return dict(sorted(_even_split(budget, caps).items()))
 
 
+def registry_active(cfg, boundary) -> bool:
+    """Owner 2027-01-02 (the source-registry migration): the settlement at
+    ``boundary`` signs ``lane-d-report/2`` and draws the registry's sources
+    (``[lane_d] report_registry_from_block > 0`` and ``boundary >=`` it).
+    ``boundary`` ``None`` is never active."""
+    start = int(getattr(cfg, "report_registry_from_block", 0) or 0)
+    return start > 0 and boundary is not None and int(boundary) >= start
+
+
+def registry_document(cfg, store=None) -> dict:
+    """The parsed source registry ``[lane_d] public_registry_ref`` /
+    ``public_registry_sha256`` name, from the local store (no download on
+    the box), checked against THIS release's pins: every source is one the
+    release can draw (the base pins or the extra-source registry) at the same
+    repo, revision and ``multi_window``, an extra source at its pinned index
+    and file-list hashes, with the release's draw constants and keep total.
+    ``ValueError`` names the first mismatch (the box never signs a report
+    whose registry it does not draw)."""
+    from ..shared.lane_d_source_registry import RegistryStore, RegistryUnavailable
+    from .lane_d_public_index import PUBLIC_SOURCES, get_source
+
+    ref = str(getattr(cfg, "public_registry_ref", "") or "")
+    sha = str(getattr(cfg, "public_registry_sha256", "") or "")
+    try:
+        doc = RegistryStore.of(store).document(sha, ref)
+    except RegistryUnavailable as e:
+        raise ValueError(f"source registry unavailable: {e}") from None
+    if int(doc["keep"]["total"]) != int(PUBLIC_KEEP_TOTAL):
+        raise ValueError(f"source registry keep.total {doc['keep']['total']} is not the "
+                         f"release's {PUBLIC_KEEP_TOTAL}")
+    reg = extra_sources()
+    for s in doc["sources"]:
+        name = s["name"]
+        spec = get_source(name)
+        if spec is None:
+            raise ValueError(f"source registry names {name!r}, a source this release cannot draw")
+        p, d = s["provenance"], s["draw"]
+        if (p["repo"], p["revision"], d["multi_window"]) != \
+                (spec.repo, spec.revision, bool(spec.multi_window)):
+            raise ValueError(f"source registry {name}: {p['repo']}@{p['revision']} "
+                             f"multi_window={d['multi_window']} is not this release's pin")
+        if (d["n_windows"], d["min_history"]) != (PUBLIC_WINDOWS_PER_SOURCE, PUBLIC_MIN_HISTORY):
+            raise ValueError(f"source registry {name}: draw constants are not the release's")
+        if (p["kind"] == "hf") != (name in PUBLIC_SOURCES):
+            raise ValueError(f"source registry {name}: provenance kind {p['kind']!r} mislabels "
+                             "the source")
+        if name not in PUBLIC_SOURCES:
+            ex = reg[name]
+            if ex.licence.get("verdict") != "clear" \
+                    or (s["index_sha256"], s["files_sha256"]) != (ex.index_sha256,
+                                                                  ex.files_sha256) \
+                    or (s["n_series"], s["total_values"]) != (ex.n_series, ex.total_values):
+                raise ValueError(f"source registry {name}: not the release's licence-clear "
+                                 "pinned snapshot")
+    return doc
+
+
 def public_plan(cfg, boundary, public_indexes: Mapping, *, total: int,
-                registry=None) -> tuple[dict, dict[str, int] | None]:
+                registry=None, store=None) -> tuple[dict, dict[str, int] | None]:
     """``(indexes, fixed)``: the configured ``{source: index dir}`` cut to the
     sources in force at ``boundary`` (``ValueError`` naming the missing ones
     when an in-force source has no index), and the extra sources' fixed keep
     quotas (``None`` when no extra source is in force: the rule as before).
     An extra source's index configured while the knob is off is ignored."""
+    if registry_active(cfg, boundary):
+        # owner 2027-01-02: lane-d-report/2 draws exactly the registry's
+        # sources; the fixed keep quotas follow from its keep parameters
+        if extra_active(cfg, boundary):
+            raise ValueError("the source registry and public_extra_sources cannot both be in "
+                             "force")
+        from ..shared.lane_d_source_registry import fixed_quotas
+
+        doc = registry_document(cfg, store)
+        names = sorted(s["name"] for s in doc["sources"])
+        idx = {str(k): v for k, v in public_indexes.items() if str(k) in names}
+        if sorted(idx) != names:
+            raise ValueError(f"indexes for {sorted(idx)}, not {names}")
+        if int(total) != int(doc["keep"]["total"]):
+            raise ValueError(f"keep total {total} is not the registry's {doc['keep']['total']}")
+        return idx, fixed_quotas(doc)
     reg = extra_sources() if registry is None else registry
     force = sources_in_force(cfg, boundary, registry=reg)
     idx = {str(k): v for k, v in public_indexes.items() if str(k) in force}
@@ -273,13 +354,79 @@ def public_plan(cfg, boundary, public_indexes: Mapping, *, total: int,
     return idx, fixed
 
 
+def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str]],
+                   publications: Mapping[str, str], extra_share: float = 0.0,
+                   source_cap: float = DEFAULT_SOURCE_CAP, small_cap: float = DEFAULT_SMALL_CAP,
+                   small_values: int = DEFAULT_SMALL_VALUES) -> dict:
+    """Owner 2027-01-02 (the source-registry migration): the registry
+    document (``cascade.shared.lane_d_source_registry``) of the sources whose
+    verified indexes are ``index_dirs`` (``{name: dir}``). Every pin, count
+    and hash is read from this release and the index itself, never typed: a
+    base source (``hf``, series rule) at its release pin, an extra source
+    (``snapshot``, fixed rule) at its registry entry, ``n_series`` and
+    ``total_values`` (length x channels) streamed from the index. A base
+    source's licence class is ``licences[name] = (class, name)`` (required);
+    an extra source's follows from its licence matrix (``redistributable``
+    when all four columns are yes, else ``eval_only``) and ``licences`` may
+    not override it. ``publications[name]`` is where a third party fetches
+    the bytes, or ``withheld``."""
+    from ..shared.lane_d_source_registry import canonical, parse_registry
+    from .lane_d_public_index import PUBLIC_SOURCES, iter_index, load_manifest
+
+    reg = extra_sources()
+    out = []
+    for name in sorted(index_dirs):
+        m = load_manifest(index_dirs[name])
+        if m["source"] != name:
+            raise ValueError(f"{index_dirs[name]}: index of {m['source']!r}, not {name!r}")
+        n = vals = 0
+        for row in iter_index(index_dirs[name]):
+            n += 1
+            vals += int(row["length"]) * int(row["n_channels"])
+        if name in PUBLIC_SOURCES:
+            spec = PUBLIC_SOURCES[name]
+            if name not in licences:
+                raise ValueError(f"{name}: a base source needs an explicit licence class")
+            cls, lic_name = licences[name]
+            prov = {"kind": "hf", "repo": spec.repo, "revision": spec.revision}
+            rule, multi = "series", bool(spec.multi_window)
+        else:
+            ex = reg.get(name)
+            if ex is None or ex.licence.get("verdict") != "clear":
+                raise ValueError(f"{name}: not a licence-clear source of the release registry")
+            if name in licences:
+                raise ValueError(f"{name}: an extra source's licence class follows from its "
+                                 "licence matrix")
+            allyes = all(ex.licence[c]["answer"] == "yes" for c in LICENCE_COLUMNS)
+            cls, lic_name = ("redistributable" if allyes else "eval_only"), \
+                str(ex.licence.get("name", ""))
+            prov = {"kind": "snapshot", "repo": ex.spec.repo, "revision": ex.spec.revision}
+            rule, multi = "fixed", False
+            if (n, vals) != (ex.n_series, ex.total_values):
+                raise ValueError(f"{name}: the index holds {n} series / {vals} values, the "
+                                 f"registry {ex.n_series} / {ex.total_values}")
+        out.append({"name": name, "provenance": {**prov, "publication":
+                                                 str(publications.get(name, "withheld"))},
+                    "index_sha256": m["index_sha256"], "files_sha256": m["files_sha256"],
+                    "n_series": n, "total_values": vals,
+                    "licence": {"class": cls, "name": lic_name},
+                    "draw": {"n_windows": PUBLIC_WINDOWS_PER_SOURCE,
+                             "min_history": PUBLIC_MIN_HISTORY, "multi_window": multi},
+                    "quota": {"rule": rule}})
+    doc = {"schema": "lane-d-source-registry/1", "sources": out,
+           "keep": {"total": int(PUBLIC_KEEP_TOTAL), "extra_share": float(extra_share),
+                    "source_cap": float(source_cap), "small_cap": float(small_cap),
+                    "small_values": int(small_values)}}
+    return parse_registry(canonical(doc))
+
+
 def _base_names() -> set[str]:
     from .lane_d_public_index import PUBLIC_SOURCES
 
     return set(PUBLIC_SOURCES)
 
 
-__all__ = ["public_plan", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
+__all__ = ["public_plan", "registry_active", "registry_document", "build_registry", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
            "DEFAULT_SOURCE_CAP", "ExtraRegistryError", "ExtraSource", "F64_LAYOUT",
            "LICENCE_COLUMNS", "MAX_EXTRA_SHARE", "REGISTRY_PATH", "REGISTRY_SCHEMA",
            "extra_active", "extra_fixed_quotas", "extra_sources", "parse_registry",

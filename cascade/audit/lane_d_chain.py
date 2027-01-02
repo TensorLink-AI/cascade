@@ -104,6 +104,9 @@ UNVERIFIABLE_REASONS = ("unknown_schema", "report_missing", "report_unreadable",
                         "confirmation_stage_present")
 
 REPORT_SCHEMA = "lane-d-report/1"
+# owner 2027-01-02: the registry-carrying report (the chain rules read no field
+# it changes; its public pins are lane_d_findings' to check)
+REPORT_SCHEMA_2 = "lane-d-report/2"
 STATE_SCHEMA = "lane-d-state/1"
 RECEIPT_SCHEMA = "lane-d-receipt/1"
 SCORING_METHOD = "quantile_head"
@@ -1977,7 +1980,7 @@ def _replay_one(reports, receipt, cfg, chain: _Chain, signer_ss58: str, uid_of, 
     report, why = _load_report(reports, b)
     if why is not None:
         return _unverifiable(b, why), chain
-    if report.get("schema") != REPORT_SCHEMA:
+    if report.get("schema") not in (REPORT_SCHEMA, REPORT_SCHEMA_2):
         return _unverifiable(b, "unknown_schema"), chain
     body_sha = _body_sha(report)
     try:

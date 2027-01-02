@@ -68,7 +68,11 @@ LANE_D_AUDIT_ALLOWED = ("cascade.eval.bootstrap", "cascade.shared.sr25519",
                         "cascade.audit.lane_d_chain",
                         # owner 2026-12-29 ~13:00 (the duel rule): the encoding of
                         # the disguised public rows, pure (numpy + the bootstrap)
-                        "cascade.shared.disguise")
+                        "cascade.shared.disguise",
+                        # owner 2027-01-02 (the source-registry migration): the
+                        # registry's FORMAT (parse, content hash, store), stdlib
+                        # only; the report-vs-registry checks are re-stated
+                        "cascade.shared.lane_d_source_registry")
 
 
 def forbidden(name: str) -> bool:

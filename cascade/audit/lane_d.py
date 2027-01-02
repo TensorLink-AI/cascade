@@ -123,6 +123,16 @@ from .checks import CheckResult, _fail, _ok, _warn
 
 NAME = "lane_d"
 SCHEMA = "lane-d-report/1"
+# Owner 2027-01-02 (the source-registry migration; the box signs it only from
+# [lane_d] report_registry_from_block > 0): lane-d-report/2 is /1 plus the
+# signed commitment to the content-addressed source registry
+# (``public.registry``). The dual-read checker takes a /2 report's public pin
+# set (source names, repo / revision, index and file-list hashes, draw
+# constants, fixed keep quotas) from that registry instead of
+# :data:`PUBLIC_PINS`; every other check is /1's, with the same codes. A /1
+# report is checked exactly as before (the store is never read).
+SCHEMA_2 = "lane-d-report/2"
+REGISTRY_COMMIT_SCHEMA = "lane-d-source-registry/1"
 # W14: the absent lane D receipt record (README w14 "The absent record"),
 # re-stated from the spec: status is MarketCast's REPORT_ABSENT ("absent") and
 # the typed reasons include its INFRA_DEFERRED ("infra_deferred"). Literals,
@@ -1900,20 +1910,22 @@ def _public_block_hash(report: dict):
     return None
 
 
-def _public_index_problems(report: dict, public_indexes) -> list[str]:
+def _public_index_problems(report: dict, public_indexes, reg=None) -> list[str]:
     """``ld_public_index``: each source is a pinned one at its pinned repo and
     revision; with ``public_indexes`` ({source: index dir}) the auditor's
     index verifies and its revision, ``index_sha256`` and ``files_sha256``
-    are the report's."""
+    are the report's. ``reg`` (lane-d-report/2): the committed registry's
+    pin set, in place of :func:`public_pins`."""
     if "public" not in report:
         return []
     pub = report["public"]
     if not isinstance(pub, dict) or pub.get("schema") != PUBLIC_SCHEMA:
         return [f"public schema {pub.get('schema') if isinstance(pub, dict) else pub!r}"]
     out = []
+    pins = public_pins() if reg is None else reg["pins"]
     for s in pub["sources"]:
         src = s["source"]
-        pin = public_pins().get(src)
+        pin = pins.get(src)
         if pin is None:
             out.append(f"public source {src!r} is not a pinned source")
             continue
@@ -1983,7 +1995,7 @@ def _public_balance_rule(report: dict, cfg) -> tuple[dict, str | None]:
     return got, None
 
 
-def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
+def _public_draw_problems(report: dict, cfg, public_indexes, reg=None) -> list[str]:
     """``ld_draw`` for the public half: the seed is the settlement's block
     hash, the draw constants are the spec's (``n_windows`` 5000,
     ``min_history`` 128, ``horizon`` = ``[lane_d] horizon``, ``multi_window``
@@ -2005,14 +2017,15 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         out.append(why)
     for s in report["public"]["sources"]:
         src = s["source"]
-        pins = public_pins()
+        pins = public_pins() if reg is None else reg["pins"]
         if src not in pins:
             continue
         if bh is None or s["seed"] != f"{bh}:{PUBLIC_SEED_TAG}:{src}":
             out.append(f"public {src}: seed {s['seed']!r} is not "
                        f"<boundary_block_hash>:{PUBLIC_SEED_TAG}:{src}")
             continue
-        want = {"n_windows": PUBLIC_N_WINDOWS, "min_history": PUBLIC_MIN_HISTORY,
+        n_w, m_h = (PUBLIC_N_WINDOWS, PUBLIC_MIN_HISTORY) if reg is None else reg["draw"][src]
+        want = {"n_windows": n_w, "min_history": m_h,
                 "horizon": int(cfg.horizon), "multi_window": pins[src][2]}
         bad = sorted(k for k, v in want.items() if s[k] != v)
         if bad:
@@ -2026,10 +2039,13 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
             continue          # ld_public_index names it
         if m.get("index_sha256") != s["index_sha256"]:
             continue          # ld_public_index names it
+        # lane-d-report/2: the draw constants are the committed registry's
+        spec = {} if reg is None else {"n_windows": n_w, "min_history": m_h,
+                                       "multi_window": pins[src][2]}
         got = public_redraw(rows, source=src, block_hash=bh, horizon=int(cfg.horizon),
                             bands=tuple(cfg.horizon_bands) if bands_on(cfg) else None,
                             max_horizon=int(getattr(cfg, "max_horizon", 2048)),
-                            min_values_per_window=v_rule, **bal)
+                            min_values_per_window=v_rule, **bal, **spec)
         for k in ("capacity", "quota"):
             if got[k] != s[k]:
                 out.append(f"public {src}: {k} is not the re-derived draw's")
@@ -2101,7 +2117,7 @@ def _fixed_ok(fixed, series: dict, total: int) -> bool:
             and sum(fixed.values()) <= total)
 
 
-def _public_keep_problems(report: dict, public_indexes) -> list[str]:
+def _public_keep_problems(report: dict, public_indexes, reg=None) -> list[str]:
     """``ld_draw`` for the public half's size rule (owner 2026-11-30). A
     report that records the rule (``extensions.public_keep``) must have left
     out exactly the windows the rule leaves out: the judged set is re-derived
@@ -2129,6 +2145,10 @@ def _public_keep_problems(report: dict, public_indexes) -> list[str]:
                 f"{PUBLIC_KEEP_TOTAL}, seed <boundary_block_hash>:{PUBLIC_SEED_TAG}:keep, "
                 f"series for {names})"]
     out = []
+    if reg is not None and rec.get("fixed") != reg["fixed"]:
+        # lane-d-report/2: the fixed quotas are the committed registry's
+        out.append(f"public keep: fixed quotas {rec.get('fixed')} are not the registry's "
+                   f"{reg['fixed']}")
     alive, left = {}, {}
     for s in sources:
         src = str(s["source"])
@@ -2215,6 +2235,68 @@ def _public_half(report: dict, cfg) -> tuple[dict | None, tuple[str, str] | None
             "cells": [cell_of[x] for x in order] if len(cell_of) == len(order) else None}, None
 
 
+def _registry_of(report: dict, cfg, registries) -> tuple:
+    """lane-d-report/2 (owner 2027-01-02): ``(pin set, None)`` of the
+    committed source registry, else ``(why, code)`` with code ``ld_params``
+    (the commitment is not the config's ``public_registry_ref`` /
+    ``public_registry_sha256``), ``ld_registry`` (commitment or registry
+    malformed, or a public source off its registry pins) or ``"transient"``
+    (the bytes cannot be had). Re-stated from the spec (invariant 12): only
+    the registry's FORMAT is shared (cascade.shared.lane_d_source_registry)."""
+    from ..shared.lane_d_source_registry import (
+        RegistryError,
+        RegistryStore,
+        RegistryUnavailable,
+        fixed_quotas,
+        parse_registry,
+    )
+
+    pub = report.get("public")
+    rec = pub.get("registry") if isinstance(pub, dict) else None
+    if not isinstance(rec, dict) or set(rec) != {"schema", "ref", "sha256"} \
+            or rec.get("schema") != REGISTRY_COMMIT_SCHEMA or not _is_hex64(rec.get("sha256")) \
+            or not isinstance(rec.get("ref"), str) or not rec["ref"]:
+        return (f"{SCHEMA_2} needs public.registry = {{schema {REGISTRY_COMMIT_SCHEMA!r}, ref, "
+                "sha256}"), "ld_registry"
+    want = (str(getattr(cfg, "public_registry_ref", "") or ""),
+            str(getattr(cfg, "public_registry_sha256", "") or ""))
+    if (rec["ref"], rec["sha256"]) != want:
+        return (f"public.registry {rec['ref']}@sha256:{rec['sha256'][:12]} is not the config's "
+                f"public_registry_ref / public_registry_sha256 {want[0] or '(unset)'}"
+                f"{'@sha256:' + want[1][:12] if want[1] else ''}"), "ld_params"
+    try:
+        data = RegistryStore.of(registries).get(rec["sha256"], rec["ref"])
+    except RegistryUnavailable as e:
+        return f"cannot read the committed source registry: {e}", "transient"
+    try:
+        doc = parse_registry(data)
+    except RegistryError as e:
+        return f"the committed source registry is malformed: {e}", "ld_registry"
+    reg = {str(s["name"]): s for s in doc["sources"]}
+    got = {}
+    for s in pub.get("sources") or []:
+        if not isinstance(s, dict) or not isinstance(s.get("source"), str):
+            return "a public source record is malformed", "ld_registry"
+        got[s["source"]] = s
+    if sorted(got) != sorted(reg):
+        return (f"public sources {sorted(got)} are not the committed registry's "
+                f"{sorted(reg)}"), "ld_registry"
+    for name in sorted(reg):
+        r, s = reg[name], got[name]
+        want_s = {"repo": r["provenance"]["repo"], "revision": r["provenance"]["revision"],
+                  "index_sha256": r["index_sha256"], "files_sha256": r["files_sha256"],
+                  "n_windows": r["draw"]["n_windows"], "min_history": r["draw"]["min_history"],
+                  "multi_window": r["draw"]["multi_window"]}
+        bad = sorted(k for k, v in want_s.items() if s.get(k) != v)
+        if bad:
+            return f"public {name}: {bad} are not the committed registry's", "ld_registry"
+    return {"pins": {n: (r["provenance"]["repo"], r["provenance"]["revision"],
+                         bool(r["draw"]["multi_window"])) for n, r in reg.items()},
+            "draw": {n: (int(r["draw"]["n_windows"]), int(r["draw"]["min_history"]))
+                     for n, r in reg.items()},
+            "fixed": fixed_quotas(doc), "doc": doc}, None
+
+
 _UNSET = object()
 
 # ── rev6.18 B3: per-check refusal codes (LANE_D_PLAN rev6.18 B3 table) ──────
@@ -2249,6 +2331,10 @@ REFUSAL_CODES: dict[str, str] = {
     "ld_court": BURN,
     "lane_d_carve_unsupported": BURN,
     "ld_malformed": BURN,
+    # owner 2027-01-02: a lane-d-report/2's registry commitment is missing or
+    # malformed, the committed registry is malformed, or a public source is
+    # not the registry's at its pins (provenance the registry does not back)
+    "ld_registry": BURN,
     "ld_scoring_method": ALERT,
     "ld_sentinel": ALERT,
     "ld_row_order": ALERT,
@@ -2311,7 +2397,7 @@ class LaneDFindings:
 def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None,
                     era_sentinel=_UNSET, pool_dirs=None, bench_rows=None, uid_of=None,
                     chain=None, max_channels=None, public_indexes=None,
-                    scoring_envs=None) -> LaneDFindings:
+                    scoring_envs=None, registries=None) -> LaneDFindings:
     """Run every check of :func:`check_lane_d` and return its findings
     (rev6.18 B3). Same arguments as :func:`check_lane_d`.
 
@@ -2327,15 +2413,23 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
     (receipt links, ``king_before``, ``prior_kings``, holds, used windows,
     the house challenger, entry progress, state snapshots); their mismatch
     paths become alert-class codes. Every check that can stop pay is
-    re-derived from this report alone."""
+    re-derived from this report alone.
+
+    ``registries`` (owner 2027-01-02, lane-d-report/2 only): where the
+    committed source registry's bytes are found (a
+    :class:`~cascade.shared.lane_d_source_registry.RegistryStore`, a
+    ``{sha256: bytes}`` mapping or a directory; ``None`` = the release's
+    store and the local cache). Bytes that cannot be had, or that do not hash
+    to the commitment, are ``transient`` (retried), never pay or burn."""
     from ..shared.sr25519 import SignatureVerifierUnavailable
     from .lane_d_chain import check_gate_rows
 
     f = LaneDFindings()
-    if not isinstance(report, dict) or report.get("schema") != SCHEMA:
+    if not isinstance(report, dict) or report.get("schema") not in (SCHEMA, SCHEMA_2):
         got = report.get("schema") if isinstance(report, dict) else type(report).__name__
         f.add("ld_schema", f"unknown report schema {got!r}")
         return f
+    reg = None          # lane-d-report/2: the committed registry's pin set
 
     def many(code: str, problems) -> bool:
         return bool(problems) and f.add(code, "; ".join(list(problems)[:5]))
@@ -2387,6 +2481,14 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         if report.get("seed") != want_seed:
             f.add("ld_seed", f"seed {report.get('seed')!r} != {want_seed!r}")
             return f
+        if report["schema"] == SCHEMA_2:
+            reg, fault = _registry_of(report, cfg, registries)
+            if fault == "transient":
+                f.transient = reg
+                return f
+            if fault is not None:
+                f.add(fault, reg)
+                return f
         if era_sentinel is not _UNSET:
             alert("ld_sentinel", lambda: _sentinel_problem(report, era_sentinel))
         rows = list(report.get("rows") or [])
@@ -2454,12 +2556,12 @@ def lane_d_findings(report: dict, cfg, *, signer_hotkey: str, prior_reports=None
         # rev6.18 A1/A2/A6 (F3): the public draw, re-derived from the auditor's
         # index (``public_indexes``) and the block hash; the pinned revision
         # and the index / file-list hashes. Both alert class.
-        alert("ld_public_index", lambda: _public_index_problems(report, public_indexes))
+        alert("ld_public_index", lambda: _public_index_problems(report, public_indexes, reg))
         alert("ld_disguise", lambda: encoded_rows_problems(report))
-        alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes))
+        alert("ld_draw", lambda: _public_draw_problems(report, cfg, public_indexes, reg))
         # owner 2026-11-30: the public half's judged set (exactly 5000, split
         # by series count), re-derived when the report records the rule.
-        alert("ld_draw", lambda: _public_keep_problems(report, public_indexes))
+        alert("ld_draw", lambda: _public_keep_problems(report, public_indexes, reg))
         # The §1.3b gate decides every crowning candidate; the crowning and
         # the paid court follow from it.
         crown, problems = _crown_problems(report, cfg, boundary, confirms, entries)
@@ -2658,7 +2760,7 @@ def _host_problem(host, boundary: int, envs) -> str | None:
 def check_lane_d(report: dict, cfg, *, signer_hotkey: str, prior_reports=None,
                  era_sentinel=_UNSET, pool_dirs=None, bench_rows=None, uid_of=None,
                  chain=None, max_channels=None, public_indexes=None,
-                 scoring_envs=None) -> CheckResult:
+                 scoring_envs=None, registries=None) -> CheckResult:
     """PASS on a genuine report; FAIL when the signature, ``rows_sha256``,
     a stated parameter or the verdict re-derived from the rows disagrees,
     or the crown's provenance does not hold (RV7 B2). rev6.18 B3: the FAIL
@@ -2694,7 +2796,8 @@ def check_lane_d(report: dict, cfg, *, signer_hotkey: str, prior_reports=None,
     f = lane_d_findings(report, cfg, signer_hotkey=signer_hotkey, prior_reports=prior_reports,
                         era_sentinel=era_sentinel, pool_dirs=pool_dirs, bench_rows=bench_rows,
                         uid_of=uid_of, chain=chain, max_channels=max_channels,
-                        public_indexes=public_indexes, scoring_envs=scoring_envs)
+                        public_indexes=public_indexes, scoring_envs=scoring_envs,
+                        registries=registries)
     if f.findings:
         code, detail = f.findings[0]
         return _fail(NAME, f"{code}: {detail}")
