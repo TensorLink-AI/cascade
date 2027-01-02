@@ -356,7 +356,22 @@ def public_plan(cfg, boundary, public_indexes: Mapping, *, total: int,
     return idx, fixed
 
 
-def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str]],
+# Owner 2027-01-02: "Classify both GIFT and RMISC licences per item pending
+# verification." Both base collections aggregate items under their own
+# licences (GiftEvalPretrain's repo-level apache-2.0 covers the collection,
+# not every constituent dataset; RMISC carries per-folder licences in
+# meta.json), so each base source enters a registry as ``per_item`` until
+# every item is verified. The builder refuses any other class for them.
+BASE_LICENCE_CLASS = "per_item"
+BASE_LICENCES: dict[str, tuple[str, str]] = {
+    "gift_eval_pretrain": (BASE_LICENCE_CLASS,
+                           "apache-2.0 (collection); per-item licences pending verification"),
+    "rmisc": (BASE_LICENCE_CLASS,
+              "mit (per-folder licences in meta.json); per-item licences pending verification"),
+}
+
+
+def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str]] | None = None,
                    publications: Mapping[str, str], extra_share: float = 0.0,
                    source_cap: float = DEFAULT_SOURCE_CAP, small_cap: float = DEFAULT_SMALL_CAP,
                    small_values: int = DEFAULT_SMALL_VALUES) -> dict:
@@ -367,14 +382,17 @@ def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str
     base source (``hf``, series rule) at its release pin, an extra source
     (``snapshot``, fixed rule) at its registry entry, ``n_series`` and
     ``total_values`` (length x channels) streamed from the index. A base
-    source's licence class is ``licences[name] = (class, name)`` (required);
-    an extra source's follows from its licence matrix (``redistributable``
+    source's licence is :data:`BASE_LICENCES` (class ``per_item``, owner
+    2027-01-02); ``licences[name] = (class, name)`` may restate its text but
+    not change its class, and a base source missing from both is refused. An
+    extra source's follows from its licence matrix (``redistributable``
     when all four columns are yes, else ``eval_only``) and ``licences`` may
     not override it. ``publications[name]`` is where a third party fetches
     the bytes, or ``withheld``."""
     from ..shared.lane_d_source_registry import canonical, parse_registry
     from .lane_d_public_index import PUBLIC_SOURCES, iter_index, load_manifest
 
+    licences = dict(licences or {})
     reg = extra_sources()
     out = []
     for name in sorted(index_dirs):
@@ -387,9 +405,13 @@ def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str
             vals += int(row["length"]) * int(row["n_channels"])
         if name in PUBLIC_SOURCES:
             spec = PUBLIC_SOURCES[name]
-            if name not in licences:
+            if name not in licences and name not in BASE_LICENCES:
                 raise ValueError(f"{name}: a base source needs an explicit licence class")
-            cls, lic_name = licences[name]
+            cls, lic_name = licences.get(name) or BASE_LICENCES[name]
+            if cls != BASE_LICENCE_CLASS:
+                raise ValueError(f"{name}: a base source's licence class is "
+                                 f"{BASE_LICENCE_CLASS!r} pending per-item verification "
+                                 f"(owner 2027-01-02), not {cls!r}")
             prov = {"kind": "hf", "repo": spec.repo, "revision": spec.revision}
             rule, multi = "series", bool(spec.multi_window)
         else:
@@ -428,7 +450,8 @@ def _base_names() -> set[str]:
     return set(PUBLIC_SOURCES)
 
 
-__all__ = ["public_plan", "registry_active", "registry_document", "build_registry", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
+__all__ = ["public_plan", "registry_active", "registry_document", "build_registry",
+           "BASE_LICENCES", "BASE_LICENCE_CLASS", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
            "DEFAULT_SOURCE_CAP", "ExtraRegistryError", "ExtraSource", "F64_LAYOUT",
            "LICENCE_COLUMNS", "MAX_EXTRA_SHARE", "REGISTRY_PATH", "REGISTRY_SCHEMA",
            "extra_active", "extra_fixed_quotas", "extra_sources", "parse_registry",

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -153,13 +154,10 @@ def _indexes(tmp_path):
 def _built(idx):
     from cascade.eval.lane_d_public_extra import build_registry
 
-    return build_registry(idx, licences={"gift_eval_pretrain": ("redistributable", "apache-2.0"),
-                                         "rmisc": ("per_item", "mit (per-folder)")},
-                          publications={})
+    return build_registry(idx, publications={})
 
 
 def test_h_the_builder_reads_every_pin_from_the_release_and_the_index(tmp_path):
-    from cascade.eval.lane_d_public_extra import build_registry
     from cascade.eval.lane_d_public_index import PUBLIC_SOURCES, load_manifest
 
     idx = _indexes(tmp_path)
@@ -171,8 +169,30 @@ def test_h_the_builder_reads_every_pin_from_the_release_and_the_index(tmp_path):
         assert (s["provenance"]["repo"], s["provenance"]["revision"]) == (spec.repo, spec.revision)
         assert s["draw"]["multi_window"] == spec.multi_window and s["quota"]["rule"] == "series"
         assert s["provenance"]["publication"] == "withheld"
-    with pytest.raises(ValueError, match="licence class"):
-        build_registry(idx, licences={}, publications={})
+
+
+
+def test_h2_both_base_sources_are_per_item_pending_verification(tmp_path):
+    """Owner 2027-01-02: "Classify both GIFT and RMISC licences per item
+    pending verification." The builder gives both base sources ``per_item``
+    and refuses any other class for them (text may be restated)."""
+    from cascade.eval import lane_d_public_extra as EX
+    from cascade.eval.lane_d_public_index import PUBLIC_SOURCES
+
+    assert set(EX.BASE_LICENCES) == set(PUBLIC_SOURCES) == {"gift_eval_pretrain", "rmisc"}
+    assert EX.BASE_LICENCE_CLASS == "per_item"
+    idx = _indexes(tmp_path)
+    doc = _built(idx)
+    assert {s["name"]: s["licence"]["class"] for s in doc["sources"]} == \
+        {"gift_eval_pretrain": "per_item", "rmisc": "per_item"}
+    for s in doc["sources"]:
+        assert "pending verification" in s["licence"]["name"]
+    for name in ("gift_eval_pretrain", "rmisc"):
+        for cls in ("redistributable", "eval_only"):
+            with pytest.raises(ValueError, match="per_item"):
+                EX.build_registry(idx, licences={name: (cls, "x")}, publications={})
+    same = EX.build_registry(idx, licences={"rmisc": ("per_item", "restated")}, publications={})
+    assert {s["name"]: s["licence"]["name"] for s in same["sources"]}["rmisc"] == "restated"
 
 
 def _armed(sha):
@@ -281,10 +301,116 @@ def test_l_adoption_is_the_attested_share_of_eligible_permit_stake(tmp_path):
     a = tmp_path / "att.json"
     a.write_text(json.dumps(att))
     assert RA.main(["--attestations", str(a), "--metagraph", str(mg), "--block", "1000"]) == 1
-    assert RA.main(["--attestations", str(a), "--metagraph", str(mg), "--block", "1000",
-                    "--threshold", "0.8"]) == 0
     with pytest.raises(RA.InputError):
         RA.parse_attestations({**att, "dual_read": []})
+
+
+def _vs(adopted_share: float, last_update: int = 10_000):
+    from cascade.shared.activation import ValidatorStake as V
+
+    a, lu = round(1000.0 * adopted_share, 6), int(last_update)
+    return [V("main", a, True, lu), V("lag_big", (1000.0 - a) * 0.75, True, lu),
+            V("lag_small", (1000.0 - a) * 0.25, True, lu), V("miner", 900.0, False)]
+
+
+_ATT = {"schema": "lane-d-registry-adoption/1", "dual_read": ["abcdef12"],
+        "hotkeys": {"main": {"release": "abcdef12", "how": "owner"},
+                    "lag_small": {"release": "0445a442", "how": "operator confirmed"}}}
+
+
+def test_n_the_policy_constants_are_the_owners():
+    """Owner 2027-01-02: 90% at two era boundaries = readiness notification
+    only; 95% before activation is considered; never automatic."""
+    from cascade.laned import registry_adoption as RA
+
+    assert (RA.READINESS_THRESHOLD, RA.READINESS_BOUNDARIES, RA.CONSIDERATION_THRESHOLD) == \
+        (0.90, 2, 0.95)
+    assert RA.ACTIVATION == "manual_only" and RA.DEFAULT_ERA_BLOCKS == 3600
+    assert RA.ACTIVE_AFTER_BLOCKS == 7200
+
+
+def test_o_residual_burn_exposure_is_the_unattested_active_permit_stake_per_hotkey():
+    from cascade.laned import registry_adoption as RA
+    from cascade.shared.activation import ValidatorStake as V
+
+    dual, hk = RA.parse_attestations(_ATT)
+    vs = [V("main", 600.0, True, 10_000), V("lag_big", 300.0, True, 10_000),
+          V("lag_small", 100.0, True, 10_000), V("dormant", 5000.0, True, 1),
+          V("miner", 900.0, False, 10_000)]
+    out = RA.adoption(vs, hk, dual, block=10_800, dormant_after_blocks=7200)
+    r = out["residual_burn_exposure"]
+    assert out["total_stake"] == 1000.0 and out["ratio"] == 0.6 and out["pct"] == 60.0
+    assert r["stake_tao"] == 400.0 and r["share"] == pytest.approx(0.4) and r["pct"] == 40.0
+    assert [(v["hotkey"], v["stake_tao"], v["pct"]) for v in r["validators"]] == \
+        [("lag_big", 300.0, 30.0), ("lag_small", 100.0, 10.0)]   # dormant + no-permit excluded
+    assert out["burn_exposure"] == pytest.approx(r["share"])
+    assert out["activation"] == "manual_only" and out["automatic_activation"] is False
+    assert not out["consideration_threshold_met"]
+
+
+def test_p_readiness_needs_two_consecutive_era_boundaries_and_never_activates(tmp_path):
+    from cascade.laned import registry_adoption as RA
+
+    dual, hk = RA.parse_attestations(_ATT)
+
+    def obs(block, share):
+        return RA.adoption(_vs(share), hk, dual, block=block)
+
+    b0 = 9_856_800                                    # an era boundary (3600 grid)
+    one = obs(b0 + 10, 0.92)
+    assert one["era_boundary"] == b0 and one["meets_threshold"]
+    assert not RA.readiness([], one)["readiness_notification"]          # one boundary only
+    two = obs(b0 + 3600 + 5, 0.91)
+    r = RA.readiness([one], two)
+    assert r["readiness_notification"] and r["boundaries"] == [b0 + 3600, b0]
+    assert r["activation"] == "manual_only" and r["automatic_activation"] is False
+    assert not two["consideration_threshold_met"]                       # 91% < 95%
+    # a missed boundary restarts the count
+    assert not RA.readiness([one], obs(b0 + 7200, 0.99))["readiness_notification"]
+    # a dip below 90% at the previous boundary restarts it too
+    assert not RA.readiness([obs(b0, 0.89)], two)["readiness_notification"]
+    # the latest observation of a boundary is the one that counts
+    assert not RA.readiness([one, obs(b0 + 20, 0.5)], two)["readiness_notification"]
+    # 95%+: the consideration level is reported, activation still manual
+    hi = obs(b0 + 3600, 0.96)
+    assert hi["consideration_threshold_met"] and hi["activation"] == "manual_only"
+
+    # CLI: a --history log across two boundaries; exit 0 = notification due
+    def mg(share, path, block):
+        path.write_text(json.dumps({v.hotkey: {"stake": v.stake, "validator_permit": v.permit,
+                                               "last_update": v.last_update}
+                                    for v in _vs(share, block - 100)}))
+        return str(path)
+
+    a = tmp_path / "att.json"
+    a.write_text(json.dumps(_ATT))
+    h = tmp_path / "hist.jsonl"
+    base = ["--attestations", str(a), "--history", str(h)]
+    assert RA.main([*base, "--metagraph", mg(0.93, tmp_path / "m1.json", b0 + 1),
+                    "--block", str(b0 + 1)]) == 1
+    assert RA.main([*base, "--metagraph", mg(0.93, tmp_path / "m2.json", b0 + 3601),
+                    "--block", str(b0 + 3601)]) == 0
+    assert len(h.read_text().splitlines()) == 2
+    h.write_text("{\"not\": 1}\n")
+    assert RA.main([*base, "--metagraph", mg(0.93, tmp_path / "m3.json", b0 + 1),
+                    "--block", str(b0 + 1)]) == 2
+
+
+def test_q_the_adoption_tool_cannot_activate_or_sign():
+    """Structural: the tally never writes config, never signs and never
+    touches the arming knobs; its only chain calls are reads."""
+    import inspect
+
+    from cascade.laned import registry_adoption as RA
+
+    src = inspect.getsource(RA)
+    code = src.split('"""', 2)[2]                     # past the module docstring
+    for banned in ("set_weights", "set_reveal_commitment", "set_plain_commitment", "wallet",
+                   "report_registry_from_block", "report_registry_ack", "REGISTRY_ACK",
+                   "chain.toml", "transfer", "add_stake"):
+        assert banned not in code, banned
+    calls = set(re.findall(r"client\.(\w+)\(", code))
+    assert calls == {"current_block", "validator_stakes"}, calls
 
 
 def test_m_the_restated_draw_constants_are_the_validators():
