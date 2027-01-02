@@ -73,35 +73,46 @@ adoption is attested, then cross-checked once /2 is live:
    weights set within `--dormant-after-blocks`. The eligible set is
    `activation.eligible_validators`.
 3. **Tally.** `python -P -m cascade.laned.registry_adoption --attestations
-   A.json --network finney --netuid 91 --dormant-after-blocks 7200
-   [--threshold T]`. It prints the adopted share, the laggards by stake and the
-   burn exposure (`1 - share`). Exit 0 = at or above the threshold. It never
-   writes to the chain.
+   A.json --network finney --netuid 91 --history H.jsonl`. It prints the
+   adopted share, the laggards by stake and the residual burn exposure (TAO
+   and %, per hotkey). Exit 0 = the readiness notification is due (below).
+   It never writes to the chain.
 4. **Cross-check after arming** (read-only). A laggard burns lane D's share
    on every /2 report, so its weight on `burn_uid` rises by lane D's share
    from the first /2 boundary. Reading each validator's weights at the next
    settlements confirms the attestations.
 
-### Automated threshold proposal (owner decides)
+### Adoption policy (owner decisions 2027-01-02)
 
-- **Proposed threshold:** at least **90%** of active eligible permit stake
-  (dormant filter 7200 blocks) attested on a dual-read release, with the main
-  validator among them.
-- **Sustained:** the threshold holds at **2 consecutive era boundaries**
-  (about 24 h).
-- **Laggards named:** the owner sees every laggard's hotkey and stake.
-- **Automation:** a timer (cascade-ops or cron, nice 19) runs the tally at
-  each era boundary and appends the JSON to a log. After two consecutive
-  passes it reports `registry_ready`. It never arms anything: arming stays
-  the owner's explicit `report_registry_from_block` + ack at a settlement
-  boundary.
-- **Why 90%:** laggard stake under 50% cannot move Yuma consensus on lane D's
-  share. Laggards lose vtrust on it, and that cost falls on them, not on
-  miners. A 10% laggard set keeps that loss small and bounded. 100% can stall
-  forever on one dormant validator. 66.7% (the `cfg-` overlay default) leaves a
-  third of stake burning lane D's share.
-- **Alternatives** for the owner: 100% of active stake (no burn at all, may
-  never arrive), or 66.7% plus a fixed deadline.
+Owner, verbatim: "Use 90% adoption for two era boundaries as a readiness
+notification only. No automatic activation. Prefer at least 95% adoption
+before considering activation and provide residual burn exposure." and "No
+reward-affecting registry activation without explicit approval."
+
+| Level | Rule | Effect |
+|---|---|---|
+| Readiness notification | at least **90%** of ACTIVE permit stake (permit, stake > 0, weights set within 7200 blocks) attested dual-read at **2 consecutive era boundaries** (3600-block grid; a missed or lower boundary restarts the count) | `readiness_notification: true`, exit 0. A notice to the owner, nothing else. |
+| Activation consideration | at least **95%** at the current observation | `consideration_threshold_met: true`. The owner's preferred floor before activation is even considered. |
+| Activation | always `"manual_only"` | Never automatic at any share. Arming is the owner's explicit `report_registry_from_block` + `report_registry_ack` in the box's deployed chain.toml at a settlement boundary, after explicit approval. |
+
+Every run also reports the **residual burn exposure**: the active permit
+stake NOT attested dual-read, in TAO and as a percentage, listed per
+validator hotkey (`residual_burn_exposure.validators`). That is exactly the
+stake whose lane D share `ld_schema` would burn from the first /2 boundary.
+
+- Tally: `python -P -m cascade.laned.registry_adoption --attestations A.json
+  --network finney --netuid 91 --history H.jsonl` (defaults: readiness 0.90,
+  era 3600 blocks, active = weights within 7200 blocks). `--history` is a
+  local JSONL log, one observation per run; run it once per era boundary.
+- The tool is read-only toward the chain (`current_block`,
+  `validator_stakes`) and a structural test pins that it cannot sign, write a
+  config or touch the arming knobs.
+- No timer is installed; a cascade-ops health check that runs the tally at
+  each era boundary is a follow-up.
+- Why these levels: laggard stake under 50% cannot move Yuma consensus on
+  lane D's share, but every laggard's lane D share burns on /2. At 95% the
+  burn is at most 5% of lane D's share of active permit stake; the exposure
+  list names who carries it.
 
 ## 5. Voluntary satellite upgrade (operator steps)
 
@@ -130,9 +141,9 @@ for it until the owner arms /2.
 | S0 | Merge this PR | none | CI green; w_hz matrix (section 7) | revert the PR |
 | S1 | Deploy the release to the box and eval hosts, knob 0 | none: /1 byte for byte | signed reports' body digests and schema unchanged; old checkers pay | previous release |
 | S2 | Announce the dual-read release to satellite operators (voluntary) | none | attestations collected; tally run weekly | none needed |
-| S3 | Build the base-only registry from the deployed indexes (`build`, gift + rmisc, licence classes decided by the owner), publish it as an HF dataset revision, then a signed overlay sets `public_registry_ref` / `_sha256` | none (inert data keys; old nodes ignore them) | dual-read nodes resolve the bytes (`verify`) | overlay clearing both keys |
+| S3 | Build the base-only registry from the deployed indexes (`build`, gift + rmisc, both `per_item` pending verification), publish it as an HF dataset revision, then a signed overlay sets `public_registry_ref` / `_sha256` | none (inert data keys; old nodes ignore them) | dual-read nodes resolve the bytes (`verify`) | overlay clearing both keys |
 | S4 | Testnet: arm /2 base-only (`chain.testnet.toml`: block + ack) | testnet lane D only | the /2 reports pay on the dual-read checker; replay identical; old-checker `ld_schema` matches the laggards | block 0 |
-| S5 | Mainnet: once the section 4 threshold holds, set `report_registry_from_block = B` (a settlement boundary) + `report_registry_ack` in the box's deployed chain.toml | /2 with base sources only (only `schema` and `public.registry` differ) | 2 settlements: dual-read satellites pay the court; laggards observed burning | block 0: /1 from the next boundary (signed /2 reports stay verifiable by the dual-read checker) |
+| S5 | Mainnet, only with the owner's explicit approval (ideally at 95%+, the residual burn exposure stated): set `report_registry_from_block = B` (a settlement boundary) + `report_registry_ack` in the box's deployed chain.toml | /2 with base sources only (only `schema` and `public.registry` differ) | 2 settlements: dual-read satellites pay the court; laggards observed burning | block 0: /1 from the next boundary (signed /2 reports stay verifiable by the dual-read checker) |
 | S6 | New source family: add it to the release's extra registry (box and host release, the owner's deploy; no satellite release), build a registry revision with it (`quota: fixed`, `keep.extra_share`), publish, overlay the new ref/sha | the source is judged at its capped quota | the dual-read checker pays; attribution per source key | overlay back to the previous registry ref/sha |
 
 Lane B: since #1194 lane B's public half selects through `public_plan`, so in
@@ -176,13 +187,20 @@ run w_hz) and `tests/unit/test_lane_d_source_registry.py` (CI):
 
 ## 8. Owner decisions
 
-1. The activation threshold (section 4: 90% / 2 era boundaries proposed), and
-   whether the tally timer runs in cascade-ops.
-2. Registry faults as a burn (`ld_registry`, proposed: it is the config echo
-   of the pin set) versus folding them into `ld_params`. Either way the
-   "four pay-stopping checks" list gains the registry commitment.
-3. The licence class of the base sources in the first registry (GiftEvalPretrain
-   `apache-2.0`; RMISC per-folder licences, proposed `per_item`).
-4. Where the registry is published (an HF dataset repo + revision) and whether
-   the extra snapshots' indexes are published for third-party re-draws.
-5. When to announce the dual-read release to satellite operators (S2).
+Decided 2027-01-02:
+
+1. Threshold: 90% at 2 era boundaries = readiness notification only; 95%
+   before activation is considered; no automatic activation (section 4).
+2. Registry faults keep their own code, `ld_registry` (burn), separate from
+   `ld_params`.
+3. Licence classes: GiftEvalPretrain and RMISC are both `per_item` pending
+   per-item verification (`BASE_LICENCES` in
+   `cascade/eval/lane_d_public_extra.py`; the builder refuses another class).
+4. Publication: an immutable, content-addressed registry publication and an
+   operator upgrade announcement are prepared for review; nothing is
+   published or announced yet.
+
+Open:
+
+1. Whether the extra snapshots' indexes are published for third-party re-draws.
+2. When to announce the dual-read release (S2) and when, if ever, to arm (S5).

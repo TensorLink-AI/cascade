@@ -3,10 +3,11 @@
 cascade/shared/lane_d_source_registry.py, docs/LANE_D_REGISTRY_MIGRATION.md).
 
 Builder side, read-only toward the subnet; nothing downloads and nothing
-signs. ``build --index NAME=DIR [--index ...] --licence NAME=CLASS:TEXT
+signs. ``build --index NAME=DIR [--index ...] [--licence NAME=CLASS:TEXT]
 [--publication NAME=URL] [--extra-share F] --out DIR`` writes the canonical
 registry document ``<sha256>.json`` of the verified indexes (every pin, count
-and hash read from the release and the index, never typed) and prints
+and hash read from the release and the index, never typed; both base sources
+are ``per_item`` pending verification, owner 2027-01-02) and prints
 ``{"ref_file": "lane_d_source_registry.json", "sha256": ..., "path": ...}``.
 Publishing it (an HF dataset revision holding it as
 ``lane_d_source_registry.json``) and setting ``[lane_d] public_registry_ref``
