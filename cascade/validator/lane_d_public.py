@@ -105,7 +105,7 @@ from collections.abc import Mapping
 import numpy as np
 
 from ..eval.lane_d_channels import apply_pick, channel_record, window_pick
-from ..eval.lane_d_public_index import PUBLIC_SOURCES, iter_index, load_manifest, read_series
+from ..eval.lane_d_public_index import get_source, iter_index, load_manifest, read_series
 from ..eval.seasonality import get_seasonality
 from ..shared.lane_d_horizons import PATCH_POINTS
 from .lane_d_draw import split_quota
@@ -137,9 +137,26 @@ def public_seed(boundary_block_hash: str, source: str) -> str:
     return f"{boundary_block_hash}:{PUBLIC_SEED_TAG}:{source}"
 
 
-def keep_quotas(series: Mapping[str, int], total: int = PUBLIC_KEEP_TOTAL) -> dict[str, int]:
+def keep_quotas(series: Mapping[str, int], total: int = PUBLIC_KEEP_TOTAL,
+                fixed: Mapping[str, int] | None = None) -> dict[str, int]:
     """``total`` judged windows split between the sources in proportion to
-    their number of series (largest remainder, ties by source name)."""
+    their number of series (largest remainder, ties by source name).
+
+    ``fixed`` (owner 2027-01-02, the extra historical sources; ``None`` or
+    empty = the rule above, byte for byte): ``{source: quota}`` of sources
+    with a set quota (:func:`~cascade.eval.lane_d_public_extra.
+    extra_fixed_quotas`); the other sources split ``total - sum(fixed)`` by
+    their number of series as above."""
+    if fixed:
+        fx = {str(k): int(v) for k, v in fixed.items()}
+        if set(fx) - {str(k) for k in series} or min(fx.values()) < 0 \
+                or sum(fx.values()) > int(total):
+            raise ValueError(f"keep_quotas: fixed quotas {fx!r} invalid for {dict(series)!r}")
+        rest = {str(k): int(v) for k, v in series.items() if str(k) not in fx}
+        out = dict(fx)
+        if rest:
+            out.update(keep_quotas(rest, int(total) - sum(fx.values())))
+        return dict(sorted(out.items()))
     n = {str(k): int(v) for k, v in series.items()}
     whole = sum(n.values())
     if not n or min(n.values()) < 0 or whole <= 0 or int(total) < 0:
@@ -156,7 +173,8 @@ def _keep_rank(seed: str, window_id: str) -> tuple[str, str]:
 
 
 def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mapping[str, int],
-                total: int = PUBLIC_KEEP_TOTAL) -> tuple[list[dict], list[dict]]:
+                total: int = PUBLIC_KEEP_TOTAL,
+                fixed: Mapping[str, int] | None = None) -> tuple[list[dict], list[dict]]:
     """Owner 2026-11-30: the public half's judged set. ``windows`` are the
     drawn windows that survived the data rules (``{window_id, ...}``, the
     source is the id's first field); ``series`` is every drawn source's
@@ -165,9 +183,11 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
     what a source cannot fill is taken from the other sources' next windows
     in the same order, so the set holds exactly ``total`` windows whenever
     that many survive (all of them otherwise).
+    ``fixed`` (owner 2027-01-02): the extra sources' set quotas
+    (:func:`keep_quotas`); ``None`` = as before, byte for byte.
     ``(kept, [{window_id, reason: KEEP_DROP}])``, both by window id."""
     seed = public_seed(str(boundary_block_hash), "keep")
-    quota = keep_quotas(series, total)
+    quota = keep_quotas(series, total, fixed)
     by: dict[str, list[dict]] = {}
     for w in windows:
         src = str(w["window_id"]).split(":", 1)[0]
@@ -190,16 +210,21 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
 
 
 def keep_record(*, boundary_block_hash: str, series: Mapping[str, int], kept: list[dict],
-                total: int = PUBLIC_KEEP_TOTAL) -> dict:
-    """The rule as applied, for the report's ``extensions`` (plain JSON)."""
+                total: int = PUBLIC_KEEP_TOTAL, fixed: Mapping[str, int] | None = None) -> dict:
+    """The rule as applied, for the report's ``extensions`` (plain JSON).
+    ``fixed`` given (owner 2027-01-02) adds ``"fixed"``; absent, the record
+    is byte for byte as before."""
     got: dict[str, int] = {str(k): 0 for k in series}
     for w in kept:
         got[str(w["window_id"]).split(":", 1)[0]] += 1
-    return {"schema": PUBLIC_KEEP_SCHEMA, "total": int(total),
-            "seed": public_seed(str(boundary_block_hash), "keep"),
-            "series": {str(k): int(v) for k, v in sorted(series.items())},
-            "quota": keep_quotas(series, total), "kept": dict(sorted(got.items())),
-            "reason": KEEP_DROP}
+    rec = {"schema": PUBLIC_KEEP_SCHEMA, "total": int(total),
+           "seed": public_seed(str(boundary_block_hash), "keep"),
+           "series": {str(k): int(v) for k, v in sorted(series.items())},
+           "quota": keep_quotas(series, total, fixed), "kept": dict(sorted(got.items())),
+           "reason": KEEP_DROP}
+    if fixed:
+        rec["fixed"] = {str(k): int(v) for k, v in sorted(fixed.items())}
+    return rec
 
 
 def draw_series(draws) -> dict[str, int] | None:
@@ -563,7 +588,9 @@ def draw_public(index_dir, *, source: str, boundary_block_hash: str, horizon: in
         raise ValueError("draw_public: the balanced draw needs min_values_per_window > 0")
     if float(freq_floor) > 0.0 and int(floor_min_values) < 1:
         raise ValueError("draw_public: freq_floor needs floor_min_values >= 1")
-    spec = PUBLIC_SOURCES[source]
+    spec = get_source(source)
+    if spec is None:
+        raise ValueError(f"draw_public: {source!r} is not a pinned source")
     manifest = load_manifest(index_dir)
     if manifest["source"] != source:
         raise ValueError(f"{index_dir}: index of {manifest['source']!r}, not {source!r}")
