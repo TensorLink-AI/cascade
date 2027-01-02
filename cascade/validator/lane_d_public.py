@@ -90,6 +90,20 @@ the same order. The windows left out are recorded as drops with reason
 :data:`KEEP_DROP` (the signed report schema is closed and already carries
 that reason, so every deployed checker reads the report unchanged).
 
+**Proportional displacement** (owner 2027-01-02, "new datasets must not
+disproportionately displace RMISC"; only with extra sources in force, i.e.
+``fixed`` quotas, which the loader still refuses to arm): the extra sources
+keep ``min(surviving, quota)`` windows each (a quota is a cap, never a
+spare); the base sources first take the rule above over their own windows
+with the extras off (the *reference*: GiftEvalPretrain short of its series
+quota is filled by RMISC exactly as today), then the windows the extras
+take are removed from every base source in proportion to its reference
+count (largest remainder, ties by name), each dropping the last windows of
+its own keep rank. So a base source loses at most one window more than its
+proportional share, its kept set is a subset of its reference set, and
+with every extra source empty the set is the reference exactly
+(:func:`keep_plan`, :data:`KEEP_DISPLACEMENT`).
+
 :func:`score_public_windows` scores each model's forecasts through F2's
 per-window API (:func:`~cascade.eval.lane_d_scorer.score_window`) and
 returns per-source per-window scores. Combining the halves is F4's.
@@ -125,6 +139,9 @@ BALANCE_DROP = "public_cell_balance"
 KEEP_DROP = BALANCE_DROP
 # Owner 2026-11-30: the public half judges exactly this many windows.
 PUBLIC_KEEP_TOTAL = 5000
+# owner 2027-01-02: the keep rule with extra (fixed-quota) sources in force;
+# recorded in extensions.public_keep and echoed by the eval hosts
+KEEP_DISPLACEMENT = "proportional"
 PUBLIC_KEEP_SCHEMA = "lane-d-public-keep/1"
 # The report's ``extensions`` key the rule is recorded under (logged; the
 # judged set itself is the signed drawn-minus-dropped window list).
@@ -172,6 +189,58 @@ def _keep_rank(seed: str, window_id: str) -> tuple[str, str]:
     return hashlib.sha256(f"{seed}:{window_id}".encode()).hexdigest(), window_id
 
 
+def _by_source(windows: list[dict], quota_sources) -> dict[str, list[dict]]:
+    by: dict[str, list[dict]] = {}
+    for w in windows:
+        src = str(w["window_id"]).split(":", 1)[0]
+        if src not in quota_sources:
+            raise ValueError(f"keep_public: window {w['window_id']!r} is of no drawn source")
+        by.setdefault(src, []).append(w)
+    return by
+
+
+def _series_keep(by: Mapping[str, list[dict]], seed: str, quota: Mapping[str, int],
+                 total: int) -> set[str]:
+    """The 2026-11-30 rule: each source its quota by keep rank, a short
+    source filled from the other sources' next windows in the same order."""
+    keep: set[str] = set()
+    spare: list[str] = []
+    for src in sorted(by):
+        ranked = sorted((w["window_id"] for w in by[src]), key=lambda i: _keep_rank(seed, i))
+        keep.update(ranked[:quota[src]])
+        spare += ranked[quota[src]:]
+    short = int(total) - len(keep)
+    if short > 0:
+        keep.update(sorted(spare, key=lambda i: _keep_rank(seed, i))[:short])
+    return keep
+
+
+def keep_plan(windows: list[dict], *, boundary_block_hash: str, series: Mapping[str, int],
+              total: int = PUBLIC_KEEP_TOTAL, fixed: Mapping[str, int]) -> dict:
+    """Owner 2027-01-02 (proportional displacement, module docstring): the
+    per-source keep counts with extra sources in force. ``windows`` are the
+    surviving drawn windows, ``fixed`` the extra sources' quotas (non-empty).
+    ``{"reference": {base source: kept with the extras off}, "quota":
+    {source: kept}}``; the base quotas never exceed the reference and sum to
+    ``min(sum(reference), total - extras kept)``."""
+    quota0 = keep_quotas(series, total, fixed)          # validates fixed
+    fx = {str(k): int(v) for k, v in fixed.items()}
+    by = _by_source(windows, quota0)
+    base_series = {str(k): int(v) for k, v in series.items() if str(k) not in fx}
+    ref = {k: 0 for k in base_series}
+    if base_series and sum(base_series.values()) > 0:
+        seed = public_seed(str(boundary_block_hash), "keep")
+        base_by = {k: v for k, v in by.items() if k in base_series}
+        for wid in _series_keep(base_by, seed, keep_quotas(base_series, total), total):
+            ref[wid.split(":", 1)[0]] += 1
+    extra = {k: min(len(by.get(k, ())), q) for k, q in fx.items()}
+    room = min(sum(ref.values()), int(total) - sum(extra.values()))
+    base = (keep_quotas(ref, room) if room > 0 and sum(ref.values()) > 0
+            else {k: 0 for k in ref})
+    return {"reference": dict(sorted(ref.items())),
+            "quota": dict(sorted({**base, **extra}.items()))}
+
+
 def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mapping[str, int],
                 total: int = PUBLIC_KEEP_TOTAL,
                 fixed: Mapping[str, int] | None = None) -> tuple[list[dict], list[dict]]:
@@ -183,30 +252,22 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
     what a source cannot fill is taken from the other sources' next windows
     in the same order, so the set holds exactly ``total`` windows whenever
     that many survive (all of them otherwise).
-    ``fixed`` (owner 2027-01-02): the extra sources' set quotas
-    (:func:`keep_quotas`), each also a CAP: their windows past the quota
-    never fill another source's shortfall; ``None`` = as before, byte for
-    byte.
+    ``fixed`` (owner 2027-01-02): the extra sources' set quotas, each a CAP
+    (their windows past it never fill another source's shortfall); the base
+    sources are displaced in proportion to their keep with the extras off
+    (:func:`keep_plan`). ``None`` = as before, byte for byte.
     ``(kept, [{window_id, reason: KEEP_DROP}])``, both by window id."""
     seed = public_seed(str(boundary_block_hash), "keep")
-    quota = keep_quotas(series, total, fixed)
-    by: dict[str, list[dict]] = {}
-    for w in windows:
-        src = str(w["window_id"]).split(":", 1)[0]
-        if src not in quota:
-            raise ValueError(f"keep_public: window {w['window_id']!r} is of no drawn source")
-        by.setdefault(src, []).append(w)
-    keep: set[str] = set()
-    spare: list[str] = []
-    capped = set(fixed or ())
-    for src in sorted(by):
-        ranked = sorted((w["window_id"] for w in by[src]), key=lambda i: _keep_rank(seed, i))
-        keep.update(ranked[:quota[src]])
-        if src not in capped:       # a fixed (extra) source's quota is its cap: never a spare
-            spare += ranked[quota[src]:]
-    short = int(total) - len(keep)
-    if short > 0:
-        keep.update(sorted(spare, key=lambda i: _keep_rank(seed, i))[:short])
+    if fixed:
+        quota = keep_plan(windows, boundary_block_hash=boundary_block_hash, series=series,
+                          total=total, fixed=fixed)["quota"]
+        keep: set[str] = set()
+        for src, ws in sorted(_by_source(windows, quota).items()):
+            ranked = sorted((w["window_id"] for w in ws), key=lambda i: _keep_rank(seed, i))
+            keep.update(ranked[:quota[src]])
+    else:
+        quota = keep_quotas(series, total)
+        keep = _series_keep(_by_source(windows, quota), seed, quota, total)
     kept = sorted((w for w in windows if w["window_id"] in keep), key=lambda w: w["window_id"])
     gone = sorted(({"window_id": w["window_id"], "reason": KEEP_DROP} for w in windows
                    if w["window_id"] not in keep), key=lambda x: x["window_id"])
@@ -214,20 +275,29 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
 
 
 def keep_record(*, boundary_block_hash: str, series: Mapping[str, int], kept: list[dict],
-                total: int = PUBLIC_KEEP_TOTAL, fixed: Mapping[str, int] | None = None) -> dict:
+                total: int = PUBLIC_KEEP_TOTAL, fixed: Mapping[str, int] | None = None,
+                plan: Mapping | None = None) -> dict:
     """The rule as applied, for the report's ``extensions`` (plain JSON).
-    ``fixed`` given (owner 2027-01-02) adds ``"fixed"``; absent, the record
-    is byte for byte as before."""
+    ``fixed`` given (owner 2027-01-02) needs ``plan`` (:func:`keep_plan` over
+    the same surviving windows) and adds ``"fixed"``, ``"displacement":
+    KEEP_DISPLACEMENT`` and ``"reference"`` (the base sources' keep with the
+    extras off); ``"quota"`` is then the plan's. Absent, the record is byte
+    for byte as before."""
     got: dict[str, int] = {str(k): 0 for k in series}
     for w in kept:
         got[str(w["window_id"]).split(":", 1)[0]] += 1
+    if fixed and plan is None:
+        raise ValueError("keep_record: fixed quotas need the keep plan")
     rec = {"schema": PUBLIC_KEEP_SCHEMA, "total": int(total),
            "seed": public_seed(str(boundary_block_hash), "keep"),
            "series": {str(k): int(v) for k, v in sorted(series.items())},
-           "quota": keep_quotas(series, total, fixed), "kept": dict(sorted(got.items())),
+           "quota": (dict(plan["quota"]) if fixed else keep_quotas(series, total)),
+           "kept": dict(sorted(got.items())),
            "reason": KEEP_DROP}
     if fixed:
         rec["fixed"] = {str(k): int(v) for k, v in sorted(fixed.items())}
+        rec["displacement"] = KEEP_DISPLACEMENT
+        rec["reference"] = {str(k): int(v) for k, v in sorted(plan["reference"].items())}
     return rec
 
 
@@ -930,6 +1000,7 @@ __all__ = ["BALANCE_DROP", "DROP_REASONS", "KEEP_DROP", "PUBLIC_DRAW_EXTENSION",
            "PUBLIC_KEEP_SCHEMA", "PUBLIC_KEEP_TOTAL", "PUBLIC_MAX_HISTORY",
            "PUBLIC_MIN_FINITE_HISTORY", "PUBLIC_MIN_HISTORY", "PUBLIC_SCHEMA",
            "PUBLIC_SEED_TAG", "PUBLIC_WINDOWS_PER_SOURCE", "build_window", "cell_of",
-           "draw_public", "draw_series", "keep_public", "keep_quotas", "keep_record",
+           "draw_public", "draw_series", "KEEP_DISPLACEMENT", "keep_plan", "keep_public",
+           "keep_quotas", "keep_record",
            "pick_cut", "public_record", "public_seed", "read_public_windows", "scale_history",
            "series_band", "score_public_windows", "seasonal_period", "series_slots"]

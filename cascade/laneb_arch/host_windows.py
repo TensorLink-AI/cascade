@@ -280,6 +280,12 @@ def cut_history(w: Mapping, n: int) -> dict:
     return {**w, "history": hist[..., -int(n):] if hist.shape[-1] > int(n) else hist}
 
 
+def _displacement() -> str:
+    from ..validator.lane_d_public import KEEP_DISPLACEMENT
+
+    return KEEP_DISPLACEMENT
+
+
 def _keep_rule(req: Mapping, total_key: str) -> dict:
     """Lane D's keep rule for a lane D public draw the box sent: ``series``,
     the keep total, and (owner 2027-01-02) lane D's fixed keep quotas for an
@@ -415,10 +421,13 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
         reply["dis_public"] = dis_public
     # owner 2027-01-02: the fixed keep quotas applied (the box refuses a host
     # that ignored them); absent when none were asked, the reply as before
+    # and (owner 2027-01-02) the displacement rule this host's keep applies
     if dis and dis.get("fixed"):
         reply["dis_fixed"] = _keep_rule(dis, "n_keep")["fixed"]
+        reply["dis_displacement"] = _displacement()
     if pub and not pub.get("suites") and pub.get("fixed"):
         reply["public_fixed"] = _keep_rule(pub, "n_keep")["fixed"]
+        reply["public_displacement"] = _displacement()
     if confirm_public is not None:
         reply["confirm_public"] = confirm_public
     return reply
