@@ -108,8 +108,10 @@ adoption is attested, then cross-checked once /2 is live:
 No date, no urgency: a satellite can move at any time, and nothing changes
 for it until the owner arms /2.
 
-1. Install the dual-read release as any release (`uv sync --frozen`, the same
-   pins). No config change is needed, and the /1 behaviour is unchanged.
+1. Install the dual-read release the way you install any release, with the
+   same pins and your host's usual extras (for example `uv sync --frozen
+   --extra train --extra hippius --extra chain`). No config change is needed,
+   and the /1 behaviour is unchanged.
 2. Restart the validator outside a settlement window.
 3. Optional self-check: `python -P -c "from cascade.audit.lane_d import
    SCHEMA_2, REFUSAL_CODES; print(SCHEMA_2, REFUSAL_CODES['ld_registry'])"`
