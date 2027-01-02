@@ -245,6 +245,8 @@ def cmd_registry_entry(a) -> int:
              f"files_sha256 = {_toml(man['files_sha256'])}",
              f"n_series = {man['n_series']}", f"total_values = {total}",
              f"domains = {_toml(dict(sorted((meta.get('domains') or {}).items())))}"]
+    if meta.get("publisher"):
+        lines.append(f"publisher = {_toml(str(meta['publisher']))}")
     lic = meta["licence"]
     lines += ["", "[source.licence]"]
     lines += [f"{k} = {_toml(v)}" for k, v in lic.items()]
