@@ -26,6 +26,13 @@ Adapters (``ADAPTERS``):
   location; local wall-clock hour grid.
 - ``noaa_monthly_csv``: NOAA CO-OPS ``monthly_mean`` CSVs, one file per
   station named ``<station>.csv``; series = the MSL column.
+
+Spec-driven readers (``SPEC_ADAPTERS``, ``--adapter-spec``): ``long_csv`` and,
+phase 4 (owner 2027-01-02), ``jsonstat2`` (PxWeb JSON-stat 2.0),
+``insee_sdmx_xml`` (INSEE BDM), ``ine_tempus_json`` (INE Spain),
+``cbs_odata_json`` (Statistics Netherlands) and ``sdmx_csv`` (ECB). They all
+end in long_csv's tail, so the same points give the same series; XML is
+streamed with ``iterparse`` (no entity expansion is used by these files).
 """
 
 from __future__ import annotations
@@ -481,6 +488,16 @@ def long_csv(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
                         dup += 1
                         continue
                     pts[k] = x
+    return _points_result(found, spec, dup)
+
+
+def _points_result(found: dict[str, dict[int, float]], spec: dict, dup: int) -> tuple[dict, dict]:
+    """``{entity: {grid key: value}}`` -> the adapter result (long_csv's tail,
+    shared by the phase-4 readers so their series are exactly what long_csv
+    gives for the same points): entity names sanitised to ``[A-Za-z0-9._-]``,
+    regular grid, missing = NaN (never filled), all-missing / constant
+    dropped."""
+    freq = spec["freq"]
     out = {}
     for sid, pts in found.items():
         if pts and any(math.isfinite(v) for v in pts.values()):
@@ -491,6 +508,173 @@ def long_csv(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
     res, dropped = finish({spec["dataset"]: out})
     dropped[spec["dataset"]]["repeated_keys"] = dup
     return res, dropped
+
+
+def _put(found: dict, ent: str, k: int, x: float) -> int:
+    pts = found.setdefault(ent, {})
+    if k in pts:
+        return 1
+    pts[k] = x
+    return 0
+
+
+def _num_or_nan(v) -> float:
+    if v is None:
+        return math.nan
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return math.nan
+
+
+def _month_key(y: int, m: int) -> int:
+    if not 1 <= m <= 12:
+        raise ValueError(f"month {m}")
+    return y * 12 + m - 1
+
+
+def _data_files(paths: Iterable[Path], spec: dict) -> list[Path]:
+    """The raw files a reader parses: ``spec["files"]`` (a glob or a list of
+    globs, default ``*.json``) matched on the file name; fetch-side metadata
+    files (``*.meta.json``) never are."""
+    pats = spec.get("files", "*.json")
+    pats = [pats] if isinstance(pats, str) else list(pats)
+    return sorted(p for p in map(Path, paths)
+                  if any(p.match(x) for x in pats) and not p.name.endswith(".meta.json"))
+
+
+# ── phase 4 (owner 2027-01-02): statistics-office API readers ──────────────
+def jsonstat2(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """PxWeb / JSON-stat 2.0 datasets (Statistics Sweden, Finland, Norway,
+    Slovenia ...): ``spec``: ``dataset``, ``freq`` (M), ``time_dim`` (the
+    dimension whose codes are ``YYYYMmm``). One series per combination of the
+    other dimensions' category codes (joined by ``|``, in dimension order);
+    a ``null`` cell stays missing."""
+    import itertools
+    import json
+
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in _data_files(paths, spec):
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        ids, size = list(d["id"]), [int(x) for x in d["size"]]
+        cats = [[c for c, _ in sorted(d["dimension"][k]["category"]["index"].items(),
+                                      key=lambda kv: kv[1])] for k in ids]
+        val = d["value"]
+        if isinstance(val, dict):       # the sparse form
+            n = int(np.prod(size))
+            val = [val.get(str(i)) for i in range(n)]
+        ti = ids.index(spec["time_dim"])
+        for flat, combo in enumerate(itertools.product(*cats)):
+            m = re.fullmatch(r"(\d{4})M(\d{2})", combo[ti])
+            if not m:
+                raise ValueError(f"jsonstat2: time code {combo[ti]!r}")
+            ent = "|".join(c for j, c in enumerate(combo) if j != ti)
+            dup += _put(found, ent, _month_key(int(m[1]), int(m[2])), _num_or_nan(val[flat]))
+    return _points_result(found, spec, dup)
+
+
+def insee_sdmx_xml(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """INSEE BDM SDMX 2.1 structure-specific XML (``/series/sdmx/data/<flow>``):
+    ``spec``: ``dataset``, ``freq`` (M), ``filters`` ({series attribute:
+    value}, e.g. ``FREQ = M, CORRECTION = BRUT``); series = ``IDBANK``;
+    ``OBS_VALUE`` NaN / absent stays missing. Streamed (iterparse)."""
+    import xml.etree.ElementTree as ET
+
+    flt = dict(spec.get("filters") or {})
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in _data_files(paths, {"files": "*.xml", **spec}):
+        for _ev, el in ET.iterparse(p, events=("end",)):
+            if el.tag.rsplit("}", 1)[-1] != "Series":
+                continue
+            a = el.attrib
+            if all(a.get(k) == v for k, v in flt.items()):
+                for o in el:
+                    m = re.fullmatch(r"(\d{4})-(\d{2})", o.attrib.get("TIME_PERIOD", ""))
+                    if not m:
+                        raise ValueError(f"insee_sdmx_xml: time {o.attrib.get('TIME_PERIOD')!r}")
+                    dup += _put(found, a["IDBANK"], _month_key(int(m[1]), int(m[2])),
+                                _num_or_nan(o.attrib.get("OBS_VALUE")))
+            el.clear()
+    return _points_result(found, spec, dup)
+
+
+def ine_tempus_json(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """INE Spain wstempus ``DATOS_TABLA`` JSON: ``spec``: ``dataset``,
+    ``freq`` (M), ``keep_suffix`` / ``keep_contains`` (a series is kept when
+    its ``Nombre`` ends with a suffix or contains a phrase) and
+    ``drop_contains_ci`` (case-insensitive phrases that drop it: derived
+    variation rates); series = ``COD``; ``Valor`` null stays missing."""
+    import json
+
+    suf = tuple(spec.get("keep_suffix") or ())
+    con = tuple(spec.get("keep_contains") or ())
+    drop = tuple(x.lower() for x in spec.get("drop_contains_ci") or ())
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in _data_files(paths, spec):
+        for s in json.loads(Path(p).read_text(encoding="utf-8")):
+            name = str(s["Nombre"]).strip()
+            keep = (bool(suf) and name.rstrip(". ").endswith(suf)) or any(x in name for x in con)
+            if not keep or any(x in name.lower() for x in drop):
+                continue
+            for o in s["Data"]:
+                m = re.fullmatch(r"M(\d{2})", str(o.get("T3_Periodo") or ""))
+                if not m:
+                    raise ValueError(f"ine_tempus_json: period {o.get('T3_Periodo')!r}")
+                dup += _put(found, str(s["COD"]), _month_key(int(o["Anyo"]), int(m[1])),
+                            _num_or_nan(o.get("Valor")))
+    return _points_result(found, spec, dup)
+
+
+def cbs_odata_json(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """Statistics Netherlands OData ``TypedDataSet`` rows saved as
+    ``{"columns": "<comma list>", "rows": [...]}``: ``spec``: ``dataset``,
+    ``freq`` (M). Monthly ``Periods`` (``YYYYMMmm``) only; series =
+    ``<dimension values>|<measure column>`` (measure columns end ``_<n>``);
+    null stays missing."""
+    import json
+
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in _data_files(paths, spec):
+        d = json.loads(Path(p).read_text(encoding="utf-8"))
+        cols = str(d["columns"]).split(",")
+        meas = [c for c in cols if re.search(r"_\d+$", c)]
+        dims = [c for c in cols if c != "Periods" and c not in meas]
+        for r in d["rows"]:
+            m = re.fullmatch(r"(\d{4})MM(\d{2})", str(r["Periods"]).strip())
+            if not m:
+                continue
+            k = _month_key(int(m[1]), int(m[2]))
+            for c in meas:
+                ent = "|".join([str(r[x]).strip() for x in dims] + [c])
+                dup += _put(found, ent, k, _num_or_nan(r.get(c)))
+    return _points_result(found, spec, dup)
+
+
+def sdmx_csv(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """SDMX-CSV (ECB data portal ``format=csvdata``): ``spec``: ``dataset``,
+    ``freq`` (W | M), ``key_col`` (default ``KEY``); ``TIME_PERIOD``
+    ``YYYY-Www`` (the ISO week's Monday) or ``YYYY-MM``; empty / NaN
+    ``OBS_VALUE`` stays missing."""
+    freq, key = spec["freq"], spec.get("key_col", "KEY")
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in _data_files(paths, {"files": "*.csv", **spec}):
+        with _open_text(p, "utf-8-sig") as fh:
+            for r in csv.DictReader(fh):
+                t = str(r.get("TIME_PERIOD") or "")
+                mw, mm = re.fullmatch(r"(\d{4})-W(\d{2})", t), re.fullmatch(r"(\d{4})-(\d{2})", t)
+                if freq == "W" and mw:
+                    k = _grid_key(date.fromisocalendar(int(mw[1]), int(mw[2]), 1), "W")
+                elif freq == "M" and mm:
+                    k = _month_key(int(mm[1]), int(mm[2]))
+                else:
+                    raise ValueError(f"sdmx_csv: time {t!r} for freq {freq}")
+                dup += _put(found, str(r[key]), k, _num(r.get("OBS_VALUE") or ""))
+    return _points_result(found, spec, dup)
 
 
 def rba_wide_csv(paths: Iterable[Path]) -> tuple[dict, dict]:
@@ -638,10 +822,13 @@ ADAPTERS: dict[str, Callable[[Iterable[Path]], tuple[dict, dict]]] = {
 }
 
 # spec-driven adapters (``--adapter-spec FILE.json``)
-SPEC_ADAPTERS = {"long_csv": long_csv}
+SPEC_ADAPTERS = {"long_csv": long_csv, "jsonstat2": jsonstat2, "insee_sdmx_xml": insee_sdmx_xml,
+                 "ine_tempus_json": ine_tempus_json, "cbs_odata_json": cbs_odata_json,
+                 "sdmx_csv": sdmx_csv}
 
 __all__ = ["ADAPTERS", "EUROSTAT_EXCLUDED_GEO", "EUROSTAT_REUSABLE_GEO", "SPEC_ADAPTERS",
-           "bls_flat", "eurostat_weekly_tsv", "fed_ipdisk", "finish", "hf_rows_json", "long_csv",
+           "bls_flat", "cbs_odata_json", "eurostat_weekly_tsv", "ine_tempus_json",
+           "insee_sdmx_xml", "jsonstat2", "sdmx_csv", "fed_ipdisk", "finish", "hf_rows_json", "long_csv",
            "ons_dataset_csv", "rba_wide_csv",
            "melbourne_hourly_csv", "neso_demand_csv", "noaa_monthly_csv", "statcan_zip",
            "usgs_dv_rdb"]

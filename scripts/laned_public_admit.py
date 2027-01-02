@@ -51,9 +51,13 @@ def cmd_build(a) -> int:
 
     from cascade.eval.lane_d_public_adapters import ADAPTERS
     from cascade.eval.lane_d_public_admit import licence_gate, self_dedup
+    from cascade.eval.lane_d_public_extra import holdout_reserved
     from cascade.eval.lane_d_public_index import canonical_json, file_sha256
     from cascade.eval.lane_d_public_snapshot import write_snapshot
 
+    if holdout_reserved(a.source) and not a.exclusion:
+        print(f"build: {a.source} is a reserved holdout dataset (never scored)", file=sys.stderr)
+        return 2
     meta = json.loads(Path(a.meta).read_text(encoding="utf-8"))
     raw = sorted(p for d in a.raw for p in Path(d).rglob("*") if p.is_file())
     if a.adapter_spec:
@@ -226,6 +230,12 @@ def cmd_registry_entry(a) -> int:
         print("registry-entry: the admit report is not 'admit'", file=sys.stderr)
         return 1
     man = json.loads((snap / INDEX_DIR / "manifest.json").read_text(encoding="utf-8"))
+    from cascade.eval.lane_d_public_extra import holdout_reserved
+
+    if holdout_reserved(meta["source"], man["files_sha256"], man["index_sha256"]):
+        print("registry-entry: a reserved holdout dataset never enters the registry",
+              file=sys.stderr)
+        return 2
     total = sum(int(r["length"]) * int(r["n_channels"])
                 for r in _iter_rows(snap / INDEX_DIR))
     src = meta["source"]

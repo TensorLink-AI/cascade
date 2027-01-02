@@ -97,6 +97,37 @@ class ExtraSource:
         return self.spec.name
 
 
+# Owner 2027-01-02: a reserved holdout (independent datasets that NEVER enter
+# ordinary scoring). The list itself is private; the release carries only
+# hashes: sha256 of each reserved source name and the reserved snapshots'
+# files / index sha256. The registry parser and the builder refuse them.
+HOLDOUT_PATH = (Path(__file__).resolve().parents[2] / "data" / "lane_d"
+                / "holdout_reserve.toml")
+HOLDOUT_SCHEMA = "lane-d-holdout-reserve/1"
+
+
+@lru_cache(maxsize=4)
+def _holdout_load(path: str, mtime_ns: int) -> frozenset[str]:
+    doc = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    if doc.get("schema") != HOLDOUT_SCHEMA or set(doc) - {"schema", "sha256"}:
+        raise ExtraRegistryError(f"{path}: not a {HOLDOUT_SCHEMA} file")
+    return frozenset(_hex64(x, "holdout sha256") for x in doc.get("sha256", []))
+
+
+def holdout_hashes(path=None) -> frozenset[str]:
+    """The release's reserved-holdout hashes (empty when the file is absent)."""
+    p = Path(path or HOLDOUT_PATH)
+    return _holdout_load(str(p), p.stat().st_mtime_ns) if p.exists() else frozenset()
+
+
+def holdout_reserved(name: str, *pins: str, path=None) -> bool:
+    """``name`` (by its sha256) or any of the snapshot ``pins`` is reserved."""
+    import hashlib
+
+    hs = holdout_hashes(path)
+    return hashlib.sha256(str(name).encode()).hexdigest() in hs or any(p in hs for p in pins)
+
+
 def _hex64(x, what: str) -> str:
     if not isinstance(x, str) or len(x) != 64 or set(x) - _HEX:
         raise ExtraRegistryError(f"{what} must be 64 lower-case hex characters; got {x!r}")
@@ -173,6 +204,9 @@ def parse_registry(text: str) -> dict[str, ExtraSource]:
         doms = s.get("domains", {})
         if not isinstance(doms, dict) or not all(isinstance(v, str) for v in doms.values()):
             raise ExtraRegistryError(f"source {name}: domains must map dataset -> domain")
+        if holdout_reserved(name, files, index):
+            raise ExtraRegistryError(f"source {name}: a reserved holdout dataset never enters "
+                                     "ordinary scoring")
         lic = _check_licence(name, s.get("licence"))
         spec = PublicSource(name=name, repo=s["repo"], revision=files, layout=F64_LAYOUT,
                             multi_window=False, licence=str(lic.get("name", "")))
@@ -363,6 +397,7 @@ def public_plan(cfg, boundary, public_indexes: Mapping, *, total: int,
 # meta.json), so each base source enters a registry as ``per_item`` until
 # every item is verified. The builder refuses any other class for them.
 BASE_LICENCE_CLASS = "per_item"
+EXTRA_LICENCE_CLASS = "per_item"
 BASE_LICENCES: dict[str, tuple[str, str]] = {
     "gift_eval_pretrain": (BASE_LICENCE_CLASS,
                            "apache-2.0 (collection); per-item licences pending verification"),
@@ -385,9 +420,9 @@ def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str
     source's licence is :data:`BASE_LICENCES` (class ``per_item``, owner
     2027-01-02); ``licences[name] = (class, name)`` may restate its text but
     not change its class, and a base source missing from both is refused. An
-    extra source's follows from its licence matrix (``redistributable``
-    when all four columns are yes, else ``eval_only``) and ``licences`` may
-    not override it. ``publications[name]`` is where a third party fetches
+    extra source enters as ``per_item`` too (:data:`EXTRA_LICENCE_CLASS`,
+    pending owner verification; its licence matrix is the admission reading)
+    and ``licences`` may not override it. ``publications[name]`` is where a third party fetches
     the bytes, or ``withheld``."""
     from ..shared.lane_d_source_registry import canonical, parse_registry
     from .lane_d_public_index import PUBLIC_SOURCES, iter_index, load_manifest
@@ -421,9 +456,11 @@ def build_registry(index_dirs: Mapping, *, licences: Mapping[str, tuple[str, str
             if name in licences:
                 raise ValueError(f"{name}: an extra source's licence class follows from its "
                                  "licence matrix")
-            allyes = all(ex.licence[c]["answer"] == "yes" for c in LICENCE_COLUMNS)
-            cls, lic_name = ("redistributable" if allyes else "eval_only"), \
-                str(ex.licence.get("name", ""))
+            # owner 2027-01-02: licences stay per_item while unverified; an
+            # extra source's matrix is our admission reading, not an owner
+            # verification, so it enters a registry as per_item too
+            cls, lic_name = EXTRA_LICENCE_CLASS, \
+                f"{ex.licence.get('name', '')}; pending owner verification"
             prov = {"kind": "snapshot", "repo": ex.spec.repo, "revision": ex.spec.revision}
             rule, multi = "fixed", False
             if (n, vals) != (ex.n_series, ex.total_values):
@@ -450,7 +487,7 @@ def _base_names() -> set[str]:
     return set(PUBLIC_SOURCES)
 
 
-__all__ = ["public_plan", "registry_active", "registry_document", "build_registry",
+__all__ = ["HOLDOUT_PATH", "holdout_hashes", "holdout_reserved", "public_plan", "registry_active", "registry_document", "build_registry",
            "BASE_LICENCES", "BASE_LICENCE_CLASS", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
            "DEFAULT_SOURCE_CAP", "ExtraRegistryError", "ExtraSource", "F64_LAYOUT",
            "LICENCE_COLUMNS", "MAX_EXTRA_SHARE", "REGISTRY_PATH", "REGISTRY_SCHEMA",
