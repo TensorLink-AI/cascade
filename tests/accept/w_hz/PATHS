@@ -137,6 +137,8 @@ tests/accept/w_hz/test_lane_d_public_balance.py
 # adapters, admission checks; every satellite checker pays the reports
 tests/accept/w_hz/test_lane_d_public_extra.py
 tests/unit/test_lane_d_public_extra_tools.py
+tests/unit/test_lane_d_public_readers_phase4.py
+tests/unit/test_lane_d_keep_displacement.py
 cascade/eval/lane_d_public_extra.py
 cascade/eval/lane_d_public_snapshot.py
 cascade/eval/lane_d_public_admit.py
@@ -154,6 +156,7 @@ cascade/shared/config/lane_d.py
 cascade/shared/netconfig_bounds.py
 scripts/laned_public_admit.py
 data/lane_d/public_extra_sources.toml
+data/lane_d/holdout_reserve.toml
 docs/LANE_D.md
 # Owner 2027-01-02 (the source-registry migration, activation disabled): the
 # content-addressed source registry, lane-d-report/2 behind [lane_d]

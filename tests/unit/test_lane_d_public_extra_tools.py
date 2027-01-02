@@ -367,3 +367,57 @@ def test_eurostat_allowlist_and_monthly(tmp_path):
     assert sorted(ss) == ["M.VOL.G47.SCA.I21.DE", "M.VOL.G47.SCA.I21.EU27_2020"]
     assert ss["M.VOL.G47.SCA.I21.DE"].freq == "M" and ss["M.VOL.G47.SCA.I21.DE"].start == "2020-01-01"
     assert dr["eurostat_sts_trtu_m"]["excluded_geo_rows"] == 1
+
+
+# ── owner 2027-01-02: reserved holdout + per_item licences ─────────────────
+def test_a_reserved_holdout_dataset_is_refused_by_registry_and_builder(tmp_path, monkeypatch):
+    """A holdout dataset (its name's sha256 or its snapshot pins listed in
+    data/lane_d/holdout_reserve.toml) never enters ordinary scoring: the
+    registry parser refuses it and the builder will not build or register it."""
+    import hashlib
+    import subprocess
+    import sys
+
+    snap, out = _snapshot(tmp_path, name="ext_held")
+    reserve = tmp_path / "holdout_reserve.toml"
+    head = 'schema = "lane-d-holdout-reserve/1"\n'
+    reserve.write_text(head + f'sha256 = ["{hashlib.sha256(b"ext_held").hexdigest()}"]\n')
+    monkeypatch.setattr(EX, "HOLDOUT_PATH", reserve)
+    e = entry_for(snap, out, name="ext_held")
+    with pytest.raises(EX.ExtraRegistryError, match="reserved holdout"):
+        EX.parse_registry(_registry(tmp_path, [e]).read_text())
+    # by pin too, under any name
+    reserve.write_text(head + f'sha256 = ["{out["files_sha256"]}"]\n')
+    with pytest.raises(EX.ExtraRegistryError, match="reserved holdout"):
+        EX.parse_registry(_registry(tmp_path, [e]).read_text())
+    # the release's reserve parses and blocks none of the release's registry sources
+    release = Path(EX.__file__).resolve().parents[2] / "data" / "lane_d" / "holdout_reserve.toml"
+    assert EX.holdout_hashes(release)
+    assert not any(EX.holdout_reserved(n, x.files_sha256, x.index_sha256, path=release)
+                   for n, x in EX.parse_registry((release.parent / "public_extra_sources.toml")
+                                                 .read_text()).items())
+    # the builder CLI refuses a reserved source name (the real release reserve)
+    script = Path(EX.__file__).resolve().parents[2] / "scripts" / "laned_public_admit.py"
+    meta = tmp_path / "meta.json"
+    meta.write_text(json.dumps({"licence": CLEAR, "contamination": CONT}))
+    r = subprocess.run([sys.executable, str(script), "build", "--adapter", "noaa_monthly_csv",
+                        "--source", "hold_rki_are", "--meta", str(meta), "--out",
+                        str(tmp_path / "o"), "--raw", str(tmp_path)],
+                       capture_output=True, text=True)
+    assert r.returncode == 2 and "reserved holdout" in r.stderr
+    assert not (tmp_path / "o").exists()
+
+
+def test_extra_sources_enter_a_source_registry_per_item(registered):
+    """Owner 2027-01-02: licences stay per_item while unverified."""
+    from tests.accept.w7a.pub import index_only
+
+    snap, _out = registered
+    idx = {**index_only(snap.parent / "base"), "ext_a": str(snap / "index")}
+    doc = EX.build_registry(idx, publications={})
+    lic = {s["name"]: s["licence"] for s in doc["sources"]}
+    assert {k: v["class"] for k, v in lic.items()} == \
+        {"gift_eval_pretrain": "per_item", "rmisc": "per_item", "ext_a": "per_item"}
+    assert "pending owner verification" in lic["ext_a"]["name"]
+    with pytest.raises(ValueError, match="licence class"):
+        EX.build_registry(idx, licences={"ext_a": ("per_item", "x")}, publications={})

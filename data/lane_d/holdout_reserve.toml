@@ -1,0 +1,19 @@
+# Owner 2027-01-02: reserved holdout datasets that NEVER enter ordinary scoring.
+# Hashes only (the list is private): sha256 of each reserved source name and the reserved
+# snapshots' files / index sha256. cascade/eval/lane_d_public_extra.py refuses them in the
+# registry; scripts/laned_public_admit.py refuses to build or register them.
+schema = "lane-d-holdout-reserve/1"
+sha256 = [
+  "2e8f3f70bf32ad6d334ef322949266ec408f96dbe0fa182da92ecf89fb32e8b1",
+  "308d446f9bef88da890b01234e2d21b8af56d6af0e9e8cbbdd024bae11b6500a",
+  "38a556f12095189dc223ab6e290b8a9c6bf8f7420d1e1c43b6f76307df5e94a9",
+  "3baf63e5b46c426cb1d3966a54f4ee8a4578c2031fd56bbac888f0a8f366b358",
+  "3f6c74149e62bfadddd7a105c8692abc47a38152e9d764c7057e29a65cb813e3",
+  "5acaa44320cdabd434d6a512762d97aadb979a228687c664b31035c5b3d7b999",
+  "74d0883adb777e2b493d4e04601e7e332b077a8b8a9aaa73aee9030ea77c32d4",
+  "bce4a7fdad8000068c3cf36031c8c6e78adeaa26315f3888338edfe8e894909a",
+  "c455121240e3895d3f689861178f352a7e94ab822c74b772c6ae86b56e71bd46",
+  "c509ba2bc8ed360df35ddcad256da1f372c50fbb1ad48ceb54e15221dd169f51",
+  "cc027c475167a53538730c70e02d445bf9cc6ca6568d48db4611ba5b76bd3f80",
+  "da3655cd2407063594d7874a9668f29b3b12cd00ca263d055475588d39fa6345",
+]
