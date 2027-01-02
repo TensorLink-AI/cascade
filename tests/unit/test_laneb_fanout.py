@@ -1157,17 +1157,19 @@ def test_n3_the_boundary_sweeps_job_dirs_and_bounds_the_entries_cache(tmp_path, 
     (ent / ("d" * 64 + ".part") / "w").write_bytes(b"\0" * 5000)
     d._disk_hygiene()
     assert not (work / "laneb_arch_job_old").exists()
-    # least recently used first, never an open entry or the king: 2 goes
-    assert sorted(x.name[0] for x in ent.iterdir()) == ["1", "3", "c", "d"]
-    # audit 1163 LOW: by last USE, not creation: 2 used now outlives 3
-    (ent / names["2"]).mkdir()
-    (ent / names["2"] / "weights.safetensors").write_bytes(b"\0" * 1000)
-    os.utime(ent / names["2"], (900, 900))
-    D._touch_used(ent / names["2"])
-    assert not (ent / names["2"] / D.ENTRY_USED).exists()   # 2027-01-01: beside, never in
+    # least recently used first, never the king; 2027-01-02: an OPEN entry is
+    # no longer kept past the budget (75 open entries held 20 GiB): 1 goes and
+    # is fetched again, lazily, when a boundary needs it
+    assert sorted(x.name[0] for x in ent.iterdir()) == ["2", "3", "c", "d"]
+    # audit 1163 LOW: by last USE, not creation: 1 used now outlives 2
+    (ent / names["1"]).mkdir()
+    (ent / names["1"] / "weights.safetensors").write_bytes(b"\0" * 1000)
+    os.utime(ent / names["1"], (900, 900))
+    D._touch_used(ent / names["1"])
+    assert not (ent / names["1"] / D.ENTRY_USED).exists()   # 2027-01-01: beside, never in
     d._disk_hygiene()
     assert sorted(x.name[0] for x in ent.iterdir() if not x.name.startswith(".")) \
-        == ["1", "2", "c", "d"]
+        == ["1", "3", "c", "d"]
 
 
 def test_n4_a_reservation_shrinks_as_its_bytes_land(tmp_path, monkeypatch):

@@ -145,9 +145,17 @@ def resolve_entry(digest: str, hotkey: str, work_dir: Path, entry_dir: Path | No
     if vault is None:
         raise BenchRefused(f"entry {digest[:16]} is not cached at {cached}: pass --chain-toml "
                            "(vault fetch) or --entry-dir")
-    from .intake import fetch_entry
+    from .dispatch import EntryDeferred, stage_entry
 
-    return fetch_entry(vault, hotkey, digest, cached)
+    # 2027-01-02: the validator's entries budget + box disk floor hold here
+    # too; this separate process never evicts the validator's cached entries
+    root = cached.parent
+    mine = {d.name for d in root.iterdir()} if root.is_dir() else set()
+    try:
+        return stage_entry(vault, hotkey, digest, cached, protect=mine)
+    except EntryDeferred as e:
+        raise BenchRefused(f"entry {digest[:16]} not fetched: {e.why} (free the entries cache "
+                           "or pass --entry-dir)") from None
 
 
 def check_local_data(src: Path, suites: Sequence[str], pinned: Mapping[str, str]) -> dict:

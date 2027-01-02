@@ -1200,6 +1200,136 @@ def _last_used(d: Path) -> float:
     return 0.0
 
 
+# ── the entries/ cache budget (2027-01-02) ──────────────────────────────────
+# Incident 2027-01-01/02: rel0101d's external screen (enforce) made every
+# boundary fetch EVERY revealed entry into entries/ and the LRU sweep kept
+# every open one: 6 -> 20 GiB over ENTRIES_BUDGET_BYTES, the box at 10 GB free.
+# Every writer now stages through :func:`stage_entry`: the LRU sweep first,
+# then the budget and the box disk (pod_scores.DiskReservation semantics);
+# a stage that would pass either is DEFERRED (ours: the entry is held this
+# boundary, never judged, never screened clear, never charged; retried at the
+# next). Entries are staged lazily: only what this boundary needs.
+
+
+def _king_digests(st, strikes, reference_digest: str) -> set[str]:
+    """The sitting and the restored (effective) arch king: never swept."""
+    from . import SLOT
+    from .crown import effective_win
+
+    keep: set[str] = set()
+    sit = (getattr(st, "wins", None) or {}).get(SLOT)
+    if sit is not None:
+        keep.add(str(sit.rebased_pointer))
+    with contextlib.suppress(Exception):
+        win = effective_win(st, strikes=strikes, reference_digest=reference_digest)
+        if win is not None:
+            keep.add(str(win.rebased_pointer))
+    return keep
+
+
+class EntryDeferred(Exception):
+    """Staging an entry would pass :data:`ENTRIES_BUDGET_BYTES` or the box
+    disk floor (ours, never the miner's): the entry waits a boundary."""
+
+    def __init__(self, digest: str, why: str) -> None:
+        super().__init__(f"{str(digest)[:16]}: {why}")
+        self.digest, self.why = str(digest), str(why)
+
+
+def _tree_bytes(d: Path) -> int:
+    n = 0
+    for f in Path(d).rglob("*"):
+        with contextlib.suppress(OSError):
+            if f.is_file() and not f.is_symlink():
+                n += f.stat().st_size
+    return n
+
+
+def entries_make_room(root: Path, need: int, protect: Collection[str],
+                      budget: int | None = None) -> int:
+    """The LRU sweep of the ``entries/`` cache: remove the least recently
+    used entry dirs not in ``protect`` until ``total + need <= budget``
+    (default :data:`ENTRIES_BUDGET_BYTES`). Never a download in flight
+    (``<digest>.part``), a refusal marker or the markers' sidecar dirs.
+    Returns the cache's bytes afterwards (a removed entry is fetched again)."""
+    budget = ENTRIES_BUDGET_BYTES if budget is None else int(budget)
+    root = Path(root)
+    if not root.is_dir():
+        return 0
+    dirs = []
+    for d in root.iterdir():
+        # audit 1163 LOW: never a download in flight (``<digest>.part``);
+        # 2027-01-01: never the markers' own sidecar dirs (``.used``)
+        if not d.is_dir() or ".part" in d.name or d.name.startswith("."):
+            continue
+        dirs.append((_last_used(d), d, _tree_bytes(d)))
+    total = sum(sz for _t, _d, sz in dirs)
+    for _t, d, size in sorted(dirs):
+        if total + int(need) <= budget:
+            break
+        if d.name in protect:
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            _sidecar(d, USED_DIR).unlink()
+        total -= size
+        log.warning("lane B arch: entries cache over budget: removed %s (%.2f GiB)",
+                    d.name[:16], size / 2 ** 30)
+    return total
+
+
+def entry_need_bytes(vault, hotkey: str, digest: str) -> int:
+    """The entry's bytes on disk, from its vault manifest (``entry.json``,
+    checked against the digest; one small read, nothing is downloaded)."""
+    from .intake import ENTRY_FILE, IntakeError, canonical, entry_prefix
+
+    raw = bytes(vault.get(entry_prefix(hotkey, digest) + ENTRY_FILE))
+    m = json.loads(raw.decode("utf-8"))
+    if hashlib.sha256(canonical(m)).hexdigest() != str(digest):
+        raise IntakeError("digest_mismatch", "entry.json")
+    return len(raw) + sum(int(rec["bytes"]) for rec in (m.get("files") or {}).values())
+
+
+def stage_entry(vault, hotkey: str, digest: str, dest: Path, *,
+                protect: Collection[str] = (), lock: threading.Lock | None = None,
+                budget: int | None = None) -> Path:
+    """The entry's cached dir, fetched (streamed) only if absent and only
+    when it fits: the LRU sweep (``protect`` + this entry are never removed),
+    then :data:`ENTRIES_BUDGET_BYTES` and the box disk
+    (:class:`.pod_scores.DiskReservation`: this entry's bytes + the margin
+    beside every pull in flight). Raises :class:`EntryDeferred` when it does
+    not fit; a vault / refusal error propagates as before."""
+    from . import pod_scores as PS
+    from .intake import ENTRY_FILE, REFUSED_SUFFIX, fetch_entry
+
+    dest = Path(dest)
+    budget = ENTRIES_BUDGET_BYTES if budget is None else int(budget)
+    with lock if lock is not None else contextlib.nullcontext():
+        if (dest / ENTRY_FILE).is_file() or \
+                dest.with_name(dest.name + REFUSED_SUFFIX).is_file():
+            path = fetch_entry(vault, hotkey, digest, dest)    # cached, or its refusal
+            _touch_used(path)
+            return path
+        need = entry_need_bytes(vault, hotkey, digest)
+        root = dest.parent
+        root.mkdir(parents=True, exist_ok=True)
+        total = entries_make_room(root, need, {*protect, str(digest)}, budget)
+        if total + need > budget:
+            raise EntryDeferred(digest, f"entries cache {total / 2 ** 30:.2f} GiB + "
+                                        f"{need / 2 ** 30:.2f} GiB > budget "
+                                        f"{budget / 2 ** 30:.1f} GiB")
+        try:
+            res = PS.DiskReservation(root, f"entry:{str(digest)[:12]}", need)
+        except PS.DiskShort as e:
+            raise EntryDeferred(digest, str(e)) from None
+        try:
+            path = fetch_entry(vault, hotkey, digest, dest)
+        finally:
+            res.release()
+        _touch_used(path)
+        return path
+
+
 class _RescueInfra(Exception):
     """Audit 1163 B2: a rescue stopped by OUR side (an incomplete build, the
     eval host's reference): retried, never counted against the saved dir."""
@@ -1447,6 +1577,12 @@ class Dispatcher:
         self._thread: threading.Thread | None = None
         self._failures: dict[int, int] = {}
         self._lineage_thread: threading.Thread | None = None   # the shadow pass
+        # 2027-01-02: every write into entries/ goes through _stage (budget)
+        self._stage_lock = threading.Lock()
+        self._stage_keep: set[str] = set()      # needed for the rest of the boundary
+        self._stage_pins: set[str] = set()      # in use by the step running now
+        self._stage_deferred: dict[str, str] = {}
+        self._stage_held: set[str] = set()      # not judged this boundary (deferred)
         self._done_path = Path(validator.cfg.validator.state_db_path).parent / STATE_FILE
         self.cfg.work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1589,9 +1725,52 @@ class Dispatcher:
 
     # ── one boundary ──
 
+    # ── the entries/ cache (budget, 2027-01-02) ──
+
+    def _stage_reset(self) -> None:
+        """A boundary's staging starts empty: nothing is held for it yet."""
+        self._stage_keep, self._stage_pins, self._stage_deferred = set(), set(), {}
+        self._stage_held: set[str] = set()
+
+    def _entries_protected(self) -> set[str]:
+        with self.access.lock:
+            kings = _king_digests(self.access.state(), self.rt.cfg.bar_fault_strikes,
+                                  self._reference_digest())
+        return kings | set(getattr(self, "_stage_keep", ()) or ()) | \
+            set(getattr(self, "_stage_pins", ()) or ())
+
+    def _stage(self, hotkey: str, digest: str, dest: Path, *, keep: bool = True) -> Path:
+        """:func:`stage_entry` with this dispatcher's protected set (the kings
+        + what this boundary still needs); ``keep`` = needed for the rest of
+        the boundary (a candidate), else only while its step runs (a screen /
+        lineage read). Raises :class:`EntryDeferred` (recorded and logged).
+        Only the ``entries/`` cache is staged: a dir given from elsewhere (an
+        operator's ``--entry-dir``, a test fixture) is used as it is."""
+        dest = Path(dest)
+        root = Path(self.cfg.work_dir) / "entries"
+        if dest.parent.resolve() != root.resolve():
+            return dest
+        try:
+            path = stage_entry(self.arch_vault, hotkey, digest, dest,
+                               protect=self._entries_protected(),
+                               lock=getattr(self, "_stage_lock", None))
+        except EntryDeferred as e:
+            if digest not in self._stage_deferred:
+                emit("dispatch", "info", digest[:16], reason="entry_deferred", why=e.why)
+                log.warning("lane B arch: entry %s deferred (%s): held this boundary, "
+                            "uncharged, staged again at the next", digest[:12], e.why)
+            self._stage_deferred[str(digest)] = e.why
+            raise
+        if keep:
+            self._stage_keep.add(str(digest))
+        return path
+
     def _arch_entries(self, chain) -> list:
-        """The intake's revealed entries, fetched (streamed) into the cache."""
-        from .intake import QUEUE_FILENAME, REVEALED, fetch_entry
+        """The intake's revealed entries. NOT fetched here (2027-01-02: a
+        restart or an armed screen fetched every one at once): each is staged
+        lazily, within the budget, by the step that needs its files
+        (:meth:`_stage`); ``entry_dir`` is where it is, or will be, cached."""
+        from .intake import QUEUE_FILENAME, REFUSED_SUFFIX, REVEALED
         from .service import ArchEntry
 
         qp = self.cfg.intake_state_dir / QUEUE_FILENAME
@@ -1607,12 +1786,9 @@ class Dispatcher:
             uid = uids.get(hk)
             if uid is None:
                 continue
-            try:
-                path = fetch_entry(self.arch_vault, hk, d, self.cfg.work_dir / "entries" / d)
-                _touch_used(path)
-            except Exception as e:  # noqa: BLE001 — this settlement only
-                log.warning("lane B arch: entry %s fetch skipped (%s)", d[:12],
-                            type(e).__name__)
+            path = self.cfg.work_dir / "entries" / d
+            if path.with_name(path.name + REFUSED_SUFFIX).is_file():
+                log.warning("lane B arch: entry %s fetch skipped (refused at fetch)", d[:12])
                 continue
             out.append(ArchEntry(hotkey=hk, coldkey=str(r.get("coldkey_at_ready") or ""),
                                  uid=int(uid), reveal_ts=int(r["reveal_ts"]), entry_dir=path,
@@ -1678,11 +1854,14 @@ class Dispatcher:
                       lane_d_reveal_ts=int(king["reveal_ts"]))
         king_hk, king_uid = "", 0
         if kind == "arch" and win is not None:
-            from .intake import fetch_entry
-
-            king_dir = fetch_entry(self.arch_vault, win.hotkey, bar_digest,
-                                   self.cfg.work_dir / "entries" / bar_digest)
-            _touch_used(king_dir)
+            try:
+                king_dir = self._stage(win.hotkey, bar_digest,
+                                       self.cfg.work_dir / "entries" / bar_digest)
+            except EntryDeferred:
+                # the bar's files do not fit: nothing is judged this boundary
+                # (ours, uncharged; every entry waits for the next one)
+                emit("dispatch", "info", "", boundary=boundary, reason="king_deferred")
+                return None
             ej = json.loads((king_dir / "entry.json").read_text(encoding="utf-8"))
             bar.arch_dir = king_dir
             bar.arch_context = int(ej.get("context") or 0)
@@ -1922,6 +2101,19 @@ class Dispatcher:
             key = job_key(p.boundary, e.entry_digest, king)
             rec = done.get(e.entry_digest)
             if rec is None:
+                # 2027-01-02: staged lazily within the entries budget; a stage
+                # that does not fit is HELD (never screened clear, never judged,
+                # uncharged) and staged again next boundary
+                try:
+                    self._stage(e.hotkey, e.entry_digest, e.entry_dir, keep=False)
+                except Exception as ex:  # noqa: BLE001 — EntryDeferred or the vault
+                    if not isinstance(ex, EntryDeferred):
+                        log.warning("lane B arch: entry %s fetch skipped (%s)",
+                                    e.entry_digest[:12], type(ex).__name__)
+                    emit("external", "info", key, reason="entry_deferred", mode=mode)
+                    self._external_held.add(e.entry_digest)
+                    continue
+                self._stage_pins = {e.entry_digest}
                 try:
                     v = X.screen_entry(e.entry_dir, reg, store, digest=e.entry_digest,
                                        deadline=time.monotonic() + cap, params=prm, **hk)
@@ -1935,6 +2127,8 @@ class Dispatcher:
                     why = ""
                     rec = v.record(mode=mode)
                     self._external_log(p.boundary, mode, e, rec)
+                finally:
+                    self._stage_pins = set()
                 if rec is None:
                     emit("external", "info", key, reason=why, mode=mode)
                     self._external_log(p.boundary, mode, e, None, why)
@@ -2053,6 +2247,38 @@ class Dispatcher:
         return {str(r.get("digest")): int(r.get("reveal_block") or 0)
                 for r in doc.get("entries") or [] if r.get("digest")}
 
+    def _stage_candidates(self, p: Prepared, jobs: list) -> tuple[list, Prepared]:
+        """2027-01-02: each candidate's files, staged now within the entries
+        budget (kept for the rest of the boundary: its job reads them). A
+        candidate that does not fit is DEFERRED: no job, no host call, never
+        charged; it is planned again next boundary. Returns the jobs + the
+        Prepared without the deferred entries."""
+        by = {e.entry_digest: e for e in p.entries}
+        want = [c["entry_digest"] for c in jobs if not c.get("defence")]
+        # every candidate already cached is protected before any stage evicts
+        self._stage_keep |= {d for d in want
+                             if d in by and (Path(by[d].entry_dir) / "entry.json").is_file()}
+        drop: set[str] = set()
+        for d in want:
+            e = by.get(d)
+            if e is None:
+                continue
+            try:
+                self._stage(e.hotkey, d, e.entry_dir)
+            except EntryDeferred:
+                drop.add(d)
+            except Exception as ex:  # noqa: BLE001 — this settlement only (as before)
+                log.warning("lane B arch: entry %s fetch skipped (%s)", d[:12],
+                            type(ex).__name__)
+                drop.add(d)
+        if not drop:
+            return jobs, p
+        emit("dispatch", "info", "", boundary=p.boundary, reason="entries_deferred",
+             deferred=len(drop))
+        self._stage_held |= drop
+        return ([c for c in jobs if c.get("defence") or c["entry_digest"] not in drop],
+                dc_replace(p, entries=[e for e in p.entries if e.entry_digest not in drop]))
+
     def external_while_paused(self, boundary: int) -> list[str]:
         """``judging_paused`` does not hold the screen (owner 2027-01-01: the
         screen is the precondition for unpausing): the boundary's entries are
@@ -2062,6 +2288,7 @@ class Dispatcher:
         if str(getattr(self.rt.cfg, "external_screen", "off") or "off") == "off":
             return []
         try:
+            self._stage_reset()
             p = self.prepare(boundary, self.chain_factory())
             return self.external_screen(p) if p is not None else []
         except Exception as ex:  # noqa: BLE001 — the pause path never fails
@@ -2092,10 +2319,10 @@ class Dispatcher:
             return True
         if m.role != "entry" or not m.hotkey or self.arch_vault is None:
             return False
-        from .intake import fetch_entry
-
         try:
-            fetch_entry(self.arch_vault, m.hotkey, m.digest, m.dir)
+            self._stage(m.hotkey, m.digest, m.dir, keep=False)
+        except EntryDeferred:
+            return False               # recorded: the entry under check is held
         except Exception as e:  # noqa: BLE001 — this settlement only
             log.warning("lane B arch: lineage fetch of %s skipped (%s)", m.digest[:12],
                         type(e).__name__)
@@ -2276,7 +2503,21 @@ class Dispatcher:
         out = []
         for e in todo:
             key = job_key(p.boundary, e.entry_digest, king)
-            v, why = self._lineage_check(L, by_digest[e.entry_digest], pool, base, kings, cache)
+            self._stage_pins = {e.entry_digest}
+            try:
+                v, why = self._lineage_check(L, by_digest[e.entry_digest], pool, base, kings,
+                                             cache)
+            finally:
+                self._stage_pins = set()
+            short = sorted(set(getattr(v, "unchecked", None) or ()) & set(self._stage_deferred))
+            if short:
+                # 2027-01-02: a model the check needs did not fit the entries
+                # budget: never a verdict (it would read as clear); the entry
+                # is held this boundary, uncharged, and checked again next
+                self._stage_held.add(e.entry_digest)
+                emit("lineage", "info", key, reason="entry_deferred", mode="enforce",
+                     deferred=len(short))
+                continue
             if v is None:
                 emit("lineage", "info", key, reason=why, mode="enforce")
                 self._lineage_log(p.boundary, "enforce", e, None, why)
@@ -2824,12 +3065,8 @@ class Dispatcher:
         flight): every ``laneb_arch_job_*`` temp dir a killed box left is
         removed, and the ``entries/`` cache is kept under
         :data:`ENTRIES_BUDGET_BYTES` by removing the least recently used
-        entries that no open entry (the intake's revealed queue) and no
-        sitting / restored king needs (a removed one is fetched again)."""
-        from . import SLOT
-        from .crown import effective_win
-        from .intake import QUEUE_FILENAME, REVEALED
-
+        entries but the sitting / restored king (:func:`entries_make_room`;
+        a removed one is fetched again when a boundary needs it)."""
         work = Path(self.cfg.work_dir)
         for d in work.glob("laneb_arch_job_*"):
             if d.is_dir():
@@ -2843,42 +3080,13 @@ class Dispatcher:
         root = work / "entries"
         if not root.is_dir():
             return
-        keep: set[str] = set()
-        qp = self.cfg.intake_state_dir / QUEUE_FILENAME
-        if qp.is_file():
-            doc = json.loads(qp.read_text(encoding="utf-8"))
-            keep |= {str(r.get("digest")) for r in doc.get("entries") or []
-                     if r.get("state") == REVEALED}
+        # 2027-01-02: an open entry is no longer kept past the budget (75 open
+        # entries held 20 GiB): it is fetched again, lazily, when a boundary
+        # needs it. The sitting / restored king never goes.
         with self.access.lock:
-            st = self.access.state()
-            sit = (getattr(st, "wins", None) or {}).get(SLOT)
-            if sit is not None:
-                keep.add(str(sit.rebased_pointer))
-            with contextlib.suppress(Exception):
-                win = effective_win(st, strikes=self.rt.cfg.bar_fault_strikes,
-                                    reference_digest=self._reference_digest())
-                if win is not None:
-                    keep.add(str(win.rebased_pointer))
-        dirs = []
-        for d in root.iterdir():
-            # audit 1163 LOW: never a download in flight (``<digest>.part``);
-            # 2027-01-01: never the markers' own sidecar dirs (``.used``)
-            if not d.is_dir() or ".part" in d.name or d.name.startswith("."):
-                continue
-            size = sum(f.stat().st_size for f in d.rglob("*") if f.is_file())
-            dirs.append((_last_used(d), d, size))
-        total = sum(sz for _t, _d, sz in dirs)
-        for _t, d, size in sorted(dirs):
-            if total <= ENTRIES_BUDGET_BYTES:
-                break
-            if d.name in keep:
-                continue
-            shutil.rmtree(d, ignore_errors=True)
-            with contextlib.suppress(OSError):
-                _sidecar(d, USED_DIR).unlink()
-            total -= size
-            log.warning("lane B arch: entries cache over budget: removed %s (%.2f GiB)",
-                        d.name[:16], size / 2 ** 30)
+            keep = _king_digests(self.access.state(), self.rt.cfg.bar_fault_strikes,
+                                 self._reference_digest())
+        entries_make_room(root, 0, keep)
 
     def _retro_rent(self, p: Prepared, key: str, n: int, kings, n_windows: int
                     ) -> tuple[list, str]:
@@ -4001,6 +4209,7 @@ class Dispatcher:
         # re-audit N3 (#1162): lane B never starves on the box disk
         with contextlib.suppress(Exception):
             self._disk_hygiene(int(boundary))
+        self._stage_reset()
 
         if self.paused:
             out = self.pause_boundary(boundary)
@@ -4046,13 +4255,16 @@ class Dispatcher:
         self.lineage_shadow(p)
         # 2027-01-01 design audit: external pretrained weights (default off)
         self.external_screen(p)
-        held = getattr(self, "_external_held", None) or set()
+        held = set(getattr(self, "_external_held", None) or ())
         if held:
             # hardened + enforce: an entry the screen could not finish is not
             # planned this boundary (screened again at the next)
             emit("external", "info", "", boundary=boundary, held=len(held))
+        held |= set(getattr(self, "_stage_held", None) or ())
+        if held:
             p = dc_replace(p, entries=[e for e in p.entries if e.entry_digest not in held])
         jobs = self.candidates(p)
+        jobs, p = self._stage_candidates(p, jobs)
         if not jobs:
             emit("dispatch", "info", "", boundary=boundary, reason="none_open")
             self.disguise_retro(boundary, chain, p)

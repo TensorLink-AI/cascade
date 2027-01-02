@@ -370,6 +370,21 @@ external_screen_entry_timeout_seconds = 300.0
   verdict in the unsigned job record.
 - **Faults:** a timeout or fault is logged and the entry is screened again
   at the next boundary.
+- **Box disk (2027-01-02):** entries are staged into `laneb_arch_work/entries`
+  only when a step needs their files: the screen, a lineage check, a candidate
+  job or the arch king. Each stage runs the LRU sweep first. It must then fit
+  `ENTRIES_BUDGET_BYTES` (6 GiB) and the box disk check
+  (`pod_scores.DiskReservation`: the entry's bytes plus the 6 GiB margin,
+  counted beside every pull in flight). A stage that does not fit is
+  **deferred**:
+  - the entry is held for that boundary and is not screened, judged or charged;
+  - it is never logged as clear;
+  - it is staged again at the next boundary (`entry_deferred` event).
+
+  Only the kings and the current boundary's candidates are protected from
+  the sweep, so open entries are evicted and fetched again when needed. A
+  restart no longer fetches every revealed entry. The LRU marker lives in
+  `entries/.used/`, outside the entry dirs, so `check_entry` is unaffected.
 - **Events:** `laneb_arch_event stage=external`.
 
 **Arming.** Use a settlement block at or before the first boundary the new
