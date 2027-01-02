@@ -1828,9 +1828,12 @@ def run_job(ctx: JobContext, key: str) -> str:
         # on the eval host; a mismatch takes the eval host's forecasts (CRIT) and
         # quarantines the pod's host (re-audit N2)
         _tim_spot_check(ctx, key, tmp / "out", ordered, shadow_ws, pod=done, job=job)
-        if not defence and _materialise_spec(ctx):
+        if not defence and _materialise_spec(ctx) and _entry_ran_clean(tmp / "out"):
             # external-screen hardening: the materialised state, before any
-            # verdict exists (flagged under enforce: refused, never judged)
+            # verdict exists (flagged under enforce: refused, never judged).
+            # 2027-01-02 (dry run of ceb8d7e7): only for an entry (and bar)
+            # that ran clean; a faulted one has no verifier report and goes
+            # to _decide, which charges it
             PS.mem_guard(lane_d, "materialised screen", wait_s=PS.MEM_WAIT_S)
             if _materialised_screen(ctx, led, key, job, tmp / "out"):
                 return "refused"
@@ -1894,6 +1897,28 @@ def run_job(ctx: JobContext, key: str) -> str:
             disk.release()
         # re-audit N1: the eval host's Timestral override lives for this job only
         ((ctx.extra or {}).get("dis_ref_q") or {}).pop(key, None)
+
+
+def _entry_ran_clean(out: Path) -> bool:
+    """Whether the pulled reply holds a verifier report the materialised
+    screen can need: the entry ran clean (``entry.ok``) and so did an arch
+    king. The pod writes ``verify`` (and its ``materialised`` record) only
+    after the entry's own run passed; an entry fault (a failed export,
+    ``too_slow``, a non-finite forecast, a ``VerifyFailed``) or a bar fault
+    has none. 2027-01-02 (dry run of ceb8d7e7): the screen ran first and
+    raised "no materialised report" (infrastructure), so a charged entry
+    fault became an uncharged retry on every attempt, never judged. A
+    reply that does not parse, or a pod infra reply, still goes to the
+    screen / :func:`_reply`, which fail it as ours (unchanged)."""
+    try:
+        rep = json.loads((Path(out) / "reply.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(rep, dict) or rep.get("infra"):
+        return True
+    king = rep.get("king")
+    king_ok = not isinstance(king, dict) or bool(king.get("ok"))
+    return bool((rep.get("entry") or {}).get("ok")) and king_ok
 
 
 def _materialise_spec(ctx) -> dict:

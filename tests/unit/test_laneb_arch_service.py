@@ -5,6 +5,7 @@ honours the eval delay, floors and the rate limit (torch-free, no network)."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import logging
@@ -215,6 +216,70 @@ def test_an_entry_fault_is_a_charged_loss(tmp_path):
         assert prov.terminated == ["pod0"]
         assert run_job(ctx, key) == "judged"            # never re-run
         assert len(prov.rented) == 1
+
+
+def _armed(ctx):
+    """The hardened materialised external screen armed (enforce)."""
+    ctx.cfg = dataclasses.replace(ctx.cfg, external_screen="enforce",
+                                  external_screen_materialised=True)
+    return ctx
+
+
+def test_an_entry_fault_stays_a_charged_loss_with_the_materialised_screen_armed(tmp_path,
+                                                                                monkeypatch):
+    # 2027-01-02 dry run of ceb8d7e7: a faulted entry has no verifier report;
+    # the screen ran first and failed it as infrastructure on every attempt
+    from cascade.laneb_arch import service as S
+
+    # the real screen: it would raise "no materialised report" for this reply
+    ctx, key, prov = _ctx(tmp_path / "real", mode="entry_fault")
+    _armed(ctx)
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is False and row["guard_reason"].startswith("entry_fault:")
+    assert prov.terminated == ["pod0"] and len(prov.rented) == 1
+    assert "external_screen_materialised" not in Ledger(ctx.state).get(key)
+    # and it is never consulted for a faulted entry
+    seen = []
+    monkeypatch.setattr(S, "_materialised_screen",
+                        lambda ctx, led, key, job, out: seen.append(key) or False)
+    ctx, key, prov = _ctx(tmp_path / "spy", mode="entry_fault")
+    _armed(ctx)
+    assert run_job(ctx, key) == "judged" and seen == []
+
+
+def test_a_clean_entry_still_goes_through_the_materialised_screen(tmp_path, monkeypatch):
+    from cascade.laneb_arch import service as S
+
+    seen = []
+    monkeypatch.setattr(S, "_materialised_screen",
+                        lambda ctx, led, key, job, out: seen.append(key) or False)
+    ctx, key, prov = _ctx(tmp_path / "clear")
+    _armed(ctx)
+    assert run_job(ctx, key) == "judged" and seen == [key]
+    assert Ledger(ctx.state).get(key)["row"]["passed"] is True
+    # unchanged: a clean entry whose reply has no materialised report is ours
+    monkeypatch.undo()
+    ctx, key, prov = _ctx(tmp_path / "missing")
+    _armed(ctx)
+    assert run_job(ctx, key) == "failed"
+    assert "materialised" in Ledger(ctx.state).get(key)["error"]
+
+
+def test_entry_ran_clean_reads_the_reply(tmp_path):
+    from cascade.laneb_arch.service import _entry_ran_clean
+
+    def rep(d):
+        (tmp_path / "reply.json").write_text(json.dumps(d))
+        return _entry_ran_clean(tmp_path)
+
+    assert rep({"entry": {"ok": True}}) is True
+    assert rep({"entry": {"ok": True}, "king": {"ok": True}}) is True
+    assert rep({"entry": {"ok": False, "code": "export_failed"}}) is False
+    assert rep({"entry": {"ok": True}, "king": {"ok": False}}) is False
+    assert rep({"infra": "entry: boot"}) is True               # the screen / _reply fail it
+    (tmp_path / "reply.json").write_text("{")
+    assert _entry_ran_clean(tmp_path) is True
 
 
 def test_pod_faults_are_retried_then_abandoned_every_pod_terminated(tmp_path):
