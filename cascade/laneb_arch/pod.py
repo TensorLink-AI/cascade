@@ -198,6 +198,19 @@ class Transport:
                                                      input_bytes=input_bytes),
                               timeouts=timeouts)
 
+    def free_bytes(self) -> int:
+        """Free bytes on the job's work dir (``remote_root``, created first:
+        ``df`` of where the request, the reply and the verifier's stage land).
+        2027-01-02 (ceb8d7e7 dry run 2): a Lium host's /workspace was a 6.5 GB
+        volume and the job died writing the verifier's stage (ENOSPC)."""
+        r = shlex.quote(self.remote_root)
+        out = self.ssh_retry(f"mkdir -p {r} && df -B1 --output=avail {r} | tail -1",
+                             timeout=60, what="df")
+        try:
+            return int(out.stdout.decode().strip().splitlines()[-1])
+        except (ValueError, IndexError) as e:
+            raise PodInfraError("df unparseable") from e
+
     def hello(self) -> dict:
         out = self.ssh_retry(f"cd {self.remote_root}/code && .venv/bin/python -P -m "
                              "cascade.laneb_arch.pod_job hello", timeout=180, what="hello")
