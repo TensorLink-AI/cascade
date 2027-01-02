@@ -366,6 +366,89 @@ def test_an_already_judged_row_is_never_re_read(tmp_path):
     assert json.dumps(Ledger(ctx.state).get(key)["row"], sort_keys=True) == before
 
 
+# ── the judge pod's work-dir disk preflight (2027-01-02) ──────────────────
+
+
+class _DiskTransport(FakeTransport):
+    def __init__(self, pod, targets, mode, free, seen):
+        super().__init__(pod, targets, mode)
+        self.free, self.seen = free, seen
+
+    def free_bytes(self):
+        self.seen.append(self.pod.pod_id)
+        return self.free
+
+    def push_dir(self, local, name):
+        self.seen.append(f"push:{name}")
+        super().push_dir(local, name)
+
+
+class _QuarantiningProvider(FakeProvider):
+    def __init__(self):
+        super().__init__()
+        self.quarantined = []
+
+    def quarantine(self, pod, why):
+        self.quarantined.append((pod.pod_id, why))
+
+
+def _disk_ctx(tmp_path, free, provider=None):
+    ctx, key, prov = _ctx(tmp_path, provider=provider)
+    targets, seen = ctx.transport(None).targets, []
+    ctx.transport = lambda pod: _DiskTransport(pod, targets, "ok", free, seen)
+    return ctx, key, prov, seen
+
+
+def test_a_pod_whose_work_dir_cannot_hold_the_job_is_released_as_infra(tmp_path):
+    prov = _QuarantiningProvider()
+    ctx, key, _, seen = _disk_ctx(tmp_path, free=6 * 2 ** 30 // 1000, provider=prov)
+    assert run_job(ctx, key) == "failed"
+    job = Ledger(ctx.state).get(key)
+    assert job.get("row") is None and "disk preflight" in job["error"]
+    assert seen == ["pod0"]                              # nothing was pushed
+    assert prov.terminated == ["pod0"] and prov.quarantined[0][0] == "pod0"
+    assert "GiB free <" in prov.quarantined[0][1]
+    # the next attempt rents another pod (an uncharged retry)
+    assert run_job(ctx, key) == "abandoned" and len(prov.rented) == 2
+
+
+def test_a_short_work_dir_without_a_quarantining_provider_marks_the_executor_bad(tmp_path):
+    prov = MarkingProvider()
+    ctx, key, _, seen = _disk_ctx(tmp_path, free=1, provider=prov)
+    assert run_job(ctx, key) == "failed"
+    assert prov.bad == ["pod0"] and prov.terminated == ["pod0"]
+
+
+def test_a_work_dir_with_room_is_judged_as_before(tmp_path):
+    ctx, key, prov, seen = _disk_ctx(tmp_path, free=1 << 40)
+    assert run_job(ctx, key) == "judged"
+    assert seen[0] == "pod0" and "push:req" in seen
+    assert Ledger(ctx.state).get(key)["row"]["passed"] is True
+
+
+def test_a_reattached_pod_is_not_preflighted(tmp_path):
+    ctx, key, prov, seen = _disk_ctx(tmp_path, free=1)
+    led = Ledger(ctx.state)
+    led.start(key, max_attempts=2)
+    led.stage(key, "run", **PodHandle(pod_id="old", host="h", port=22).record())
+    assert run_job(ctx, key) == "judged"
+    assert "old" not in seen and prov.rented == []
+
+
+def test_workdir_need_is_twice_the_request_reply_and_code(tmp_path):
+    from cascade.laneb_arch import service as S
+
+    ctx, key, prov, seen = _disk_ctx(tmp_path, free=1 << 40)
+    assert run_job(ctx, key) == "judged"
+    req = tmp_path / "req_copy"
+    req.mkdir()
+    np.savez(req / "histories.npz", h0=np.zeros((1, 4096)), h1=np.zeros(300))
+    (req / "request.json").write_text(json.dumps({"horizons": [64, 16]}))
+    req_b = sum(f.stat().st_size for f in req.rglob("*") if f.is_file())
+    assert S.workdir_need_bytes(req) == int(2.0 * (req_b + S.job_reply_bytes(req)
+                                                   + S.WORKDIR_CODE_BYTES))
+
+
 def test_pod_faults_are_retried_then_abandoned_every_pod_terminated(tmp_path):
     for mode in ("infra", "ssh"):
         ctx, key, prov = _ctx(tmp_path / mode, mode=mode)

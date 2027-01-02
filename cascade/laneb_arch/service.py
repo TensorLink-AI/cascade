@@ -1524,6 +1524,49 @@ def _release(ctx, led, pod, key: str) -> None:
         emit("terminate", "fail", key, err=type(e).__name__)
 
 
+# the judge pod's work dir (2027-01-02, ceb8d7e7 dry run 2: a 6.5 GB /workspace
+# volume and ENOSPC writing the verifier's stage): the request + the expected
+# reply (job_reply_bytes, the materialised state included) + the pushed release,
+# with a 2x margin, must be free before anything is pushed
+WORKDIR_CODE_BYTES = 1 << 30
+WORKDIR_MARGIN = 2.0
+
+
+def workdir_need_bytes(req: Path) -> int:
+    """The bytes a job needs free on its pod's work dir."""
+    req_b = sum(f.stat().st_size for f in Path(req).rglob("*") if f.is_file())
+    return int(WORKDIR_MARGIN * (req_b + job_reply_bytes(req) + WORKDIR_CODE_BYTES))
+
+
+def _workdir_preflight(ctx, tr, pod, key: str, req: Path) -> None:
+    """A fresh pod whose work dir cannot hold the job is released as ours
+    (PodInfraError: uncharged; run_job's finally terminates it) and its
+    executor / host leave lane B's rentals the way a lemon's do
+    (:meth:`.dispatch.LiumJudgeProvider.quarantine`, else ``mark_bad``); the
+    next attempt rents another. A transport without ``free_bytes`` (a test
+    fake) is not checked."""
+    free_of = getattr(tr, "free_bytes", None)
+    if not callable(free_of):
+        return
+    need = workdir_need_bytes(req)
+    free = int(free_of())
+    if free >= need:
+        return
+    why = (f"work dir {free / 2 ** 30:.1f} GiB free < {need / 2 ** 30:.1f} GiB needed "
+           f"(request + reply + code, x{WORKDIR_MARGIN:g})")
+    emit("rent", "fail", key, reason="workdir_disk", free_gib=round(free / 2 ** 30, 1),
+         need_gib=round(need / 2 ** 30, 1))
+    try:
+        q = getattr(ctx.provider, "quarantine", None)
+        if callable(q):
+            q(pod, why)
+        else:
+            _mark_bad(ctx.provider, pod)
+    except Exception as e:  # noqa: BLE001 — never masks the infra outcome
+        _log.warning("lane B arch: excluding %s failed: %s", getattr(pod, "pod_id", "?"), e)
+    raise PodInfraError(f"disk preflight: {why}")
+
+
 def job_reply_bytes(req: Path) -> int:
     """Audit H1: the disk a job's pulled reply takes on the box: every model's
     flat float64 forecasts (bar, entry, base, the lane D king / king, the
@@ -1773,6 +1816,9 @@ def run_job(ctx: JobContext, key: str) -> str:
         # running (or finished cleanly) is never pushed over: re-pushing the
         # code / request under a live run could break it mid-flight
         inflight = _inflight(tr) if reattached else ""
+        if not reattached:
+            # 2027-01-02: the work dir must hold the job before anything is pushed
+            _workdir_preflight(ctx, tr, pod, key, tmp / "req")
         bundle, head = ctx.code_bundle()
         try:
             if not inflight:
