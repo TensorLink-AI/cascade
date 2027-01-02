@@ -1210,6 +1210,7 @@ audit row keeps the code.
 | `ld_court` | court ≠ KING_D first / too many slots / house as prior | **burn** |
 | `lane_d_carve_unsupported` | lane D share can't be carved | burn (weights) |
 | `ld_malformed` | report unreadable (`KeyError`/`TypeError`/`ValueError`) | burn (cannot reproduce) |
+| `ld_registry` | `lane-d-report/2` only: the `public.registry` commitment or the committed registry is malformed, or a public source is not the registry's at its pins (owner 2027-01-02; docs/LANE_D_REGISTRY_MIGRATION.md) | burn (config echo of the pin set) |
 | `ld_scoring_method` | not `quantile_head` | alert |
 | `ld_sentinel` | era sentinel pin | alert |
 | `ld_row_order` | row order | alert |

@@ -40,6 +40,10 @@ PLAN_TABLE = {
     # owner 2026-12-29 ~13:00 (the duel rule): our own decode of the encoded
     # public rows (the verdict itself is re-derived under ld_cohort)
     "ld_disguise": "alert",
+    # owner 2027-01-02 (the source-registry migration; lane-d-report/2 only):
+    # the report is off the registry its signed commitment names, the config
+    # echo of the pin set (docs/LANE_D_REGISTRY_MIGRATION.md)
+    "ld_registry": "burn",
 }
 
 

@@ -365,6 +365,24 @@ class LaneDConfig:
     public_extra_source_cap: float = 0.02
     public_extra_small_cap: float = 0.01
     public_extra_small_values: int = 20_700_000
+    # Owner 2027-01-02 (the source-registry migration; cascade/shared/
+    # lane_d_source_registry.py, docs/LANE_D_REGISTRY_MIGRATION.md): the
+    # content-addressed registry of every public source in force. Its ref
+    # (<repo>@<revision>) and sha256 are eval DATA keys (overlay-settable, the
+    # real_corpus_ref precedent) that a dual-read checker compares with the
+    # commitment a lane-d-report/2 carries. Inert alone: nothing reads them
+    # while report_registry_from_block = 0, and an older node ignores them.
+    public_registry_ref: str = ""
+    public_registry_sha256: str = ""
+    # From this settlement on the box signs lane-d-report/2 (the registry
+    # commitment; public sources from the registry). 0 = off: every report is
+    # lane-d-report/1 byte for byte. Release-only (box side, never an
+    # overlay). The loader refuses a block > 0 unless the ref, the sha256 and
+    # report_registry_ack (= REGISTRY_ACK, stating that every satellite still
+    # on a /1-only checker burns lane D's share from that block) are all
+    # explicitly configured and the legacy extra-source knobs are off.
+    report_registry_from_block: int = 0
+    report_registry_ack: str = ""
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -493,6 +511,44 @@ def _public_extra(ld: dict) -> dict:
     return {"public_extra_sources": tuple(raw), "public_extra_from_block": start,
             "public_extra_share": share, "public_extra_source_cap": cap,
             "public_extra_small_cap": small, "public_extra_small_values": small_v}
+
+
+# Owner 2027-01-02 (the source-registry migration, activation disabled): the
+# exact words an operator types to arm lane-d-report/2. A satellite that still
+# runs a /1-only checker (09f19baa, 890fe6d1, 0445a442) burns lane D's share
+# on every /2 report (ld_schema), so arming is a deliberate, stated act, never
+# a default and never an overlay.
+REGISTRY_ACK = "lane-d-report/2 burns lane D on every satellite still on a /1-only checker"
+REGISTRY_ARMING_REFUSED = (
+    "[lane_d] report_registry_from_block > 0 is refused unless public_registry_ref "
+    "(<repo>@<revision>), public_registry_sha256 (64 hex) and report_registry_ack = "
+    "REGISTRY_ACK are all configured and public_extra_from_block = 0 "
+    "(docs/LANE_D_REGISTRY_MIGRATION.md)")
+
+
+def _registry(ld: dict, extra_from_block: int) -> dict:
+    """Owner 2027-01-02: the source-registry knobs (all default off)."""
+    from ..lane_d_source_registry import is_ref, is_sha
+
+    ref = ld.get("public_registry_ref", "")
+    sha = ld.get("public_registry_sha256", "")
+    ack = ld.get("report_registry_ack", "")
+    if not isinstance(ref, str) or (ref and not is_ref(ref)):
+        raise ValueError(f"[lane_d] public_registry_ref must be '' or <repo>@<revision>; "
+                         f"got {ref!r}")
+    if not isinstance(sha, str) or (sha and not is_sha(sha)):
+        raise ValueError(f"[lane_d] public_registry_sha256 must be '' or 64 lower-case hex; "
+                         f"got {sha!r}")
+    if bool(ref) != bool(sha):
+        raise ValueError("[lane_d] public_registry_ref and public_registry_sha256 are set "
+                         "together or not at all")
+    if not isinstance(ack, str):
+        raise ValueError("[lane_d] report_registry_ack must be a string")
+    start = _int(ld.get("report_registry_from_block", 0), "report_registry_from_block", lo=0)
+    if start > 0 and not (ref and sha and ack == REGISTRY_ACK and int(extra_from_block) == 0):
+        raise ValueError(REGISTRY_ARMING_REFUSED)
+    return {"public_registry_ref": ref, "public_registry_sha256": sha,
+            "report_registry_from_block": start, "report_registry_ack": ack}
 
 
 def _king_bench_estimate(raw: object) -> float:
@@ -921,6 +977,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         raise ValueError(f"[lane_d] public_weight must be in [0, 1); got {public_weight!r}")
     ratio_floor = _open_unit(ld.get("window_ratio_floor", 0.5), "window_ratio_floor")
     notes = ld.get("notes", {})
+    extra = _public_extra(ld)
+    registry = _registry(ld, extra["public_extra_from_block"])
     from ..rules_menu import parse_lane_menu
 
     family, curve = parse_lane_menu("lane_d", ld)
@@ -955,7 +1013,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
                                           hi=10**12),
         report_privacy_from_block=_int(ld.get("report_privacy_from_block", 0),
                                        "report_privacy_from_block", lo=0),
-        **_public_extra(ld),
+        **extra,
+        **registry,
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

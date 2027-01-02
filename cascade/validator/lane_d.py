@@ -200,6 +200,7 @@ from .lane_d_house import check_house
 from .lane_d_queue import select_queue
 from .lane_d_report import (
     REPORT_SCHEMA,
+    REPORT_SCHEMA_2,
     SKIP_REASONS,
     rows_sha256,
     sign_report,
@@ -1927,6 +1928,11 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     try:
         public_indexes, fixed = public_plan(cfg, boundary, public_indexes,
                                             total=int(lane_d_public.PUBLIC_KEEP_TOTAL))
+        # owner 2027-01-02 (the source-registry migration; default off): the
+        # registry a lane-d-report/2 commits (None = lane-d-report/1, as before)
+        from ..eval.lane_d_public_extra import registry_active, registry_document
+
+        registry = registry_document(cfg) if registry_active(cfg, boundary) else None
     except ValueError as e:
         raise LaneDPublicError("public_sources", str(e)) from e
     draws = public_draws(cfg, public_indexes, str(block_hash))
@@ -1985,6 +1991,7 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
         raise LaneDPublicError("public_mismatch", f"no public scores for {missing[:3]}")
     return {"draws": draws, "dropped": dropped, "windows": windows, "scores": scores_in,
             "record": public_record, "balanced": balanced, "cells": cells, "keep": keep,
+            "registry": registry,
             "_pos": {w["window_id"]: i for i, w in enumerate(windows)}}
 
 
@@ -2582,7 +2589,12 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "public_extra_small_cap", "public_extra_small_values",
                                 # owner 2027-01-01: the report privacy step (box
                                 # side, lane_d_privacy; the judge never reads it)
-                                "report_privacy_from_block"})
+                                "report_privacy_from_block",
+                                # owner 2027-01-02: the source registry and the
+                                # lane-d-report/2 switch (box side; the judge
+                                # reads the draw and keep rule the box sends)
+                                "public_registry_ref", "public_registry_sha256",
+                                "report_registry_from_block", "report_registry_ack"})
 
 
 def lane_d_config_record(cfg) -> dict:
@@ -3226,6 +3238,16 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
                               "crps": float(c[i]), "mase": float(m_[i])})
         report["public"] = {**pub["record"](pub["draws"], pub["dropped"]),
                             "rows": prows, "rows_sha256": rows_sha256(prows)}
+        if pub.get("registry") is not None:
+            # owner 2027-01-02 (the source-registry migration; only from
+            # [lane_d] report_registry_from_block > 0): lane-d-report/2, the
+            # /1 report plus the signed commitment to the source registry its
+            # public sources were drawn from (checked against it below)
+            from ..shared.lane_d_source_registry import commitment
+
+            report["schema"] = REPORT_SCHEMA_2
+            report["public"]["registry"] = commitment(pub["registry"],
+                                                      str(cfg.public_registry_ref))
 
     if boundary_ts is not None:
         # rev6.14 (a): the boundary block's on-chain timestamp the judging
@@ -3256,8 +3278,16 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
             except PrivacyError as e:
                 # fail closed (infrastructure: retried; nothing signed or written)
                 raise LaneDPublicError("public_missing", str(e)) from None
+    if pub is not None and pub.get("registry") is not None:
+        # fail closed (nothing signed or written): every public source is the
+        # committed registry's, at its pins
+        from .lane_d_report import registry_problems
+
+        bad = registry_problems(report, pub["registry"])
+        if bad:
+            raise LaneDPublicError("public_sources", "lane-d-report/2: " + "; ".join(bad[:3]))
     report = sign_report(report, signer)
-    # Fail closed: a report outside lane-d-report/1 is never returned, and
+    # Fail closed: a report outside lane-d-report/1 (/2) is never returned, and
     # neither the report file nor the state is written (ReportSchemaError
     # propagates). Checked on the signed form, since ``signer`` and
     # ``signature`` are required fields.

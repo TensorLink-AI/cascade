@@ -292,6 +292,13 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     # followers whose loaders do not know the key
     ("lane_d", "report_privacy_from_block"): "the report privacy step is box-local, never an "
                                              "overlay",
+    # owner 2027-01-02 (the source-registry migration): the box alone decides
+    # when it signs lane-d-report/2; an overlay would reach followers whose
+    # loaders do not know the keys (and never arms the /2 report)
+    ("lane_d", "report_registry_from_block"): "the lane-d-report/2 switch is box-local, never an "
+                                              "overlay",
+    ("lane_d", "report_registry_ack"): "the lane-d-report/2 switch is box-local, never an "
+                                       "overlay",
 }
 
 # Eval DATA keys (owner 2026-11-24: what data a lane is judged on is
@@ -303,6 +310,9 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
 PINNED_REF_KEYS: dict[tuple[str, str], str] = {
     ("eval", "window_pool"): "the eval pool",
     ("lane_d", "real_corpus_ref"): "the real corpus",
+    # owner 2027-01-02: the public source registry a lane-d-report/2 commits
+    # (with [lane_d] public_registry_sha256, the bytes' hash)
+    ("lane_d", "public_registry_ref"): "the public source registry",
 }
 
 

@@ -3233,9 +3233,15 @@ def lane_d_pay(receipt: RoundReceipt, cfg: ChainConfig, lane_d) -> LaneDPay:
                         detail=f"the receipt record binds {str(rec.get('report_sha256'))[:12]}, "
                                f"the report body is {body[:12]}")
     court = _signed_court(report)
+    # owner 2027-01-02: a lane-d-report/2's committed source registry comes
+    # from the release's store / the local cache, else one download of its
+    # ref (verified by sha256); a /1 report never reads it
+    from ..shared.lane_d_source_registry import default_store
+
     f = lane_d_findings(report, cfg.lane_d, signer_hotkey=cfg.manifest.validator_hotkey,
                         prior_reports=None if prior is None else list(prior),
-                        max_channels=_lane_d_max_channels(cfg))
+                        max_channels=_lane_d_max_channels(cfg),
+                        registries=default_store(fetch=True))
     alerts = tuple(f"{c}: {d}" for c, d in f.alerts)
     burn = f.burn
     if burn is not None:
