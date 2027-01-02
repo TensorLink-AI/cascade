@@ -95,8 +95,7 @@ def _doc(extra: bool = False) -> dict:
                                                               f"{sp.revision}"},
                      "index_sha256": "a" * 64, "files_sha256": "b" * 64, "n_series": 40,
                      "total_values": FIX_VALUES,
-                     "licence": {"class": "per_item" if n == "rmisc" else "redistributable",
-                                 "name": sp.licence},
+                     "licence": {"class": "per_item", "name": sp.licence},
                      "draw": {"n_windows": 5000, "min_history": 128,
                               "multi_window": bool(sp.multi_window)},
                      "quota": {"rule": "series"}})
