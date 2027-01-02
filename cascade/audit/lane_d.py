@@ -1657,6 +1657,8 @@ PUBLIC_KEEP_EXTENSION = "public_keep"
 PUBLIC_KEEP_SCHEMA = "lane-d-public-keep/1"
 PUBLIC_KEEP_TOTAL = 5000
 PUBLIC_KEEP_DROP = "public_cell_balance"
+# == cascade.validator.lane_d_public.KEEP_DISPLACEMENT (owner 2027-01-02)
+PUBLIC_KEEP_DISPLACEMENT = "proportional"
 
 
 def _pub_canon(obj) -> bytes:
@@ -2067,7 +2069,8 @@ def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL,
     """``total`` split between the sources in proportion to their number of
     series (largest remainder, ties by source name). ``fixed`` (owner
     2027-01-02, ``extensions.public_keep.fixed``): sources with a set quota;
-    the others split the rest the same way."""
+    the others split the rest the same way (the nominal split; the applied
+    one is :func:`public_keep_plan`)."""
     if fixed:
         rest = {k: v for k, v in series.items() if k not in fixed}
         out = {k: int(v) for k, v in fixed.items()}
@@ -2082,30 +2085,66 @@ def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL,
     return dict(sorted(quota.items()))
 
 
+def _series_rekeep(alive: dict, rank, quota: dict, total: int) -> set:
+    keep: set = set()
+    spare: list = []
+    for src in sorted(alive):
+        ranked = sorted(alive[src], key=rank)
+        keep.update(ranked[:quota[src]])
+        spare += ranked[quota[src]:]
+    short = total - len(keep)
+    if short > 0:
+        keep.update(sorted(spare, key=rank)[:short])
+    return keep
+
+
+def public_keep_plan(alive: dict, *, block_hash: str, series: dict,
+                     total: int = PUBLIC_KEEP_TOTAL, fixed: dict) -> dict:
+    """Owner 2027-01-02 (proportional displacement; the audit's re-statement
+    of :func:`cascade.validator.lane_d_public.keep_plan`): the base sources'
+    keep with the extras off (``reference``, the series rule over their own
+    windows), each extra source ``min(surviving, quota)``, and the base
+    sources cut to ``min(sum(reference), total - extras kept)`` in proportion
+    to their reference (largest remainder, ties by name)."""
+    seed = f"{block_hash}:{PUBLIC_SEED_TAG}:keep"
+
+    def rank(wid: str) -> tuple[str, str]:
+        return hashlib.sha256(f"{seed}:{wid}".encode()).hexdigest(), wid
+
+    base_series = {k: v for k, v in series.items() if k not in fixed}
+    ref = {k: 0 for k in base_series}
+    if base_series and sum(base_series.values()) > 0:
+        base = {k: v for k, v in alive.items() if k in base_series}
+        for wid in _series_rekeep(base, rank, public_keep_quotas(base_series, total), total):
+            ref[wid.split(":", 1)[0]] += 1
+    extra = {k: min(len(alive.get(k, ())), int(q)) for k, q in fixed.items()}
+    room = min(sum(ref.values()), total - sum(extra.values()))
+    cut = (public_keep_quotas(ref, room) if room > 0 and sum(ref.values()) > 0
+           else {k: 0 for k in ref})
+    return {"reference": dict(sorted(ref.items())), "quota": dict(sorted({**cut, **extra}.items()))}
+
+
 def public_rekeep(alive: dict, *, block_hash: str, series: dict,
                   total: int = PUBLIC_KEEP_TOTAL, fixed: dict | None = None) -> set:
     """The judged public windows, re-derived: ``alive`` is ``{source: [window
     id]}`` of the drawn windows that survive the data rules. Each source keeps
     its quota by ``sha256(<block hash>:lane_d_public:keep:<window id>)``; a
     short source is filled from the other sources' next windows in the same
-    order."""
+    order. ``fixed`` (owner 2027-01-02): the extra sources' caps and the
+    proportional displacement of the base sources (:func:`public_keep_plan`)."""
     seed = f"{block_hash}:{PUBLIC_SEED_TAG}:keep"
 
     def rank(wid: str) -> tuple[str, str]:
         return hashlib.sha256(f"{seed}:{wid}".encode()).hexdigest(), wid
 
-    quota = public_keep_quotas(series, total, fixed)
-    keep: set = set()
-    spare: list = []
-    for src in sorted(alive):
-        ranked = sorted(alive[src], key=rank)
-        keep.update(ranked[:quota[src]])
-        if src not in (fixed or {}):      # a fixed source's quota is a cap, never a spare
-            spare += ranked[quota[src]:]
-    short = total - len(keep)
-    if short > 0:
-        keep.update(sorted(spare, key=rank)[:short])
-    return keep
+    if fixed:
+        quota = public_keep_plan(alive, block_hash=block_hash, series=series, total=total,
+                                 fixed=fixed)["quota"]
+        keep: set = set()
+        for src in sorted(alive):
+            keep.update(sorted(alive[src], key=rank)[:quota.get(src, 0)])
+        return keep
+    return _series_rekeep(alive, rank, public_keep_quotas(series, total), total)
 
 
 def _fixed_ok(fixed, series: dict, total: int) -> bool:
@@ -2141,7 +2180,13 @@ def _public_keep_problems(report: dict, public_indexes, reg=None) -> list[str]:
             or not isinstance(series, dict) or sorted(series) != names
             or any(type(v) is not int or v < 0 for v in series.values())
             or sum(series.values()) < 1
-            or not _fixed_ok(rec.get("fixed"), series, PUBLIC_KEEP_TOTAL)):
+            or not _fixed_ok(rec.get("fixed"), series, PUBLIC_KEEP_TOTAL)
+            # owner 2027-01-02: fixed quotas come with the proportional
+            # displacement rule and its reference; neither without them
+            or (rec.get("fixed") is None) != (rec.get("displacement") is None)
+            or (rec.get("fixed") is None) != (rec.get("reference") is None)
+            or (rec.get("fixed") is not None
+                and rec.get("displacement") != PUBLIC_KEEP_DISPLACEMENT)):
         return [f"public keep: the record is not the {PUBLIC_KEEP_SCHEMA} rule (total "
                 f"{PUBLIC_KEEP_TOTAL}, seed <boundary_block_hash>:{PUBLIC_SEED_TAG}:keep, "
                 f"series for {names})"]
@@ -2165,6 +2210,13 @@ def _public_keep_problems(report: dict, public_indexes, reg=None) -> list[str]:
             if m.get("index_sha256") == s["index_sha256"] and m.get("n_series") != series[src]:
                 out.append(f"public keep: {src} has {m.get('n_series')} series in the index, "
                            f"the record says {series[src]}")
+    if rec.get("fixed") is not None:
+        plan = public_keep_plan(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL,
+                                fixed=rec["fixed"])
+        for k in ("reference", "quota"):
+            if rec.get(k) != plan[k]:
+                out.append(f"public keep: {k} {rec.get(k)} is not the proportional "
+                           f"displacement rule's {plan[k]}")
     keep = public_rekeep(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL,
                          fixed=rec.get("fixed"))
     for src in names:

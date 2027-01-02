@@ -28,9 +28,11 @@ historical sources (``data/lane_d/public_extra_sources.toml``,
   ``public_extra_source_cap`` of the total, or ``public_extra_small_cap``
   for a source holding fewer than ``public_extra_small_values`` stored
   values (length x channels over its index: a family a history bank of that
-  size stores whole). What the caps leave stays with the base sources,
-  which split the rest by their number of series exactly as before
-  (:func:`~cascade.validator.lane_d_public.keep_quotas`).
+  size stores whole). What the caps leave stays with the base sources, which
+  are displaced in proportion to their keep with the extras off (owner
+  2027-01-02 "proportional displacement": RMISC's fill of a GiftEvalPretrain
+  shortfall shrinks by the same fraction as GiftEvalPretrain;
+  :func:`~cascade.validator.lane_d_public.keep_plan`).
 
 Everything is a pure function of the registry, the config, the indexes and
 the block hash, so an auditor re-derives it (``extensions.public_keep``
