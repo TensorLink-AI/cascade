@@ -418,6 +418,25 @@ leading run of zeros (an entity that did not exist yet) and `--longest-run`
 keeps each series' longest fully observed run, so missing points are left out
 rather than invented.
 
+*The source-registry migration (owner 2027-01-02; built, activation
+DISABLED).* One dual-read checker release makes every future public source a
+data change: the content-addressed registry `lane-d-source-registry/1`
+(`cascade/shared/lane_d_source_registry.py`: per source its name, provenance
+`hf` or `snapshot` with its pinned revision, index and file-list hashes,
+series and value counts, licence class, draw constants and keep-quota rule,
+plus the keep parameters) is named by `[lane_d] public_registry_ref`
+(`<repo>@<revision>`, a content-addressed data key) and
+`public_registry_sha256`, and from `[lane_d] report_registry_from_block` the
+box signs `lane-d-report/2`: `/1` plus `public.registry = {schema, ref,
+sha256}`, its public sources exactly the registry's. The dual-read checker
+checks `/1` exactly as before and a `/2` report against its committed registry
+(`ld_params` when the commitment is not the config's, `ld_registry` when the
+report is off it, transient when the bytes cannot be had; every other fault
+its `/1` code). The switch is box-local and the loader refuses it unless the
+ref, the sha256 and `report_registry_ack` are all set. Satellites still on a
+`/1`-only checker burn lane D's share on a `/2` report (`ld_schema`), so it is
+armed only after stake adoption: [LANE_D_REGISTRY_MIGRATION.md](LANE_D_REGISTRY_MIGRATION.md).
+
 Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger

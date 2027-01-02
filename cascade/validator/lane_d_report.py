@@ -45,6 +45,19 @@ from pathlib import Path
 
 REPORT_SCHEMA = "lane-d-report/1"
 SCHEMA_PATH = Path(__file__).resolve().parent / "schemas" / "lane_d_report_1.json"
+# Owner 2027-01-02 (the source-registry migration, default off: only from
+# [lane_d] report_registry_from_block > 0): lane-d-report/2 is /1 plus the
+# signed commitment to the content-addressed source registry
+# (``public.registry``); the public source names, revisions and verdict source
+# keys are the registry's, not a closed enum. Its schema file is derived from
+# /1's by :func:`derive_schema_2` (the tests pin the equality).
+REPORT_SCHEMA_2 = "lane-d-report/2"
+SCHEMA_PATH_2 = Path(__file__).resolve().parent / "schemas" / "lane_d_report_2.json"
+REPORT_SCHEMAS = (REPORT_SCHEMA, REPORT_SCHEMA_2)
+REGISTRY_SCHEMA = "lane-d-source-registry/1"   # == shared.lane_d_source_registry's
+SOURCE_NAME_PATTERN = r"^[a-z][a-z0-9_]{1,63}$"
+REVISION_PATTERN_2 = r"^([0-9a-f]{40}|[0-9a-f]{64})$"
+REGISTRY_REF_PATTERN = r"^[^@\s]+@[^@\s]+$"
 
 # ── the signature (versioned by ``schema``: any change is a schema bump) ─────
 
@@ -110,9 +123,81 @@ def _schema_text() -> str:
     return SCHEMA_PATH.read_text(encoding="utf-8")
 
 
-def load_schema() -> dict:
-    """The parsed schema file (a fresh copy on every call)."""
+def load_schema(schema: str = REPORT_SCHEMA) -> dict:
+    """The parsed schema file of ``schema`` (a fresh copy on every call)."""
+    if schema == REPORT_SCHEMA_2:
+        return json.loads(_schema_text_2())
     return json.loads(_schema_text())
+
+
+@functools.lru_cache(maxsize=1)
+def _schema_text_2() -> str:
+    return SCHEMA_PATH_2.read_text(encoding="utf-8")
+
+
+def derive_schema_2(doc1: dict) -> dict:
+    """lane-d-report/2's schema from /1's: the ``schema`` const, an open
+    source name (the registry's), a 40-hex commit or 64-hex snapshot
+    revision, verdict source keys ``live`` + source names, and the required
+    ``public.registry`` commitment. Everything else is /1's, unchanged."""
+    d = copy.deepcopy(doc1)
+    d["$id"] = str(d["$id"]).replace("lane_d_report_1.json", "lane_d_report_2.json")
+    d["title"] = REPORT_SCHEMA_2
+    d["description"] = (d["description"] + " lane-d-report/2 (owner 2027-01-02): /1 plus "
+                        "public.registry, the signed commitment to the content-addressed "
+                        "source registry (lane-d-source-registry/1) the public sources are "
+                        "pinned by; every public source and verdict source key is a "
+                        "registry name.")
+    d["properties"]["schema"] = {"type": "string", "const": REPORT_SCHEMA_2}
+    defs = d["$defs"]
+    src = defs["public_source"]["properties"]
+    src["source"] = {"type": "string", "pattern": SOURCE_NAME_PATTERN,
+                     "description": "A source of the committed registry (public.registry)."}
+    src["revision"] = {"type": "string", "pattern": REVISION_PATTERN_2,
+                       "description": "The registry's pin: an HF commit (40 hex) or a "
+                                      "snapshot's files_sha256 (64 hex)."}
+    defs["verdict"]["properties"]["sources"]["propertyNames"] = {
+        "type": "string", "pattern": r"^(live|[a-z][a-z0-9_]{1,63})$"}
+    defs["verdict"]["properties"]["sources"]["description"] = (
+        "Point gain per source: live, and at public_weight > 0 each public source of the "
+        "report (a registry name).")
+    pub = defs["public"]
+    pub["required"] = list(pub["required"]) + ["registry"]
+    pub["properties"]["registry"] = {"$ref": "#/$defs/public_registry"}
+    defs["public_registry"] = {
+        "type": "object",
+        "description": "The signed commitment to the source registry: its schema, where it "
+                       "is published (<repo>@<revision>, the config's public_registry_ref) "
+                       "and the sha256 of its canonical bytes (public_registry_sha256).",
+        "required": ["schema", "ref", "sha256"], "additionalProperties": False,
+        "properties": {"schema": {"type": "string", "const": REGISTRY_SCHEMA},
+                       "ref": {"type": "string", "pattern": REGISTRY_REF_PATTERN},
+                       "sha256": {"$ref": "#/$defs/digest"}}}
+    return d
+
+
+def registry_problems(report: dict, doc: dict) -> list[str]:
+    """lane-d-report/2 against its committed registry ``doc`` (already
+    verified against ``public.registry.sha256``): the public sources are
+    exactly the registry's, each at its pins (provenance repo / revision,
+    index and file-list hashes) with its draw constants. The producer runs
+    this before it signs; the audit re-states it (invariant 12)."""
+    pub = report.get("public") or {}
+    reg = {str(s["name"]): s for s in doc["sources"]}
+    got = {str(s["source"]): s for s in pub.get("sources") or []}
+    out = []
+    if sorted(got) != sorted(reg):
+        out.append(f"public sources {sorted(got)} are not the registry's {sorted(reg)}")
+    for name in sorted(set(got) & set(reg)):
+        s, r = got[name], reg[name]
+        want = {"repo": r["provenance"]["repo"], "revision": r["provenance"]["revision"],
+                "index_sha256": r["index_sha256"], "files_sha256": r["files_sha256"],
+                "n_windows": r["draw"]["n_windows"], "min_history": r["draw"]["min_history"],
+                "multi_window": r["draw"]["multi_window"]}
+        bad = sorted(k for k, v in want.items() if s.get(k) != v)
+        if bad:
+            out.append(f"public {name}: {bad} are not the registry's")
+    return out
 
 
 def _join(path: str, key) -> str:
@@ -790,8 +875,28 @@ def _check_host(report: dict) -> None:
         raise ReportSchemaError("bad_value", "host", why)
 
 
+def _check_registry_names(report: dict) -> None:
+    """lane-d-report/2 only: a /2 report carries a public half (the registry
+    commitment lives in it), and every verdict's (and house judgement's)
+    public source key is one of the report's public sources."""
+    if report["schema"] != REPORT_SCHEMA_2:
+        return
+    if "public" not in report:
+        raise ReportSchemaError("missing_field", "public",
+                                "lane-d-report/2 commits its source registry in public")
+    names = {"live"} | {s["source"] for s in report["public"]["sources"]}
+    for i, v in enumerate(report["verdicts"]):
+        for where, rec in (("sources", v.get("sources")),
+                           ("house.sources", (v.get("house") or {}).get("sources"))):
+            extra = sorted(set(rec or {}) - names)
+            if extra:
+                raise ReportSchemaError("bad_value", _join(_join("verdicts", i), where),
+                                        f"{extra} are not the report's public sources")
+
+
 def _cross_field(report: dict) -> None:
     """The rules between fields, run after every structural check passes."""
+    _check_registry_names(report)
     _check_public(report)
     _check_armed(report)
     _check_host(report)
@@ -821,9 +926,9 @@ def validate_report(report) -> None:
     ``extensions``, then the cross-field rules, then ``rows_sha256``."""
     if not isinstance(report, dict):
         raise ReportSchemaError("not_object", "", type(report).__name__)
-    if report.get("schema") != REPORT_SCHEMA or not isinstance(report.get("schema"), str):
+    if report.get("schema") not in REPORT_SCHEMAS or not isinstance(report.get("schema"), str):
         raise ReportSchemaError("unknown_schema", "schema", repr(report.get("schema")))
-    schema = load_schema()
+    schema = load_schema(report["schema"])
     _Validator(schema).check(report, schema, "")
     if "extensions" in report:
         _check_finite(report["extensions"], "extensions")
@@ -946,7 +1051,8 @@ def pinned_report_signer(cfg) -> str:
     return pin
 
 
-__all__ = ["BURN_REASONS", "CONFIRMATION_STAGES", "ENTRY_REASONS",
+__all__ = ["BURN_REASONS", "CONFIRMATION_STAGES", "ENTRY_REASONS", "REPORT_SCHEMA_2",
+           "REPORT_SCHEMAS", "SCHEMA_PATH_2", "derive_schema_2", "registry_problems",
            "ENTRY_STATUSES", "GATE_OUTCOMES", "GATE_REFS", "REPORT_SCHEMA", "SCHEMA_ERROR_CODES",
            "SCHEMA_PATH", "SIGNATURE_PATTERN", "SIGNATURE_SCHEME", "SKIP_REASONS",
            "VERDICT_OUTCOMES", "WINDOW_REFUSAL_REASONS", "ReportSchemaError", "canonical_body",

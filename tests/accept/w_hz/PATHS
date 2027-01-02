@@ -155,3 +155,23 @@ cascade/shared/netconfig_bounds.py
 scripts/laned_public_admit.py
 data/lane_d/public_extra_sources.toml
 docs/LANE_D.md
+# Owner 2027-01-02 (the source-registry migration, activation disabled): the
+# content-addressed source registry, lane-d-report/2 behind [lane_d]
+# report_registry_from_block (default 0, refused unless acknowledged), the
+# dual-read checker and the read-only adoption tally; v1 byte for byte off
+tests/accept/w_hz/test_lane_d_source_registry.py
+tests/unit/test_lane_d_source_registry.py
+cascade/shared/lane_d_source_registry.py
+cascade/validator/schemas/lane_d_report_2.json
+cascade/validator/lane_d_report.py
+cascade/validator/lane_d.py
+cascade/eval/lane_d_public_extra.py
+cascade/audit/lane_d.py
+cascade/audit/lane_d_chain.py
+cascade/audit/checks.py
+cascade/shared/config/lane_d.py
+cascade/shared/netconfig_bounds.py
+cascade/laned/registry_adoption.py
+scripts/laned_source_registry.py
+docs/LANE_D_REGISTRY_MIGRATION.md
+docs/LANE_D.md
