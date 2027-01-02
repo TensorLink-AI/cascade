@@ -361,3 +361,14 @@ def test_a_failed_run_is_infra_and_a_long_one_hits_the_bound(tmp_path):
 def test_the_scrub_removes_the_run_dir(tmp_path):
     assert "/workspace/laneb_arch/run " in Transport(POD).scrub_command() + " "
     assert os.path.basename(P.RUN_DIR) == "run"
+
+
+# ── the work-dir disk preflight's df (2027-01-02) ─────────────────────────
+
+def test_free_bytes_reads_df_of_the_work_dir(tmp_path):
+    tr, run, _ = _pod(tmp_path, {})
+    free = tr.free_bytes()
+    assert free > 0 and any("df -B1 --output=avail" in c for c in run.cmds)
+    run.always = lambda cmd, kw: subprocess.CompletedProcess(["ssh"], 0, b"nope\n", b"")
+    with pytest.raises(PodInfraError, match="df unparseable"):
+        tr.free_bytes()
