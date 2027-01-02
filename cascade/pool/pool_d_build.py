@@ -51,6 +51,12 @@ pool itself).
 W2e note: ``[lane_d] embargo_hours`` is read from the parsed ``[lane_d]``
 table when it carries the key, else the plan default 48 (rev6.10 (a)).
 
+Missing-history mask (owner 2027-01-02, default off): ``history_mask`` (CLI
+``--history-mask``) also writes ``hmask.npz`` (HMASK_FILE), the runs of the
+stored history points that were missing before the fill, bound by sha256 in
+``metadata.json``; ``hist.npz`` / ``tgt.npz`` are unchanged by it, and without
+it the snapshot is byte for byte as before (docs/LANE_D.md).
+
 Unreadable partitions: a partition the W6fs quarantine lists (by name, at
 ``as_of_ts``) is never read, even once it is readable again (its old points
 must never count as fresh); any other partition that fails to read is skipped
@@ -102,6 +108,17 @@ SNAPSHOT_FILES = ("metadata.json", "hist.npz", "tgt.npz")
 # (over SNAPSHOT_FILES) is unchanged and a pre-band reader loads the snapshot
 # exactly as before (its 64-point windows are the region's last 64 points).
 CLOCKS_FILE = "clk.npz"
+# Owner 2027-01-02 (the missing-history mask, default off): with
+# ``history_mask`` (CLI ``--history-mask``) the builder also writes, per series
+# whose stored history had missing points before the past-only linear fill
+# (:func:`_cut` / :func:`_extend_back`), those points as ``(K, 2)`` int32
+# ``[start, stop)`` runs over its ``hist.npz`` row (:func:`history_missing_runs`).
+# Bound by its sha256 in metadata.json (``history_mask``), as ``clk.npz`` is;
+# a build without the flag writes neither (byte for byte as before). The
+# values in ``hist.npz`` are the same filled bytes either way: the file only
+# says which of them were filled.
+HMASK_FILE = "hmask.npz"
+HMASK_ENCODING = "missing-runs/1"
 REPLAY_MISMATCH_EXIT = 3
 _ZIP_EPOCH = (1980, 1, 1, 0, 0, 0)
 
@@ -155,6 +172,8 @@ class PoolDBuildConfig:
     # The systemic-read-failure guard (W6fs unreadable_limit defaults).
     max_unreadable_files: int = 50
     max_unreadable_frac: float = 0.001
+    # Owner 2027-01-02: also write ``hmask.npz`` (HMASK_FILE). False = off.
+    history_mask: bool = False
 
     @classmethod
     def from_lane_d(cls, lane_d_cfg) -> PoolDBuildConfig:
@@ -272,6 +291,42 @@ def _cut(values: np.ndarray, cfg: PoolDBuildConfig) -> tuple[np.ndarray, np.ndar
     if np.ptp(filled) == 0.0 or float(np.std(filled)) < cfg.min_std:
         return "degenerate"
     return filled.astype(np.float32), target.astype(np.float32)
+
+
+def history_missing_runs(raw_history: np.ndarray) -> np.ndarray:
+    """``(K, 2)`` int32 ``[start, stop)`` runs of the non-finite points of one
+    stored history BEFORE its fill (the raw values, aligned with its
+    ``hist.npz`` row), ascending and maximal; ``(0, 2)`` when none."""
+    bad = ~np.isfinite(np.asarray(raw_history, dtype=np.float64).reshape(-1))
+    if not bad.any():
+        return np.zeros((0, 2), dtype=np.int32)
+    edge = np.diff(np.concatenate([[0], bad.astype(np.int8), [0]]))
+    return np.stack([np.flatnonzero(edge == 1), np.flatnonzero(edge == -1)],
+                    axis=1).astype(np.int32)
+
+
+def history_missing(runs: np.ndarray, n: int) -> np.ndarray:
+    """The ``(n,)`` bool mask (True = missing before the fill) of
+    :func:`history_missing_runs` ``runs`` over a history of ``n`` points."""
+    out = np.zeros(int(n), dtype=bool)
+    for a, b in np.asarray(runs, dtype=np.int64).reshape(-1, 2):
+        out[int(a):int(b)] = True
+    return out
+
+
+def _runs_problem(runs, n: int) -> str | None:
+    """Why ``runs`` is not a valid HMASK_FILE member for an ``n``-point
+    history (``None`` = valid): int32 ``(K, 2)``, K >= 1, ascending, maximal,
+    non-empty, inside ``[0, n)``."""
+    a = np.asarray(runs)
+    if a.dtype != np.int32 or a.ndim != 2 or a.shape[1] != 2 or not a.shape[0]:
+        return "not a non-empty (K, 2) int32 array"
+    lo, hi = a[:, 0].astype(np.int64), a[:, 1].astype(np.int64)
+    if (lo < 0).any() or (hi > int(n)).any() or (hi <= lo).any():
+        return f"a run is empty or outside [0, {int(n)})"
+    if (lo[1:] <= hi[:-1]).any():
+        return "runs are not ascending and maximal"
+    return None
 
 
 def _extend_back(older: np.ndarray, kept: np.ndarray, room: int,
@@ -402,6 +457,7 @@ class _FeedBuild:
     hist: dict = field(default_factory=dict)
     tgt: dict = field(default_factory=dict)
     clocks: dict = field(default_factory=dict)
+    hmask: dict = field(default_factory=dict)
     feed_entry: dict | None = None
     roots: set = field(default_factory=set)
     unreadable: list = field(default_factory=list)
@@ -569,6 +625,13 @@ def _build_feed(sh: _BuildInputs, feed: str) -> _FeedBuild:
             older = _extend_back(seg[:-n_used], seg[-n_used:-t_vals.size], room, cfg)
             if older.size:
                 h_vals = np.concatenate([older, h_vals])
+            if cfg.history_mask:
+                # the stored history's raw values (the cut's and the
+                # extension's, before their fills), aligned with h_vals
+                raw_h = seg[-(h_vals.size + t_vals.size):-t_vals.size]
+                runs = history_missing_runs(raw_h)
+                if runs.size:
+                    out.hmask[sel.pool_d_series_id] = runs
             for t in ts_arr[lo:hi][-(h_vals.size + t_vals.size):]:
                 out.roots.add(index.root_for(feed, pj, int(t)))
             hist[sid], tgt[sid] = h_vals, t_vals
@@ -701,6 +764,7 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
     hist: dict[str, np.ndarray] = {}
     tgt: dict[str, np.ndarray] = {}
     clocks: dict[str, np.ndarray] = {}
+    hmask: dict[str, np.ndarray] = {}
     feeds_out: dict[str, dict] = {}
     roots_used: set[str] = set()
 
@@ -716,6 +780,7 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
         hist.update(got.hist)
         tgt.update(got.tgt)
         clocks.update(got.clocks)
+        hmask.update(got.hmask)
         if got.feed_entry is not None:
             feeds_out[feed] = got.feed_entry
         roots_used.update(got.roots)
@@ -758,7 +823,8 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
         raise ValueError("refusing to write an empty pool_d snapshot")
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    if any((dest / n).exists() for n in (*SNAPSHOT_FILES, CLOCKS_FILE)) and not overwrite:
+    if any((dest / n).exists() for n in (*SNAPSHOT_FILES, CLOCKS_FILE, HMASK_FILE)) \
+            and not overwrite:
         raise FileExistsError(f"{dest} already holds a pool_d snapshot; pass overwrite=True")
     write_npz(dest / "hist.npz", hist)
     write_npz(dest / "tgt.npz", tgt)
@@ -769,11 +835,17 @@ def build_pool_d(*, forge_dir: Path | str, selection, first_seen_dir: Path | str
             (dest / CLOCKS_FILE).read_bytes()).hexdigest()}
         meta["horizon_bands"] = list(cfg.horizon_bands)
         meta["max_horizon"] = int(cfg.max_horizon)
+    if cfg.history_mask:
+        kept = {s["series_id"] for s in series_out}
+        write_npz(dest / HMASK_FILE, {k: v for k, v in hmask.items() if k in kept})
+        meta["history_mask"] = {"file": HMASK_FILE, "encoding": HMASK_ENCODING,
+                                "sha256": hashlib.sha256(
+                                    (dest / HMASK_FILE).read_bytes()).hexdigest()}
     (dest / "metadata.json").write_text(json.dumps(meta, indent=1, sort_keys=True) + "\n",
                                         encoding="utf-8")
     problems = validate_pool_d(dest)
     if problems:
-        for n in (*SNAPSHOT_FILES, CLOCKS_FILE):
+        for n in (*SNAPSHOT_FILES, CLOCKS_FILE, HMASK_FILE):
             (dest / n).unlink(missing_ok=True)
         raise ValueError("invalid pool_d snapshot: " + "; ".join(problems[:10]))
     return PoolDSummary(snapshot=meta["snapshot"], sha256=snapshot_sha256(dest),
@@ -911,7 +983,31 @@ def validate_pool_d(pool_dir: Path | str) -> list[str]:
         if hashlib.sha256(raw).hexdigest() != clk_rec.get("sha256"):
             return problems + [f"{CLOCKS_FILE} does not hash to metadata clocks.sha256"]
         clk_npz = np.load(d / CLOCKS_FILE)
+    hm_rec = meta.get("history_mask")
+    hm_npz = None
+    if hm_rec is not None:
+        if (not isinstance(hm_rec, Mapping) or hm_rec.get("file") != HMASK_FILE
+                or hm_rec.get("encoding") != HMASK_ENCODING):
+            return problems + [f"history_mask is not {{file: {HMASK_FILE!r}, encoding: "
+                               f"{HMASK_ENCODING!r}, sha256}}"]
+        try:
+            raw = (d / HMASK_FILE).read_bytes()
+        except OSError as e:
+            return problems + [f"{HMASK_FILE} unreadable: {e}"]
+        if hashlib.sha256(raw).hexdigest() != hm_rec.get("sha256"):
+            return problems + [f"{HMASK_FILE} does not hash to metadata history_mask.sha256"]
+        hm_npz = np.load(d / HMASK_FILE)
     with hist_npz as hist, tgt_npz as tgt:
+        if hm_npz is not None:
+            ids = {str(s.get("series_id")) for s in series if isinstance(s, Mapping)}
+            for sid in hm_npz.files:
+                if sid not in ids or sid not in hist.files:
+                    problems.append(f"{HMASK_FILE}: {sid!r} is not a series of the snapshot")
+                    continue
+                why = _runs_problem(hm_npz[sid], int(np.asarray(hist[sid]).shape[-1]))
+                if why:
+                    problems.append(f"{HMASK_FILE}: {sid!r}: {why}")
+            hm_npz.close()
         for s in series:
             if not isinstance(s, Mapping):
                 problems.append("a series record is not an object")
@@ -1064,6 +1160,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--jobs", type=int, default=1,
                     help="worker processes that build feeds (default 1 = in this process); "
                          "the snapshot bytes are the same for every value")
+    ap.add_argument("--history-mask", action="store_true",
+                    help=f"also write {HMASK_FILE}: which stored history points were missing "
+                         "before the past-only fill (owner 2027-01-02; default off = the "
+                         "snapshot byte for byte as before)")
     args = ap.parse_args(argv)
     if args.jobs < 1:
         ap.error("--jobs must be at least 1")
@@ -1078,6 +1178,8 @@ def main(argv: list[str] | None = None) -> int:
     guard = {k: v for k, v in (("max_unreadable_files", args.max_unreadable_files),
                                ("max_unreadable_frac", args.max_unreadable_frac))
              if v is not None}
+    if args.history_mask:
+        guard["history_mask"] = True
     if guard:
         import dataclasses
 
@@ -1170,12 +1272,16 @@ __all__ = [
     "BUILDER_VERSION",
     "DEFAULT_EMBARGO_HOURS",
     "HISTORY_LENGTH",
+    "HMASK_ENCODING",
+    "HMASK_FILE",
     "MEMBERSHIP_HISTORY",
     "POOL_D_SCHEMA",
     "PoolDBuildConfig",
     "PoolDSummary",
     "build_pool_d",
     "effective_embargo_hours",
+    "history_missing",
+    "history_missing_runs",
     "lane_a_pool_sha256",
     "lane_a_ref_path",
     "lane_d_embargo_hours",

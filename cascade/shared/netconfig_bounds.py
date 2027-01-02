@@ -296,6 +296,11 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     # followers whose loaders do not know the key
     ("lane_d", "report_privacy_from_block"): "the report privacy step is box-local, never an "
                                              "overlay",
+    # owner 2027-01-02: the missing-history mask on the live forecast input is
+    # the main validator's (the box tells its eval hosts); an overlay would
+    # reach followers whose loaders do not know the key
+    ("lane_d", "history_mask_from_block"): "the live history mask is box-local, never an "
+                                           "overlay",
     # owner 2027-01-02 (the source-registry migration): the box alone decides
     # when it signs lane-d-report/2; an overlay would reach followers whose
     # loaders do not know the keys (and never arms the /2 report)
