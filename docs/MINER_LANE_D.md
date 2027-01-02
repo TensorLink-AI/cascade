@@ -336,7 +336,12 @@ that disk. Details: [LANE_D.md](LANE_D.md#uploads-are-encrypted-to-the-validator
   (`pending_floor`) and is judged at a later settlement once it does.
   Entries from different periods are judged in cohorts of their own, on the
   windows unseen from their own reveal, in reveal order, sharing the
-  settlement's `max_windows_per_settlement` budget. Only the cut-off decides
+  settlement's `max_windows_per_settlement` budget, which counts each window
+  once: a window an earlier cohort was already judged on this settlement
+  costs a later cohort nothing. If the new windows a later cohort's draw
+  needs do not fit what is left, its draw shrinks to fit; below
+  `min_windows` it waits (`pending_floor`) for the next settlement. Only the
+  cut-off decides
   which windows you can be judged on: entries may share windows, and a
   window you were judged on in an earlier duel (against any king) stays
   eligible. If several members of a cohort clear the bar, the highest LCB
