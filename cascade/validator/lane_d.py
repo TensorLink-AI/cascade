@@ -2006,6 +2006,11 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     if series is None:
         raise LaneDPublicError("public_missing", "a public draw carries no series count")
     total = int(lane_d_public.PUBLIC_KEEP_TOTAL)
+    # owner 2027-01-02: with extra sources in force the base sources are
+    # displaced in proportion to their keep with the extras off (the plan is
+    # recorded; None = the rule as before)
+    plan = (lane_d_public.keep_plan(windows, boundary_block_hash=str(block_hash), series=series,
+                                    total=total, fixed=fixed) if fixed else None)
     windows, gone = keep_public(windows, boundary_block_hash=str(block_hash), series=series,
                                 total=total, fixed=fixed)
     if not windows:
@@ -2016,7 +2021,7 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     for src in dropped:
         dropped[src].sort(key=lambda x: x["window_id"])
     keep = keep_record(boundary_block_hash=str(block_hash), series=series, kept=windows,
-                       total=total, fixed=fixed)
+                       total=total, fixed=fixed, plan=plan)
     # the per-cell breakdown of a verdict (never a weight)
     cells = ([f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
              if bands_on(cfg) else None)

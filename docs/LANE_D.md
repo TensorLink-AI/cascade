@@ -398,9 +398,23 @@ settlement at boundary >= B also draws those sources (one window per series,
 the same even split, bands and cuts), and they keep
 `floor(public_extra_share x 5000)` judged windows between them, split evenly,
 each capped at `public_extra_source_cap` (0.02), or `public_extra_small_cap`
-(0.01) below `public_extra_small_values` (20.7M) stored values; the base
-sources split the rest by series as before. The quotas are logged under
-`extensions.public_keep.fixed`. An empty list or block 0 is the draw, the keep
+(0.01) below `public_extra_small_values` (20.7M) stored values; a quota is
+a cap (its spare windows never fill another source). *Proportional
+displacement* (owner 2027-01-02: "new datasets must not disproportionately
+displace RMISC"): the base sources first take the plain rule over their own
+windows with the extras off (the `reference`: GiftEvalPretrain short of its
+series quota is filled by RMISC as today), then the windows the extras take
+are removed from every base source in proportion to its reference count
+(largest remainder, ties by name), each dropping the last windows of its own
+keep rank. A base source therefore loses at most one window more than its
+proportional share, its kept set is a subset of its reference set, and with
+the extras empty the set is the reference. Before this rule the base sources
+split the rest by series, so the extras ate RMISC's shortfall fill (RMISC
+-38% at 5%, phase-3 simulation). The rule is logged under
+`extensions.public_keep` (`fixed`, `displacement = "proportional"`,
+`reference`, the applied `quota`); the checker re-derives all three, and lane
+B's eval host echoes `public_displacement` / `dis_displacement` (a host on
+the earlier rule is refused). An empty list or block 0 is the draw, the keep
 rule and the report byte for byte as before. Box side and release-only (never
 an overlay). **Arming is refused for now:** the frozen signed report
 `lane-d-report/1` closes `public.sources[].source` to GiftEvalPretrain / RMISC,

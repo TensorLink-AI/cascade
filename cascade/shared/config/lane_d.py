@@ -379,7 +379,9 @@ class LaneDConfig:
     # extra sources together get floor(public_extra_share * 5000) judged
     # public windows, split evenly, each capped at public_extra_source_cap
     # (public_extra_small_cap below public_extra_small_values stored
-    # values); the base sources split the rest by series as before. Box
+    # values), each quota a cap; the base sources are displaced in
+    # proportion to their keep with the extras off (keep_plan: RMISC never
+    # loses more than its share; owner 2027-01-02). Box
     # side (the eval hosts read the draw and keep rule the box sends; the
     # rule is logged in extensions["public_keep"]["fixed"]); release-only,
     # never an overlay (netconfig_bounds), left out of the judge request.

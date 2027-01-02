@@ -918,12 +918,22 @@ def public_fixed_problem(request: Mapping, reply: Mapping) -> str | None:
     extra public source in force) needs the eval host to echo exactly them
     (``public_fixed`` / ``dis_fixed``); a host whose release predates them
     ignores the key and would cut a different set than lane D keeps. No
-    quotas asked = nothing checked (as before)."""
-    for key, echo in (("public", "public_fixed"), ("dis_public", "dis_fixed")):
+    quotas asked = nothing checked (as before). The host also echoes the
+    displacement rule its keep applied (owner 2027-01-02, proportional): a
+    host on the earlier series-split rule cuts a different set."""
+    for key, echo, rule in (("public", "public_fixed", "public_displacement"),
+                            ("dis_public", "dis_fixed", "dis_displacement")):
         want = (request.get(key) or {}).get("fixed")
-        if want and reply.get(echo) != want:
+        if not want:
+            continue
+        if reply.get(echo) != want:
             return (f"eval host did not apply lane D's fixed keep quotas on {key} "
                     f"(echo {reply.get(echo)!r}): sync its code")
+        from ..validator.lane_d_public import KEEP_DISPLACEMENT
+
+        if reply.get(rule) != KEEP_DISPLACEMENT:
+            return (f"eval host did not apply lane D's {KEEP_DISPLACEMENT} displacement on "
+                    f"{key} (echo {reply.get(rule)!r}): sync its code")
     return None
 
 

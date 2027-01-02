@@ -273,7 +273,9 @@ def test_lane_d_config_dataclass_carries_the_knobs():
 
 def test_a_fixed_source_never_fills_another_sources_shortfall():
     """Owner 2027-01-02 caps are hard: when a base source is short, the spare
-    windows come from the other BASE sources only; the audit agrees."""
+    windows come from the other BASE sources only; the audit agrees. And the
+    base sources are displaced in proportion to their keep with the extras
+    off (60 / 40 -> 48 / 32; the series split before gave RMISC 20)."""
     from cascade.audit.lane_d import public_rekeep
     from cascade.validator.lane_d_public import keep_public
 
@@ -285,7 +287,7 @@ def test_a_fixed_source_never_fills_another_sources_shortfall():
     by = {}
     for w in kept:
         by[w["window_id"].split(":", 1)[0]] = by.get(w["window_id"].split(":", 1)[0], 0) + 1
-    assert by["x"] == 20 and by["gift_eval_pretrain"] == 60 and by["rmisc"] == 20
+    assert by["x"] == 20 and by["gift_eval_pretrain"] == 48 and by["rmisc"] == 32
     alive = {s: [w["window_id"] for w in wins if w["window_id"].startswith(s + ":")] for s in series}
     assert public_rekeep(alive, block_hash=BH, series=series, total=100, fixed={"x": 20}) == \
         {w["window_id"] for w in kept}
