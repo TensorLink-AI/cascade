@@ -105,10 +105,18 @@ class FakeTransport:
     def run_job(self, *, timeout):
         if self.mode == "ssh":
             raise PodInfraError("ssh rc=255")
+        if self.mode == "pod_crash":
+            # 2027-01-02 ceb8d7e7 dry run 2: the pod job died writing the
+            # verifier's stage (an OSError on the pod's disk): run rc=1
+            raise PodInfraError("run rc=1")
 
     def pull(self, local):
         spec = json.loads((self.req / "request.json").read_text())
         local.mkdir(parents=True, exist_ok=True)
+        if self.mode == "box_enospc":
+            raise OSError(28, "No space left on device")
+        if self.mode == "no_reply":
+            return
         reply = {"schema": REPLY_SCHEMA, "job_key": spec["job_key"]}
         arrays = {}
         if self.mode == "infra":
@@ -146,9 +154,16 @@ class FakeTransport:
                 kn = 0.6 if self.mode == "defence_lost" else 0.05
                 ent = fc(kn, rng)
                 bar = fc(0.2, rng)
-            reply["entry"] = {"ok": self.mode != "entry_fault", "code": "moe_immaterial",
+            reply["entry"] = {"ok": self.mode not in ("entry_fault", "mixed"),
+                              "code": "moe_immaterial",
                               "wall_ratio": 1.2, "worst_batch_ratio": 1.4, "peak_mb": 900,
                               "report": {"unique_params": 123}}
+            if self.mode == "entry_nocode":
+                reply["entry"] = {"ok": False}
+            elif self.mode == "entry_infra_code":
+                reply["entry"] = {"ok": False, "code": "sandbox_isolation_unavailable"}
+            elif self.mode == "mixed":
+                reply["infra"] = "entry: verifier: OSError: [Errno 28] No space left on device"
             reply["verify"] = {"consistency": 1e-4, "graph_state_elements": 120,
                                "ablate": {"all_experts_zero": 0.3,
                                           "blocks.1.ffn": {"experts_permuted": 0.01,
@@ -280,6 +295,75 @@ def test_entry_ran_clean_reads_the_reply(tmp_path):
     assert rep({"infra": "entry: boot"}) is True               # the screen / _reply fail it
     (tmp_path / "reply.json").write_text("{")
     assert _entry_ran_clean(tmp_path) is True
+
+
+# ── retry attribution (owner 2027-01-02): proven miner faults are charged,
+# everything else is an uncharged infrastructure retry ─────────────────────
+
+
+def _no_row(ctx, key):
+    job = Ledger(ctx.state).get(key)
+    return job.get("row") is None and Ledger(ctx.state).to_fold(10 ** 9) == []
+
+
+def test_a_recorded_miner_fault_code_is_a_charged_loss(tmp_path):
+    ctx, key, prov = _ctx(tmp_path, mode="entry_fault")        # entry.ok false + its code
+    assert run_job(ctx, key) == "judged"
+    row = Ledger(ctx.state).get(key)["row"]
+    assert row["passed"] is False and row["guard_reason"] == "entry_fault:moe_immaterial"
+
+
+def test_infrastructure_failures_are_uncharged_retries(tmp_path):
+    # pod crash (incl. an OSError on the pod's disk), the box's own disk full
+    # mid-pull, no reply at all, a pod infra reply: never a verdict row
+    for mode in ("pod_crash", "box_enospc", "no_reply", "infra"):
+        ctx, key, prov = _ctx(tmp_path / mode, mode=mode)
+        assert run_job(ctx, key) == "failed", mode
+        assert _no_row(ctx, key), mode
+        assert prov.terminated == ["pod0"], mode
+        assert run_job(ctx, key) == "abandoned", mode          # retried, then abandoned
+        assert _no_row(ctx, key), mode
+
+
+def test_a_missing_materialised_report_is_an_uncharged_retry(tmp_path):
+    ctx, key, prov = _ctx(tmp_path, mode="ok")
+    _armed(ctx)                          # a clean entry, the screen armed, no report
+    assert run_job(ctx, key) == "failed"
+    assert _no_row(ctx, key)
+
+
+def test_ambiguous_or_mixed_replies_are_uncharged(tmp_path):
+    # not ok without a recorded code; not ok with an infrastructure code; an
+    # entry fault beside a pod infra record: none of them proves a miner fault
+    for mode in ("entry_nocode", "entry_infra_code", "mixed"):
+        ctx, key, prov = _ctx(tmp_path / mode, mode=mode)
+        _armed(ctx)
+        assert run_job(ctx, key) == "failed", mode
+        assert _no_row(ctx, key), mode
+    for mode in ("entry_nocode", "mixed"):                     # screen off: the same
+        ctx, key, prov = _ctx(tmp_path / f"off_{mode}", mode=mode)
+        assert run_job(ctx, key) == "failed", mode
+        assert _no_row(ctx, key), mode
+
+
+def test_proven_fault_code_reads_only_recorded_miner_codes():
+    from cascade.laneb_arch.service import _proven_fault_code
+
+    assert _proven_fault_code({"ok": False, "code": "too_slow"}) == "too_slow"
+    assert _proven_fault_code({"ok": False, "code": " export_malformed "}) == "export_malformed"
+    for ent in ({"ok": False}, {"ok": False, "code": ""}, {"ok": False, "code": None},
+                {"ok": False, "code": 3}, {"ok": False, "code": "infra_pyramid"},
+                {"ok": False, "code": "sandbox_isolation_unavailable"}):
+        assert _proven_fault_code(ent) is None, ent
+
+
+def test_an_already_judged_row_is_never_re_read(tmp_path):
+    # no back-charging: a job judged before this change keeps its row as is
+    ctx, key, prov = _ctx(tmp_path, mode="entry_fault")
+    assert run_job(ctx, key) == "judged"
+    before = json.dumps(Ledger(ctx.state).get(key)["row"], sort_keys=True)
+    assert run_job(ctx, key) == "judged" and len(prov.rented) == 1
+    assert json.dumps(Ledger(ctx.state).get(key)["row"], sort_keys=True) == before
 
 
 def test_pod_faults_are_retried_then_abandoned_every_pod_terminated(tmp_path):
