@@ -391,6 +391,14 @@ class LaneDConfig:
     public_extra_source_cap: float = 0.02
     public_extra_small_cap: float = 0.01
     public_extra_small_values: int = 20_700_000
+    # Owner 2027-01-02 (publisher balancing, default off): from the settlement
+    # at boundary >= public_extra_publisher_balance_from_block > 0 the extra
+    # sources' budget is split equally per PUBLISHER (the registry's
+    # ``publisher``), then equally over each publisher's sources, under the
+    # same per-source caps; 0 = the equal per-source split, byte for byte.
+    # Box side, release-only (the fixed quotas are recorded in the keep
+    # record, which the checker reads).
+    public_extra_publisher_balance_from_block: int = 0
     # Owner 2027-01-02 (the source-registry migration; cascade/shared/
     # lane_d_source_registry.py, docs/LANE_D_REGISTRY_MIGRATION.md): the
     # content-addressed registry of every public source in force. Its ref
@@ -539,6 +547,8 @@ def _public_extra(ld: dict) -> dict:
     small = _float(ld.get("public_extra_small_cap", 0.01), "public_extra_small_cap")
     small_v = _int(ld.get("public_extra_small_values", 20_700_000),
                    "public_extra_small_values", lo=0, hi=10**13)
+    balance = _int(ld.get("public_extra_publisher_balance_from_block", 0),
+                   "public_extra_publisher_balance_from_block", lo=0)
     for name, v, lo in (("public_extra_share", share, 0.0), ("public_extra_source_cap", cap, 1e-9),
                         ("public_extra_small_cap", small, 1e-9)):
         if not (math.isfinite(v) and lo <= v <= 0.30):
@@ -559,7 +569,8 @@ def _public_extra(ld: dict) -> dict:
         _extra_activation_guard(start)
     return {"public_extra_sources": tuple(raw), "public_extra_from_block": start,
             "public_extra_share": share, "public_extra_source_cap": cap,
-            "public_extra_small_cap": small, "public_extra_small_values": small_v}
+            "public_extra_small_cap": small, "public_extra_small_values": small_v,
+            "public_extra_publisher_balance_from_block": balance}
 
 
 # Owner 2027-01-02 (the source-registry migration, activation disabled): the

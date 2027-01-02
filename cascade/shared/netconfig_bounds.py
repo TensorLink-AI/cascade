@@ -291,6 +291,8 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
                                           "overlay",
     ("lane_d", "public_extra_small_values"): "the public source set is box-local, never an "
                                              "overlay",
+    ("lane_d", "public_extra_publisher_balance_from_block"): "the public source set is box-local, "
+                                                             "never an overlay",
     # owner 2027-01-01: the report privacy step is the main validator's (it
     # signs; the redacted fields are never consensus); an overlay would reach
     # followers whose loaders do not know the key

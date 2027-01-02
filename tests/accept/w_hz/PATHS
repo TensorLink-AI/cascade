@@ -138,6 +138,7 @@ tests/accept/w_hz/test_lane_d_public_balance.py
 tests/accept/w_hz/test_lane_d_public_extra.py
 tests/unit/test_lane_d_public_extra_tools.py
 tests/unit/test_lane_d_public_readers_phase4.py
+tests/unit/test_lane_d_publisher_balance.py
 tests/unit/test_lane_d_keep_displacement.py
 cascade/eval/lane_d_public_extra.py
 cascade/eval/lane_d_public_snapshot.py

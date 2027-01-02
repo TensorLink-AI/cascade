@@ -82,7 +82,9 @@ def registry(tmp_path, monkeypatch):
 @pytest.mark.parametrize("bands", [(), ("short", "medium", "long")])
 @pytest.mark.parametrize("over", [{}, {"public_extra_sources": (EXT,), "public_extra_from_block": 0},
                                   {"public_extra_sources": (), "public_extra_from_block": 1},
-                                  {"public_extra_sources": (EXT,), "public_extra_from_block": 10**9}])
+                                  {"public_extra_sources": (EXT,), "public_extra_from_block": 10**9},
+                                  # owner 2027-01-02: publisher balancing set, no extra in force
+                                  {"public_extra_publisher_balance_from_block": 1}])
 def test_off_is_main_byte_for_byte_and_ignores_a_configured_extra_index(bands, over, registry):
     from cascade.eval.lane_d_public_extra import public_plan
     from cascade.validator.lane_d import public_draws
