@@ -394,6 +394,14 @@ settlement with an extra source in force fails closed at the box's own report
 validation; the loader therefore accepts only `public_extra_from_block = 0`
 until the carriage (a report the satellites accept, or the private-stratum
 path) is decided.
+Builder side (phase 3, no effect on any settlement): publisher adapters for
+USGS daily values (legacy RDB and the OGC API CSV), RBA tables, Fed G.17
+`ipdisk`, BLS LABSTAT flat files, ONS dataset CSVs, Eurostat monthly/weekly
+TSV (a reusable-country allowlist) and a spec-driven `long_csv`
+(`--adapter-spec`). Repairs never fill a value: `--trim-leading-zeros` drops a
+leading run of zeros (an entity that did not exist yet) and `--longest-run`
+keeps each series' longest fully observed run, so missing points are left out
+rather than invented.
 
 Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is

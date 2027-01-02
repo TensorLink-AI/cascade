@@ -269,3 +269,24 @@ def test_lane_d_config_dataclass_carries_the_knobs():
 
     c = replace(LaneDConfig(), public_extra_sources=("a",), public_extra_from_block=5)
     assert c.public_extra_sources == ("a",) and c.public_extra_small_values == 20_700_000
+
+
+def test_a_fixed_source_never_fills_another_sources_shortfall():
+    """Owner 2027-01-02 caps are hard: when a base source is short, the spare
+    windows come from the other BASE sources only; the audit agrees."""
+    from cascade.audit.lane_d import public_rekeep
+    from cascade.validator.lane_d_public import keep_public
+
+    series = {"gift_eval_pretrain": 900, "rmisc": 100, "x": 50}
+    wins = ([{"window_id": f"gift_eval_pretrain:g{i}"} for i in range(60)]      # short of its 72
+            + [{"window_id": f"rmisc:r{i}"} for i in range(40)]
+            + [{"window_id": f"x:e{i}"} for i in range(40)])
+    kept, _ = keep_public(wins, boundary_block_hash=BH, series=series, total=100, fixed={"x": 20})
+    by = {}
+    for w in kept:
+        by[w["window_id"].split(":", 1)[0]] = by.get(w["window_id"].split(":", 1)[0], 0) + 1
+    assert by["x"] == 20 and by["gift_eval_pretrain"] == 60 and by["rmisc"] == 20
+    alive = {s: [w["window_id"] for w in wins if w["window_id"].startswith(s + ":")] for s in series}
+    assert public_rekeep(alive, block_hash=BH, series=series, total=100, fixed={"x": 20}) == \
+        {w["window_id"] for w in kept}
+

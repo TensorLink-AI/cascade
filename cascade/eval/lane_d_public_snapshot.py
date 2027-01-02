@@ -82,6 +82,30 @@ def trim_missing(values) -> tuple[int, np.ndarray] | None:
     return i0, a[:, i0:i1]
 
 
+def shift_start(start: str, freq: str, steps: int) -> str:
+    """``start`` moved ``steps`` grid points on (the adapters' ISO forms: a
+    date for D / W / M, ``YYYY-MM-DDTHH:MM[Z]`` for hourly and finer)."""
+    from datetime import date, datetime, timedelta
+
+    from ..shared.lane_d_horizons import gift_base_freq
+
+    n = int(steps)
+    if n == 0 or not start:
+        return start
+    base = gift_base_freq(freq)
+    if base == "M":
+        y, m = int(start[:4]), int(start[5:7]) - 1 + n
+        return f"{y + m // 12:04d}-{m % 12 + 1:02d}-01"
+    if base in ("D", "W"):
+        return (date.fromisoformat(start[:10]) + timedelta(days=n * (7 if base == "W" else 1))
+                ).isoformat()
+    z = start.endswith("Z")
+    t = datetime.fromisoformat(start.rstrip("Z"))
+    m = {"30min": 30, "15min": 15, "5min": 5, "10min": 10, "h": 60, "H": 60}.get(str(freq), 60)
+    t += timedelta(minutes=m * n)
+    return t.strftime("%Y-%m-%dT%H:%M") + ("Z" if z else "")
+
+
 def write_snapshot(out_dir, *, source: str, datasets: Mapping[str, Sequence[Series]],
                    meta: Mapping) -> dict:
     """Write the snapshot (module docstring); return ``{manifest, files_sha256,
@@ -154,5 +178,5 @@ def load_snapshot_meta(root) -> dict:
 
 
 __all__ = ["INDEX_DIR", "SERIES_FILE", "SNAPSHOT_FILE", "SNAPSHOT_SCHEMA", "Series",
-           "VALUES_FILE", "load_snapshot_meta", "read_snapshot_series", "trim_missing",
+           "VALUES_FILE", "load_snapshot_meta", "read_snapshot_series", "shift_start", "trim_missing",
            "write_snapshot"]
