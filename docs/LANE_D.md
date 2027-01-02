@@ -431,6 +431,11 @@ TSV (a reusable-country allowlist) and a spec-driven `long_csv`
 leading run of zeros (an entity that did not exist yet) and `--longest-run`
 keeps each series' longest fully observed run, so missing points are left out
 rather than invented.
+Phase 4 (owner 2027-01-02, towards 20 independent publishers; still default
+off, nothing drawn until the sources are in force): spec-driven readers
+`jsonstat2` (PxWeb: Statistics Sweden, Finland, Norway, Slovenia),
+`insee_sdmx_xml`, `ine_tempus_json`, `cbs_odata_json` and `sdmx_csv` (ECB
+weekly statement); the registry lists 34 admitted sources from 20 publishers.
 
 *The source-registry migration (owner 2027-01-02; built, activation
 DISABLED).* One dual-read checker release makes every future public source a
