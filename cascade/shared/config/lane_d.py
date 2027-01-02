@@ -358,6 +358,19 @@ class LaneDConfig:
     # (every report byte for byte as before). Box side (the main validator
     # signs; satellites never re-derive the redacted fields).
     report_privacy_from_block: int = 0
+    # Owner 2027-01-02 ("missing-history mask, default off"): pool_d records
+    # which stored history points were missing before its past-only linear
+    # fill (``hmask.npz``, pool_d_build --history-mask, bound in
+    # metadata.json). From the settlement at boundary >= this block (> 0) the
+    # lane D live forecast input carries those points as missing, so the
+    # model's observed mask (cascade.eval.pad_mask.observed_context, the
+    # path the public half already takes for NaN) masks them; the scoring
+    # history (MASE scale) and every target are unchanged, and a target with
+    # a gap is still refused at build time. 0 = off (windows, forecasts and
+    # report byte for byte as before). Box side (the box tells the eval host
+    # in the settle request and refuses a reply without the echo); release-
+    # only, never an overlay (netconfig_bounds), left out of the judge record.
+    history_mask_from_block: int = 0
     # Owner 2027-01-02 (corpus expansion, cascade/eval/lane_d_public_extra.py):
     # extra historical public sources from the release's registry
     # (data/lane_d/public_extra_sources.toml). In force from the settlement
@@ -1050,6 +1063,8 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
         **_public_balance(ld),
         report_privacy_from_block=_int(ld.get("report_privacy_from_block", 0),
                                        "report_privacy_from_block", lo=0),
+        history_mask_from_block=_int(ld.get("history_mask_from_block", 0),
+                                     "history_mask_from_block", lo=0),
         **extra,
         **registry,
         public_weight=public_weight,

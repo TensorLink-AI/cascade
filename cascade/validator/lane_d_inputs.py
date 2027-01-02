@@ -200,8 +200,42 @@ def _per_window(arr: np.ndarray, ids: list[str], rows: list[int]) -> dict:
     return out
 
 
+def history_mask_active(cfg, boundary) -> bool:
+    """Owner 2027-01-02: whether the settlement at ``boundary`` masks the
+    builder-filled history points on the live forecast input
+    (``[lane_d] history_mask_from_block`` > 0 and ``boundary`` at or after
+    it)."""
+    b = int(getattr(cfg, "history_mask_from_block", 0) or 0)
+    return b > 0 and boundary is not None and int(boundary) >= b
+
+
+# Owner 2027-01-02 (the missing-history mask): a masked history must keep at
+# least one observed point in its last this many points in every channel (one
+# cascade_pyramid patch), so the scorer's "no finite point in its model
+# input" refusal can never be reached at any context; a window that would not
+# keeps today's filled input (counted as ``kept_filled``).
+HISTORY_MASK_MIN_TAIL = 32
+
+
+def masked_history(history, missing) -> np.ndarray | None:
+    """``history`` with the builder-filled points (``missing``, its shape)
+    set to NaN, the value the lane D scorer masks (observed_rows); ``None``
+    when that would leave a channel with no observed point in its last
+    :data:`HISTORY_MASK_MIN_TAIL` points."""
+    h = np.asarray(history, dtype=np.float64)
+    m = np.asarray(missing, dtype=bool)
+    if m.shape != h.shape:
+        raise ValueError(f"history mask shape {m.shape} is not the history's {h.shape}")
+    out = np.where(m, np.nan, h)
+    tail = out[..., -HISTORY_MASK_MIN_TAIL:]
+    if not np.isfinite(tail).any(axis=-1).all():
+        return None
+    return out
+
+
 def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
-                   block_hash_of: Callable[[], str] | None, *, bound_lo: float | None = None
+                   block_hash_of: Callable[[], str] | None, *, bound_lo: float | None = None,
+                   history_mask: bool = False, mask_stats: dict | None = None
                    ) -> tuple[list[dict], str | None]:
     """``(windows, channel_block_hash)``: every pinned window with an id,
     unique by id (the oldest pin's), sorted by id, as exactly ``{"window_id",
@@ -215,10 +249,21 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
     settlement re-derives the same pick); one left is a 1-D history, none
     drops the window. Only a series wider than the cap calls
     ``block_hash_of()`` (the boundary's block hash, returned as
-    ``channel_block_hash``), so a univariate pool reads nothing new."""
+    ``channel_block_hash``), so a univariate pool reads nothing new.
+
+    ``history_mask`` (owner 2027-01-02; the caller decides it from
+    ``[lane_d] history_mask_from_block``, ``False`` = today's windows byte for
+    byte): each window's history carries the points its snapshot's builder
+    filled (the pool's :data:`~cascade.validator.lane_d.HISTORY_MISSING_KEY`
+    side map, :func:`masked_history`) as NaN, so the scorer masks them. The
+    channel pick is made on the unmasked windows, as the settlement re-derives
+    it. ``mask_stats`` (a dict) receives ``{"masked", "kept_filled",
+    "missing_points"}``."""
     from ..eval.lane_d_channels import apply_pick, channel_plan, empty_channels
+    from .lane_d import HISTORY_MISSING_KEY
 
     first: dict[str, Any] = {}
+    miss_of: dict[str, Any] = {}
     bands = ld is not None and bands_on(ld)
     # owner 2026-11-30: with ``min_unseen_window_share`` below 1 the newest
     # pin's seen windows (one per series, :func:`seen_pick_ids`) are forecast
@@ -246,6 +291,10 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
                                                 and why in SEEN_REASONS):
                         continue
                 first[wid] = w
+                if history_mask:
+                    m = (pool.get(HISTORY_MISSING_KEY) or {}).get(wid)
+                    if m is not None:
+                        miss_of[wid] = m
     cap = int(cap or 1)
     multi = [w for w in first.values() if np.ndim(w["history"]) == 2
              and np.shape(w["history"])[0] > 1]
@@ -256,11 +305,23 @@ def pinned_windows(pools: Sequence[Mapping], ld: Any, cap: int,
         block_hash = str(block_hash_of())
     picks = channel_plan([first[k] for k in sorted(first)], block_hash, cap) if multi else {}
     out = []
+    st = {"masked": 0, "kept_filled": 0, "missing_points": 0}
     for wid in sorted(first):
-        w = apply_pick(first[wid], picks.get(wid))
+        src = first[wid]
+        if wid in miss_of:
+            mh = masked_history(src["history"], miss_of[wid])
+            if mh is None:
+                st["kept_filled"] += 1
+            else:
+                st["masked"] += 1
+                st["missing_points"] += int(np.count_nonzero(miss_of[wid]))
+                src = {**src, "history": mh}
+        w = apply_pick(src, picks.get(wid))
         if w is not None:
             out.append({"window_id": wid, "history": w["history"],
                         **({"h": int(w["h"])} if bands else {})})
+    if mask_stats is not None:
+        mask_stats.update(st)
     return out, block_hash
 
 
@@ -398,7 +459,7 @@ class HostJudge:
                  bars: frozenset, cap: int, bound_lo, block_hash: str, pinned: dict,
                  armed: list[int], score_ns, guard: dict | None = None,
                  guard_need: Mapping[str, int] | None = None,
-                 floor_need: Mapping[str, int] | None = None):
+                 floor_need: Mapping[str, int] | None = None, history_mask: bool = False):
         self._eval_host = eval_host
         self.boundary = int(boundary)
         self.request = {"schema": SETTLE_REQUEST_SCHEMA, "pins": list(pins),
@@ -420,8 +481,15 @@ class HostJudge:
             # (an OUTSIDE honest panel model) forecast on the live windows,
             # its rows a record-only diagnostic (``floor_rows``)
             self.request["floor_need"] = {str(k): int(v) for k, v in sorted(floor_need.items())}
+        if history_mask:
+            # owner 2027-01-02 ([lane_d] history_mask_from_block): the host masks
+            # the builder-filled history points on the live forecast input and
+            # echoes its counts; absent = today's request, byte for byte
+            self.request["history_mask"] = True
         # the guard record the last settle reply carried; None until one does
         self.guard: dict | None = None
+        # the history mask counts the last settle reply echoed (None off)
+        self.history_mask_stats: dict | None = None
 
     def __call__(self, judge: dict) -> dict:
         if int(judge.get("boundary", -1)) != self.boundary:
@@ -459,6 +527,20 @@ class HostJudge:
         if reply.get("channel_block_hash") not in (None, self.request["block_hash"]):
             raise LaneDInputsError("chain_unavailable",
                                    "the eval host picked channels by another block hash")
+        if self.request.get("history_mask"):
+            echo = reply.get("history_mask")
+            if not (isinstance(echo, dict) and all(
+                    type(echo.get(k)) is int for k in ("masked", "kept_filled",
+                                                       "missing_points"))):
+                # a host on a release without the mask would ignore the flag and
+                # forecast the filled history: fail closed, never a silent no-op
+                raise LaneDInputsError("forecasts_unavailable",
+                                       "the eval host did not apply the history mask "
+                                       "(history_mask_from_block needs it on the host)")
+            self.history_mask_stats = dict(echo)
+            log.info("lane_d_history_mask settlement %d: %d window(s) masked (%d missing "
+                     "points), %d kept filled", self.boundary, echo["masked"],
+                     echo["missing_points"], echo["kept_filled"])
         guard = reply.get("guard")
         self.guard = guard if isinstance(guard, dict) and isinstance(
             guard.get("results"), dict) else None
@@ -758,7 +840,8 @@ class LaneDInputsSource:
             d = Path(pin["dir"])
             try:
                 # incident-ok: IR010 the reference path, under the box budget just checked
-                pool = load_pool_for(d, self.cfg.lane_d)
+                pool = load_pool_for(d, self.cfg.lane_d, history_mask=history_mask_active(
+                    self.cfg.lane_d, boundary))
             except Exception as e:  # noqa: BLE001 — absent, unreadable or not pool_d/1
                 raise LaneDInputsError("pool_unavailable",
                                        f"{d}: snapshot does not load ({e})") from e
@@ -936,9 +1019,17 @@ class LaneDInputsSource:
                                        f"boundary {boundary} block hash unreadable ({e})") from e
 
         cap = int(getattr(getattr(self.cfg, "generator", None), "max_channels", 1) or 1)
+        ld = getattr(self.cfg, "lane_d", None)
+        mask = ld is not None and history_mask_active(ld, boundary)
+        stats: dict = {}
         out, self.channel_block_hash = pinned_windows(
-            [pool for _, pool in pools], getattr(self.cfg, "lane_d", None), cap,
-            None if boundary is None else block_hash_of, bound_lo=bound_lo)
+            [pool for _, pool in pools], ld, cap,
+            None if boundary is None else block_hash_of, bound_lo=bound_lo,
+            history_mask=mask, mask_stats=stats)
+        if mask:
+            log.info("lane_d_history_mask settlement %s: %d window(s) masked (%d missing "
+                     "points), %d kept filled", boundary, stats["masked"],
+                     stats["missing_points"], stats["kept_filled"])
         return out
 
     def _bound_lo(self, entries: list[dict], state: dict) -> float:
@@ -1686,7 +1777,8 @@ class LaneDInputsSource:
             # dry run 2026-12-29: a re-call at a settled boundary scores no
             # floor reference either (settle_lane_d returns the persisted report)
             guard_need=guard_need,
-            floor_need={} if already_settled(state, b) else self._floor_need())
+            floor_need={} if already_settled(state, b) else self._floor_need(),
+            history_mask=history_mask_active(self.cfg.lane_d, b))
         dirs = [Path(p["dir"]) for p in pins]
         return LaneDInputs(pool_dir=dirs[-1], entries=entries, forecasts=RemoteForecasts(live),
                            uid_of=uid_of, house=house, prior_pool_dirs=tuple(dirs[:-1]),

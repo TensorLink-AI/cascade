@@ -1416,6 +1416,51 @@ report alone: group copies by hidden transform, or read the raw per-copy
 reference and model scores. Each copy's public parent and its encoded score
 per judged model stay signed (they are the consensus rows).
 
+### Missing-history mask (owner 2027-01-02; `[lane_d] history_mask_from_block`, default 0 = off)
+
+The live pool (`pool_d`) fills a missing point inside a stored history by
+linear interpolation between its real neighbours (past data only; a target
+with any gap is refused, `target_gap`, and stays refused). The filled values
+used to reach the model as if observed. With the mask:
+
+- **The builder** (`pool_d_build --history-mask`, box-local builder arg) also
+  writes `hmask.npz`: per series with filled points, their `[start, stop)`
+  runs over its `hist.npz` row (int32, encoding `missing-runs/1`), bound by
+  its sha256 in `metadata.json` (`history_mask`), as `clk.npz` is. It rides in
+  the targets tar (box side) and is re-joined with it. `hist.npz` / `tgt.npz`
+  are the same bytes with or without the flag. Without the flag nothing is
+  written: the snapshot is byte for byte as before.
+- **The live forecast input.** From the settlement at boundary >=
+  `history_mask_from_block` (> 0), each live window's forecast history carries
+  its filled points as missing (NaN), and the lane D scorer masks them exactly
+  as it masks a NaN on the public half (`cascade.eval.pad_mask.observed_context`
+  via `lane_d_scorer.observed_rows`: filled with 0 and unobserved in the
+  scaler and in the pyramid's patch mask; a patch more than half missing is
+  masked whole). A window whose last 32 points would all be missing keeps its
+  filled input (`kept_filled`, counted), so no forecast is ever refused for
+  lack of an observed point. The channel pick is made on the unmasked windows.
+  The scoring side (targets, the MASE scale, eligibility, the draw) is
+  unchanged, and so is the signed report's shape: only the live rows' numbers
+  move. A snapshot without `hmask.npz` masks nothing.
+- **The eval host.** The box sends `"history_mask": true` in the settle
+  request only while the knob is active (absent otherwise, the request byte
+  for byte as before) and refuses a reply without the echoed counts
+  (`{masked, kept_filled, missing_points}`): an eval host on an older release
+  would ignore the flag and forecast the filled history, so the settlement
+  retries instead. The box and its eval hosts must run this release before
+  the block.
+- **Release-only.** Never an overlay (`netconfig_bounds`), left out of the
+  judge record; only the main validator judges lane D, and every released
+  satellite checker (09f19baa / 890fe6d1 / 0445a442) pays a masked report as an
+  unmasked one (`tests/accept/w_hz/test_lane_d_history_mask.py`).
+
+Rollback: set `history_mask_from_block = 0` (or remove it) in the deployed
+`chain.toml` and restart the validator at a boundary; the next settlement's
+forecast inputs are the filled histories again. Dropping `--history-mask` from
+the builder args is independent (snapshots without `hmask.npz` mask nothing);
+keep it while any pinned snapshot an open entry can still be judged on carries
+the file, or the knob simply has nothing to mask on the older ones.
+
 ## Lane D FAQ
 
 **How many entries can one coldkey have?** Lane D has its own caps (shipped

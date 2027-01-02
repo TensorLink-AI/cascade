@@ -230,6 +230,13 @@ from .lane_d_state import (
 
 POOL_SCHEMA = "pool_d/1"
 CLOCKS_FILE = "clk.npz"
+# Owner 2027-01-02 (the missing-history mask): == pool_d_build.HMASK_FILE /
+# HMASK_ENCODING; the side map a mask-loaded pool carries (load_pool
+# ``history_mask=True``): {window_id: bool array shaped as its history, True
+# where the point was missing before the builder's fill}.
+HMASK_FILE = "hmask.npz"
+HMASK_ENCODING = "missing-runs/1"
+HISTORY_MISSING_KEY = "history_missing"
 # W-IMG (plan rev6.24 (e)): the eval host code identity a settlement ran on
 EVAL_IMAGE_EXTENSION = "eval_image"
 PUBLIC_KEEP_EXTENSION = "public_keep"   # == lane_d_public.PUBLIC_KEEP_EXTENSION
@@ -345,6 +352,37 @@ def _band_clocks(d: Path, meta: dict):
     return np.load(d / CLOCKS_FILE)
 
 
+def _history_mask_npz(d: Path, meta: dict):
+    """The ``hmask.npz`` of a snapshot built with ``--history-mask``, checked
+    against its metadata sha256; ``None`` when the snapshot has none (every
+    snapshot built before it, or without the flag: nothing is masked)."""
+    rec = meta.get("history_mask")
+    if rec is None:
+        return None
+    if (not isinstance(rec, dict) or rec.get("file") != HMASK_FILE
+            or rec.get("encoding") != HMASK_ENCODING):
+        raise ValueError(f"{d}: pool history_mask record {rec!r} is not "
+                         f"{{file: {HMASK_FILE!r}, encoding: {HMASK_ENCODING!r}}}")
+    if _file_sha(d / HMASK_FILE) != rec.get("sha256"):
+        raise ValueError(f"{d}: {HMASK_FILE} does not hash to the metadata history_mask.sha256")
+    # incident-ok: IR010 the pool_d loader itself (history mask); its callers are checked
+    return np.load(d / HMASK_FILE)
+
+
+def _series_missing(hm, sid: str, n_hist: int, n_tgt: int = 0) -> np.ndarray | None:
+    """``(n_hist + n_tgt,)`` bool: True on the series' history points the
+    builder filled (a target point is never missing); ``None`` without a
+    mask or when none was filled."""
+    if hm is None or sid not in hm.files:
+        return None
+    from ..pool.pool_d_build import history_missing
+
+    miss = history_missing(hm[sid], int(n_hist))
+    if not miss.any():
+        return None
+    return np.concatenate([miss, np.zeros(int(n_tgt), dtype=bool)]) if n_tgt else miss
+
+
 def _base_window(s: dict, sid: str, d: Path) -> dict:
     source = str(s.get("source") or sid)
     return {"series_id": sid, "source": source, "feed": str(s.get("feed") or source),
@@ -354,7 +392,7 @@ def _base_window(s: dict, sid: str, d: Path) -> dict:
 
 
 def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_horizon: int,
-                  slots: int, history_length: int) -> list[dict]:
+                  slots: int, history_length: int, hm=None) -> list[dict]:
     """Owner 2026-11-27: one series' forward candidates at their band
     horizons. The region is the series' newest ``target_points`` points (the
     tail of its history, then its target); each candidate's target is a
@@ -372,15 +410,21 @@ def _band_windows(s: dict, sid: str, d: Path, hist, tgt, clk, bands, *, max_hori
     if not ts.size or ts.size != seen.size or hist_a.shape[:-1] != tgt_a.shape[:-1]:
         return []
     full = np.concatenate([hist_a, tgt_a], axis=-1)
+    miss = (None if hist_a.ndim != 1 else
+            _series_missing(hm, sid, hist_a.shape[-1], tgt_a.shape[-1]))
     return _band_cands(_base_window(s, sid, d), sid, full, ts, seen, bands,
-                       max_horizon=max_horizon, slots=slots, history_length=history_length)
+                       max_horizon=max_horizon, slots=slots, history_length=history_length,
+                       miss=miss)
 
 
 def _band_cands(base: dict, sid: str, full, ts, seen, bands, *, max_horizon: int,
-                slots: int, history_length: int) -> list[dict]:
+                slots: int, history_length: int, miss=None) -> list[dict]:
     """The band candidates of one series (or one live panel) whose stored
     points are ``full`` (``(L,)`` or ``(C, L)``) and whose region clocks
-    ``ts`` / ``seen`` are the tail of it."""
+    ``ts`` / ``seen`` are the tail of it. ``miss`` (``full``'s shape, bool;
+    owner 2027-01-02) adds each candidate's history mask under
+    :data:`HISTORY_MISSING_KEY` (:func:`load_pool` moves it to the pool's
+    side map)."""
     from ..shared.lane_d_horizons import band_slots
 
     if ts.size > full.shape[-1]:
@@ -395,12 +439,16 @@ def _band_cands(base: dict, sid: str, full, ts, seen, bands, *, max_horizon: int
                     "target_ts": t_ts, "first_seen_ts": t_seen, "end_ts": int(t_ts[-1]),
                     "history": full[..., max(0, cut - int(history_length)):cut],
                     "target": full[..., cut:cut + h]})
+        if miss is not None:
+            m = miss[..., max(0, cut - int(history_length)):cut]
+            if m.any():
+                out[-1][HISTORY_MISSING_KEY] = m
     return out
 
 
 def _panel_windows(gid: str, members: list[dict], d: Path, hist, tgt, clk, bands, *,
                    horizon: int, max_horizon: int, slots: int,
-                   history_length: int) -> list[dict] | None:
+                   history_length: int, hm=None) -> list[dict] | None:
     """Owner 2026-12-12 (``[lane_d] live_multichannel``): one live panel's
     windows as ``(C, L)`` windows (:mod:`cascade.shared.lane_d_panels`), or
     ``None`` when its channels do not align (they then load as today's
@@ -423,11 +471,24 @@ def _panel_windows(gid: str, members: list[dict], d: Path, hist, tgt, clk, bands
         return None
     rec = panel_record(gid, members, merge_frontier(fronts))
     base = _base_window(rec, gid, d)
+    # owner 2027-01-02: the members' filled points, aligned as their values
+    misses = [_series_missing(hm, x, a.size, t.size) for x, a, t in zip(sids, hs, ts_,
+                                                                       strict=True)]
+    if all(m is None for m in misses):
+        misses = None
+    else:
+        misses = [np.zeros(a.size + t.size, dtype=bool) if m is None else m
+                  for m, a, t in zip(misses, hs, ts_, strict=True)]
     if not bands:
         tgt_s = np.stack(ts_)
-        return [{"window_id": window_id(gid, rec["target_ts"], horizon), **base,
-                 "target_ts": rec["target_ts"], "first_seen_ts": rec["first_seen_ts"],
-                 "end_ts": rec["end_ts"], "history": stack_right(hs), "target": tgt_s}]
+        w = {"window_id": window_id(gid, rec["target_ts"], horizon), **base,
+             "target_ts": rec["target_ts"], "first_seen_ts": rec["first_seen_ts"],
+             "end_ts": rec["end_ts"], "history": stack_right(hs), "target": tgt_s}
+        if misses is not None:
+            m = stack_right([x[:a.size] for x, a in zip(misses, hs, strict=True)]) > 0
+            if m.any():
+                w[HISTORY_MISSING_KEY] = m
+        return [w]
     clocks = []
     for m, x in zip(members, sids, strict=True):
         if clk is not None and x in clk.files:
@@ -443,12 +504,13 @@ def _panel_windows(gid: str, members: list[dict], d: Path, hist, tgt, clk, bands
     full = stack_right([np.concatenate([a, t]) for a, t in zip(hs, ts_, strict=True)])
     if merged[0].size > full.shape[-1]:
         return None
+    miss = None if misses is None else stack_right(misses) > 0
     return _band_cands(base, gid, full, merged[0], merged[1], bands, max_horizon=max_horizon,
-                       slots=slots, history_length=history_length)
+                       slots=slots, history_length=history_length, miss=miss)
 
 
 def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
-              slots: int = 1, multichannel: bool = False) -> dict:
+              slots: int = 1, multichannel: bool = False, history_mask: bool = False) -> dict:
     """One ``pool_d/1`` snapshot: ``{"snapshot", "sha256", "feeds",
     "first_seen_roots", "windows": [...]}`` with each window's history,
     target, both clocks, cluster, feed, frequency and frontier (``None`` when
@@ -465,7 +527,14 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
     a multichannel panel load as ONE ``(C, L)`` window per target
     (:mod:`cascade.shared.lane_d_panels`; a panel whose channels do not
     align keeps its per-channel windows). The snapshot and its sha256 are
-    unchanged: the grouping is the loader's."""
+    unchanged: the grouping is the loader's.
+
+    ``history_mask`` (owner 2027-01-02, ``[lane_d] history_mask_from_block``;
+    ``False`` = today's pool, byte for byte): the pool also carries
+    :data:`HISTORY_MISSING_KEY`, ``{window_id: bool array}`` (the window's
+    history shape, True where the builder filled a missing point; only
+    windows with one), from the snapshot's ``hmask.npz``. A snapshot without
+    one gives ``{}``. The windows themselves are unchanged either way."""
     d = Path(pool_dir)
     meta = json.loads((d / "metadata.json").read_text(encoding="utf-8"))
     if meta.get("schema") != POOL_SCHEMA:
@@ -476,7 +545,9 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
                                  ("metadata.json", "hist.npz", "tgt.npz")).encode()).hexdigest()
     windows = []
     clk = _band_clocks(d, meta) if bands else None
+    hm = None
     try:
+        hm = _history_mask_npz(d, meta) if history_mask else None
         # incident-ok: IR010 the pool_d loader itself; its callers are checked
         with np.load(d / "hist.npz") as hist, np.load(d / "tgt.npz") as tgt:
             series = meta.get("series", [])
@@ -491,7 +562,7 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
                     pw = _panel_windows(
                         gid, members, d, hist, tgt, clk, tuple(bands) if bands else (),
                         horizon=int(horizon), max_horizon=int(max_horizon), slots=int(slots),
-                        history_length=int(meta.get("history_length") or 16384))
+                        history_length=int(meta.get("history_length") or 16384), hm=hm)
                     if pw is None:
                         continue
                     ids = [str(m["series_id"]) for m in members]
@@ -508,41 +579,58 @@ def load_pool(pool_dir, horizon: int, bands=None, *, max_horizon: int = 2048,
                     windows += _band_windows(
                         s, sid, d, hist, tgt, clk, tuple(bands), max_horizon=int(max_horizon),
                         slots=int(slots),
-                        history_length=int(meta.get("history_length") or 16384))
+                        history_length=int(meta.get("history_length") or 16384), hm=hm)
                     continue
                 ts = [int(t) for t in s.get("target_ts") or []]
                 seen = [int(t) for t in s.get("first_seen_ts") or []]
                 target = np.asarray(tgt[sid], dtype=np.float64)
+                history = np.asarray(hist[sid], dtype=np.float64)
                 windows.append({
                     "window_id": window_id(sid, ts, horizon) if ts else "",
                     **_base_window(s, sid, d),
                     "target_ts": ts, "first_seen_ts": seen,
                     "end_ts": s.get("end_ts"),
-                    "history": np.asarray(hist[sid], dtype=np.float64), "target": target,
+                    "history": history, "target": target,
                 })
+                miss = (None if history.ndim != 1 else
+                        _series_missing(hm, sid, history.shape[-1]))
+                if miss is not None:
+                    windows[-1][HISTORY_MISSING_KEY] = miss
     finally:
         if clk is not None:
             clk.close()
-    return {"snapshot": str(meta.get("snapshot", "")), "sha256": sha,
-            "feeds": _parse_feeds(meta.get("feeds"), d),
-            "first_seen_roots": _parse_roots(meta.get("first_seen_roots"), d),
-            "windows": windows}
+        if hm is not None:
+            hm.close()
+    out = {"snapshot": str(meta.get("snapshot", "")), "sha256": sha,
+           "feeds": _parse_feeds(meta.get("feeds"), d),
+           "first_seen_roots": _parse_roots(meta.get("first_seen_roots"), d),
+           "windows": windows}
+    if history_mask:
+        # the windows stay exactly as without the mask: it lives beside them
+        out[HISTORY_MISSING_KEY] = {w["window_id"]: w.pop(HISTORY_MISSING_KEY)
+                                    for w in windows if HISTORY_MISSING_KEY in w}
+    return out
 
 
-def load_pool_for(pool_dir, cfg) -> dict:
+def load_pool_for(pool_dir, cfg, *, history_mask: bool = False) -> dict:
     """:func:`load_pool` under ``[lane_d]`` ``cfg``: the band rule when
     ``horizon_bands`` is non-empty, else the fixed ``horizon``; live panels
-    grouped into ``(C, L)`` windows when ``live_multichannel`` is on."""
+    grouped into ``(C, L)`` windows when ``live_multichannel`` is on.
+    ``history_mask``: also load the snapshot's history mask side map (the
+    lane D forecast paths ask for it while ``history_mask_from_block`` is
+    set; every other reader leaves it off)."""
     from ..shared.lane_d_horizons import bands_on
 
     multi = bool(getattr(cfg, "live_multichannel", False))
+    hm = {"history_mask": True} if history_mask else {}
     if not bands_on(cfg):
         # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
-        return load_pool(pool_dir, int(cfg.horizon), multichannel=multi)
+        return load_pool(pool_dir, int(cfg.horizon), multichannel=multi, **hm)
     # incident-ok: IR010 load_pool_for is the loader's config wrapper; its callers are checked
     return load_pool(pool_dir, int(cfg.horizon), tuple(cfg.horizon_bands),
                      max_horizon=int(cfg.max_horizon), slots=int(cfg.band_slots),
-                     multichannel=multi)
+                     multichannel=multi, **hm)
+
 
 
 # ── statistic ───────────────────────────────────────────────────────────────
@@ -2549,6 +2637,9 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # owner 2027-01-01: the report privacy step (box
                                 # side, lane_d_privacy; the judge never reads it)
                                 "report_privacy_from_block",
+                                # owner 2027-01-02: the missing-history mask
+                                # (box side; the settle request carries it)
+                                "history_mask_from_block",
                                 # owner 2027-01-02: the source registry and the
                                 # lane-d-report/2 switch (box side; the judge
                                 # reads the draw and keep rule the box sends)
