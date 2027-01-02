@@ -269,3 +269,101 @@ def test_low_information_windows_never_make_an_overlap():
     res = AD.compare({"zeros": zeros, "steps": steps},
                      {"other": other, "steps2": np.repeat(np.round(rng.normal(5, 1, 40), 1), 8)})
     assert not res["series"]["zeros"]["overlap"] and not res["series"]["steps"]["overlap"]
+
+
+# ── phase 3 (owner 2027-01-02): repairs never fill; USGS OGC files ─────────
+def _script():
+    p = Path(__file__).resolve().parents[2] / "scripts" / "laned_public_admit.py"
+    spec = importlib.util.spec_from_file_location("laned_public_admit", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_repairs_cut_and_never_fill():
+    from types import SimpleNamespace
+
+    sc = _script()
+    v = np.array([0, 0, 0, 5, 6, np.nan, 7, 8, 9, 10, np.nan, 1.0])
+    s = Series(native_id="x", freq="D", start="2020-01-01", values=v)
+    both = sc._repair(s, SimpleNamespace(trim_leading_zeros=True, longest_run=True))
+    assert both.values.tolist() == [7, 8, 9, 10] and both.start == "2020-01-07"
+    z = sc._repair(s, SimpleNamespace(trim_leading_zeros=True, longest_run=False))
+    assert z.start == "2020-01-04" and np.isnan(z.values[2]) and z.values.size == 9   # kept as NaN
+    m = Series(native_id="m", freq="M", start="2019-11-01", values=np.array([np.nan, 1.0, 2.0]))
+    assert sc._repair(m, SimpleNamespace(trim_leading_zeros=False, longest_run=True)).start == \
+        "2019-12-01"
+    h = Series(native_id="h", freq="30min", start="2024-03-31T23:30Z", values=np.array([np.nan, 1.0, 2.0]))
+    assert sc._repair(h, SimpleNamespace(trim_leading_zeros=False, longest_run=True)).start == \
+        "2024-04-01T00:00Z"
+    assert sc._repair(Series("n", "D", "2020-01-01", np.array([np.nan])),
+                      SimpleNamespace(trim_leading_zeros=False, longest_run=True)) is None
+
+
+def test_usgs_adapter_reads_ogc_csv_and_gz_rdb_and_prefers_rdb(tmp_path):
+    import gzip
+
+    from cascade.eval.lane_d_public_adapters import usgs_dv_rdb
+
+    rdb = ("#\nagency_cd\tsite_no\tdatetime\t1_00060_00003\t1_00060_00003_cd\n5s\t15s\t20d\t14n\t10s\n"
+           "USGS\t01\t2020-01-01\t5\tA\nUSGS\t01\t2020-01-03\t7\tP\n")
+    with gzip.open(tmp_path / "b.rdb.gz", "wt") as fh:
+        fh.write(rdb)
+    (tmp_path / "USGS-01.csv").write_text("x,y,time,value,approval_status\n,,2020-01-01,99,Approved\n")
+    (tmp_path / "USGS-02.csv").write_text("x,y,time,value,approval_status,qualifier\n"
+                                          ",,2020-01-02,3,Approved,\n,,2020-01-01,2,Provisional,\n")
+    got, dropped = usgs_dv_rdb(sorted(tmp_path.iterdir()))
+    ss = {s.native_id: s for s in got["usgs_dv_discharge"]}
+    assert ss["USGS-01"].values.tolist()[0] == 5.0 and np.isnan(ss["USGS-01"].values[1])
+    assert ss["USGS-02"].values.tolist() == [2.0, 3.0] and ss["USGS-02"].start == "2020-01-01"
+    assert dropped["usgs_dv_discharge"]["provisional_points"] == 2
+
+
+def test_long_csv_spec_adapter_business_days_and_filters(tmp_path):
+    from cascade.eval.lane_d_public_adapters import long_csv
+
+    p = tmp_path / "x.csv"
+    p.write_text("record_date,account_type,close_today_bal,note\n"
+                 "2024-01-05,A,1,x\n2024-01-08,A,2,x\n2024-01-09,A,,x\n2024-01-10,A,4,x\n"
+                 "2024-01-05,B,9,x\n2024-01-08,B,8,x\n2024-01-08,B,7,x\n2024-01-06,A,99,x\n")
+    spec = {"dataset": "t_ocb", "time_col": "record_date", "time_kind": "iso_date", "freq": "B",
+            "id_cols": ["account_type"], "value_cols": ["close_today_bal"], "filters": {"note": ["x"]}}
+    got, dropped = long_csv([p], spec)
+    ss = {s.native_id: s for s in got["t_ocb"]}
+    a = ss["A"]
+    assert a.freq == "B" and a.start == "2024-01-05"        # Saturday 2024-01-06 has no business day
+    assert a.values.tolist()[:2] == [1.0, 2.0] and np.isnan(a.values[2]) and a.values[3] == 4.0
+    assert ss["B"].values.tolist() == [9.0, 8.0] and dropped["t_ocb"]["repeated_keys"] == 1
+
+
+def test_rba_fed_ons_adapters(tmp_path):
+    from cascade.eval.lane_d_public_adapters import fed_ipdisk, ons_dataset_csv, rba_wide_csv
+
+    (tmp_path / "d2-data.csv").write_text(
+        "Title,Credit,Other\nFrequency,Monthly,Monthly\nSource,RBA,ABS\nSeries ID,DLCACS,XOTHER\n"
+        "31-Jan-2020,1.5,9\n29-Feb-2020,1.6,9\n31-Mar-2020,1.8,9\n")
+    got, dr = rba_wide_csv([tmp_path / "d2-data.csv"])
+    assert [s.native_id for s in got["rba_d2"]] == ["DLCACS"] and dr["rba_d2"]["third_party_columns"] == 1
+    assert got["rba_d2"][0].start == "2020-01-01" and got["rba_d2"][0].values.tolist() == [1.5, 1.6, 1.8]
+    (tmp_path / "ip_nsa.txt").write_text('"B50001" 2019 1 2 3 4 5 6 7 8 9 10 11 12\n'
+                                         '"B50001" 2020 13 14\n')
+    f = fed_ipdisk([tmp_path / "ip_nsa.txt"])[0]["fed_g17_ip_nsa"][0]
+    assert f.values.size == 14 and f.values[-1] == 14.0 and f.start == "2019-01-01"
+    (tmp_path / "diop.csv").write_text('"Title","IoP"\n"CDID","K222"\n"1948","50"\n'
+                                       '"1948 JAN","1.0"\n"1948 FEB","2.0"\n"1948 Q1","3"\n')
+    o = ons_dataset_csv([tmp_path / "diop.csv"])[0]["ons_diop"][0]
+    assert o.native_id == "K222" and o.values.tolist() == [1.0, 2.0] and o.start == "1948-01-01"
+
+
+def test_eurostat_allowlist_and_monthly(tmp_path):
+    from cascade.eval.lane_d_public_adapters import eurostat_weekly_tsv
+
+    p = tmp_path / "sts_trtu_m.tsv"
+    p.write_text("freq,indic_bt,nace_r2,s_adj,unit,geo\\TIME_PERIOD\t2020-01 \t2020-02 \t2020-03 \n"
+                 "M,VOL,G47,SCA,I21,DE\t1 \t2 p\t3 \nM,VOL,G47,SCA,I21,US\t1 \t2 \t3 \n"
+                 "M,VOL,G47,SCA,I21,EU27_2020\t4 \t5 \t6 \n")
+    got, dr = eurostat_weekly_tsv([p])
+    ss = {s.native_id: s for s in got["eurostat_sts_trtu_m"]}
+    assert sorted(ss) == ["M.VOL.G47.SCA.I21.DE", "M.VOL.G47.SCA.I21.EU27_2020"]
+    assert ss["M.VOL.G47.SCA.I21.DE"].freq == "M" and ss["M.VOL.G47.SCA.I21.DE"].start == "2020-01-01"
+    assert dr["eurostat_sts_trtu_m"]["excluded_geo_rows"] == 1

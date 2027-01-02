@@ -56,7 +56,14 @@ def cmd_build(a) -> int:
 
     meta = json.loads(Path(a.meta).read_text(encoding="utf-8"))
     raw = sorted(p for d in a.raw for p in Path(d).rglob("*") if p.is_file())
-    found, dropped = ADAPTERS[a.adapter](raw)
+    if a.adapter_spec:
+        from cascade.eval.lane_d_public_adapters import SPEC_ADAPTERS
+
+        spec = json.loads(Path(a.adapter_spec).read_text(encoding="utf-8"))
+        found, dropped = SPEC_ADAPTERS[a.adapter](raw, spec)
+        meta = {**meta, "adapter_spec": spec}
+    else:
+        found, dropped = ADAPTERS[a.adapter](raw)
     report = {"schema": BUILD_SCHEMA, "adapter": a.adapter, "datasets": {}}
     keep_sets = {}
     for ds, ss in sorted(found.items()):
@@ -65,6 +72,8 @@ def cmd_build(a) -> int:
             report["datasets"][ds] = {**dropped.get(ds, {}), "parsed": len(ss),
                                       "kept": len(ss)}
             continue
+        if a.trim_leading_zeros or a.longest_run:
+            ss = [t for t in (_repair(s, a) for s in ss) if t is not None]
         short = [s for s in ss if np.asarray(s.values).shape[-1] < _min_length(s.freq)]
         ok = [s for s in ss if np.asarray(s.values).shape[-1] >= _min_length(s.freq)]
         # data hygiene (recorded in the snapshot): a series too gappy or too
@@ -85,12 +94,48 @@ def cmd_build(a) -> int:
                                 "sha256": file_sha256(p)} for p in raw],
             "build": {"adapter": a.adapter, "licence_gate": verdict, "licence_why": why,
                       "min_finite": a.min_finite, "max_zero_share": a.max_zero_share,
+                      "trim_leading_zeros": a.trim_leading_zeros, "longest_run": a.longest_run,
                       "datasets": report["datasets"]}}
     out = write_snapshot(a.out, source=a.source, datasets=keep_sets, meta=meta)
     report.update({k: out[k] for k in ("files_sha256", "n_series", "total_values")})
     report["index_sha256"] = out["manifest"]["index_sha256"]
     sys.stdout.write(canonical_json(report).decode() + "\n")
     return 0
+
+
+def _repair(s, a):
+    """Owner 2027-01-02 (phase 3): no value is ever filled. ``trim_leading_zeros``
+    drops a leading run of exact zeros (an entity that did not exist yet, e.g. an
+    interconnector before commissioning, reported as 0); ``longest_run`` keeps
+    the longest run of fully observed points (every channel finite), so the
+    missing points are left out rather than filled. The series' start moves to
+    the kept run's first point."""
+    import dataclasses
+
+    import numpy as np
+
+    from cascade.eval.lane_d_public_snapshot import shift_start
+
+    v = np.asarray(s.values, dtype=np.float64)
+    v2 = v.reshape(1, -1) if v.ndim == 1 else v
+    i0, i1 = 0, v2.shape[1]
+    if a.trim_leading_zeros:
+        nz = np.flatnonzero((np.isfinite(v2) & (v2 != 0)).any(axis=0))
+        if nz.size == 0:
+            return None
+        i0 = int(nz[0])
+    if a.longest_run:
+        ok = np.isfinite(v2[:, i0:]).all(axis=0)
+        if not ok.any():
+            return None
+        d = np.diff(np.concatenate([[0], ok.astype(np.int8), [0]]))
+        starts, ends = np.flatnonzero(d == 1), np.flatnonzero(d == -1)
+        j = int(np.argmax(ends - starts))
+        i0, i1 = i0 + int(starts[j]), i0 + int(ends[j])
+    if (i0, i1) == (0, v2.shape[1]):
+        return s
+    nv = v2[:, i0:i1] if v.ndim > 1 else v2[0, i0:i1]
+    return dataclasses.replace(s, values=nv, start=shift_start(s.start, s.freq, i0))
 
 
 def _finite_share(v) -> float:
@@ -219,6 +264,11 @@ def main(argv=None) -> int:
                    help="drop series with a smaller finite share of their grid (0 = keep all)")
     b.add_argument("--max-zero-share", type=float, default=1.0,
                    help="drop series whose finite values are zero more often (1 = keep all)")
+    b.add_argument("--adapter-spec", help="JSON spec for a spec-driven adapter (long_csv)")
+    b.add_argument("--trim-leading-zeros", action="store_true",
+                   help="drop a leading run of exact zeros (an entity not existing yet)")
+    b.add_argument("--longest-run", action="store_true",
+                   help="keep each series' longest fully observed run (never fill)")
     b.add_argument("--exclusion", action="store_true",
                    help="an exclusion corpus for admit --exclude: no length rule, no dedup")
     m = sub.add_parser("admit")

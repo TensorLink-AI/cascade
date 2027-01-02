@@ -184,7 +184,9 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
     in the same order, so the set holds exactly ``total`` windows whenever
     that many survive (all of them otherwise).
     ``fixed`` (owner 2027-01-02): the extra sources' set quotas
-    (:func:`keep_quotas`); ``None`` = as before, byte for byte.
+    (:func:`keep_quotas`), each also a CAP: their windows past the quota
+    never fill another source's shortfall; ``None`` = as before, byte for
+    byte.
     ``(kept, [{window_id, reason: KEEP_DROP}])``, both by window id."""
     seed = public_seed(str(boundary_block_hash), "keep")
     quota = keep_quotas(series, total, fixed)
@@ -196,10 +198,12 @@ def keep_public(windows: list[dict], *, boundary_block_hash: str, series: Mappin
         by.setdefault(src, []).append(w)
     keep: set[str] = set()
     spare: list[str] = []
+    capped = set(fixed or ())
     for src in sorted(by):
         ranked = sorted((w["window_id"] for w in by[src]), key=lambda i: _keep_rank(seed, i))
         keep.update(ranked[:quota[src]])
-        spare += ranked[quota[src]:]
+        if src not in capped:       # a fixed (extra) source's quota is its cap: never a spare
+            spare += ranked[quota[src]:]
     short = int(total) - len(keep)
     if short > 0:
         keep.update(sorted(spare, key=lambda i: _keep_rank(seed, i))[:short])

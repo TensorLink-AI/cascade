@@ -245,12 +245,17 @@ def series_digest(values) -> str:
                           + str(a.shape).encode()).hexdigest()
 
 
+SKETCH_K = 256
+
+
 def self_dedup(series: Mapping[str, np.ndarray], *,
-               threshold: float = SELF_THRESHOLD) -> dict:
+               threshold: float = SELF_THRESHOLD, sketch: int = SKETCH_K) -> dict:
     """``{keep: [ids], exact: {dropped: kept}, near: {dropped: kept}}``; ids
     in sorted order, the first of a group kept. Near = at least
-    ``threshold`` of the later series' raw near hashes appear in one
-    earlier kept series (an inverted index, so it scales to many series)."""
+    ``threshold`` of the later series' near-hash sketch (its ``sketch``
+    smallest raw near hashes, a bottom-k MinHash sketch, so memory stays
+    bounded for thousands of long series) appear in one earlier kept series'
+    sketch (an inverted index)."""
     seen: dict[str, str] = {}
     exact, near, keep = {}, {}, []
     inv: dict[int, list[int]] = {}
@@ -259,7 +264,7 @@ def self_dedup(series: Mapping[str, np.ndarray], *,
         if d in seen:
             exact[sid] = seen[d]
             continue
-        h = _raw_near(series[sid]).tolist()
+        h = np.sort(_raw_near(series[sid]))[:sketch].tolist()
         best, best_n = None, 0
         if h:
             cnt: dict[int, int] = {}

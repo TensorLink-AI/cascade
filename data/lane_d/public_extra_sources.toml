@@ -4,14 +4,113 @@
 schema = "lane-d-public-extra/1"
 
 [[source]]
+name = "ext_bts_border"
+repo = "private:ext_bts_border"
+revision = "1ff3139a1c6899132bce3d44a70d73ec22c4d57a2131c5c0dc9ac99db52bbed3"
+layout = "f64_concat"
+index_sha256 = "f149c5530ac8ef173f1cfc338ec96bf420238e9c8f1acb4cb1f24fe06fc4ff75"
+files_sha256 = "1ff3139a1c6899132bce3d44a70d73ec22c4d57a2131c5c0dc9ac99db52bbed3"
+n_series = 508
+total_values = 183582
+domains = { "bts_border_crossing" = "transport", "bts_transportation_services_index" = "transport" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "Socrata resource CSV, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "Border Crossing: license 'Public Domain' (data.bts.gov/api/views/keg4-3bc2.json); TSI: licenseId 'USGOV_WORKS' (bw6n-ddqk.json)" }
+derived = { "answer" = "yes", "evidence" = "public domain" }
+name = "US public domain (BTS / CBP)"
+redistribution = { "answer" = "yes", "evidence" = "public domain" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'US Bureau of Transportation Statistics (BTS) | Public domain | www.transtats.bts.gov', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_bts_tsi"
+repo = "private:ext_bts_tsi"
+revision = "b883bd550791a420f05f64756ef3bc9578086c9fd74f3d4697802c631680d5e4"
+layout = "f64_concat"
+index_sha256 = "ae83ac7a0defc0bfd2f1fc89db83b07e9107ff01ac322cf9f9e5136539094f99"
+files_sha256 = "b883bd550791a420f05f64756ef3bc9578086c9fd74f3d4697802c631680d5e4"
+n_series = 56
+total_values = 17992
+domains = { "bts_border_crossing" = "transport", "bts_transportation_services_index" = "transport" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "Socrata resource CSV, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "Border Crossing: license 'Public Domain' (data.bts.gov/api/views/keg4-3bc2.json); TSI: licenseId 'USGOV_WORKS' (bw6n-ddqk.json)" }
+derived = { "answer" = "yes", "evidence" = "public domain" }
+name = "US public domain (BTS / CBP)"
+redistribution = { "answer" = "yes", "evidence" = "public domain" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'US Bureau of Transportation Statistics (BTS) | Public domain | www.transtats.bts.gov', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_energinet"
+repo = "private:ext_energinet"
+revision = "9edd894fd46e3b2da9dfac94f261451f6b5c2bb6b0d544aebe5d3a88cc08abaa"
+layout = "f64_concat"
+index_sha256 = "28a4dbcdaa6ba32a016bdc86149fb6f5febd4b979c0eb22df5ec70a507407c99"
+files_sha256 = "9edd894fd46e3b2da9dfac94f261451f6b5c2bb6b0d544aebe5d3a88cc08abaa"
+n_series = 46
+total_values = 3987163
+domains = { "energinet_production_consumption" = "energy" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "API download endpoint, no key https://www.energidataservice.dk/guides/api-guides" }
+commercial_eval = { "answer" = "yes", "evidence" = "'Users may copy, change and distribute data freely, even for commercial purposes' https://www.energidataservice.dk/terms-and-conditions" }
+derived = { "answer" = "yes", "evidence" = "allowed; 'indicate if data has been changed' (same page)" }
+name = "CC BY 4.0 (Energi Data Service), price datasets excluded"
+redistribution = { "answer" = "conditional", "evidence" = "attribution; Day-Ahead/Elspot/Imbalance/gas prices excluded from CC BY (not used)" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'Energinet (Danish grid operator) | CC BY 4.0 | www.energidataservice.dk', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
 name = "ext_eurostat_deaths"
 repo = "private:ext_eurostat_deaths"
-revision = "aa4a3a2f064ddc6dedb6ff51549498d036001b9d6ff572fd6b9db8c85007db0f"
+revision = "8f982ac95a02ea60e965cdf7652ee73261b584f3c6335d0ad94038882f0be555"
 layout = "f64_concat"
-index_sha256 = "b5eb9ed2d02debf354b01f3fd8e38cc767dff605a48143ec46f6ff5b818de9d3"
-files_sha256 = "aa4a3a2f064ddc6dedb6ff51549498d036001b9d6ff572fd6b9db8c85007db0f"
-n_series = 2531
-total_values = 2687556
+index_sha256 = "a5360d93497410807c5c55ac7ab573288b27d7b1ef5284ebe4682d057ec50e94"
+files_sha256 = "8f982ac95a02ea60e965cdf7652ee73261b584f3c6335d0ad94038882f0be555"
+n_series = 2303
+total_values = 2616420
 domains = { "eurostat_demo_r_mwk3_t" = "healthcare", "eurostat_demo_r_mwk_10" = "healthcare", "eurostat_demo_r_mwk_ts" = "healthcare" }
 
 [source.licence]
@@ -37,14 +136,80 @@ verdict = "clear"
 "toto" = { "cutoff" = "", "evidence" = "checked: LOTSA (174 subsets), autogluon/chronos_datasets (67), GiftEvalPretrain, Monash, Time-300B Table 10, TimeBench (Sundial Table 4), Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
 
 [[source]]
+name = "ext_eurostat_sts"
+repo = "private:ext_eurostat_sts"
+revision = "3b0f0d19d3176b0c0cc73ae6ca04fd467f10f5705feae4ca6052c38711b82a49"
+layout = "f64_concat"
+index_sha256 = "ac70e3912f48e184b40f21168a126f3ae2631ea0d4f86386f00009ad81b57933"
+files_sha256 = "3b0f0d19d3176b0c0cc73ae6ca04fd467f10f5705feae4ca6052c38711b82a49"
+n_series = 583
+total_values = 176287
+domains = { "eurostat_sts_inpr_m" = "industry", "eurostat_sts_trtu_m" = "sales" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "dissemination API TSV, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "'for commercial or non-commercial purposes is authorised provided the source is acknowledged'; non-EU/EFTA/candidate countries excluded by the adapter allowlist https://ec.europa.eu/eurostat/help/copyright-notice" }
+derived = { "answer" = "yes", "evidence" = "allowed; 'indicate any changes'" }
+name = "Eurostat reuse (CC BY 4.0), reusable-country allowlist"
+redistribution = { "answer" = "yes", "evidence" = "kept rows, with attribution" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'Eurostat | CC BY 4.0 | ec.europa.eu/eurostat', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_fed_g17"
+repo = "private:ext_fed_g17"
+revision = "2e5beb05e0da115f50af4dcd1d228b3d8b155d696ddb01039dc79fa448838f62"
+layout = "f64_concat"
+index_sha256 = "557ef7aaa4348e2cefff55aac368927fb1b3c2a3412738169767b73a58c69719"
+files_sha256 = "2e5beb05e0da115f50af4dcd1d228b3d8b155d696ddb01039dc79fa448838f62"
+n_series = 322
+total_values = 226296
+domains = { "fed_g17_ip_nsa" = "industry" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "release files https://www.federalreserve.gov/releases/g17/Current/ipdisk/ (not the retiring DDP)" }
+commercial_eval = { "answer" = "yes", "evidence" = "'Unless otherwise indicated, information on Board's website is in the public domain' https://federalreserve.gov/disclaimer.htm" }
+derived = { "answer" = "yes", "evidence" = "public domain" }
+name = "US Federal Reserve Board: public domain"
+redistribution = { "answer" = "yes", "evidence" = "'may be copied and distributed without permission'; cite the Board" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in LOTSA", "status" = "verified_overlap" }
+"moment" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in Time-series Pile (Monash)", "status" = "verified_overlap" }
+"sundial" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in TimeBench LOTSA component", "status" = "verified_overlap" }
+"timemoe" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in Time-300B FRED MD", "status" = "verified_overlap" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in GiftEvalPretrain (TimesFM 2.5/3.0)", "status" = "verified_overlap" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in TiRex-2 GIFT checkpoint (monash_fred_md)", "status" = "verified_overlap" }
+"toto" = { "cutoff" = "", "evidence" = "entity overlap (partial): Monash/LOTSA fred_md (107 FRED-MD monthly series, 728 obs, incl. industrial production indexes) in GiftEvalPretrain (Toto 1.0)", "status" = "verified_overlap" }
+
+[[source]]
 name = "ext_melbourne_ped"
 repo = "private:ext_melbourne_ped"
-revision = "6e317ce09a388f41cfbcbd50e1fc77ae179f0d15532033f848b2b9ec0ef6b64e"
+revision = "9bc07e3f8d156cc5dad2524fc79d9b26277e953647ac8f9ba493a59eaded0dc4"
 layout = "f64_concat"
-index_sha256 = "709cec853e21d3a20f1d6a2a79e96dc622796b7ed960aedd9d9f2306bae94955"
-files_sha256 = "6e317ce09a388f41cfbcbd50e1fc77ae179f0d15532033f848b2b9ec0ef6b64e"
-n_series = 86
-total_values = 1463375
+index_sha256 = "9143937f7f951428e50dc5269d21420b3a3c48f6fa0f7ffcf0e8913e1e249714"
+files_sha256 = "9bc07e3f8d156cc5dad2524fc79d9b26277e953647ac8f9ba493a59eaded0dc4"
+n_series = 82
+total_values = 322856
 domains = { "melbourne_pedestrian_hourly" = "transport" }
 
 [source.licence]
@@ -72,12 +237,12 @@ verdict = "clear"
 [[source]]
 name = "ext_neso_demand"
 repo = "private:ext_neso_demand"
-revision = "57b59d47c0ce144779cd98d687ba020c28c2bdda794d83b9c2ad35ad25d63600"
+revision = "b8a2b016ef554cc1781e45d5800c3f0126f5bd4cf4d3e89c898eb691c35930bb"
 layout = "f64_concat"
-index_sha256 = "b9c4b531c3f3762ccba8090a49fdc8d7d0283a6bfda14a47edfbaf59320567bb"
-files_sha256 = "57b59d47c0ce144779cd98d687ba020c28c2bdda794d83b9c2ad35ad25d63600"
-n_series = 12
-total_values = 3523680
+index_sha256 = "5fd667d7031f6294b21da94a586225263e03046c4233c76952ffe1b0d95c0238"
+files_sha256 = "b8a2b016ef554cc1781e45d5800c3f0126f5bd4cf4d3e89c898eb691c35930bb"
+n_series = 19
+total_values = 3174585
 domains = { "neso_historic_demand" = "energy" }
 
 [source.licence]
@@ -105,12 +270,12 @@ verdict = "clear"
 [[source]]
 name = "ext_noaa_coops"
 repo = "private:ext_noaa_coops"
-revision = "f8a2b0f1f41491e4a7a395f6b44a283f0d03127e7c618f9ef6b485dde7acc760"
+revision = "bb6a9cdc77e66af81e65c3d31a36555d954289228cd4ea0d0654bf00ce72a0c2"
 layout = "f64_concat"
-index_sha256 = "8df403645c7318996b92132e8abea9a77c4fad237c17c76ac1550ff7c1cf42d9"
-files_sha256 = "f8a2b0f1f41491e4a7a395f6b44a283f0d03127e7c618f9ef6b485dde7acc760"
-n_series = 123
-total_values = 86081
+index_sha256 = "29aa457acb5b28e5a5a67df5ad446babe477d79ef5cb8475980a89a63bd82d55"
+files_sha256 = "bb6a9cdc77e66af81e65c3d31a36555d954289228cd4ea0d0654bf00ce72a0c2"
+n_series = 147
+total_values = 66481
 domains = { "noaa_coops_monthly_msl" = "nature" }
 
 [source.licence]
@@ -136,12 +301,144 @@ verdict = "clear"
 "toto" = { "cutoff" = "", "evidence" = "checked: LOTSA (174 subsets), autogluon/chronos_datasets (67), GiftEvalPretrain, Monash, Time-300B Table 10, TimeBench (Sundial Table 4), Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
 
 [[source]]
+name = "ext_ons"
+repo = "private:ext_ons"
+revision = "faf3a222b6a29bde8ad3b9cb755f876c97bd582b6ce0c4cc14b475aae6700ce4"
+layout = "f64_concat"
+index_sha256 = "e58bdd223fd3f49bfaddcaf89e8a4e222c8866dbcadd115c341ea4be26776807"
+files_sha256 = "faf3a222b6a29bde8ad3b9cb755f876c97bd582b6ce0c4cc14b475aae6700ce4"
+n_series = 1584
+total_values = 692330
+domains = { "ons_diop" = "industry", "ons_drsi" = "sales", "ons_mm23" = "econ_fin" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "dataset CSV https://www.ons.gov.uk/file?uri=.../current/<id>.csv, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "'All content is available under the Open Government Licence v3.0, except where otherwise stated' (ONS series page)" }
+derived = { "answer" = "yes", "evidence" = "OGL v3 allows adaptation" }
+name = "UK OGL v3 (ONS)"
+redistribution = { "answer" = "conditional", "evidence" = "OGL attribution" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'UK Office for National Statistics (ONS) | UK Open Government Licence v3 | www.ons.gov.uk', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_ons_mm23"
+repo = "private:ext_ons_mm23"
+revision = "f95490808e360b0d8108bb57681caf4b00209906c0fa08c8495c9c38f2104dfd"
+layout = "f64_concat"
+index_sha256 = "4193e6688c7978553662059c06377179898817fbd6237cd5383ca8e4b2db6a26"
+files_sha256 = "f95490808e360b0d8108bb57681caf4b00209906c0fa08c8495c9c38f2104dfd"
+n_series = 1462
+total_values = 648298
+domains = { "ons_diop" = "industry", "ons_drsi" = "sales", "ons_mm23" = "econ_fin" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "dataset CSV https://www.ons.gov.uk/file?uri=.../current/<id>.csv, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "'All content is available under the Open Government Licence v3.0, except where otherwise stated' (ONS series page)" }
+derived = { "answer" = "yes", "evidence" = "OGL v3 allows adaptation" }
+name = "UK OGL v3 (ONS)"
+redistribution = { "answer" = "conditional", "evidence" = "OGL attribution" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'UK Office for National Statistics (ONS) | UK Open Government Licence v3 | www.ons.gov.uk', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_phs"
+repo = "private:ext_phs"
+revision = "a215be537ed0d34dc909026c6f7596313539f0cbb6b067fb253ca1995d28c36d"
+layout = "f64_concat"
+index_sha256 = "9a6b31530d701fd1666fabecf6d115cf86b77f41ce1eb9c02a1dc4d7705d182a"
+files_sha256 = "a215be537ed0d34dc909026c6f7596313539f0cbb6b067fb253ca1995d28c36d"
+n_series = 209
+total_values = 112686
+domains = { "phs_weekly_ae" = "healthcare" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "CKAN package_show resolves the dated CSV, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "'Data is released under the UK Open Government Licence (OGL) which means it is free to use and re-use' https://www.opendata.nhs.scot/about" }
+derived = { "answer" = "yes", "evidence" = "OGL v3 allows adaptation" }
+name = "UK OGL v3 (Public Health Scotland)"
+redistribution = { "answer" = "conditional", "evidence" = "OGL attribution (we do not redistribute)" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "hf://models/amazon/chronos-3/TRAINING_DATA.md (linked from its README): agency-level row 'Public Health Scotland | UK Open Government Licence v3 | www.opendata.nhs.scot', datasets unstated; potentially contaminated up to the cutoff", "status" = "unknown" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
+name = "ext_rba"
+repo = "private:ext_rba"
+revision = "e800c1290ab413552050efe90f284339eb82a2d138cdcb4aa94c148c0e93e96f"
+layout = "f64_concat"
+index_sha256 = "8f607c9b73760815852a09861890716dcd6fb58d11b52bd158804dad7ea85686"
+files_sha256 = "e800c1290ab413552050efe90f284339eb82a2d138cdcb4aa94c148c0e93e96f"
+n_series = 27
+total_values = 11426
+domains = { "rba_d2" = "econ_fin", "rba_f1" = "econ_fin" }
+
+[source.licence]
+collection = { "answer" = "yes", "evidence" = "static CSV https://www.rba.gov.au/statistics/tables/csv/<id>-data.csv, no key" }
+commercial_eval = { "answer" = "yes", "evidence" = "'This work is licensed under a Creative Commons Attribution 4.0 International License'; commercial use of financial data if RBA endorsement is not implied https://www.rba.gov.au/copyright/" }
+derived = { "answer" = "yes", "evidence" = "'reproduced, published, communicated to the public and adapted' (same page)" }
+name = "CC BY 4.0 (RBA), RBA-sourced columns only"
+redistribution = { "answer" = "conditional", "evidence" = "third-party (e.g. ASX, FENICS, WM/Reuters) and ABS columns excluded by the adapter; we do not redistribute" }
+verdict = "clear"
+
+[source.contamination]
+"chronos" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos2" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos3" = { "cutoff" = "2025-01-15", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"chronos_bolt" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moirai_lotsa" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"moment" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"sundial" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timemoe" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timesfm" = { "cutoff" = "2023-11-30", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"timestral" = { "cutoff" = "", "evidence" = "training data not published (real post-training mix unnamed)", "status" = "unknown" }
+"tirex" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+"toto" = { "cutoff" = "", "evidence" = "checked: LOTSA, autogluon/chronos_datasets, GiftEvalPretrain, Monash, Time-300B, TimeBench, Time-series Pile, TimesFM 1.0-3.0 cards, Chronos-2 paper, Chronos-3 TRAINING_DATA.md, Toto 1/2, TiRex/TiRex-2", "status" = "none_found" }
+
+[[source]]
 name = "ext_statcan"
 repo = "private:ext_statcan"
-revision = "cc909d309dfa85d8df608eafb05fc4d3b352fcdc5c844c6b20a1b134aacaed41"
+revision = "274202ce68c4d7c546e34d297792a77488eb3619641d9313f506e00525dd587c"
 layout = "f64_concat"
 index_sha256 = "d04e864a48f9e0eb32996d82a10ae0e5c93c3d7aaaae19e6b93cbd769a89d7fb"
-files_sha256 = "cc909d309dfa85d8df608eafb05fc4d3b352fcdc5c844c6b20a1b134aacaed41"
+files_sha256 = "274202ce68c4d7c546e34d297792a77488eb3619641d9313f506e00525dd587c"
 n_series = 13389
 total_values = 6006809
 domains = { "statcan_10100145" = "econ_fin", "statcan_12100011" = "econ_fin", "statcan_14100287" = "econ_fin", "statcan_16100047" = "industry", "statcan_16100117" = "industry", "statcan_18100004" = "econ_fin", "statcan_20100074" = "sales", "statcan_23100216" = "transport", "statcan_25100015" = "energy", "statcan_34100158" = "econ_fin", "statcan_36100434" = "econ_fin" }
@@ -171,12 +468,12 @@ verdict = "clear"
 [[source]]
 name = "ext_usgs_nwis"
 repo = "private:ext_usgs_nwis"
-revision = "f7315405f9d4d594c4bb2092d0a429202f88a149fe61e3479f8f02a3f7753106"
+revision = "20b448edf051e03e4e8f678125362752d5aa979641d71889768f81e0d4ae5b91"
 layout = "f64_concat"
-index_sha256 = "1f806cd8d6b6ec36c9e02d21f2bedb7a93917898e284fb3d08f4880a8651fe03"
-files_sha256 = "f7315405f9d4d594c4bb2092d0a429202f88a149fe61e3479f8f02a3f7753106"
-n_series = 387
-total_values = 7167010
+index_sha256 = "14f29b88bb11758d1bf2b5a184c65acf3809a8cadcb41457b439032a12010777"
+files_sha256 = "20b448edf051e03e4e8f678125362752d5aa979641d71889768f81e0d4ae5b91"
+n_series = 6775
+total_values = 127347937
 domains = { "usgs_dv_discharge" = "nature" }
 
 [source.licence]

@@ -2084,7 +2084,8 @@ def public_rekeep(alive: dict, *, block_hash: str, series: dict,
     for src in sorted(alive):
         ranked = sorted(alive[src], key=rank)
         keep.update(ranked[:quota[src]])
-        spare += ranked[quota[src]:]
+        if src not in (fixed or {}):      # a fixed source's quota is a cap, never a spare
+            spare += ranked[quota[src]:]
     short = total - len(keep)
     if short > 0:
         keep.update(sorted(spare, key=rank)[:short])

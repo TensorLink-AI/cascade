@@ -48,6 +48,27 @@ from .lane_d_public_snapshot import Series, trim_missing
 # weekly-deaths tables carry these (demomwk metadata). Aggregates (EU27_2020
 # etc.) are Eurostat's own.
 EUROSTAT_EXCLUDED_GEO = ("UK", "AM", "AD", "GE")
+# owner 2027-01-02 (phase 3): an ALLOWLIST instead (the notice's reusable
+# countries: EU Member States, EFTA, candidates; Eurostat's own EU / euro-area
+# aggregates); every other geo (US, JP, UK, AM, AD, GE, XK, ...) is dropped.
+EUROSTAT_REUSABLE_GEO = frozenset(
+    ["AT", "BE", "BG", "CY", "CZ", "DE", "DK", "EE", "EL", "ES", "FI", "FR", "HR", "HU", "IE", "IT", "LT", "LU", "LV", "MT", "NL", "PL", "PT", "RO", "SE", "SI", "SK", "IS", "LI", "NO", "CH", "AL", "BA", "ME", "MK", "RS", "TR", "UA", "MD"])
+
+
+def _eurostat_geo_ok(geo: str) -> bool:
+    g = str(geo).strip()
+    return g.startswith(("EU", "EA")) or g[:2] in EUROSTAT_REUSABLE_GEO
+
+
+def _open_text(p, encoding: str = "utf-8"):
+    """A text handle on ``p``, transparently gunzipped for ``*.gz`` (builders
+    keep raw downloads compressed)."""
+    import gzip
+
+    p = Path(p)
+    if p.suffix == ".gz":
+        return gzip.open(p, "rt", encoding=encoding, errors="replace", newline="")
+    return open(p, encoding=encoding, errors="replace", newline="")
 
 
 def _num(x: str) -> float:
@@ -113,13 +134,44 @@ def statcan_zip(paths: Iterable[Path]) -> tuple[dict, dict]:
 
 
 # ── USGS daily values ──────────────────────────────────────────────────────
+def _usgs_ogc_csv(p: Path, ser: dict, prov: dict) -> None:
+    """One OGC API ``daily`` CSV (one site, file ``USGS-<site>.csv[.gz]``;
+    columns ``time, value, approval_status[, qualifier]``, rows unordered)."""
+    site = Path(p).name.split(".", 1)[0].split("-", 1)[1]
+    pts = ser.setdefault(site, {})
+    with _open_text(p) as fh:
+        for r in csv.DictReader(fh):
+            try:
+                k = date.fromisoformat((r.get("time") or "")[:10]).toordinal()
+            except ValueError:
+                continue
+            pts[k] = _num(r.get("value", ""))
+            if str(r.get("approval_status", "")).startswith("Prov"):
+                prov[site] = prov.get(site, 0) + 1
+
+
 def usgs_dv_rdb(paths: Iterable[Path]) -> tuple[dict, dict]:
+    """USGS daily values from legacy RDB files (``*.rdb[.gz]``, many sites a
+    file) and / or OGC API CSVs (``USGS-<site>.csv[.gz]``, one site a file).
+    A site found in both keeps the RDB series (the OGC file is skipped)."""
     out: dict[str, Series] = {}
     prov: dict[str, int] = {}
+    paths = sorted(paths, key=lambda p: (".csv" in Path(p).name, str(p)))    # RDB first
     for p in paths:     # a site's block sits in one file: each file is gridded on its own (memory)
         ser: dict[str, dict[int, float]] = {}
+        if ".csv" in Path(p).name:
+            site = Path(p).name.split(".", 1)[0].split("-", 1)[-1]
+            if site in out:
+                continue
+            _usgs_ogc_csv(p, ser, prov)
+            for site, pts in ser.items():
+                if pts:
+                    s = _grid(pts, lambda k: date.fromordinal(k).isoformat(), f"USGS-{site}", "D")
+                    if s is not None:
+                        out[site] = s
+            continue
         cols, skip = None, False
-        with open(p, encoding="utf-8", errors="replace") as fh:
+        with _open_text(p) as fh:
             for line in fh:
                 if line.startswith("#"):
                     continue
@@ -146,7 +198,7 @@ def usgs_dv_rdb(paths: Iterable[Path]) -> tuple[dict, dict]:
                     prov[site] = prov.get(site, 0) + 1
         for site, pts in ser.items():
             s = _grid(pts, lambda k: date.fromordinal(k).isoformat(), f"USGS-{site}", "D")
-            if s is not None:
+            if s is not None and site not in out:
                 out[site] = s
         del ser
     res, dropped = finish({"usgs_dv_discharge": out})
@@ -155,6 +207,11 @@ def usgs_dv_rdb(paths: Iterable[Path]) -> tuple[dict, dict]:
 
 
 # ── Eurostat weekly (SDMX-TSV) ─────────────────────────────────────────────
+def _month_index(label: str) -> int | None:
+    m = re.fullmatch(r"(\d{4})-(\d{2})", label.strip())
+    return int(m.group(1)) * 12 + int(m.group(2)) - 1 if m else None
+
+
 def _isoweek_index(label: str) -> int | None:
     m = re.fullmatch(r"(\d{4})-W(\d{2})", label.strip())
     if not m:
@@ -177,11 +234,14 @@ def eurostat_weekly_tsv(paths: Iterable[Path]) -> tuple[dict, dict]:
             head = fh.readline().rstrip("\n").split("\t")
             dims = head[0].split("\\")[0].split(",")
             weeks = [_isoweek_index(h) for h in head[1:]]
+            monthly = not any(w is not None for w in weeks)
+            if monthly:
+                weeks = [_month_index(h) for h in head[1:]]
             gi = dims.index("geo") if "geo" in dims else None
             for line in fh:
                 f = line.rstrip("\n").split("\t")
                 key = f[0].split(",")
-                if gi is not None and key[gi] in EUROSTAT_EXCLUDED_GEO:
+                if gi is not None and not _eurostat_geo_ok(key[gi]):
                     excl[ds] += 1
                     continue
                 pts = {}
@@ -191,7 +251,11 @@ def eurostat_weekly_tsv(paths: Iterable[Path]) -> tuple[dict, dict]:
                 if not pts:
                     continue
                 native = ".".join(key)
-                s = _grid(pts, lambda k: date.fromordinal(k * 7 + 1).isoformat(), native, "W-MON")
+                if monthly:
+                    s = _grid(pts, lambda k: f"{k // 12:04d}-{k % 12 + 1:02d}-01", native, "M")
+                else:
+                    s = _grid(pts, lambda k: date.fromordinal(k * 7 + 1).isoformat(), native,
+                              "W-MON")
                 if s is not None:
                     out[native] = s
         found[ds] = out
@@ -325,7 +389,245 @@ def hf_rows_json(paths: Iterable[Path]) -> tuple[dict, dict]:
     return finish(found)
 
 
+# ── phase 3 (owner 2027-01-02): generic long CSV + publisher formats ───────
+_MON = {m: i for i, m in enumerate(["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"])}
+_GRID_START = {
+    "D": lambda k: date.fromordinal(k).isoformat(),
+    "W": lambda k: date.fromordinal(k * 7 + 1).isoformat(),
+    "M": lambda k: f"{k // 12:04d}-{k % 12 + 1:02d}-01",
+    "h": lambda k: f"{date.fromordinal(k // 24).isoformat()}T{k % 24:02d}:00Z",
+    "B": lambda k: _bday_date(k).isoformat(),
+}
+_FREQ_NAME = {"D": "D", "W": "W-MON", "M": "M", "h": "h", "B": "B"}
+
+
+def _bday_index(d: date) -> int | None:
+    """Business-day grid index (Mon-Fri; a weekend date has none)."""
+    o = d.toordinal() - 1           # ordinal 1 (0001-01-01) is a Monday
+    w, r = divmod(o, 7)
+    return None if r >= 5 else w * 5 + r
+
+
+def _bday_date(k: int) -> date:
+    w, r = divmod(int(k), 5)
+    return date.fromordinal(w * 7 + r + 1)
+
+
+def _parse_time(raw: str, kind: str):
+    raw = (raw or "").strip()
+    if kind == "yyyymmdd":
+        return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8]))
+    if kind == "dmy_mon":      # 30-Sep-1976
+        return datetime.strptime(raw[:11], "%d-%b-%Y").date()
+    if kind == "datetime_utc":
+        t = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        return t.astimezone(UTC) if t.tzinfo else t.replace(tzinfo=UTC)
+    return date.fromisoformat(raw[:10])
+
+
+def _grid_key(t, freq: str) -> int | None:
+    d = t.date() if isinstance(t, datetime) else t
+    if freq == "D":
+        return d.toordinal()
+    if freq == "W":
+        return (d.toordinal() - 1) // 7
+    if freq == "M":
+        return d.year * 12 + d.month - 1
+    if freq == "B":
+        return _bday_index(d)
+    if freq == "h":
+        return d.toordinal() * 24 + (t.hour if isinstance(t, datetime) else 0)
+    raise ValueError(f"freq {freq!r}")
+
+
+def long_csv(paths: Iterable[Path], spec: dict) -> tuple[dict, dict]:
+    """A long CSV: one row per (entity, time) with one or more value columns.
+    ``spec``: ``dataset``, ``time_col``, ``time_kind`` (iso_date | yyyymmdd |
+    dmy_mon | datetime_utc), ``freq`` (D | B | W | M | h), ``id_cols`` (the
+    entity key), ``value_cols`` (list, or "numeric": every other column that
+    parses as a number in the first rows), optional ``filters`` ({col:
+    [allowed values]}), ``exclude_cols``, ``delimiter`` and ``decimal_comma``
+    (``"600,98"`` = 600.98). A repeated (entity, column, time)
+    keeps its first value (counted)."""
+    freq = spec["freq"]
+    found: dict[str, dict[int, float]] = {}
+    dup = 0
+    for p in paths:
+        with _open_text(p, "utf-8-sig") as fh:
+            rd = csv.DictReader(fh, delimiter=spec.get("delimiter", ","))
+            cols = rd.fieldnames or []
+            comma = bool(spec.get("decimal_comma"))
+            vc = spec["value_cols"]
+            if vc == "numeric":
+                vc = [c for c in cols if c not in (spec["time_col"], *spec.get("id_cols", ()),
+                                                   *spec.get("exclude_cols", ()))]
+            flt = {k: set(v) for k, v in (spec.get("filters") or {}).items()}
+            for r in rd:
+                if any(r.get(k) not in v for k, v in flt.items()):
+                    continue
+                try:
+                    k = _grid_key(_parse_time(r.get(spec["time_col"], ""), spec["time_kind"]), freq)
+                except (ValueError, TypeError, IndexError):
+                    continue
+                if k is None:
+                    continue
+                ent = ".".join(str(r.get(c, "")).strip() for c in spec.get("id_cols", ())) or "all"
+                for c in vc:
+                    raw = r.get(c, "") or ""
+                    x = _num(raw.replace(",", ".") if comma else raw)
+                    key = f"{ent}.{c}" if len(vc) > 1 or not spec.get("id_cols") else ent
+                    pts = found.setdefault(key, {})
+                    if k in pts:
+                        dup += 1
+                        continue
+                    pts[k] = x
+    out = {}
+    for sid, pts in found.items():
+        if pts and any(math.isfinite(v) for v in pts.values()):
+            s = _grid(pts, _GRID_START[freq], re.sub(r"[^A-Za-z0-9._-]+", "_", sid),
+                      _FREQ_NAME[freq])
+            if s is not None:
+                out[s.native_id] = s
+    res, dropped = finish({spec["dataset"]: out})
+    dropped[spec["dataset"]]["repeated_keys"] = dup
+    return res, dropped
+
+
+def rba_wide_csv(paths: Iterable[Path]) -> tuple[dict, dict]:
+    """RBA statistical tables (``<table>-data.csv``): metadata rows (Title, ...,
+    Frequency, ..., Source, ..., Series ID) then one row per date
+    (``dd-Mon-yyyy``). Only columns whose Source is exactly ``RBA`` are kept
+    (third-party columns are excluded from the RBA licence). Daily tables use
+    the business-day grid."""
+    found: dict[str, dict[str, Series]] = {}
+    excl = {}
+    for p in paths:
+        ds = "rba_" + Path(p).name.split("-data", 1)[0].replace(".", "_").lower()
+        rows = list(csv.reader(_open_text(p, "utf-8-sig")))
+        meta = {r[0].strip(): r for r in rows if r and r[0].strip() in
+                ("Frequency", "Source", "Series ID")}
+        if "Series ID" not in meta:
+            continue
+        sid, src, fq = meta["Series ID"], meta.get("Source", []), meta.get("Frequency", [])
+        start = next(i for i, r in enumerate(rows) if r and r[0].strip() == "Series ID") + 1
+        cols = {}
+        for j in range(1, len(sid)):
+            if j < len(src) and src[j].strip() == "RBA" and sid[j].strip():
+                f = (fq[j].strip().lower() if j < len(fq) else "")
+                cols[j] = ("B" if f.startswith("daily") else "M" if f.startswith("month") else None)
+        excl[ds] = sum(1 for j in range(1, len(sid)) if sid[j].strip()) - len(cols)
+        pts: dict[int, dict[int, float]] = {j: {} for j, f in cols.items() if f}
+        for r in rows[start:]:
+            d = _rba_date(r[0] if r else "")
+            if d is None:
+                continue
+            for j in pts:
+                k = _grid_key(d, cols[j])
+                if k is not None and j < len(r):
+                    pts[j][k] = _num(r[j])
+        out = {}
+        for j, pp in pts.items():
+            if pp:
+                s = _grid(pp, _GRID_START[cols[j]], sid[j].strip(), _FREQ_NAME[cols[j]])
+                if s is not None:
+                    out[s.native_id] = s
+        found[ds] = out
+    res, dropped = finish(found)
+    for ds in dropped:
+        dropped[ds]["third_party_columns"] = excl.get(ds, 0)
+    return res, dropped
+
+
+def _rba_date(raw: str):
+    """RBA tables date their rows ``30-Sep-1976`` or ``30/09/1976``."""
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y"):
+        try:
+            return datetime.strptime(str(raw).strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def fed_ipdisk(paths: Iterable[Path]) -> tuple[dict, dict]:
+    """Federal Reserve G.17 ``ipdisk`` text (``"CODE" YEAR v1 .. v12`` a line,
+    monthly); one dataset per file (``fed_g17_<file stem>``)."""
+    found = {}
+    for p in paths:
+        ds = "fed_g17_" + Path(p).stem.lower()
+        ser: dict[str, dict[int, float]] = {}
+        for line in _open_text(p):
+            tok = line.split()
+            if len(tok) < 3 or not tok[0].startswith('"') or not tok[1].isdigit():
+                continue
+            code, y = tok[0].strip('"'), int(tok[1])
+            for m, x in enumerate(tok[2:14]):
+                ser.setdefault(code, {})[y * 12 + m] = _num(x)
+        out = {}
+        for code, pts in ser.items():
+            s = _grid(pts, _GRID_START["M"], code, "M")
+            if s is not None:
+                out[code] = s
+        found[ds] = out
+    return finish(found)
+
+
+def bls_flat(paths: Iterable[Path]) -> tuple[dict, dict]:
+    """BLS LABSTAT ``*.data.*`` (tab-separated ``series_id, year, period,
+    value, footnote_codes``); monthly periods M01-M12 (M13 annual averages
+    and other periods skipped); one dataset per file."""
+    found = {}
+    for p in paths:
+        stem = Path(p).name.split(".tsv", 1)[0]
+        ds = "bls_" + re.sub(r"[^a-z0-9]+", "_", stem.lower()).strip("_")
+        ser: dict[str, dict[int, float]] = {}
+        for line in _open_text(p):
+            f = [x.strip() for x in line.split("\t")]
+            if len(f) < 4 or not f[1].isdigit() or not re.fullmatch(r"M(0[1-9]|1[0-2])", f[2]):
+                continue
+            ser.setdefault(f[0], {})[int(f[1]) * 12 + int(f[2][1:]) - 1] = _num(f[3])
+        out = {}
+        for sid, pts in ser.items():
+            s = _grid(pts, _GRID_START["M"], sid, "M")
+            if s is not None:
+                out[sid] = s
+        found[ds] = out
+    return finish(found)
+
+
+def ons_dataset_csv(paths: Iterable[Path]) -> tuple[dict, dict]:
+    """ONS time-series dataset CSV (``diop.csv``, ``drsi.csv``): a CDID row,
+    metadata rows, then one row per period; only monthly periods
+    (``YYYY MON``) are read; series = CDID."""
+    found = {}
+    for p in paths:
+        ds = "ons_" + Path(p).stem.lower()
+        rows = list(csv.reader(_open_text(p, "utf-8-sig")))
+        cd = next((r for r in rows if r and r[0].strip().upper() == "CDID"), None)
+        if cd is None:
+            continue
+        ser: dict[str, dict[int, float]] = {}
+        for r in rows:
+            m = re.fullmatch(r"(\d{4}) ([A-Z]{3})", r[0].strip()) if r else None
+            if not m or m.group(2) not in _MON:
+                continue
+            k = int(m.group(1)) * 12 + _MON[m.group(2)]
+            for j in range(1, min(len(r), len(cd))):
+                if cd[j].strip():
+                    ser.setdefault(cd[j].strip(), {})[k] = _num(r[j])
+        out = {}
+        for c, pts in ser.items():
+            s = _grid(pts, _GRID_START["M"], c, "M")
+            if s is not None:
+                out[c] = s
+        found[ds] = out
+    return finish(found)
+
+
 ADAPTERS: dict[str, Callable[[Iterable[Path]], tuple[dict, dict]]] = {
+    "rba_wide_csv": rba_wide_csv,
+    "fed_ipdisk": fed_ipdisk,
+    "bls_flat": bls_flat,
+    "ons_dataset_csv": ons_dataset_csv,
     "hf_rows_json": hf_rows_json,
     "statcan_zip": statcan_zip,
     "usgs_dv_rdb": usgs_dv_rdb,
@@ -335,6 +637,11 @@ ADAPTERS: dict[str, Callable[[Iterable[Path]], tuple[dict, dict]]] = {
     "noaa_monthly_csv": noaa_monthly_csv,
 }
 
-__all__ = ["ADAPTERS", "EUROSTAT_EXCLUDED_GEO", "eurostat_weekly_tsv", "finish", "hf_rows_json",
+# spec-driven adapters (``--adapter-spec FILE.json``)
+SPEC_ADAPTERS = {"long_csv": long_csv}
+
+__all__ = ["ADAPTERS", "EUROSTAT_EXCLUDED_GEO", "EUROSTAT_REUSABLE_GEO", "SPEC_ADAPTERS",
+           "bls_flat", "eurostat_weekly_tsv", "fed_ipdisk", "finish", "hf_rows_json", "long_csv",
+           "ons_dataset_csv", "rba_wide_csv",
            "melbourne_hourly_csv", "neso_demand_csv", "noaa_monthly_csv", "statcan_zip",
            "usgs_dv_rdb"]
