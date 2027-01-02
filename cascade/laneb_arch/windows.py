@@ -379,10 +379,37 @@ def live_candidates_from_pool(pool: Mapping, meta: Mapping | None = None,
     return out
 
 
+def lane_d_public_draw(lane_d_cfg, boundary, public_indexes: Mapping, block_hash: str, *,
+                       total: int) -> tuple[list[dict], dict | None, dict[str, int] | None]:
+    """Owner 2027-01-02: lane B's draw from lane D's public indexes, selected
+    EXACTLY as lane D's public half selects (``lane_d.py`` ``_public_half``,
+    ``lane_d_inputs.py`` ``_public``): the configured indexes are first cut to
+    the sources lane D has in force at ``boundary``
+    (:func:`~cascade.eval.lane_d_public_extra.public_plan`: the base sources,
+    plus the ``[lane_d] public_extra_sources`` only from
+    ``public_extra_from_block``), then drawn at ``block_hash``. An extra
+    source's index in the shared inputs file is ignored until lane D
+    activates it, and once active it carries lane D's fixed keep quotas
+    (per-source and small-source caps) for a keep total of ``total``.
+
+    ``(draws, series, fixed)``: ``fixed`` is ``None`` when no extra source is
+    in force (the keep rule as before, byte for byte). ``boundary`` ``None``
+    = no extra source is ever in force. ``ValueError`` when an in-force
+    source has no index (lane D refuses the same settlement)."""
+    from ..eval.lane_d_public_extra import public_plan
+    from ..validator.lane_d import public_draws
+    from ..validator.lane_d_public import draw_series
+
+    idx, fixed = public_plan(lane_d_cfg, None if boundary is None else int(boundary),
+                             {str(k): v for k, v in public_indexes.items()}, total=int(total))
+    draws = public_draws(lane_d_cfg, idx, str(block_hash))
+    return draws, draw_series(draws), (dict(fixed) if fixed else None)
+
+
 def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
                       max_channels: int, n_keep: int, data_root=None, reader=None,
                       workers: int = 1, suites: Sequence[str] = (),
-                      bench_root=None) -> list[dict]:
+                      bench_root=None, boundary: int | None = None) -> list[dict]:
     """Adapter (the ``JobContext.public`` wiring point; owner 2026-12-11):
     lane B's public candidates drawn exactly as lane D's public half --
     ``lane_d.public_draws`` (every pinned source, GiftEvalPretrain + RMISC,
@@ -399,10 +426,13 @@ def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
     (:func:`.bench_public.public_windows_from_suites` at ``bench_root``):
     the same record fields, the same window rule, other series.
 
+    The sources are lane D's in force at ``boundary``
+    (:func:`lane_d_public_draw`; ``None`` = the base sources only), with
+    lane D's fixed keep quotas for an active extra source.
+
     Reads series data (pyarrow / the public mirror: ``data_root`` or
     ``reader``): the eval host or builder, never the box."""
-    from ..validator.lane_d import public_draws
-    from ..validator.lane_d_public import draw_series, keep_public, read_public_windows
+    from ..validator.lane_d_public import keep_public, read_public_windows
 
     if int(n_keep) <= 0:
         return []
@@ -413,8 +443,8 @@ def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
                                           block_hash=str(block_hash), lane_d_cfg=lane_d_cfg,
                                           max_channels=int(max_channels),
                                           n_keep=int(n_keep))[0]
-    draws = public_draws(lane_d_cfg, public_indexes, str(block_hash))
-    series = draw_series(draws)
+    draws, series, fixed = lane_d_public_draw(lane_d_cfg, boundary, public_indexes,
+                                              str(block_hash), total=int(n_keep))
     if series is None:
         raise ValueError("a public draw carries no series count")
     meta = {w["window_id"]: w for d in draws for w in d["windows"]}
@@ -426,7 +456,7 @@ def public_candidates(public_indexes: Mapping, *, block_hash: str, lane_d_cfg,
                                            max_channels=int(max_channels), workers=workers)
         got += ws
     kept, _ = keep_public(got, boundary_block_hash=str(block_hash), series=series,
-                          total=int(n_keep))
+                          total=int(n_keep), fixed=fixed)
     out = []
     for w in kept:
         m = meta[w["window_id"]]

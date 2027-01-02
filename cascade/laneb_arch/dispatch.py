@@ -887,12 +887,44 @@ def dis_request(cfg, dcfg: DispatchConfig, p) -> dict | None:
         log.warning("lane B arch: disguise on but no lane D public indexes in the lane D "
                     "inputs file: no disguised parents")
         return None
-    from ..validator.lane_d import public_draws
-    from ..validator.lane_d_public import draw_series
+    draws, series, fixed = lane_d_public(p, dcfg.public_indexes, total=int(n))
+    out = {"draws": draws, "series": series, "n_keep": int(n),
+           "max_history": int(PARENT_MAX_HISTORY)}
+    if fixed:
+        out["fixed"] = fixed
+    return out
 
-    draws = public_draws(p.lane_d_cfg, dcfg.public_indexes, p.block_hash)
-    return {"draws": draws, "series": draw_series(draws), "n_keep": int(n),
-            "max_history": int(PARENT_MAX_HISTORY)}
+
+def lane_d_public(p, public_indexes: Mapping, *, total: int):
+    """Owner 2027-01-02: lane B's draw from the lane D public indexes it
+    shares with lane D through the inputs file, selected by lane D's own
+    source rule at this boundary (:func:`.windows.lane_d_public_draw`:
+    ``public_plan``, the extra-source list, ``public_extra_from_block`` and the
+    fixed quotas), so lane B draws exactly lane D's kept cut. ``(draws,
+    series, fixed)``; ``fixed`` ``None`` = no extra source in force (the
+    request byte for byte as before). A test double without ``boundary``
+    has no extra source in force."""
+    from .windows import lane_d_public_draw
+
+    try:
+        return lane_d_public_draw(p.lane_d_cfg, getattr(p, "boundary", None), public_indexes,
+                                  p.block_hash, total=int(total))
+    except ValueError as e:
+        raise DispatchError(f"lane D public indexes: {e}") from e
+
+
+def public_fixed_problem(request: Mapping, reply: Mapping) -> str | None:
+    """Owner 2027-01-02: a request carrying lane D's fixed keep quotas (an
+    extra public source in force) needs the eval host to echo exactly them
+    (``public_fixed`` / ``dis_fixed``); a host whose release predates them
+    ignores the key and would cut a different set than lane D keeps. No
+    quotas asked = nothing checked (as before)."""
+    for key, echo in (("public", "public_fixed"), ("dis_public", "dis_fixed")):
+        want = (request.get(key) or {}).get("fixed")
+        if want and reply.get(echo) != want:
+            return (f"eval host did not apply lane D's fixed keep quotas on {key} "
+                    f"(echo {reply.get(echo)!r}): sync its code")
+    return None
 
 
 # ── vault fetches (streamed, re-hashed) ─────────────────────────────────────
@@ -3382,6 +3414,9 @@ class Dispatcher:
         reply, arrays = self.host.windows(req)
         if reply.get("dis_public") is None:
             return incomplete("the eval host served no dis_public (sync its code)")
+        why = public_fixed_problem(req, reply)
+        if why:
+            return incomplete(why)
         pool = dis_public_windows(reply, arrays)
         del reply, arrays
         # owner 2026-12-31: disguise_public_k of the families (the boundary's draw)
@@ -4152,12 +4187,11 @@ class Dispatcher:
             if not self.cfg.public_indexes:
                 raise DispatchError("public_source = \"lane_d_cut\" needs the lane D public "
                                     "indexes in the lane D inputs file")
-            from ..validator.lane_d import public_draws
-            from ..validator.lane_d_public import draw_series
-
-            draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
-            pub = {"draws": draws, "series": draw_series(draws),
-                   "n_keep": public_keep(self.rt.cfg)}
+            n_keep = public_keep(self.rt.cfg)
+            draws, series, fixed = lane_d_public(p, self.cfg.public_indexes, total=n_keep)
+            pub = {"draws": draws, "series": series, "n_keep": n_keep}
+            if fixed:
+                pub["fixed"] = fixed        # owner 2027-01-02: lane D's extra-source quotas
             n_spare = confirm_spare_n(self.rt.cfg)
             if n_spare is not None:
                 # owner 2027-01-01 (#1175 follow-up): the confirmation's
@@ -4173,12 +4207,11 @@ class Dispatcher:
                 # owner 2026-12-27: the aug parents from the suites not drawn
                 pub["aug_n_keep"] = int(self.rt.cfg.aug_windows)
         elif self.cfg.public_indexes and want_public:
-            from ..validator.lane_d import public_draws
-            from ..validator.lane_d_public import draw_series
-
-            draws = public_draws(p.lane_d_cfg, self.cfg.public_indexes, p.block_hash)
-            pub = {"draws": draws, "series": draw_series(draws),
-                   "n_keep": public_keep(self.rt.cfg)}
+            n_keep = public_keep(self.rt.cfg)
+            draws, series, fixed = lane_d_public(p, self.cfg.public_indexes, total=n_keep)
+            pub = {"draws": draws, "series": series, "n_keep": n_keep}
+            if fixed:
+                pub["fixed"] = fixed        # owner 2027-01-02: lane D's extra-source quotas
         req = {"schema": "laneb-arch-host-windows-request/1",
                "snapshot": str(p.pin["snapshot"]), "pool_sha256": str(p.pin["sha256"]),
                "lane_d": lane_d_config_record(p.lane_d_cfg),
@@ -4274,6 +4307,9 @@ class Dispatcher:
         if str(reply.get("pool_sha256")) != str(p.pin["sha256"]):
             raise DispatchError("eval host answered another pool snapshot")
         check_live_rules_echo(req, reply)
+        why = public_fixed_problem(req, reply)
+        if why:
+            raise DispatchError(why)
         rec = {**live_rules_record(self.rt.cfg, p.lane_d_cfg),
                "pool": "lane_b" if getattr(self.rt.cfg, "live_pool_pins", "") else "lane_d"}
         p = dc_replace(p, extra={**p.extra, "live_rules": rec})
