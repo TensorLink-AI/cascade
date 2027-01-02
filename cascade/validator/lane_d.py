@@ -2680,6 +2680,7 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 "public_extra_sources", "public_extra_from_block",
                                 "public_extra_share", "public_extra_source_cap",
                                 "public_extra_small_cap", "public_extra_small_values",
+                                "public_extra_publisher_balance_from_block",
                                 # owner 2027-01-01: the report privacy step (box
                                 # side, lane_d_privacy; the judge never reads it)
                                 "report_privacy_from_block",

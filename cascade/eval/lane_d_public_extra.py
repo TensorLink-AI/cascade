@@ -91,6 +91,7 @@ class ExtraSource:
     domains: Mapping[str, str] = field(default_factory=dict)
     licence: Mapping[str, object] = field(default_factory=dict)
     contamination: Mapping[str, object] = field(default_factory=dict)
+    publisher: str = ""
 
     @property
     def name(self) -> str:
@@ -201,6 +202,9 @@ def parse_registry(text: str) -> dict[str, ExtraSource]:
         for k in ("n_series", "total_values"):
             if type(s.get(k)) is not int or s[k] < 1:
                 raise ExtraRegistryError(f"source {name}: {k} must be a positive integer")
+        pub = s.get("publisher", "")
+        if not isinstance(pub, str):
+            raise ExtraRegistryError(f"source {name}: publisher must be a string")
         doms = s.get("domains", {})
         if not isinstance(doms, dict) or not all(isinstance(v, str) for v in doms.values()):
             raise ExtraRegistryError(f"source {name}: domains must map dataset -> domain")
@@ -213,6 +217,7 @@ def parse_registry(text: str) -> dict[str, ExtraSource]:
         out[name] = ExtraSource(spec=spec, index_sha256=index, files_sha256=files,
                                 n_series=int(s["n_series"]),
                                 total_values=int(s["total_values"]), domains=dict(doms),
+                                publisher=pub.strip(),
                                 licence=lic,
                                 contamination=_check_contamination(name,
                                                                    s.get("contamination")))
@@ -284,10 +289,22 @@ def _even_split(total: int, caps: Mapping[str, int]) -> dict[str, int]:
     return got
 
 
-def extra_fixed_quotas(cfg, values: Mapping[str, int], total: int) -> dict[str, int]:
+def publisher_balance_active(cfg, boundary) -> bool:
+    """Owner 2027-01-02: ``[lane_d] public_extra_publisher_balance_from_block
+    > 0`` and ``boundary >=`` it (``None`` never)."""
+    start = int(getattr(cfg, "public_extra_publisher_balance_from_block", 0) or 0)
+    return start > 0 and boundary is not None and int(boundary) >= start
+
+
+def extra_fixed_quotas(cfg, values: Mapping[str, int], total: int,
+                       publishers: Mapping[str, str] | None = None) -> dict[str, int]:
     """Owner 2027-01-02: the extra sources' judged-window quotas (module
     docstring). ``values``: each in-force extra source's stored values
-    (length x channels over its index)."""
+    (length x channels over its index). ``publishers`` (``{source:
+    publisher}``, publisher balancing in force): the budget is split equally
+    per publisher first (each capped at the sum of its sources' caps), then
+    equally over that publisher's sources, under the same per-source caps;
+    ``None`` = the equal per-source split, byte for byte."""
     share = float(getattr(cfg, "public_extra_share", 0.0) or 0.0)
     cap = float(getattr(cfg, "public_extra_source_cap", DEFAULT_SOURCE_CAP))
     small = float(getattr(cfg, "public_extra_small_cap", DEFAULT_SMALL_CAP))
@@ -295,7 +312,18 @@ def extra_fixed_quotas(cfg, values: Mapping[str, int], total: int) -> dict[str, 
     budget = int(math.floor(share * int(total) + 1e-9))
     caps = {k: int(math.floor((small if int(v) < small_v else cap) * int(total) + 1e-9))
             for k, v in values.items()}
-    return dict(sorted(_even_split(budget, caps).items()))
+    if publishers is None:
+        return dict(sorted(_even_split(budget, caps).items()))
+    if set(publishers) != set(caps) or not all(str(p).strip() for p in publishers.values()):
+        raise ValueError("publisher balancing needs a publisher for every in-force extra source")
+    pubs: dict[str, list[str]] = {}
+    for k in sorted(caps):
+        pubs.setdefault(str(publishers[k]), []).append(k)
+    per_pub = _even_split(budget, {p: sum(caps[k] for k in ks) for p, ks in pubs.items()})
+    out: dict[str, int] = {}
+    for p, ks in pubs.items():
+        out.update(_even_split(per_pub[p], {k: caps[k] for k in ks}))
+    return dict(sorted(out.items()))
 
 
 def registry_active(cfg, boundary) -> bool:
@@ -386,7 +414,10 @@ def public_plan(cfg, boundary, public_indexes: Mapping, *, total: int,
     extras = sorted(k for k in force if k not in _base_names())
     if not extras:
         return idx, None
-    fixed = extra_fixed_quotas(cfg, {k: reg[k].total_values for k in extras}, int(total))
+    # owner 2027-01-02: publisher balancing (default off: the per-source split)
+    pubs = ({k: reg[k].publisher for k in extras} if publisher_balance_active(cfg, boundary)
+            else None)
+    fixed = extra_fixed_quotas(cfg, {k: reg[k].total_values for k in extras}, int(total), pubs)
     return idx, fixed
 
 
@@ -487,7 +518,7 @@ def _base_names() -> set[str]:
     return set(PUBLIC_SOURCES)
 
 
-__all__ = ["HOLDOUT_PATH", "holdout_hashes", "holdout_reserved", "public_plan", "registry_active", "registry_document", "build_registry",
+__all__ = ["publisher_balance_active", "HOLDOUT_PATH", "holdout_hashes", "holdout_reserved", "public_plan", "registry_active", "registry_document", "build_registry",
            "BASE_LICENCES", "BASE_LICENCE_CLASS", "CONTAMINATION_STATUSES", "DEFAULT_SMALL_CAP", "DEFAULT_SMALL_VALUES",
            "DEFAULT_SOURCE_CAP", "ExtraRegistryError", "ExtraSource", "F64_LAYOUT",
            "LICENCE_COLUMNS", "MAX_EXTRA_SHARE", "REGISTRY_PATH", "REGISTRY_SCHEMA",

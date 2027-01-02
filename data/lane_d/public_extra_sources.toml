@@ -13,6 +13,7 @@ files_sha256 = "1ff3139a1c6899132bce3d44a70d73ec22c4d57a2131c5c0dc9ac99db52bbed3
 n_series = 508
 total_values = 183582
 domains = { "bts_border_crossing" = "transport", "bts_transportation_services_index" = "transport" }
+publisher = "US Bureau of Transportation Statistics"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "Socrata resource CSV, no key" }
@@ -46,6 +47,7 @@ files_sha256 = "b883bd550791a420f05f64756ef3bc9578086c9fd74f3d4697802c631680d5e4
 n_series = 56
 total_values = 17992
 domains = { "bts_border_crossing" = "transport", "bts_transportation_services_index" = "transport" }
+publisher = "US Bureau of Transportation Statistics"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "Socrata resource CSV, no key" }
@@ -79,6 +81,7 @@ files_sha256 = "9edd894fd46e3b2da9dfac94f261451f6b5c2bb6b0d544aebe5d3a88cc08abaa
 n_series = 46
 total_values = 3987163
 domains = { "energinet_production_consumption" = "energy" }
+publisher = "Energinet"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "API download endpoint, no key https://www.energidataservice.dk/guides/api-guides" }
@@ -112,6 +115,7 @@ files_sha256 = "8f982ac95a02ea60e965cdf7652ee73261b584f3c6335d0ad94038882f0be555
 n_series = 2303
 total_values = 2616420
 domains = { "eurostat_demo_r_mwk3_t" = "healthcare", "eurostat_demo_r_mwk_10" = "healthcare", "eurostat_demo_r_mwk_ts" = "healthcare" }
+publisher = "Eurostat"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "'Just download the material and use it, unless the material is listed in the exceptions' https://ec.europa.eu/eurostat/help/copyright-notice" }
@@ -145,6 +149,7 @@ files_sha256 = "3b0f0d19d3176b0c0cc73ae6ca04fd467f10f5705feae4ca6052c38711b82a49
 n_series = 583
 total_values = 176287
 domains = { "eurostat_sts_inpr_m" = "industry", "eurostat_sts_trtu_m" = "sales" }
+publisher = "Eurostat"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "dissemination API TSV, no key" }
@@ -178,6 +183,7 @@ files_sha256 = "2e5beb05e0da115f50af4dcd1d228b3d8b155d696ddb01039dc79fa448838f62
 n_series = 322
 total_values = 226296
 domains = { "fed_g17_ip_nsa" = "industry" }
+publisher = "Board of Governors of the Federal Reserve System"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "release files https://www.federalreserve.gov/releases/g17/Current/ipdisk/ (not the retiring DDP)" }
@@ -211,6 +217,7 @@ files_sha256 = "9bc07e3f8d156cc5dad2524fc79d9b26277e953647ac8f9ba493a59eaded0dc4
 n_series = 82
 total_values = 322856
 domains = { "melbourne_pedestrian_hourly" = "transport" }
+publisher = "City of Melbourne"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "Opendatasoft API, no limits stated https://data.melbourne.vic.gov.au/api/explore/v2.1/catalog/datasets/pedestrian-counting-system-monthly-counts-per-hour" }
@@ -244,6 +251,7 @@ files_sha256 = "b8a2b016ef554cc1781e45d5800c3f0126f5bd4cf4d3e89c898eb691c35930bb
 n_series = 19
 total_values = 3174585
 domains = { "neso_historic_demand" = "energy" }
+publisher = "National Energy System Operator (NESO)"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "CKAN API; NESO may 'throttle or limit access' under excessive use https://www.neso.energy/data-portal/neso-open-licence" }
@@ -277,6 +285,7 @@ files_sha256 = "bb6a9cdc77e66af81e65c3d31a36555d954289228cd4ea0d0654bf00ce72a0c2
 n_series = 147
 total_values = 66481
 domains = { "noaa_coops_monthly_msl" = "nature" }
+publisher = "US NOAA"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "REST datagetter; monthly_mean whole record per request; 'application' param; throttled per customer https://api.tidesandcurrents.noaa.gov/api/prod/" }
@@ -310,6 +319,7 @@ files_sha256 = "faf3a222b6a29bde8ad3b9cb755f876c97bd582b6ce0c4cc14b475aae6700ce4
 n_series = 1584
 total_values = 692330
 domains = { "ons_diop" = "industry", "ons_drsi" = "sales", "ons_mm23" = "econ_fin" }
+publisher = "UK Office for National Statistics"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "dataset CSV https://www.ons.gov.uk/file?uri=.../current/<id>.csv, no key" }
@@ -343,6 +353,7 @@ files_sha256 = "f95490808e360b0d8108bb57681caf4b00209906c0fa08c8495c9c38f2104dfd
 n_series = 1462
 total_values = 648298
 domains = { "ons_diop" = "industry", "ons_drsi" = "sales", "ons_mm23" = "econ_fin" }
+publisher = "UK Office for National Statistics"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "dataset CSV https://www.ons.gov.uk/file?uri=.../current/<id>.csv, no key" }
@@ -376,6 +387,7 @@ files_sha256 = "a215be537ed0d34dc909026c6f7596313539f0cbb6b067fb253ca1995d28c36d
 n_series = 209
 total_values = 112686
 domains = { "phs_weekly_ae" = "healthcare" }
+publisher = "Public Health Scotland"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "CKAN package_show resolves the dated CSV, no key" }
@@ -409,6 +421,7 @@ files_sha256 = "e800c1290ab413552050efe90f284339eb82a2d138cdcb4aa94c148c0e93e96f
 n_series = 27
 total_values = 11426
 domains = { "rba_d2" = "econ_fin", "rba_f1" = "econ_fin" }
+publisher = "Reserve Bank of Australia"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "static CSV https://www.rba.gov.au/statistics/tables/csv/<id>-data.csv, no key" }
@@ -442,6 +455,7 @@ files_sha256 = "274202ce68c4d7c546e34d297792a77488eb3619641d9313f506e00525dd587c
 n_series = 13389
 total_values = 6006809
 domains = { "statcan_10100145" = "econ_fin", "statcan_12100011" = "econ_fin", "statcan_14100287" = "econ_fin", "statcan_16100047" = "industry", "statcan_16100117" = "industry", "statcan_18100004" = "econ_fin", "statcan_20100074" = "sales", "statcan_23100216" = "transport", "statcan_25100015" = "energy", "statcan_34100158" = "econ_fin", "statcan_36100434" = "econ_fin" }
+publisher = "Statistics Canada"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "WDS getFullTableDownloadCSV; 'Server limits of 50 requests per second' https://www.statcan.gc.ca/en/developers/wds/user-guide" }
@@ -475,6 +489,7 @@ files_sha256 = "20b448edf051e03e4e8f678125362752d5aa979641d71889768f81e0d4ae5b91
 n_series = 6775
 total_values = 127347937
 domains = { "usgs_dv_discharge" = "nature" }
+publisher = "US Geological Survey"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "anonymous access, optional free key for higher limits https://api.waterdata.usgs.gov/docs/ogcapi/keys/; legacy waterservices (used for this snapshot) shuts down 2027-02-22 https://waterservices.usgs.gov/" }
@@ -508,6 +523,7 @@ files_sha256 = "ef5978c9e58bf1d4b01a90549c9417fd3c2682b8ebad8d4314bb5f2d98abc5b2
 n_series = 94
 total_values = 24388
 domains = { "cbs_industry_production_sales" = "industry" }
+publisher = "Statistics Netherlands"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "OData feed https://opendata.cbs.nl/ODataFeed/odata/<id>/TypedDataSet, no key" }
@@ -541,6 +557,7 @@ files_sha256 = "24ad3348cce5640a502e74c939ec227f07e645e9c7ac89b74d2167b9d0b3d4a7
 n_series = 20
 total_values = 6284
 domains = { "cbs_trade_services_turnover" = "sales" }
+publisher = "Statistics Netherlands"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "OData feed https://opendata.cbs.nl/ODataFeed/odata/<id>/TypedDataSet, no key" }
@@ -574,6 +591,7 @@ files_sha256 = "2a62044afe6a03fac8b39d6e5a0d8475fcd193681293a32f58f1a23600095cd1
 n_series = 29
 total_values = 41169
 domains = { "ecb_ilm_weekly" = "econ_fin" }
+publisher = "European Central Bank"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "ECB data portal API https://data-api.ecb.europa.eu/service/data/ILM/W....., no key" }
@@ -607,6 +625,7 @@ files_sha256 = "9666fef32629ce26222370450b852b6798b9c872f0fc34cb5bbb00af57368b47
 n_series = 43
 total_values = 11182
 domains = { "ine_icn" = "industry" }
+publisher = "INE Spain"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "wstempus JSON API https://servicios.ine.es/wstempus/js/EN/DATOS_TABLA/<id>, no key" }
@@ -640,6 +659,7 @@ files_sha256 = "f3af894f4376b808462e6ec28f11ba31f8ca1d6049424d77d789f9ba8ef7f12a
 n_series = 237
 total_values = 99291
 domains = { "ine_ipi" = "industry" }
+publisher = "INE Spain"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "wstempus JSON API https://servicios.ine.es/wstempus/js/EN/DATOS_TABLA/<id>, no key" }
@@ -673,6 +693,7 @@ files_sha256 = "6043b0bb94cd973b47e9e1e0a97e5c49257715dd2799c584f07cdbfc04a23d59
 n_series = 40
 total_values = 11552
 domains = { "ine_icm_retail" = "sales" }
+publisher = "INE Spain"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "wstempus JSON API https://servicios.ine.es/wstempus/js/EN/DATOS_TABLA/<id>, no key" }
@@ -706,6 +727,7 @@ files_sha256 = "7ac8bc46b0b91fc3be2878cd312afdae94af90b85f6b31cad6fa55eb9c9e6a58
 n_series = 14
 total_values = 2492
 domains = { "ine_urban_transport" = "transport" }
+publisher = "INE Spain"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "wstempus JSON API https://servicios.ine.es/wstempus/js/EN/DATOS_TABLA/<id>, no key" }
@@ -739,6 +761,7 @@ files_sha256 = "d027ba0c3333aab44d11ba8f024baad94de72739344c9de9bae9d6a4d474d297
 n_series = 458
 total_values = 152972
 domains = { "insee_turnover_industry_construction" = "industry" }
+publisher = "INSEE"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "SDMX web service https://bdm.insee.fr/series/sdmx/data/<flow>, no key" }
@@ -772,6 +795,7 @@ files_sha256 = "bc6bbd42a0097afa97fa06f6ed403aad25c12d851933272f51b200c12f5933bb
 n_series = 288
 total_values = 126204
 domains = { "insee_ipi_naf" = "industry" }
+publisher = "INSEE"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "SDMX web service https://bdm.insee.fr/series/sdmx/data/<flow>, no key" }
@@ -805,6 +829,7 @@ files_sha256 = "ab81799409cabcadcabcc2d0cde8027c2e64b34216a4b23d4f9a35c4fb61ac88
 n_series = 89
 total_values = 33999
 domains = { "insee_transports" = "transport" }
+publisher = "INSEE"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "SDMX web service https://bdm.insee.fr/series/sdmx/data/<flow>, no key" }
@@ -838,6 +863,7 @@ files_sha256 = "1db7ad04dbde7cd41af5bcd1b31c0eb4c41a01df566decb096c9356873934a38
 n_series = 42
 total_values = 13473
 domains = { "scb_ipi_nace" = "industry" }
+publisher = "Statistics Sweden"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://api.scb.se/OV0104/v1/doris/en/ssd/..., no key" }
@@ -871,6 +897,7 @@ files_sha256 = "f4dafdc8badaa34e7d7b03d1c0ed5afe49298f47afdf7f3cac190e9cfa0b3ef2
 n_series = 31
 total_values = 13361
 domains = { "scb_retail_nace" = "sales" }
+publisher = "Statistics Sweden"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://api.scb.se/OV0104/v1/doris/en/ssd/..., no key" }
@@ -904,6 +931,7 @@ files_sha256 = "8a5c303fbb4fecb5e6a83028655d7fff69cdf5bd14817d345e3ec25ca3afc659
 n_series = 55
 total_values = 17655
 domains = { "scb_services_turnover" = "sales" }
+publisher = "Statistics Sweden"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://api.scb.se/OV0104/v1/doris/en/ssd/..., no key" }
@@ -937,6 +965,7 @@ files_sha256 = "5e052fb1acb899daf450aa0f3704b889fe7c464ad058d403235d9fafc70fa2c1
 n_series = 14
 total_values = 4606
 domains = { "ssb_electricity_balance" = "energy" }
+publisher = "Statistics Norway"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://data.ssb.no/api/v0/en/table/<id>, no key" }
@@ -970,6 +999,7 @@ files_sha256 = "37959675d389bf2a745ed9461ce1027c738af2627499cee9a66f56e4ae53fbbd
 n_series = 39
 total_values = 12597
 domains = { "ssb_trade_index" = "sales" }
+publisher = "Statistics Norway"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://data.ssb.no/api/v0/en/table/<id>, no key" }
@@ -1003,6 +1033,7 @@ files_sha256 = "c14e6ed677a805dc2526351065129e2b1ebd7fd5e43503bfba4e12b0f17343bd
 n_series = 22
 total_values = 6026
 domains = { "statfin_trade_turnover" = "sales" }
+publisher = "Statistics Finland"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://pxdata.stat.fi/PxWeb/api/v1/en/StatFin/..., no key" }
@@ -1036,6 +1067,7 @@ files_sha256 = "0f4119409e18b76d732464ae04e0be1671d8e95794813bd489afaad4209a390b
 n_series = 38
 total_values = 14516
 domains = { "statfin_industrial_output" = "industry" }
+publisher = "Statistics Finland"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://pxdata.stat.fi/PxWeb/api/v1/en/StatFin/..., no key" }
@@ -1069,6 +1101,7 @@ files_sha256 = "f3bd4fc780f6eb2cb8bec3739a0c0736b216f51e401b72b5c364bc6ed198d9e7
 n_series = 13
 total_values = 3487
 domains = { "surs_electricity" = "energy" }
+publisher = "Statistical Office of the Republic of Slovenia"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://pxweb.stat.si/SiStatData/api/v1/en/Data/<id>, no key" }
@@ -1102,6 +1135,7 @@ files_sha256 = "74ec50b59b0488513ba0640a47fc0f4935676c42ece4457ceb31c2947aefa8b7
 n_series = 109
 total_values = 31995
 domains = { "surs_industry_turnover" = "industry" }
+publisher = "Statistical Office of the Republic of Slovenia"
 
 [source.licence]
 collection = { "answer" = "yes", "evidence" = "PxWeb API POST https://pxweb.stat.si/SiStatData/api/v1/en/Data/<id>, no key" }

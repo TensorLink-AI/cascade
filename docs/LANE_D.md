@@ -421,6 +421,12 @@ off, nothing drawn until the sources are in force): spec-driven readers
 `jsonstat2` (PxWeb: Statistics Sweden, Finland, Norway, Slovenia),
 `insee_sdmx_xml`, `ine_tempus_json`, `cbs_odata_json` and `sdmx_csv` (ECB
 weekly statement); the registry lists 34 admitted sources from 20 publishers.
+*Publisher balancing* (`[lane_d] public_extra_publisher_balance_from_block`,
+default 0 = off, release-only): from the settlement at boundary >= the block
+the extra budget is split equally per registry `publisher`, then equally over
+that publisher's sources, under the same per-source caps (water-filling: a
+capped publisher hands its rest on). The quotas land in
+`extensions.public_keep.fixed` as before, so the checker is unchanged.
 
 *The source-registry migration (owner 2027-01-02; built, activation
 DISABLED).* One dual-read checker release makes every future public source a
