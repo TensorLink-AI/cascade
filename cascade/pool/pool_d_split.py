@@ -44,6 +44,12 @@ TGT_MEMBERS = ("metadata.json", "tgt.npz")
 # (box side); their sha256 is bound in metadata.json.
 CLOCKS_FILE = "clk.npz"
 TGT_MEMBERS_BANDS = (*TGT_MEMBERS, CLOCKS_FILE)
+# Owner 2027-01-02 (the missing-history mask, default off): ``hmask.npz`` rides
+# with the targets too (box side; its sha256 is bound in metadata.json), with
+# or without the band clocks.
+HMASK_FILE = "hmask.npz"
+TGT_MEMBERS_ALT = (TGT_MEMBERS_BANDS, (*TGT_MEMBERS, HMASK_FILE),
+                   (*TGT_MEMBERS, CLOCKS_FILE, HMASK_FILE))
 HIST_SERIES_FIELDS = ("first_target_ts", "freq", "history_len", "seasonal_period", "series_id")
 SNAPSHOT_FILES = ("metadata.json", "hist.npz", "tgt.npz")
 _CHUNK = 1 << 20
@@ -129,6 +135,8 @@ def split_pool_d(pool_dir: Path | str, out_dir: Path | str) -> SplitResult:
     tgt_members = {"metadata.json": files["metadata.json"], "tgt.npz": files["tgt.npz"]}
     if meta.get("clocks") is not None:
         tgt_members[CLOCKS_FILE] = (src / CLOCKS_FILE).read_bytes()
+    if meta.get("history_mask") is not None:
+        tgt_members[HMASK_FILE] = (src / HMASK_FILE).read_bytes()
     t_raw = _write_tar(tgt_tar, tgt_members)
     return SplitResult(snapshot=snap, snapshot_sha256=snap_sha, hist_tar=hist_tar,
                        tgt_tar=tgt_tar, hist_sha256=_sha(h_raw), tgt_sha256=_sha(t_raw))
@@ -136,9 +144,11 @@ def split_pool_d(pool_dir: Path | str, out_dir: Path | str) -> SplitResult:
 
 @contextlib.contextmanager
 def _open_members(tar_path: Path | str, expected: tuple[str, ...],
-                  alt: tuple[str, ...] | None = None) -> Iterator[tarfile.TarFile]:
+                  alt: tuple | None = None) -> Iterator[tarfile.TarFile]:
     """The open tar, once its members passed the checks (exactly the expected
-    names, plain regular files, bare names)."""
+    names, or one ``alt`` member set (a tuple of names, or a tuple of such
+    tuples), plain regular files, bare names)."""
+    alts = () if alt is None else ((alt,) if alt and isinstance(alt[0], str) else tuple(alt))
     try:
         tf = tarfile.open(tar_path, mode="r:")  # noqa: SIM115 — closed by the with below
     except (tarfile.TarError, OSError) as e:
@@ -150,13 +160,13 @@ def _open_members(tar_path: Path | str, expected: tuple[str, ...],
                     or m.name in ("", ".", "..")):
                 raise SplitError("unsafe_member", f"{tar_path}: member {m.name!r}")
         names = sorted(m.name for m in members)
-        if names != sorted(expected) and (alt is None or names != sorted(alt)):
+        if names != sorted(expected) and not any(names == sorted(a) for a in alts):
             raise SplitError("bad_members", f"{tar_path}: members {names} != {sorted(expected)}")
         yield tf
 
 
 def _read_members(tar_path: Path | str, expected: tuple[str, ...],
-                  alt: tuple[str, ...] | None = None) -> dict[str, bytes]:
+                  alt: tuple | None = None) -> dict[str, bytes]:
     with _open_members(tar_path, expected, alt) as tf:
         return {m.name: tf.extractfile(m).read() for m in tf.getmembers()}
 
@@ -180,7 +190,7 @@ def join_split(hist_tar: Path | str, tgt_tar: Path | str, out_dir: Path | str) -
     in memory. A refused join leaves nothing behind."""
     dest = Path(out_dir)
     with _open_members(hist_tar, HIST_MEMBERS) as tf:
-        tgt = _read_members(tgt_tar, TGT_MEMBERS, TGT_MEMBERS_BANDS)
+        tgt = _read_members(tgt_tar, TGT_MEMBERS, TGT_MEMBERS_ALT)
         hm = json.loads(tf.extractfile("hist_metadata.json").read())
         meta = json.loads(tgt["metadata.json"])
         if hm.get("snapshot") != meta.get("snapshot"):
@@ -212,6 +222,15 @@ def join_split(hist_tar: Path | str, tgt_tar: Path | str, out_dir: Path | str) -
                     raise SplitError("digest_mismatch", f"{CLOCKS_FILE} does not hash to the "
                                      "metadata clocks.sha256")
                 small[CLOCKS_FILE] = tgt[CLOCKS_FILE]
+            hmask = meta.get("history_mask")
+            if (hmask is None) != (HMASK_FILE not in tgt):
+                raise SplitError("bad_members", f"{tgt_tar}: {HMASK_FILE} present iff metadata "
+                                 "names history_mask")
+            if hmask is not None:
+                if _sha(tgt[HMASK_FILE]) != hmask.get("sha256"):
+                    raise SplitError("digest_mismatch", f"{HMASK_FILE} does not hash to the "
+                                     "metadata history_mask.sha256")
+                small[HMASK_FILE] = tgt[HMASK_FILE]
             for name, data in small.items():
                 (dest / name).write_bytes(data)
             os.replace(part, dest / "hist.npz")

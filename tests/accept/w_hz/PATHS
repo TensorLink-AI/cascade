@@ -175,3 +175,18 @@ cascade/laned/registry_adoption.py
 scripts/laned_source_registry.py
 docs/LANE_D_REGISTRY_MIGRATION.md
 docs/LANE_D.md
+# Owner 2027-01-02 (the missing-history mask, default off): pool_d records the
+# history points it filled (hmask.npz, --history-mask); from [lane_d]
+# history_mask_from_block the live forecast input carries them as missing; every
+# released satellite checker pays a masked report as an unmasked one
+tests/accept/w_hz/test_lane_d_history_mask.py
+tests/unit/test_lane_d_history_mask.py
+tests/unit/test_pool_d_history_mask_build.py
+cascade/pool/pool_d_build.py
+cascade/pool/pool_d_split.py
+cascade/validator/lane_d.py
+cascade/validator/lane_d_inputs.py
+cascade/eval/lane_d_settle.py
+cascade/shared/config/lane_d.py
+cascade/shared/netconfig_bounds.py
+docs/LANE_D.md

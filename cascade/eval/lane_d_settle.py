@@ -103,10 +103,16 @@ def _check_request(req) -> None:
         raise ValueError("settle request grants / pinned must be objects")
 
 
-def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
+def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None,
+                      mask_stats: dict | None = None
                       ) -> tuple[dict, str | None, list[str], int, dict | None]:
     """``(judged record, channel_block_hash, snapshot digests, windows, guard)`` of
-    one settle request (module docstring). Raises
+    one settle request (module docstring). ``req["history_mask"] is True``
+    (owner 2027-01-02; the box sends it from ``[lane_d]
+    history_mask_from_block``, absent = today's path byte for byte): the live
+    forecast windows carry the snapshots' builder-filled history points as
+    missing (:func:`~cascade.validator.lane_d_inputs.pinned_windows`), and
+    ``mask_stats`` receives the counts the reply echoes. Raises
     :class:`~cascade.validator.lane_d_inputs.LaneDInputsError` (typed, the
     box re-raises it) or ``ValueError`` (a malformed request)."""
     from ..validator.lane_d import _judge_pools, judge_phase_of, judged_record, load_pool_for
@@ -114,6 +120,7 @@ def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
 
     phase = judge_phase_of(req["judge"])
     cfg = phase["cfg"]
+    history_mask = req.get("history_mask") is True
     loaded: dict[str, dict] = {}
     seq: list[dict] = []
     for pin in req["pins"]:
@@ -121,7 +128,8 @@ def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
         if name not in loaded:
             d = Path(pool_root) / name
             try:
-                pool = load_pool_for(d, cfg)  # incident-ok: IR010 the eval host, not the box
+                # incident-ok: IR010 the eval host, not the box
+                pool = load_pool_for(d, cfg, history_mask=history_mask)
             except Exception as e:  # noqa: BLE001 — absent, unreadable or not pool_d/1
                 raise LaneDInputsError("pool_unavailable",
                                        f"{d}: snapshot does not load on the eval host "
@@ -148,7 +156,8 @@ def settle_pool_phase(req: Mapping, *, pool_root, forecaster, score_cache=None
         return str(req["block_hash"])
 
     windows, chb = pinned_windows(seq, cfg, int(req["cap"]), block_hash_of,
-                                  bound_lo=req["bound_lo"])
+                                  bound_lo=req["bound_lo"], history_mask=history_mask,
+                                  mask_stats=mask_stats)
     pin = getattr(forecaster, "set_pinned", None)
     if callable(pin):
         pin(king_d=str(req["pinned"]["king_d"]), house=str(req["pinned"]["house"]))
@@ -241,17 +250,23 @@ def serve_settle(raw: bytes, *, pool_root, forecaster, score_cache=None) -> dict
     except (UnicodeDecodeError, json.JSONDecodeError) as e:
         raise ValueError(f"malformed settle request ({e})") from e
     _check_request(req)
+    stats: dict = {}
     try:
         judged, chb, shas, n, guard = settle_pool_phase(req, pool_root=pool_root,
                                                  forecaster=forecaster,
-                                                 score_cache=score_cache)
+                                                 score_cache=score_cache, mask_stats=stats)
     except LaneDInputsError as e:
         log.warning("lane_d_settle_refused %s detail=%s", e.code, e)
         return {"schema": SETTLE_REPLY_SCHEMA, "ok": False, "code": e.code, "detail": str(e)}
     log.info("lane_d_settle_ok boundary=%s pins=%d windows=%d digests=%d",
              judged.get("seed"), len(shas), n, len(req["need"]))
-    return {"schema": SETTLE_REPLY_SCHEMA, "ok": True, "judged": judged,
-            "channel_block_hash": chb, "snapshots": shas, "windows": n, "guard": guard}
+    reply = {"schema": SETTLE_REPLY_SCHEMA, "ok": True, "judged": judged,
+             "channel_block_hash": chb, "snapshots": shas, "windows": n, "guard": guard}
+    if req.get("history_mask") is True:
+        # owner 2027-01-02: the echo the box requires (HostJudge)
+        reply["history_mask"] = {k: int(stats.get(k, 0)) for k in
+                                 ("masked", "kept_filled", "missing_points")}
+    return reply
 
 
 __all__ = ["LocalForecaster", "serve_settle", "settle_pool_phase"]
