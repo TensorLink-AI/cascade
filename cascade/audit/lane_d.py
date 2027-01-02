@@ -1614,6 +1614,29 @@ PUBLIC_PINS = {
                            "6830b624de7ed2b3d3e5b85bb6959d81dcc5d874", False),
     "rmisc": ("nju-zhangsq/RMISC", "d0cdd935300ca9b3b2d6f23e6085db24cb7560c2", True),
 }
+
+
+def public_pins() -> dict[str, tuple[str, str, bool]]:
+    """The base pins plus the release registry's extra historical sources
+    (owner 2027-01-02; read from data/lane_d/public_extra_sources.toml as
+    DATA, never imported from the producer): ``{source: (repo, revision,
+    multi_window)}``. An auditor without the registry knows only the base
+    pins, and an extra source is then ``ld_public_index`` (alert)."""
+    out = dict(PUBLIC_PINS)
+    import tomllib
+
+    reg = Path(__file__).resolve().parents[2] / "data" / "lane_d" / "public_extra_sources.toml"
+    try:
+        doc = tomllib.loads(reg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return out
+    for s in doc.get("source", []) if doc.get("schema") == "lane-d-public-extra/1" else []:
+        if isinstance(s, dict) and isinstance(s.get("name"), str) \
+                and s.get("name") not in PUBLIC_PINS:
+            out[s["name"]] = (str(s.get("repo")), str(s.get("revision")), False)
+    return out
+
+
 PUBLIC_N_WINDOWS = 5000
 PUBLIC_MIN_HISTORY = 128
 # Owner 2026-11-30: the public half judges exactly 5000 of the windows that
@@ -1796,7 +1819,7 @@ def public_redraw(rows: list[dict], *, source: str, block_hash: str, horizon: in
     its length, by ``H(band, ordinal, 0)``; its slots and cuts use that h.
     ``min_values_per_window`` (owner 2027-01-01; 0 = the even-split picks):
     the storage-weighted picks, ``quota`` then the drawn count per cell."""
-    multi = PUBLIC_PINS[source][2] if multi_window is None else bool(multi_window)
+    multi = public_pins()[source][2] if multi_window is None else bool(multi_window)
     h0, m = int(horizon), int(min_history)
     seed = f"{block_hash}:{PUBLIC_SEED_TAG}:{source}"
     band_of: dict[int, tuple[str, int]] = {}
@@ -1890,7 +1913,7 @@ def _public_index_problems(report: dict, public_indexes) -> list[str]:
     out = []
     for s in pub["sources"]:
         src = s["source"]
-        pin = PUBLIC_PINS.get(src)
+        pin = public_pins().get(src)
         if pin is None:
             out.append(f"public source {src!r} is not a pinned source")
             continue
@@ -1982,14 +2005,15 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
         out.append(why)
     for s in report["public"]["sources"]:
         src = s["source"]
-        if src not in PUBLIC_PINS:
+        pins = public_pins()
+        if src not in pins:
             continue
         if bh is None or s["seed"] != f"{bh}:{PUBLIC_SEED_TAG}:{src}":
             out.append(f"public {src}: seed {s['seed']!r} is not "
                        f"<boundary_block_hash>:{PUBLIC_SEED_TAG}:{src}")
             continue
         want = {"n_windows": PUBLIC_N_WINDOWS, "min_history": PUBLIC_MIN_HISTORY,
-                "horizon": int(cfg.horizon), "multi_window": PUBLIC_PINS[src][2]}
+                "horizon": int(cfg.horizon), "multi_window": pins[src][2]}
         bad = sorted(k for k, v in want.items() if s[k] != v)
         if bad:
             out.append(f"public {src}: draw constants {bad} are not the spec's")
@@ -2022,9 +2046,18 @@ def _public_draw_problems(report: dict, cfg, public_indexes) -> list[str]:
     return out
 
 
-def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL) -> dict:
+def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL,
+                       fixed: dict | None = None) -> dict:
     """``total`` split between the sources in proportion to their number of
-    series (largest remainder, ties by source name)."""
+    series (largest remainder, ties by source name). ``fixed`` (owner
+    2027-01-02, ``extensions.public_keep.fixed``): sources with a set quota;
+    the others split the rest the same way."""
+    if fixed:
+        rest = {k: v for k, v in series.items() if k not in fixed}
+        out = {k: int(v) for k, v in fixed.items()}
+        if rest:
+            out.update(public_keep_quotas(rest, total - sum(out.values())))
+        return dict(sorted(out.items()))
     whole = sum(series.values())
     quota = {k: total * v // whole for k, v in series.items()}
     left = total - sum(quota.values())
@@ -2034,7 +2067,7 @@ def public_keep_quotas(series: dict, total: int = PUBLIC_KEEP_TOTAL) -> dict:
 
 
 def public_rekeep(alive: dict, *, block_hash: str, series: dict,
-                  total: int = PUBLIC_KEEP_TOTAL) -> set:
+                  total: int = PUBLIC_KEEP_TOTAL, fixed: dict | None = None) -> set:
     """The judged public windows, re-derived: ``alive`` is ``{source: [window
     id]}`` of the drawn windows that survive the data rules. Each source keeps
     its quota by ``sha256(<block hash>:lane_d_public:keep:<window id>)``; a
@@ -2045,7 +2078,7 @@ def public_rekeep(alive: dict, *, block_hash: str, series: dict,
     def rank(wid: str) -> tuple[str, str]:
         return hashlib.sha256(f"{seed}:{wid}".encode()).hexdigest(), wid
 
-    quota = public_keep_quotas(series, total)
+    quota = public_keep_quotas(series, total, fixed)
     keep: set = set()
     spare: list = []
     for src in sorted(alive):
@@ -2056,6 +2089,16 @@ def public_rekeep(alive: dict, *, block_hash: str, series: dict,
     if short > 0:
         keep.update(sorted(spare, key=rank)[:short])
     return keep
+
+
+def _fixed_ok(fixed, series: dict, total: int) -> bool:
+    """``extensions.public_keep.fixed`` absent, or ``{recorded source: int >=
+    0}`` summing to at most ``total`` (owner 2027-01-02)."""
+    if fixed is None:
+        return True
+    return (isinstance(fixed, dict) and bool(fixed) and not set(fixed) - set(series)
+            and all(type(v) is int and v >= 0 for v in fixed.values())
+            and sum(fixed.values()) <= total)
 
 
 def _public_keep_problems(report: dict, public_indexes) -> list[str]:
@@ -2080,7 +2123,8 @@ def _public_keep_problems(report: dict, public_indexes) -> list[str]:
             or rec.get("seed") != f"{bh}:{PUBLIC_SEED_TAG}:keep"
             or not isinstance(series, dict) or sorted(series) != names
             or any(type(v) is not int or v < 0 for v in series.values())
-            or sum(series.values()) < 1):
+            or sum(series.values()) < 1
+            or not _fixed_ok(rec.get("fixed"), series, PUBLIC_KEEP_TOTAL)):
         return [f"public keep: the record is not the {PUBLIC_KEEP_SCHEMA} rule (total "
                 f"{PUBLIC_KEEP_TOTAL}, seed <boundary_block_hash>:{PUBLIC_SEED_TAG}:keep, "
                 f"series for {names})"]
@@ -2100,7 +2144,8 @@ def _public_keep_problems(report: dict, public_indexes) -> list[str]:
             if m.get("index_sha256") == s["index_sha256"] and m.get("n_series") != series[src]:
                 out.append(f"public keep: {src} has {m.get('n_series')} series in the index, "
                            f"the record says {series[src]}")
-    keep = public_rekeep(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL)
+    keep = public_rekeep(alive, block_hash=bh, series=series, total=PUBLIC_KEEP_TOTAL,
+                         fixed=rec.get("fixed"))
     for src in names:
         want = set(alive[src]) - keep
         if left[src] != want:

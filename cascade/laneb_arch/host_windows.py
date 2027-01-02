@@ -418,7 +418,7 @@ def _kept_and_spare(draws: Sequence[Mapping], keep: Mapping, n: int, arrays: dic
     alive, _drops = _cut_public_windows(draws, public_root=public_root, block_hash=block_hash,
                                         max_channels=max_channels, mirror=mirror, keep=None)
     kept, _gone = keep_public(alive, boundary_block_hash=block_hash, series=keep["series"],
-                              total=int(keep["total"]))
+                              total=int(keep["total"]), fixed=keep.get("fixed"))
     ids = set(spare_ids([w for d in draws for w in d["windows"]],
                         [w["window_id"] for w in kept], block_hash=block_hash, n=int(n)))
     spare = [w for w in alive if w["window_id"] in ids]

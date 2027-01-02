@@ -278,6 +278,19 @@ RELEASE_ONLY_KEYS: dict[tuple[str, str], str] = {
     ("lane_d", "public_freq_floor"): "the public draw rule is box-local, never an overlay",
     ("lane_d", "public_floor_min_values"): "the public draw rule is box-local, never an "
                                            "overlay",
+    # owner 2027-01-02: the extra historical public sources (cascade/eval/
+    # lane_d_public_extra.py): the box draws and sends the keep rule; an
+    # overlay would reach followers whose loaders do not know the keys
+    ("lane_d", "public_extra_sources"): "the public source set is box-local, never an overlay",
+    ("lane_d", "public_extra_from_block"): "the public source set is box-local, never an "
+                                           "overlay",
+    ("lane_d", "public_extra_share"): "the public source set is box-local, never an overlay",
+    ("lane_d", "public_extra_source_cap"): "the public source set is box-local, never an "
+                                           "overlay",
+    ("lane_d", "public_extra_small_cap"): "the public source set is box-local, never an "
+                                          "overlay",
+    ("lane_d", "public_extra_small_values"): "the public source set is box-local, never an "
+                                             "overlay",
     # owner 2027-01-01: the report privacy step is the main validator's (it
     # signs; the redacted fields are never consensus); an overlay would reach
     # followers whose loaders do not know the key

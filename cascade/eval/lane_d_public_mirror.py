@@ -83,8 +83,8 @@ import numpy as np
 from .lane_d_public_index import (
     INDEX_FILE,
     MANIFEST_FILE,
-    PUBLIC_SOURCES,
     canonical_json,
+    get_source,
     iter_index,
     load_manifest,
 )
@@ -130,7 +130,7 @@ class MirrorError(RuntimeError):
 
 
 def base_key(prefix: str, source: str) -> str:
-    spec = PUBLIC_SOURCES[source]
+    spec = get_source(source)
     return f"{str(prefix).strip('/')}/{source}/{spec.revision}"
 
 

@@ -93,7 +93,7 @@ def iter_series(data_root, rows: Sequence[Mapping], *, source: str
     """``(row, (C, L) float64)`` for ``rows`` (index rows of local files),
     in the given order. GiftEvalPretrain: each arrow file opened once;
     RMISC: :func:`~cascade.eval.lane_d_public_index.read_series`."""
-    layout = idx.PUBLIC_SOURCES[source].layout
+    layout = idx.get_source(source).layout
     if layout != "gift_arrow":
         for r in rows:
             yield r, idx.read_series(data_root, r, source=source)
