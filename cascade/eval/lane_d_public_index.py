@@ -93,6 +93,20 @@ PUBLIC_SOURCES: dict[str, PublicSource] = {
 }
 
 
+def get_source(name: str) -> PublicSource | None:
+    """The pinned source ``name``: a base source of :data:`PUBLIC_SOURCES`
+    or an extra historical source of the release's registry
+    (:mod:`cascade.eval.lane_d_public_extra`, owner 2027-01-02), else
+    ``None``. A base name always resolves to the base source."""
+    spec = PUBLIC_SOURCES.get(name)
+    if spec is not None:
+        return spec
+    from .lane_d_public_extra import extra_sources
+
+    ex = extra_sources().get(name)
+    return None if ex is None else ex.spec
+
+
 def family_of(dataset: str) -> str:
     """A2: ``cmip6_1850`` / ``CMIP6-2000-PartI`` -> ``cmip6``, ``era5_*`` ->
     ``era5``, ``largest_*`` -> ``largest``; any other folder is its own
@@ -171,11 +185,16 @@ def assign_ordinals(rows: Iterable[dict]) -> list[dict]:
     return [{**r, "ordinal": i} for i, r in enumerate(ordered)]
 
 
-def write_index(out_dir, *, source: str, rows: list[dict], files: list[dict]) -> dict:
+def write_index(out_dir, *, source: str, rows: list[dict], files: list[dict],
+                spec: PublicSource | None = None) -> dict:
     """Write ``index.jsonl.gz`` + ``manifest.json`` under ``out_dir``; return
     the manifest. ``rows`` must already carry their ordinals
-    (:func:`assign_ordinals`)."""
-    spec = PUBLIC_SOURCES[source]
+    (:func:`assign_ordinals`). ``spec`` (owner 2027-01-02): the source's spec
+    when it is not pinned yet (an extra source's snapshot builder: its
+    revision is the snapshot's own ``files_sha256``)."""
+    spec = spec if spec is not None else get_source(source)
+    if spec is None:
+        raise ValueError(f"write_index: {source!r} is not a pinned source")
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     h = hashlib.sha256()
@@ -199,18 +218,41 @@ def load_manifest(index_dir) -> dict:
     m = json.loads((Path(index_dir) / MANIFEST_FILE).read_text(encoding="utf-8"))
     if m.get("schema") != INDEX_SCHEMA:
         raise ValueError(f"{index_dir}: manifest schema {m.get('schema')!r}")
-    spec = PUBLIC_SOURCES.get(m.get("source"))
+    spec = get_source(m.get("source"))
     if spec is None or m.get("repo") != spec.repo or m.get("revision") != spec.revision:
         raise ValueError(f"{index_dir}: manifest source/repo/revision is not a pinned source")
     if files_sha256(m["files"]) != m.get("files_sha256"):
         raise ValueError(f"{index_dir}: files_sha256 does not match the file list")
+    if m.get("source") not in PUBLIC_SOURCES:
+        # owner 2027-01-02: an extra source pins its index and file list too
+        from .lane_d_public_extra import extra_sources
+
+        ex = extra_sources()[m["source"]]
+        if m.get("index_sha256") != ex.index_sha256 or m.get("files_sha256") != ex.files_sha256:
+            raise ValueError(f"{index_dir}: not the registry's pinned snapshot of "
+                             f"{m['source']!r}")
     return m
+
+
+def iter_index_unpinned(index_dir) -> Iterator[dict]:
+    """:func:`iter_index` without the pin check (owner 2027-01-02: an extra
+    source's snapshot before it enters the registry; builder side only, never
+    a settlement): the manifest schema, the file-list and index hashes are
+    still verified."""
+    m = json.loads((Path(index_dir) / MANIFEST_FILE).read_text(encoding="utf-8"))
+    if m.get("schema") != INDEX_SCHEMA or files_sha256(m["files"]) != m.get("files_sha256"):
+        raise ValueError(f"{index_dir}: not a verified {INDEX_SCHEMA} manifest")
+    yield from _iter_rows(index_dir, m)
 
 
 def iter_index(index_dir) -> Iterator[dict]:
     """Stream the index rows (ordinals checked); at the end the bytes must
     hash to the manifest's ``index_sha256`` (``ValueError`` otherwise)."""
     m = load_manifest(index_dir)
+    yield from _iter_rows(index_dir, m)
+
+
+def _iter_rows(index_dir, m: dict) -> Iterator[dict]:
     h = hashlib.sha256()
     n = 0
     with gzip.open(Path(index_dir) / INDEX_FILE, "rb") as gz:
@@ -455,7 +497,10 @@ def index_rmisc_dataset(root, dataset: str) -> tuple[list[dict], list[Path]]:
 def build_index(data_root, *, source: str, datasets: list[str], out_dir) -> dict:
     """Index every dataset folder of a local mirror of ``source`` and write
     the index + manifest (file sha256s computed here) under ``out_dir``."""
-    spec = PUBLIC_SOURCES[source]
+    spec = get_source(source)
+    if spec is None or spec.layout not in ("gift_arrow", "rmisc_parquet"):
+        raise ValueError(f"build_index: {source!r} has no pyarrow layout (an extra source's "
+                         "snapshot is built by cascade.eval.lane_d_public_snapshot)")
     fn = index_gift_dataset if spec.layout == "gift_arrow" else index_rmisc_dataset
     rows, files = [], []
     root = Path(data_root)
@@ -483,7 +528,17 @@ def read_series(data_root, row: dict, *, source: str) -> np.ndarray:
     excluded; columns empty in this series stay, all-NaN, for F2's
     empty-channel drop)."""
     path = Path(data_root) / row["file"]
-    layout = PUBLIC_SOURCES[source].layout
+    layout = get_source(source).layout
+    if layout == "f64_concat":
+        # owner 2027-01-02 (extra sources): one raw little-endian float64 file
+        # per dataset; ``rows`` = [[start, stop)] in VALUES, the series stored
+        # channel-major (C x L contiguous), NaN = missing. Numpy only.
+        (a, b), = row["rows"]
+        c = max(1, int(row.get("n_channels", 1) or 1))
+        v = np.fromfile(path, dtype="<f8", count=int(b) - int(a), offset=8 * int(a))
+        if v.size != int(b) - int(a) or v.size % c:
+            raise ValueError(f"{path}: rows {row['rows']} do not fit the file / channels")
+        return v.astype(np.float64).reshape(c, -1)
     if layout == "gift_arrow":
         t = _open_arrow(path)
         (i, _j), = row["rows"]
@@ -516,7 +571,9 @@ def read_series(data_root, row: dict, *, source: str) -> np.ndarray:
 
 __all__ = ["ALLOWED_LIST_PATH", "ALLOWED_SCHEMA", "INDEX_FIELDS", "INDEX_FILE", "INDEX_SCHEMA",
            "MANIFEST_FILE", "PUBLIC_SOURCES", "PublicSource", "assign_ordinals", "build_index",
-           "canonical_json", "family_of", "file_sha256", "files_sha256", "index_gift_dataset",
-           "index_lines", "index_rmisc_dataset", "index_sha256", "iter_index", "load_allowed_list",
+           "canonical_json", "family_of", "file_sha256", "files_sha256", "get_source",
+           "index_gift_dataset",
+           "index_lines", "index_rmisc_dataset", "index_sha256", "iter_index",
+           "iter_index_unpinned", "load_allowed_list",
            "load_manifest", "parse_allowed_list", "read_series", "render_allowed_list",
            "write_index"]

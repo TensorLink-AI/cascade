@@ -1888,7 +1888,7 @@ PUBLIC_ERROR_CODES = (
 
 
 def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
-                 digests) -> dict | None:
+                 digests, boundary: int | None = None) -> dict | None:
     """The settlement's public half (rev6.18 A1/A3, F4), or ``None`` at
     ``public_weight = 0`` (not drawn). Draws every pinned public source from
     its index and ``block_hash`` (:func:`~cascade.validator.lane_d_public.draw_public`)
@@ -1910,7 +1910,7 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     if not public_indexes or not isinstance(public_scores, dict) or block_hash is None:
         raise LaneDPublicError("public_missing", "public_weight > 0 needs the public indexes, "
                                "the eval host's public scores and the boundary block hash")
-    from ..eval.lane_d_public_index import PUBLIC_SOURCES
+    from ..eval.lane_d_public_extra import public_plan
     from . import lane_d_public
     from .lane_d_public import (
         DROP_REASONS,
@@ -1920,9 +1920,15 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
         public_record,
     )
 
-    if sorted(public_indexes) != sorted(PUBLIC_SOURCES):
-        raise LaneDPublicError("public_sources", f"indexes for {sorted(public_indexes)}, not "
-                               f"{sorted(PUBLIC_SOURCES)}")
+    # owner 2027-01-02: the sources in force at this boundary (the base ones,
+    # plus the extra historical sources once [lane_d] public_extra_from_block
+    # is reached; off = exactly the base set, as before) and the extra
+    # sources' fixed keep quotas (None = the series-proportional rule).
+    try:
+        public_indexes, fixed = public_plan(cfg, boundary, public_indexes,
+                                            total=int(lane_d_public.PUBLIC_KEEP_TOTAL))
+    except ValueError as e:
+        raise LaneDPublicError("public_sources", str(e)) from e
     draws = public_draws(cfg, public_indexes, str(block_hash))
     dropped_in = public_scores.get("dropped") or {}
     scores_in = public_scores.get("scores")
@@ -1961,7 +1967,7 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
         raise LaneDPublicError("public_missing", "a public draw carries no series count")
     total = int(lane_d_public.PUBLIC_KEEP_TOTAL)
     windows, gone = keep_public(windows, boundary_block_hash=str(block_hash), series=series,
-                                total=total)
+                                total=total, fixed=fixed)
     if not windows:
         raise LaneDPublicError("public_empty", "no public window is kept")
     balanced = {x["window_id"] for x in gone}
@@ -1970,7 +1976,7 @@ def _public_half(cfg, public_indexes, public_scores, block_hash, horizon: int,
     for src in dropped:
         dropped[src].sort(key=lambda x: x["window_id"])
     keep = keep_record(boundary_block_hash=str(block_hash), series=series, kept=windows,
-                       total=total)
+                       total=total, fixed=fixed)
     # the per-cell breakdown of a verdict (never a weight)
     cells = ([f"{cell_class(w['freq'])}|{w['band']}" for w in windows]
              if bands_on(cfg) else None)
@@ -2569,6 +2575,11 @@ _JUDGE_SKIP_FIELDS = frozenset({"court_carry_max_settlements", "king_bench_suite
                                 # draw (box side; the judge reads the draw the
                                 # box sends)
                                 "public_min_values_per_window",
+                                # owner 2027-01-02: the extra public sources (box
+                                # side; the judge reads the draw the box sends)
+                                "public_extra_sources", "public_extra_from_block",
+                                "public_extra_share", "public_extra_source_cap",
+                                "public_extra_small_cap", "public_extra_small_values",
                                 # owner 2027-01-01: the report privacy step (box
                                 # side, lane_d_privacy; the judge never reads it)
                                 "report_privacy_from_block"})
@@ -2828,7 +2839,7 @@ def settle_lane_d(*, cfg, boundary: int, pool_dir, entries: list[dict], house: d
     # rev6.18 A3 (F4): the public half, drawn and bound to the eval host's
     # scores before anything else is read or written (fail closed).
     pub = _public_half(cfg, public_indexes, public_scores, boundary_block_hash,
-                       int(cfg.horizon), sorted(forecasts))
+                       int(cfg.horizon), sorted(forecasts), boundary=boundary)
     from . import lane_d_disguise as disguise
 
     # re-audit N5 (2026-12-29): the rule cannot be signed (the EFFECTIVE crown

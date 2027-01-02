@@ -491,7 +491,8 @@ def _cut_public_windows(draws: Sequence[Mapping], *, public_root, block_hash: st
     windows.sort(key=lambda w: w["window_id"])
     if keep is not None:
         windows, _ = keep_public(windows, boundary_block_hash=str(block_hash),
-                                 series=keep["series"], total=int(keep["total"]))
+                                 series=keep["series"], total=int(keep["total"]),
+                                 fixed=keep.get("fixed"))
     return windows, dropped
 
 
@@ -568,7 +569,17 @@ def _keep_field(meta: Mapping, draws: Sequence[Mapping]) -> dict | None:
             or sum(series.values()) < 1 or not isinstance(meta.get("block_hash"), str)):
         raise ValueError(f"request keep is not a {PUBLIC_KEEP_SCHEMA} rule over the drawn "
                          "sources")
-    return {"total": keep["total"], "series": dict(series)}
+    out = {"total": keep["total"], "series": dict(series)}
+    # owner 2027-01-02: the extra historical sources' fixed quotas (absent =
+    # the series-proportional rule, as before)
+    fixed = keep.get("fixed")
+    if fixed is not None:
+        if (not isinstance(fixed, dict) or not fixed or set(fixed) - set(series)
+                or any(type(v) is not int or v < 0 for v in fixed.values())
+                or sum(fixed.values()) > keep["total"]):
+            raise ValueError("request keep.fixed is not {drawn source: quota}")
+        out["fixed"] = dict(fixed)
+    return out
 
 
 def serve_public(raw: bytes, *, cache_dir, budget_bytes: int, device: str, public_root=None,

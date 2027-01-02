@@ -1043,18 +1043,24 @@ class LaneDInputsSource:
         if not callable(ask):
             raise LaneDInputsError("public_unavailable",
                                    "the eval host cannot score the public half")
-        from ..eval.lane_d_public_index import PUBLIC_SOURCES
+        from ..eval.lane_d_public_extra import public_plan
         from .lane_d import public_draws
+        from .lane_d_public import PUBLIC_KEEP_TOTAL as _KEEP_TOTAL
 
         try:
             block_hash = str(reader.block_hash(int(boundary)))
         except Exception as e:  # noqa: BLE001 — the draw's input
             raise LaneDInputsError("chain_unavailable",
                                    f"boundary {boundary} block hash unreadable ({e})") from e
-        idx = {str(k): v for k, v in self._public_indexes.items()}
-        if sorted(idx) != sorted(PUBLIC_SOURCES):
-            raise LaneDInputsError("public_unavailable", f"public_indexes name {sorted(idx)}, "
-                                   f"not {sorted(PUBLIC_SOURCES)}")
+        # owner 2027-01-02: the sources in force at this boundary (the extra
+        # historical sources only from [lane_d] public_extra_from_block; off =
+        # the base set, as before) and their fixed keep quotas.
+        try:
+            idx, fixed = public_plan(self.cfg.lane_d, int(boundary),
+                                     {str(k): v for k, v in self._public_indexes.items()},
+                                     total=int(_KEEP_TOTAL))
+        except ValueError as e:
+            raise LaneDInputsError("public_unavailable", f"public_indexes: {e}") from e
         horizon = int(self.cfg.lane_d.horizon)
         try:
             draws = public_draws(self.cfg.lane_d, idx, block_hash)
@@ -1071,6 +1077,8 @@ class LaneDInputsSource:
             raise LaneDInputsError("public_unavailable",
                                    "a public draw carries no series count")
         keep = {"schema": PUBLIC_KEEP_SCHEMA, "total": PUBLIC_KEEP_TOTAL, "series": series}
+        if fixed:
+            keep["fixed"] = dict(fixed)
         # Public replies are cached like the live forecasts (same host + code
         # namespace, B6), keyed by the draw: a retry never redoes the pass.
         cache, ns = self._score_cache, getattr(self, "_score_ns", None)

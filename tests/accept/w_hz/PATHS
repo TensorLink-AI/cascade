@@ -127,3 +127,31 @@ cascade/validator/lane_d_report.py
 cascade/shared/config/lane_d.py
 cascade/shared/netconfig_bounds.py
 docs/LANE_D.md
+# Owner 2027-01-01: the balanced storage draw ([lane_d] public_max_series_windows /
+# public_freq_floor / public_floor_min_values, default off; lane B's lane_d_cut reuses
+# it); every satellite checker re-derives the settlement unchanged
+tests/accept/w_hz/test_lane_d_public_balance.py
+# Owner 2027-01-02 (corpus expansion phase 2): extra historical public sources
+# ([lane_d] public_extra_sources / public_extra_from_block / public_extra_share /
+# caps, default off; lane B's lane_d_cut reuses it): registry, snapshot format,
+# adapters, admission checks; every satellite checker pays the reports
+tests/accept/w_hz/test_lane_d_public_extra.py
+tests/unit/test_lane_d_public_extra_tools.py
+cascade/eval/lane_d_public_extra.py
+cascade/eval/lane_d_public_snapshot.py
+cascade/eval/lane_d_public_admit.py
+cascade/eval/lane_d_public_adapters.py
+cascade/eval/lane_d_public_index.py
+cascade/eval/lane_d_public_mirror.py
+cascade/eval/lane_d_public_build.py
+cascade/eval/lane_d_forecasts.py
+cascade/validator/lane_d_public.py
+cascade/validator/lane_d.py
+cascade/validator/lane_d_inputs.py
+cascade/laneb_arch/host_windows.py
+cascade/audit/lane_d.py
+cascade/shared/config/lane_d.py
+cascade/shared/netconfig_bounds.py
+scripts/laned_public_admit.py
+data/lane_d/public_extra_sources.toml
+docs/LANE_D.md

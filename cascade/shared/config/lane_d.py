@@ -347,6 +347,24 @@ class LaneDConfig:
     # (every report byte for byte as before). Box side (the main validator
     # signs; satellites never re-derive the redacted fields).
     report_privacy_from_block: int = 0
+    # Owner 2027-01-02 (corpus expansion, cascade/eval/lane_d_public_extra.py):
+    # extra historical public sources from the release's registry
+    # (data/lane_d/public_extra_sources.toml). In force from the settlement
+    # at boundary >= public_extra_from_block > 0 with a non-empty list; ()
+    # or 0 = off (draw, keep rule and report byte for byte as before). The
+    # extra sources together get floor(public_extra_share * 5000) judged
+    # public windows, split evenly, each capped at public_extra_source_cap
+    # (public_extra_small_cap below public_extra_small_values stored
+    # values); the base sources split the rest by series as before. Box
+    # side (the eval hosts read the draw and keep rule the box sends; the
+    # rule is logged in extensions["public_keep"]["fixed"]); release-only,
+    # never an overlay (netconfig_bounds), left out of the judge request.
+    public_extra_sources: tuple[str, ...] = ()
+    public_extra_from_block: int = 0
+    public_extra_share: float = 0.0
+    public_extra_source_cap: float = 0.02
+    public_extra_small_cap: float = 0.01
+    public_extra_small_values: int = 20_700_000
     # W2e (rev6.18 A3, F4): the public half's weight in the combined score
     # L = (1 - w) L_live + w L_pub (0 = the public half off: not drawn, its
     # point-gain condition not applied) and the per-window ratio clamp
@@ -420,6 +438,61 @@ def _float(raw: object, name: str) -> float:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"[lane_d] {name} must be a number; got {raw!r}")
     return float(raw)
+
+
+# Owner 2027-01-02: arming the extra public sources is refused until the signed
+# report can carry them. lane-d-report/1 (frozen; every released satellite
+# validates it, ld_schema = burn) closes public.sources[].source to
+# {gift_eval_pretrain, rmisc}, pins revision to a 40-hex HF commit and closes
+# verdicts[].sources to {live, gift_eval_pretrain, rmisc}: a settlement with an
+# extra source in force fails closed at the box's own report validation
+# (tests/accept/w_hz/test_lane_d_public_extra.py). The carriage (a report
+# schema the satellites accept, or the private-stratum path) is an owner
+# decision; until it ships, only block 0 parses.
+EXTRA_ARMING_BLOCKED = ("[lane_d] public_extra_from_block > 0 is refused: the signed report "
+                        "(lane-d-report/1) cannot carry an extra public source yet (source enum, "
+                        "revision pattern, verdict source names); the carriage is pending")
+
+
+def _extra_activation_guard(start: int) -> None:
+    raise ValueError(EXTRA_ARMING_BLOCKED)
+
+
+def _public_extra(ld: dict) -> dict:
+    """Owner 2027-01-02: the extra historical public sources (all default
+    off). Names must be the release registry's licence-clear sources; the
+    share in [0, 0.30]; each cap in (0, 0.30] with small cap <= source cap."""
+    raw = ld.get("public_extra_sources", [])
+    if not isinstance(raw, (list, tuple)) or not all(isinstance(x, str) and x for x in raw) \
+            or len(set(raw)) != len(raw):
+        raise ValueError("[lane_d] public_extra_sources must be a list of distinct names")
+    start = _int(ld.get("public_extra_from_block", 0), "public_extra_from_block", lo=0)
+    share = _float(ld.get("public_extra_share", 0.0), "public_extra_share")
+    cap = _float(ld.get("public_extra_source_cap", 0.02), "public_extra_source_cap")
+    small = _float(ld.get("public_extra_small_cap", 0.01), "public_extra_small_cap")
+    small_v = _int(ld.get("public_extra_small_values", 20_700_000),
+                   "public_extra_small_values", lo=0, hi=10**13)
+    for name, v, lo in (("public_extra_share", share, 0.0), ("public_extra_source_cap", cap, 1e-9),
+                        ("public_extra_small_cap", small, 1e-9)):
+        if not (math.isfinite(v) and lo <= v <= 0.30):
+            raise ValueError(f"[lane_d] {name} must be in [{lo:g}, 0.30]; got {v!r}")
+    if small > cap:
+        raise ValueError("[lane_d] public_extra_small_cap must be <= public_extra_source_cap")
+    if raw:
+        from ...eval.lane_d_public_extra import extra_sources
+
+        reg = extra_sources()
+        bad = [n for n in raw if n not in reg or reg[n].licence.get("verdict") != "clear"]
+        if bad:
+            raise ValueError(f"[lane_d] public_extra_sources: {bad} not licence-clear sources of "
+                             "data/lane_d/public_extra_sources.toml")
+        if start > 0 and share <= 0.0:
+            raise ValueError("[lane_d] public_extra_from_block > 0 needs public_extra_share > 0")
+    if start > 0:
+        _extra_activation_guard(start)
+    return {"public_extra_sources": tuple(raw), "public_extra_from_block": start,
+            "public_extra_share": share, "public_extra_source_cap": cap,
+            "public_extra_small_cap": small, "public_extra_small_values": small_v}
 
 
 def _king_bench_estimate(raw: object) -> float:
@@ -882,6 +955,7 @@ def parse_lane_d(raw: object, *, era_blocks_at: Callable[[int], int] | None = No
                                           hi=10**12),
         report_privacy_from_block=_int(ld.get("report_privacy_from_block", 0),
                                        "report_privacy_from_block", lo=0),
+        **_public_extra(ld),
         public_weight=public_weight,
         window_ratio_floor=ratio_floor,
         gate_suites=suites, gate_weights=gate_w, tau_public=tau,

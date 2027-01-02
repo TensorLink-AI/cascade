@@ -366,7 +366,36 @@ its stored values. Cells, capacities, bands, cuts, window ids, the keep rule
 and the signed report's shape are unchanged; the report's `quota` is the
 drawn count per cell and the rule is logged under `extensions.public_draw`.
 The key is box-local (never an overlay): the eval hosts read the draw the
-box sends, and lane B's `public_source = "lane_d_cut"` reuses it. Each window's score ratio is clamped to [0.5, 2]
+box sends, and lane B's `public_source = "lane_d_cut"` reuses it.
+
+*Extra historical public sources (owner 2027-01-02, off by default).* The
+release's registry `data/lane_d/public_extra_sources.toml`
+(`cascade/eval/lane_d_public_extra.py`) pins private, versioned snapshots of
+further public historical archives (built and admitted with
+`scripts/laned_public_admit.py`: licence matrix with separate collection /
+commercial-evaluation / derived-data / redistribution columns, name screen,
+exact and near-duplicate data compare, within-source dedup, extension id
+matching, per-model contamination metadata). Each pin is content-addressed
+(`revision` = the snapshot's `files_sha256`, plus `index_sha256`); the format
+is raw float64 (`f64_concat`), read with numpy. With `[lane_d]
+public_extra_sources = [...]` and `public_extra_from_block = B > 0`, every
+settlement at boundary >= B also draws those sources (one window per series,
+the same even split, bands and cuts), and they keep
+`floor(public_extra_share x 5000)` judged windows between them, split evenly,
+each capped at `public_extra_source_cap` (0.02), or `public_extra_small_cap`
+(0.01) below `public_extra_small_values` (20.7M) stored values; the base
+sources split the rest by series as before. The quotas are logged under
+`extensions.public_keep.fixed`. An empty list or block 0 is the draw, the keep
+rule and the report byte for byte as before. Box side and release-only (never
+an overlay). **Arming is refused for now:** the frozen signed report
+`lane-d-report/1` closes `public.sources[].source` to GiftEvalPretrain / RMISC,
+pins `revision` to a 40-hex HF commit and closes `verdicts[].sources`, so a
+settlement with an extra source in force fails closed at the box's own report
+validation; the loader therefore accepts only `public_extra_from_block = 0`
+until the carriage (a report the satellites accept, or the private-stratum
+path) is decided.
+
+Each window's score ratio is clamped to [0.5, 2]
 (`window_ratio_floor` = 0.5) and log-averaged into L_live and L_public, and the combined score is
 `L = (1 − public_weight) · L_live + public_weight · L_public`. A challenger
 must also gain on each half that is scored.
