@@ -2029,8 +2029,26 @@ def _materialised_screen(ctx, led, key: str, job: dict, out: Path) -> bool:
     return False
 
 
+def _proven_fault_code(ent: Mapping) -> str | None:
+    """The entry's recorded fault code when the reply PROVES a miner fault, else
+    None (ambiguous: uncharged). A code must be a non-empty string that is
+    not an infrastructure code (``infra*``, ``sandbox*``: the pod's or ours)."""
+    code = ent.get("code")
+    if not isinstance(code, str) or not code.strip():
+        return None
+    c = code.strip()
+    if c.startswith(("infra", "sandbox")):
+        return None
+    return c
+
+
 def _reply(out: Path, key: str) -> dict:
-    reply = json.loads((out / "reply.json").read_text(encoding="utf-8"))
+    try:
+        reply = json.loads((out / "reply.json").read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise PodInfraError("no reply.json from the pod (uncharged)") from e
+    except ValueError as e:
+        raise PodInfraError("reply.json does not parse (uncharged)") from e
     if reply.get("schema") != REPLY_SCHEMA or reply.get("job_key") != key:
         raise PodInfraError("reply schema / key mismatch")
     if reply.get("infra"):
@@ -2246,7 +2264,15 @@ def _decide(ctx, led, key, job, art, ident, out: Path, ordered, live_idx, pub_id
         prov["coupling"] = coup
         led.get(key)["coupling"] = coup
     if not ent.get("ok"):
-        code = str(ent.get("code") or "entry_fault")
+        # owner 2027-01-02 (retry attribution): only a PROVEN miner fault is
+        # charged, i.e. the pod recorded the entry's own fault code. A reply
+        # that says "not ok" without one (or with an infrastructure code) is
+        # ambiguous: ours, an uncharged retry, never a loss. New judgements
+        # only; nothing already judged or folded is re-read.
+        code = _proven_fault_code(ent)
+        if code is None:
+            raise PodInfraError(f"entry not ok without a recorded miner fault code "
+                                f"({str(ent.get('code') or '-')[:60]}): ambiguous, uncharged")
         row = verdict_row(entry_fault_verdict(code), hotkey=job["hotkey"], uid=job["uid"],
                           provenance=prov)
         led.judged(key, row)
