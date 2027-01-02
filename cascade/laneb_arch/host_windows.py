@@ -47,7 +47,8 @@ Request (JSON on stdin)::
      "jobs": [{"key", "settlement", "entry_digest", "king_digest", "t_entry",
                "t_king" (int|null), "forward_margin_hours", "per_source_cap"}],
      "stubs_only": bool (optional; true = no drawn arrays, see above),
-     "public": null | {"draws": [...], "series": {...}, "n_keep": int}
+     "public": null | {"draws": [...], "series": {...}, "n_keep": int,
+                       "fixed": {source: int} (optional; below)}
                | {"suites": ["boom", "fev", "gift", "time"], "root": "/data/bench",
                   "n_keep": int, "aug_n_keep": int (optional)},
      "dis_public": {...} (optional; below)}
@@ -65,6 +66,13 @@ host cuts it from its mirror to lane D's kept set (lane D's keep rule,
 to its newest ``max_history`` points (box memory); the reply carries them as
 ``dis_public``. A host without this code ignores the key; the box then has
 no disguised parents (enforce: ``disguise_short``, ours).
+
+With ``fixed`` on ``public`` or ``dis_public`` (owner 2027-01-02: lane D's
+extra historical public sources in force at the boundary, selected on the box
+by lane D's own ``public_plan``; absent otherwise) the draw is cut with lane
+D's fixed keep quotas for those sources, and the reply echoes them
+(``public_fixed`` / ``dis_fixed``); a host without this code ignores the key,
+and the box then refuses the reply.
 
 With ``live_rules`` (owner 2026-12-28, a ``laneb-live-rules/1`` record:
 ``{"schema", "short_horizons": {frequency class: h}, "max_mirror_lag_hours"}``)
@@ -272,6 +280,18 @@ def cut_history(w: Mapping, n: int) -> dict:
     return {**w, "history": hist[..., -int(n):] if hist.shape[-1] > int(n) else hist}
 
 
+def _keep_rule(req: Mapping, total_key: str) -> dict:
+    """Lane D's keep rule for a lane D public draw the box sent: ``series``,
+    the keep total, and (owner 2027-01-02) lane D's fixed keep quotas for an
+    extra source in force (``"fixed"``; absent = the rule as before, byte for
+    byte). :func:`cascade.eval.lane_d_forecasts._cut_public_windows` applies
+    them as lane D's eval host does."""
+    keep = {"series": req["series"], "total": int(req[total_key])}
+    if req.get("fixed"):
+        keep["fixed"] = {str(k): int(v) for k, v in dict(req["fixed"]).items()}
+    return keep
+
+
 def dis_parents(dis: Mapping, *, public_root, mirror, block_hash: str,
                 max_channels: int) -> list[dict]:
     """The disguised copies' parents (owner 2026-12-29): lane D's kept public
@@ -285,7 +305,7 @@ def dis_parents(dis: Mapping, *, public_root, mirror, block_hash: str,
     ws, _drops = _cut_public_windows(
         draws, public_root=public_root, block_hash=str(block_hash),
         max_channels=int(max_channels), mirror=mirror,
-        keep={"series": dis["series"], "total": int(dis["n_keep"])})
+        keep=_keep_rule(dis, "n_keep"))
     n = int(dis["max_history"])
     return [cut_history(w, n) for w in annotate_public(ws, draws)]
 
@@ -360,7 +380,7 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
 
         draws = list(pub["draws"])
         spare_n = pub.get("confirm_spare")
-        keep = {"series": pub["series"], "total": int(pub["n_keep"])}
+        keep = _keep_rule(pub, "n_keep")
         if spare_n is None:
             ws, _drops = _cut_public_windows(
                 draws, public_root=public_root, block_hash=str(req["block_hash"]),
@@ -393,6 +413,12 @@ def serve(raw: bytes, *, pool_root: Path, out: Path, mirror=None, public_root=No
         reply["aug_revisions"] = dict(aug_revisions or {})
     if dis_public is not None:
         reply["dis_public"] = dis_public
+    # owner 2027-01-02: the fixed keep quotas applied (the box refuses a host
+    # that ignored them); absent when none were asked, the reply as before
+    if dis and dis.get("fixed"):
+        reply["dis_fixed"] = _keep_rule(dis, "n_keep")["fixed"]
+    if pub and not pub.get("suites") and pub.get("fixed"):
+        reply["public_fixed"] = _keep_rule(pub, "n_keep")["fixed"]
     if confirm_public is not None:
         reply["confirm_public"] = confirm_public
     return reply

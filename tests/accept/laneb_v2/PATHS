@@ -162,3 +162,6 @@ cascade/laneb_arch/materialise.py
 cascade/laneb_arch/data/external_registry_ext.json
 tests/unit/test_laneb_arch_external_harden.py
 tests/unit/test_laneb_arch_materialise.py
+# Owner 2027-01-02: lane B's public half selects lane D's public indexes through lane D's own
+# public_plan (extra-source list, public_extra_from_block, fixed quotas); host_windows echoes them.
+tests/unit/test_laneb_arch_public_plan.py
